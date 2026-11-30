@@ -58,7 +58,7 @@ try {
     Write-Host "Built: $($msiItem.Name) ($sizeMb MB)"
 
     # 1. Naming (DD3) and size budget (<= 15 MB)
-    Assert-True ($msiItem.Name -match '^EcclesiaPDF-v\d{2}-\d{2}-\d{2}\.0-v\d+\.\d+\.\d+-windows-x64\.msi$') "MSI name violates DD3: $($msiItem.Name)"
+    Assert-True ($msiItem.Name -match '^EcclesiaPDF-v\d{2}-\d{2}-\d{2}\.0-v\d+\.\d+\.\d+-win-x64\.msi$') "MSI name violates DD3: $($msiItem.Name)"
     Assert-True ($msiItem.Length -le (15 * 1MB)) "MSI size $sizeMb MB exceeds 15 MB budget"
 
     # 2. Open MSI read-only and validate every table and cross-reference
