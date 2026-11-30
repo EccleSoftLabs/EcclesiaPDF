@@ -2,18 +2,22 @@
 //! NSH's active [`ID2D1DeviceContext`], plus DIP-to-physical-pixel transform math so tiles render at
 //! crisp 1:1 device pixels regardless of window DPI.
 
+use std::mem::ManuallyDrop;
+
 use ecclesia_canvas::page::host::{TriangleDirection, WASH_OPACITY, Wash};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1Geometry, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1Geometry, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Error, Interface, Result};
@@ -336,30 +340,213 @@ pub(crate) fn dim_outside(
 /// Draws an antialiased stroke through `points` (`x, y, width` in pixels) in `rgb`, with round caps and joins.
 pub(crate) fn polyline(
     dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
     points: &[(f32, f32, f32)],
     rgb: u32,
 ) -> Result<()> {
-    let at = |(x, y, _): (f32, f32, f32)| Vector2 { X: x, Y: y };
-    // SAFETY: called inside NSH's active Direct2D draw pass; brush, style, and ellipse live for the calls.
+    polyline_alpha(dc, factory, round, brush, points, rgb, 1.0)
+}
+
+/// Evaluates a quadratic Bézier curve `(a, ctrl, b)` at parameter `t` in `0.0..=1.0`.
+#[inline]
+fn quad_bezier(a: (f32, f32), ctrl: (f32, f32), b: (f32, f32), t: f32) -> (f32, f32) {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let two_ut = 2.0 * u * t;
+    let tt = t * t;
+    (
+        uu * a.0 + two_ut * ctrl.0 + tt * b.0,
+        uu * a.1 + two_ut * ctrl.1 + tt * b.1,
+    )
+}
+
+/// Draws an antialiased stroke through `points` (`x, y, width` in pixels) in `rgb` at `alpha` opacity (`0.0..=1.0`),
+/// with smooth midpoint quadratic Bézier curves, round caps, and round joins.
+///
+/// Uniform-width strokes render in a single GPU `ID2D1PathGeometry` call (zero polygonal corners
+/// and zero alpha double-darkening at vertices). Variable-width strokes (pressure/calligraphy/speed)
+/// subdivide each midpoint quadratic Bézier smoothly with interpolated widths.
+pub(crate) fn polyline_alpha(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    points: &[(f32, f32, f32)],
+    rgb: u32,
+    alpha: f32,
+) -> Result<()> {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if points.is_empty() || alpha <= 0.0 {
+        return Ok(());
+    }
+    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; brush, factory, and stroke style live for the calls.
     unsafe {
-        let brush = dc.CreateSolidColorBrush(&color(rgb), None)?;
+        brush.SetColor(&rgba);
+        brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        if let [only] = points {
-            let ellipse = D2D1_ELLIPSE {
-                point: at(*only),
-                radiusX: only.2 / 2.0,
-                radiusY: only.2 / 2.0,
-            };
-            dc.FillEllipse(&ellipse, &brush);
-        }
-        for pair in points.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            dc.DrawLine(at(a), at(b), &brush, (a.2 + b.2) / 2.0, round);
+        match points {
+            [] => {}
+            [only] => {
+                let r = (only.2 * 0.5).max(0.5);
+                let ellipse = D2D1_ELLIPSE {
+                    point: at(only.0, only.1),
+                    radiusX: r,
+                    radiusY: r,
+                };
+                dc.FillEllipse(&ellipse, brush);
+            }
+            [a, b] => {
+                dc.DrawLine(
+                    at(a.0, a.1),
+                    at(b.0, b.1),
+                    brush,
+                    ((a.2 + b.2) * 0.5).max(0.5),
+                    round,
+                );
+            }
+            _ => {
+                let first_w = points[0].2;
+                let uniform_width = points.iter().all(|p| (p.2 - first_w).abs() <= 0.25);
+                if uniform_width {
+                    let geometry = factory.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(at(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+                    let first_mid = (
+                        (points[0].0 + points[1].0) * 0.5,
+                        (points[0].1 + points[1].1) * 0.5,
+                    );
+                    sink.AddLine(at(first_mid.0, first_mid.1));
+                    for i in 1..points.len() - 1 {
+                        let ctrl = points[i];
+                        let next = points[i + 1];
+                        let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
+                        let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: at(ctrl.0, ctrl.1),
+                            point2: at(mid.0, mid.1),
+                        };
+                        sink.AddQuadraticBezier(&seg);
+                    }
+                    let last = points[points.len() - 1];
+                    sink.AddLine(at(last.0, last.1));
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    dc.DrawGeometry(&geometry, brush, first_w.max(0.5), round);
+                } else {
+                    // Variable-width stroke: smooth midpoint quadratic Bézier spans with interpolated widths.
+                    let mut prev = (points[0].0, points[0].1);
+                    let mut prev_w = points[0].2;
+                    let first_mid = (
+                        (points[0].0 + points[1].0) * 0.5,
+                        (points[0].1 + points[1].1) * 0.5,
+                    );
+                    let first_mid_w = (points[0].2 + points[1].2) * 0.5;
+                    dc.DrawLine(
+                        at(prev.0, prev.1),
+                        at(first_mid.0, first_mid.1),
+                        brush,
+                        ((prev_w + first_mid_w) * 0.5).max(0.5),
+                        round,
+                    );
+                    prev = first_mid;
+                    prev_w = first_mid_w;
+                    for i in 1..points.len() - 1 {
+                        let ctrl = (points[i].0, points[i].1);
+                        let next = points[i + 1];
+                        let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
+                        let mid_w = (points[i].2 + next.2) * 0.5;
+                        let chord = (mid.0 - prev.0).hypot(mid.1 - prev.1);
+                        let steps: usize = if chord > 6.0 {
+                            4
+                        } else if chord > 2.0 {
+                            2
+                        } else {
+                            1
+                        };
+                        let mut seg_start = prev;
+                        let mut seg_w0 = prev_w;
+                        for step in 1..=steps {
+                            let t = step as f32 / steps as f32;
+                            let seg_end = quad_bezier(prev, ctrl, mid, t);
+                            let seg_w1 = prev_w + (mid_w - prev_w) * t;
+                            dc.DrawLine(
+                                at(seg_start.0, seg_start.1),
+                                at(seg_end.0, seg_end.1),
+                                brush,
+                                ((seg_w0 + seg_w1) * 0.5).max(0.5),
+                                round,
+                            );
+                            seg_start = seg_end;
+                            seg_w0 = seg_w1;
+                        }
+                        prev = mid;
+                        prev_w = mid_w;
+                    }
+                    let last = points[points.len() - 1];
+                    dc.DrawLine(
+                        at(prev.0, prev.1),
+                        at(last.0, last.1),
+                        brush,
+                        ((prev_w + last.2) * 0.5).max(0.5),
+                        round,
+                    );
+                }
+            }
         }
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
     Ok(())
+}
+
+/// Pushes an antialiased circular geometric clip layer centered at `(cx, cy)` with `radius` pixels.
+/// Must be paired with [`pop_clip`] when this returns `Ok(())`.
+pub(crate) fn push_circle_clip(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> Result<()> {
+    let ellipse = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; `geometricMask` is released right after `PushLayer`.
+    unsafe {
+        let mask: ID2D1Geometry = factory.CreateEllipseGeometry(&ellipse)?.cast()?;
+        let mut params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: cx - radius,
+                top: cy - radius,
+                right: cx + radius,
+                bottom: cy + radius,
+            },
+            geometricMask: ManuallyDrop::new(Some(mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        dc.PushLayer(&params, None);
+        ManuallyDrop::drop(&mut params.geometricMask);
+    }
+    Ok(())
+}
+
+/// Pops the most recent Direct2D clip layer pushed by [`push_circle_clip`].
+pub(crate) fn pop_clip(dc: &ID2D1DeviceContext) {
+    // SAFETY: paired with a preceding `PushLayer` inside NSH's active Direct2D draw pass.
+    unsafe {
+        dc.PopLayer();
+    }
 }
 
 #[cfg(test)]

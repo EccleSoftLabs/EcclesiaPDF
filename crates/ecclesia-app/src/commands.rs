@@ -500,6 +500,20 @@ impl CommandId {
                     | Self::Redo
                     | Self::Save
                     | Self::Print
+                    | Self::FormsPanel
+                    | Self::SignaturesPanel
+                    | Self::VisualSearch
+                    | Self::Attachments
+                    | Self::PageOrganizer
+                    | Self::EditTextAndImages
+                    | Self::TrueRedaction
+                    | Self::BatesAndHeaders
+                    | Self::SecurityPermissions
+                    | Self::PrintProduction
+                    | Self::CadView
+                    | Self::ComparePdfs
+                    | Self::ExtractTablesFigures
+                    | Self::MeasureTool
             ) && !matches!(self, Self::Tab(action) if action != TabAction::ReopenClosed)
                 && !matches!(
                     self,

@@ -427,6 +427,7 @@ pub(crate) struct AiUiState {
     math_open: Signal<bool>,
     lens_open: Signal<bool>,
     inner: Stored<Option<AiInner>>,
+    panes: Stored<Option<Panes>>,
 }
 
 impl AiUiState {
@@ -438,6 +439,7 @@ impl AiUiState {
             math_open: signal(false),
             lens_open: signal(false),
             inner: stored(None),
+            panes: stored(None),
         }
     }
 
@@ -458,11 +460,25 @@ impl AiUiState {
         self.panel_open.set(true);
     }
 
-    /// Opens the Math-to-LaTeX confirmation modal (`H.25`) using sample/lassoed strokes.
+    /// Opens the Math-to-LaTeX confirmation modal (`H.25`), extracting actual Ink annotation
+    /// strokes from the active PDF page before falling back to sample strokes.
     pub(crate) fn open_math_to_latex(self) {
         let inner = self.ensure_initialized();
-        let sample_strokes = sample_equation_strokes();
-        if let Ok(conv) = convert_strokes_to_latex(&sample_strokes, MathBackend::BuiltinGeometric) {
+        let page_strokes = self
+            .panes
+            .with(|slot| *slot)
+            .map(|panes| {
+                let pane = panes.active();
+                let page = pane.pages.current();
+                pane.annotate.active_page_ink_strokes(page)
+            })
+            .unwrap_or_default();
+        let strokes = if page_strokes.is_empty() {
+            sample_equation_strokes()
+        } else {
+            page_strokes
+        };
+        if let Ok(conv) = convert_strokes_to_latex(&strokes, MathBackend::BuiltinGeometric) {
             inner.math_input_expr.set(conv.latex.clone());
             inner.math_result.with(|slot| *slot = Some(conv));
             inner.math_rev.update(|r| *r = r.wrapping_add(1));
@@ -591,6 +607,7 @@ fn jump_to_page(pane: Pane, page: usize) {
 
 /// Renders every open Phase 6 dialog (`AiPanel`, `MathToLatex`, `VisualSearch`).
 pub(crate) fn ai_dialogs(state: AiUiState, panes: Panes, live: Live) -> impl IntoElement {
+    state.panes.with(|slot| *slot = Some(panes));
     when(
         move || state.any_dialog_open(),
         move || {
@@ -1637,6 +1654,7 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
     let confirm_copy = move || {
         let expr = state.math_input_expr.get_untracked();
         let formatted = format!("$$\n{}\n$$", expr.trim());
+        drop(set_clipboard(formatted.clone()));
         state.math_result.with(|opt| {
             if let Some(r) = opt {
                 r.confirm_copy();

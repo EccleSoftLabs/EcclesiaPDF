@@ -10,13 +10,15 @@ use nsh_core::prelude::*;
 
 use crate::list_dialog::{card, list_dialog};
 
-/// What the canvas reported: the document's pages and the reader's page.
+/// What the canvas reported: the document's pages, the reader's page, and live zoom percentage.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PageState {
     pages: Signal<Pages>,
     current: Signal<usize>,
     /// Each page's size as laid out, in points (for the thumbnails' frames).
     sizes: Signal<Vec<(f32, f32)>>,
+    /// Live effective zoom percentage (`100.0` = 100 %), updated immediately from canvas `"view"` events.
+    zoom_percent: Signal<f32>,
 }
 
 impl PageState {
@@ -25,10 +27,11 @@ impl PageState {
             pages: signal(Pages::default()),
             current: signal(0),
             sizes: signal(Vec::new()),
+            zoom_percent: signal(100.0),
         }
     }
 
-    /// Takes the canvas's `pages` and `page` events.
+    /// Takes the canvas's `pages`, `page`, and `view` events.
     pub(crate) fn on_canvas_event(self, event: &NativeEvent) {
         match &*event.name {
             "pages" => {
@@ -43,8 +46,12 @@ impl PageState {
                 let sizes =
                     sizes.map_or_else(Vec::new, |sizes| sizes.iter().map(size_of).collect());
                 self.sizes.set(sizes);
-                self.pages.set(Pages::new(count.unwrap_or(0), labels));
+                let page_count = count.unwrap_or(0);
+                self.pages.set(Pages::new(page_count, labels));
                 self.current.set(0);
+                if page_count == 0 {
+                    self.zoom_percent.set(100.0);
+                }
             }
             "page" => {
                 let index = event.data.get("index").and_then(JsonValue::as_u64);
@@ -52,7 +59,39 @@ impl PageState {
                     self.current.set(index);
                 }
             }
+            "view" => {
+                let pct = event
+                    .data
+                    .get("effectiveZoom")
+                    .and_then(JsonValue::as_f64)
+                    .or_else(|| {
+                        event
+                            .data
+                            .get("zoom")
+                            .and_then(JsonValue::as_f64)
+                            .map(|z| z * 100.0)
+                    });
+                if let Some(pct) = pct.filter(|v| v.is_finite() && *v > 0.0) {
+                    let clamped = (pct as f32).clamp(8.0, MAX_CUSTOM_ZOOM_PCT);
+                    if (untracked(|| self.zoom_percent.get()) - clamped).abs() > 0.05 {
+                        self.zoom_percent.set(clamped);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Live effective zoom percentage for the toolbar zoom box (tracked).
+    pub(crate) fn zoom_percent(self) -> f32 {
+        self.zoom_percent.get()
+    }
+
+    /// Updates the displayed zoom percentage immediately when the user enters a custom value.
+    pub(crate) fn set_zoom_percent_preview(self, percent: f32) {
+        if percent.is_finite() && percent > 0.0 {
+            self.zoom_percent
+                .set(percent.clamp(MIN_CUSTOM_ZOOM_PCT, MAX_CUSTOM_ZOOM_PCT));
         }
     }
 
@@ -249,7 +288,7 @@ const MAX_CUSTOM_ZOOM_PCT: f32 = 6400.0;
 const ZOOM_PRESETS: [f32; 7] = [50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 300.0];
 
 /// Parses a custom zoom percentage (e.g. `"125"` or `"125%"`) within `10.0..=6400.0`.
-fn parse_zoom_percent(raw: &str) -> Option<f32> {
+pub(crate) fn parse_zoom_percent(raw: &str) -> Option<f32> {
     let trimmed = raw.trim().trim_end_matches('%').trim();
     if trimmed.is_empty() {
         return None;
@@ -260,12 +299,18 @@ fn parse_zoom_percent(raw: &str) -> Option<f32> {
 }
 
 /// Formats a zoom percentage without trailing `.0` for whole numbers.
-fn format_zoom_percent(percent: f32) -> String {
+pub(crate) fn format_zoom_percent(percent: f32) -> String {
     if percent.fract().abs() < 0.01 {
         format!("{percent:.0}")
     } else {
         format!("{percent:.1}")
     }
+}
+
+/// Formats a live zoom percentage for the compact toolbar box (e.g. `"100%"`, `"125%"`).
+pub(crate) fn format_zoom_badge(percent: f32) -> String {
+    let rounded = percent.round().clamp(8.0, MAX_CUSTOM_ZOOM_PCT) as u32;
+    format!("{rounded}%")
 }
 
 /// The custom zoom dialog (`Ctrl+Y`): enter a zoom percentage (`10–6400%`) or pick a quick preset;

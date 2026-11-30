@@ -37,7 +37,7 @@ pub(crate) struct Family {
 }
 
 /// Every built-in family (plan §10.3 + SumatraPDF Enhanced + classic palettes), neutral first.
-pub(crate) const FAMILIES: [Family; 20] = [
+pub(crate) const FAMILIES: [Family; 21] = [
     Family {
         id: "neutral",
         name: "theme.family.neutral",
@@ -67,6 +67,11 @@ pub(crate) const FAMILIES: [Family; 20] = [
         id: "dracula",
         name: "theme.family.dracula",
         source: include_str!("../../../../app/themes/dracula.toml"),
+    },
+    Family {
+        id: "material",
+        name: "theme.family.material",
+        source: include_str!("../../../../app/themes/material.toml"),
     },
     Family {
         id: "nord",

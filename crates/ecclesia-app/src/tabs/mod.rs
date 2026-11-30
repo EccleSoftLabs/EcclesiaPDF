@@ -159,6 +159,9 @@ pub(crate) struct TabState {
     tabs: Signal<Tabs>,
     /// Where to go once the canvas has opened the shown tab's file.
     restore: Stored<Option<Restore>>,
+    /// Bumped whenever [`Self::come_back`] finishes restoring the shown tab so effects tracking
+    /// [`Self::shown_place`] always re-run even when the restored page equals the previous page.
+    settled_rev: Signal<u64>,
     /// The shown tab's view, as the canvas last reported it since it went there.
     shown_view: Stored<Option<String>>,
     /// The group whose edit dialog is open.
@@ -186,6 +189,7 @@ impl TabState {
         Self {
             tabs: signal(tabs),
             restore: stored(restore),
+            settled_rev: signal(0),
             shown_view: stored(None),
             editing: signal(None),
             menu_open: signal(false),
@@ -229,10 +233,22 @@ impl TabState {
 
     /// The shown tab's file, while it is there, and the page it shows: what the recent list notes (R.10).
     pub(crate) fn shown_place(self) -> Option<(PathBuf, usize)> {
+        let _ = self.settled_rev.get();
         let path = self.shown_path()?;
         // Until the canvas has gone to the page a switch brings back, the page it reports is the last file's.
         let settled = self.restore.with(|restore| restore.is_none());
         settled.then(|| (path, self.pages.current()))
+    }
+
+    /// Every non-missing open tab in this pane as `(path, saved_page)` (tracked).
+    pub(crate) fn open_places(self) -> Vec<(PathBuf, usize)> {
+        self.tabs.with(|tabs| {
+            tabs.all()
+                .iter()
+                .filter(|tab| !tab.missing)
+                .map(|tab| (tab.path.clone(), tab.page))
+                .collect()
+        })
     }
 
     /// Like [`Self::shown_place`], along with the document's total page count when known.
@@ -981,6 +997,7 @@ impl TabState {
         let Some(Restore { page, view, then }) = self.restore.with(Option::take) else {
             return;
         };
+        self.settled_rev.update(|rev| *rev = rev.wrapping_add(1));
         match view {
             Some(view) => canvas.command("setView", view),
             None if page > 0 => canvas.command("goToPage", serde_json::json!({ "index": page })),

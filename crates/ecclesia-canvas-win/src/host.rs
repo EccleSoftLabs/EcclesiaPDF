@@ -13,7 +13,7 @@ use nsh_platform_windows::ComponentContext;
 use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1StrokeStyle1,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
@@ -40,6 +40,8 @@ pub(crate) struct WinHost {
     factory: Option<ID2D1Factory1>,
     /// Round-cap, round-join stroke style created on `factory`, used for ink polylines.
     round: Option<ID2D1StrokeStyle1>,
+    /// Reusable solid-color brush on `dc` to avoid per-stroke COM allocations during drawing.
+    brush: Option<ID2D1SolidColorBrush>,
     /// Current viewport size in physical device pixels.
     size: (f32, f32),
 }
@@ -55,6 +57,7 @@ impl WinHost {
             device_changed: false,
             factory: None,
             round: None,
+            brush: None,
             size: (0.0, 0.0),
         }
     }
@@ -87,13 +90,25 @@ impl WinHost {
             || self.dc.is_none()
             || self.factory.is_none()
             || self.round.is_none()
+            || self.brush.is_none()
         {
             match gfx::factory_and_round(dc) {
                 Ok((factory, round)) => {
-                    self.factory = Some(factory);
-                    self.round = Some(round);
-                    self.device_ptr = ptr;
-                    self.dc = Some(dc.clone());
+                    // SAFETY: COM call on the live Direct2D context NSH passed for this frame.
+                    let brush = unsafe { dc.CreateSolidColorBrush(&gfx::color(0), None) };
+                    match brush {
+                        Ok(brush) => {
+                            self.factory = Some(factory);
+                            self.round = Some(round);
+                            self.brush = Some(brush);
+                            self.device_ptr = ptr;
+                            self.dc = Some(dc.clone());
+                        }
+                        Err(err) => {
+                            log::warn!("page canvas: cannot initialize Direct2D brush: {err}");
+                            self.lose_device();
+                        }
+                    }
                 }
                 Err(err) => {
                     log::warn!("page canvas: cannot initialize Direct2D factory: {err}");
@@ -123,6 +138,13 @@ impl WinHost {
     /// Returns the round stroke style or `D2DERR_RECREATE_TARGET` if unavailable.
     fn require_round(&self) -> windows::core::Result<&ID2D1StrokeStyle1> {
         self.round
+            .as_ref()
+            .ok_or_else(|| Error::from_hresult(D2DERR_RECREATE_TARGET))
+    }
+
+    /// Returns the reusable solid-color brush or `D2DERR_RECREATE_TARGET` if unavailable.
+    fn require_brush(&self) -> windows::core::Result<&ID2D1SolidColorBrush> {
+        self.brush
             .as_ref()
             .ok_or_else(|| Error::from_hresult(D2DERR_RECREATE_TARGET))
     }
@@ -218,6 +240,7 @@ impl Host for WinHost {
         self.dc = None;
         self.factory = None;
         self.round = None;
+        self.brush = None;
         self.device_ptr = 0;
         self.device_changed = false;
     }
@@ -307,8 +330,42 @@ impl Host for WinHost {
 
     fn polyline(&mut self, points: &[InkPixel], rgb: u32) -> windows::core::Result<()> {
         let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
         let round = self.require_round()?;
-        gfx::polyline(dc, round, points, rgb)
+        let brush = self.require_brush()?;
+        gfx::polyline(dc, factory, round, brush, points, rgb)
+    }
+
+    fn polyline_alpha(
+        &mut self,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
+        let round = self.require_round()?;
+        let brush = self.require_brush()?;
+        gfx::polyline_alpha(dc, factory, round, brush, points, rgb, alpha)
+    }
+
+    fn push_circle_clip(&mut self, cx: f32, cy: f32, radius: f32) -> windows::core::Result<bool> {
+        let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
+        gfx::push_circle_clip(dc, factory, cx, cy, radius)?;
+        Ok(true)
+    }
+
+    fn pop_clip(&mut self) {
+        if let Some(dc) = &self.dc {
+            gfx::pop_clip(dc);
+        }
+    }
+
+    fn frame_ready(&mut self) -> bool {
+        // Direct2D drawing is only valid inside NSH's `NativeComponent::draw` pass, never directly
+        // inside pointer callbacks: returning `false` schedules an immediate redraw via `invalidate`.
+        false
     }
 
     fn shift_down(&self) -> bool {

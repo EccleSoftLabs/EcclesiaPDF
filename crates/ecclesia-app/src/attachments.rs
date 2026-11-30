@@ -38,6 +38,11 @@ impl AttachmentState {
         }
     }
 
+    /// Whether the attachments dialog is currently open.
+    pub(crate) fn is_open(self) -> bool {
+        self.open.get()
+    }
+
     /// Opens the dialog and reads the list.
     pub(crate) fn show(self) {
         self.open.set(true);

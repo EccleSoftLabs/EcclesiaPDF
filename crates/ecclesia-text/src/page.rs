@@ -103,18 +103,17 @@ impl PageText {
 
     /// The areas to paint for `range`: one quad per line it touches, from its first character's left edge to its
     /// last character's right edge, following the line's slant.
+    ///
+    /// Uses consistent per-line vertical bounds (so a taller bold word or script character does not slant or bloat
+    /// the bar) and trims any vertical overlap between tightly leaded consecutive lines in the same column so
+    /// multi-line highlights stay cleanly separated instead of clamping together.
     pub fn highlight(&self, range: Range<usize>) -> Vec<Quad> {
-        self.line_spans(range)
-            .map(|chars| {
-                let (first, last) = (&chars[0].quad, &chars[chars.len() - 1].quad);
-                Quad {
-                    ul: first.ul,
-                    ll: first.ll,
-                    ur: last.ur,
-                    lr: last.lr,
-                }
-            })
-            .collect()
+        let mut items: Vec<(PagePoint, Quad)> = self
+            .line_spans_with_line(range)
+            .map(|(line, chars)| (line.dir, line_span_quad(line.dir, chars)))
+            .collect();
+        separate_overlapping_lines(&mut items);
+        items.into_iter().map(|(_, quad)| quad).collect()
     }
 
     /// The text of `range`: a line break between lines, a blank line between blocks. A word hyphenated across lines
@@ -161,12 +160,15 @@ impl PageText {
         &self.layout.chars[line.chars.clone()]
     }
 
-    /// The characters of each line `range` touches, clipped to it.
-    fn line_spans(&self, range: Range<usize>) -> impl Iterator<Item = &[TextChar]> {
+    /// The characters of each line `range` touches, clipped to it, paired with the line metadata.
+    fn line_spans_with_line(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (&TextLine, &[TextChar])> {
         self.layout.lines.iter().filter_map(move |line| {
             let start = line.chars.start.max(range.start);
             let end = line.chars.end.min(range.end);
-            (start < end).then(|| &self.layout.chars[start..end])
+            (start < end).then(|| (line, &self.layout.chars[start..end]))
         })
     }
 
@@ -246,6 +248,173 @@ fn distance(r: &PageRect, p: PagePoint) -> f32 {
     let dx = (r.x0 - p.x).max(p.x - r.x1).max(0.0);
     let dy = (r.y0 - p.y).max(p.y - r.y1).max(0.0);
     dx.hypot(dy)
+}
+
+/// Unit baseline direction `u` and perpendicular downward normal `n` for a text line.
+fn line_axes(dir: PagePoint) -> (PagePoint, PagePoint) {
+    let len = dir.x.hypot(dir.y);
+    let u = if len > 1e-4 {
+        PagePoint {
+            x: dir.x / len,
+            y: dir.y / len,
+        }
+    } else {
+        PagePoint { x: 1.0, y: 0.0 }
+    };
+    let n = PagePoint { x: -u.y, y: u.x };
+    (u, n)
+}
+
+fn dot(a: PagePoint, b: PagePoint) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+fn point_from_axes(u: PagePoint, n: PagePoint, along_u: f32, along_n: f32) -> PagePoint {
+    PagePoint {
+        x: u.x * along_u + n.x * along_n,
+        y: u.y * along_u + n.y * along_n,
+    }
+}
+
+fn median_f32(values: &mut [f32]) -> f32 {
+    values.sort_by(f32::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) * 0.5
+    }
+}
+
+/// Builds a level quad covering `chars` along `dir`, using the median top/bottom of visible glyphs
+/// so an oversized bold opening word or superscript/subscript does not slant or bloat the bar.
+fn line_span_quad(dir: PagePoint, chars: &[TextChar]) -> Quad {
+    let (u, n) = line_axes(dir);
+    let mut u_min = f32::INFINITY;
+    let mut u_max = f32::NEG_INFINITY;
+    let mut tops = Vec::with_capacity(chars.len());
+    let mut bottoms = Vec::with_capacity(chars.len());
+    let has_visible = chars.iter().any(|ch| !ch.c.is_whitespace());
+
+    for ch in chars {
+        let q = &ch.quad;
+        for pt in [q.ul, q.ur, q.ll, q.lr] {
+            let pu = dot(pt, u);
+            u_min = u_min.min(pu);
+            u_max = u_max.max(pu);
+        }
+        if !has_visible || !ch.c.is_whitespace() {
+            let t = dot(q.ul, n).min(dot(q.ur, n));
+            let b = dot(q.ll, n).max(dot(q.lr, n));
+            if b >= t {
+                tops.push(t);
+                bottoms.push(b);
+            }
+        }
+    }
+
+    let (top, bottom) = if tops.is_empty() {
+        let first = &chars[0].quad;
+        (
+            dot(first.ul, n).min(dot(first.ur, n)),
+            dot(first.ll, n).max(dot(first.lr, n)),
+        )
+    } else {
+        (median_f32(&mut tops), median_f32(&mut bottoms))
+    };
+
+    Quad {
+        ul: point_from_axes(u, n, u_min, top),
+        ur: point_from_axes(u, n, u_max, top),
+        ll: point_from_axes(u, n, u_min, bottom),
+        lr: point_from_axes(u, n, u_max, bottom),
+    }
+}
+
+/// Minimum breathing gap between consecutive highlighted lines in the same column, as a fraction
+/// of the average line height (clamped to `[0.75, 1.5]` page points).
+const LINE_GAP_RATIO: f32 = 0.08;
+const MIN_LINE_GAP_PT: f32 = 0.75;
+const MAX_LINE_GAP_PT: f32 = 1.5;
+/// Never shrink a line's quad thinner than this fraction of its original height when separating.
+const MIN_RETAINED_HEIGHT_RATIO: f32 = 0.55;
+
+/// Trims vertical overlap (or tight touching) between stacked line quads that share an orientation
+/// and overlap horizontally, preventing multi-line highlights from clamping together with dark
+/// double-painted overlap seams.
+fn separate_overlapping_lines(items: &mut [(PagePoint, Quad)]) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut geom: Vec<(PagePoint, PagePoint, f32, f32, f32, f32, f32)> = items
+        .iter()
+        .map(|(dir, q)| {
+            let (u, n) = line_axes(*dir);
+            let u0 = dot(q.ul, u).min(dot(q.ll, u));
+            let u1 = dot(q.ur, u).max(dot(q.lr, u));
+            let top = dot(q.ul, n).min(dot(q.ur, n));
+            let bottom = dot(q.ll, n).max(dot(q.lr, n));
+            let orig_h = (bottom - top).max(0.0);
+            (u, n, u0, u1, top, bottom, orig_h)
+        })
+        .collect();
+
+    for i in 0..geom.len() {
+        for j in (i + 1)..geom.len() {
+            let (u_a, n_a, u0_a, u1_a, top_a, bot_a, orig_h_a) = geom[i];
+            let (u_b, _n_b, u0_b, u1_b, top_b, bot_b, orig_h_b) = geom[j];
+            // Must share the same text baseline direction.
+            if dot(u_a, u_b) < 0.98 {
+                continue;
+            }
+            // Project B onto A's exact axes to check horizontal overlap & vertical stacking.
+            let q_b = &items[j].1;
+            let bu0 = dot(q_b.ul, u_a).min(dot(q_b.ll, u_a));
+            let bu1 = dot(q_b.ur, u_a).max(dot(q_b.lr, u_a));
+            if u1_a.min(bu1) <= u0_a.max(bu0) {
+                continue;
+            }
+            let avg_h = ((orig_h_a + orig_h_b) * 0.5).max(1.0);
+            let center_a = (top_a + bot_a) * 0.5;
+            let center_b = (top_b + bot_b) * 0.5;
+            // Only separate vertically stacked lines (not split fragments on the same baseline).
+            if (center_b - center_a).abs() < avg_h * 0.35 {
+                continue;
+            }
+            let (upper_idx, lower_idx) = if center_a <= center_b { (i, j) } else { (j, i) };
+            let (_, _, _, _, u_top, u_bot, u_orig_h) = geom[upper_idx];
+            let (_, _, _, _, l_top, l_bot, l_orig_h) = geom[lower_idx];
+            let min_gap = (avg_h * LINE_GAP_RATIO).clamp(MIN_LINE_GAP_PT, MAX_LINE_GAP_PT);
+            if l_top - u_bot >= min_gap {
+                continue;
+            }
+            let mid = (u_bot + l_top) * 0.5;
+            let min_u_bot = u_top + u_orig_h * MIN_RETAINED_HEIGHT_RATIO;
+            let max_l_top = l_bot - l_orig_h * MIN_RETAINED_HEIGHT_RATIO;
+            let mut new_u_bot = (mid - min_gap * 0.5).max(min_u_bot).min(u_bot);
+            let mut new_l_top = (mid + min_gap * 0.5).min(max_l_top).max(l_top);
+            // Guarantee zero overlap even when lines are extraordinarily tight.
+            if new_u_bot > new_l_top {
+                let split = (new_u_bot + new_l_top) * 0.5;
+                new_u_bot = split.max(u_top + 0.5);
+                new_l_top = split.min(l_bot - 0.5).max(new_u_bot);
+            }
+            geom[upper_idx].5 = new_u_bot;
+            geom[lower_idx].4 = new_l_top;
+            // Keep unused variable warnings away when axes match.
+            let _ = (n_a, u0_b, u1_b);
+        }
+    }
+
+    for (idx, (_, quad)) in items.iter_mut().enumerate() {
+        let (u, n, u0, u1, top, bottom, _) = geom[idx];
+        *quad = Quad {
+            ul: point_from_axes(u, n, u0, top),
+            ur: point_from_axes(u, n, u1, top),
+            ll: point_from_axes(u, n, u0, bottom),
+            lr: point_from_axes(u, n, u1, bottom),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +568,111 @@ pub(crate) mod tests {
         let text = page(&[&["hello"]]);
         assert_eq!(text.nearest_char(at(16.0, 6.0)), Some(1));
         assert_eq!(text.nearest_char(at(99.0, 6.0)), Some(4));
+    }
+
+    /// Helper creating custom-positioned lines for overlap & mixed-height highlight tests.
+    fn custom_page(lines_spec: &[(&str, f32, f32, f32)]) -> PageText {
+        let mut layout = TextLayout::default();
+        for &(text, x_start, y0, y1) in lines_spec {
+            let first = layout.chars.len();
+            for (i, c) in text.chars().enumerate() {
+                let x0 = x_start + i as f32 * 8.0;
+                layout.chars.push(TextChar {
+                    c,
+                    quad: Quad {
+                        ul: at(x0, y0),
+                        ur: at(x0 + 8.0, y0),
+                        ll: at(x0, y1),
+                        lr: at(x0 + 8.0, y1),
+                    },
+                    size: y1 - y0,
+                });
+            }
+            let width = text.chars().count() as f32 * 8.0;
+            layout.lines.push(TextLine {
+                bbox: PageRect {
+                    x0: x_start,
+                    y0,
+                    x1: x_start + width,
+                    y1,
+                },
+                dir: at(1.0, 0.0),
+                vertical: false,
+                joined: false,
+                block: 0,
+                chars: first..layout.chars.len(),
+            });
+        }
+        layout.blocks.push(TextBlock {
+            bbox: PageRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 500.0,
+                y1: 500.0,
+            },
+            lines: 0..layout.lines.len(),
+        });
+        PageText::new(layout)
+    }
+
+    #[test]
+    fn tight_multi_line_highlights_never_overlap_or_clamp_together() {
+        // Three tightly leaded lines where font ascent/descent boxes overlap by 2.0 pt each.
+        let text = custom_page(&[
+            (
+                "Keywords Moment-of-Fluid Surface tension",
+                10.0,
+                100.0,
+                113.5,
+            ),
+            (
+                "Deforming boundaries with change in topology",
+                10.0,
+                111.5,
+                125.0,
+            ),
+            ("dimensional axisymmetric 3D", 10.0, 123.0, 136.5),
+        ]);
+        let quads = text.highlight(0..text.len());
+        assert_eq!(quads.len(), 3);
+        for pair in quads.windows(2) {
+            let upper_bottom = pair[0].ll.y.max(pair[0].lr.y);
+            let lower_top = pair[1].ul.y.min(pair[1].ur.y);
+            assert!(
+                lower_top - upper_bottom >= MIN_LINE_GAP_PT - 0.01,
+                "lines must stay cleanly separated without clamping: upper_bottom={upper_bottom}, lower_top={lower_top}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_font_size_on_a_line_stays_level() {
+        let mut text = custom_page(&[("Keywords Moment-of-Fluid", 10.0, 100.0, 112.0)]);
+        // Make the opening bold word taller than the rest of the line.
+        for ch in &mut text.layout.chars[0..8] {
+            ch.quad.ul.y = 97.0;
+            ch.quad.ur.y = 97.0;
+            ch.quad.ll.y = 115.0;
+            ch.quad.lr.y = 115.0;
+        }
+        let quads = text.highlight(0..text.len());
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].ul.y, quads[0].ur.y, "top edge must stay level");
+        assert_eq!(quads[0].ll.y, quads[0].lr.y, "bottom edge must stay level");
+        assert_eq!(quads[0].ul.y, 100.0);
+        assert_eq!(quads[0].ll.y, 112.0);
+    }
+
+    #[test]
+    fn two_column_lines_are_not_trimmed_against_each_other() {
+        // Left column and right column at overlapping Y positions must not trim each other.
+        let text = custom_page(&[
+            ("Left column line", 20.0, 100.0, 114.0),
+            ("Right column line", 300.0, 108.0, 122.0),
+        ]);
+        let quads = text.highlight(0..text.len());
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[0].ll.y, 114.0);
+        assert_eq!(quads[1].ul.y, 108.0);
     }
 }

@@ -142,8 +142,10 @@ impl NativeComponent for PageCanvas {
 
     fn pointer(&mut self, event: &Pointer) -> bool {
         let (sx, sy) = self.scale.get();
-        let px_x = (event.x * sx).round() as i32;
-        let px_y = (event.y * sy).round() as i32;
+        let px_xf = event.x * sx;
+        let px_yf = event.y * sy;
+        let px_x = px_xf.round() as i32;
+        let px_y = px_yf.round() as i32;
         let mut canvas = self.canvas.borrow_mut();
         match event.kind {
             PointerKind::Down => {
@@ -154,19 +156,19 @@ impl NativeComponent for PageCanvas {
                 if event.ctrl && canvas.open_elsewhere(px_x, px_y) {
                     return true;
                 }
-                let _ = canvas.mouse_down(px_x, px_y, tick_ms(), click_limits());
+                let _ = canvas.mouse_down_f32(px_xf, px_yf, tick_ms(), click_limits());
             }
             PointerKind::Move => {
-                canvas.mouse_moved(Some((px_x, px_y)));
+                canvas.mouse_moved_f32(Some((px_xf, px_yf)));
             }
             PointerKind::Up => {
-                let _ = canvas.mouse_up(px_x, px_y);
+                let _ = canvas.mouse_up_f32(px_xf, px_yf);
             }
             PointerKind::Cancel => {
                 canvas.capture_lost();
             }
             PointerKind::Leave => {
-                canvas.mouse_moved(None);
+                canvas.mouse_moved_f32(None);
             }
             _ => {}
         }

@@ -291,6 +291,37 @@ pub trait Host {
     /// Drawing failed.
     fn polyline(&mut self, points: &[InkPixel], rgb: u32) -> Result<(), Self::Error>;
 
+    /// Draws a stroke through `points` in `rgb` at `alpha` opacity (`0.0..=1.0`), with round joins and ends.
+    /// Hosts that do not override this fall back to [`Host::polyline`] while `alpha` is visible.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn polyline_alpha(
+        &mut self,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+    ) -> Result<(), Self::Error> {
+        if alpha.clamp(0.0, 1.0) < 0.05 {
+            return Ok(());
+        }
+        self.polyline(points, rgb)
+    }
+
+    /// Pushes a circular clip mask centered at `(cx, cy)` with `radius` pixels.
+    /// Returns `true` when the clip was pushed (caller must pair with [`Host::pop_clip`]).
+    ///
+    /// # Errors
+    ///
+    /// Clip creation failed.
+    fn push_circle_clip(&mut self, _cx: f32, _cy: f32, _radius: f32) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Pops the most recent clip mask pushed by [`Host::push_circle_clip`].
+    fn pop_clip(&mut self) {}
+
     /// The text, links or notes screen readers read changed.
     fn content_changed(&self) {}
 

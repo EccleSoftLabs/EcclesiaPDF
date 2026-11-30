@@ -48,7 +48,9 @@ mod find;
 mod guides;
 mod margin;
 mod markbar;
+mod measure;
 mod minimap;
+mod present;
 mod reading;
 mod refhover;
 mod select;
@@ -72,10 +74,11 @@ const LIST_REACH: usize = 8;
 const SIDE_STEP: f32 = 0.1;
 /// How much of a screen "screen down" moves; the rest stays on screen to keep the reader's place.
 const SCREEN_STEP: f32 = 0.9;
-/// How far ahead of the pen the preview draws (plan §8.2, step 3), in milliseconds: about one frame at 60 Hz.
-const PREDICT_MS: f64 = 16.0;
+/// How far ahead of the pen the preview draws (plan §8.2, step 3), in milliseconds: keeps ink
+/// glued to the tip at 60–144 Hz without rubber-band overshoot on tight cursive turns.
+const PREDICT_MS: f64 = 12.0;
 /// The furthest the preview runs ahead of the pen, in pixels, so a sudden stop never overshoots far.
-const PREDICT_MAX_PX: f32 = 24.0;
+const PREDICT_MAX_PX: f32 = 18.0;
 /// How many of the newest samples prediction looks at.
 const RECENT_SAMPLES: usize = 8;
 /// How far the pen may wander, in pixels, and still be held still (H.10): a hand resting the pen trembles.
@@ -95,6 +98,10 @@ const MIN_ZOOM_PERCENT: f32 = 10.0;
 const MAX_ZOOM_PERCENT: f32 = 6400.0;
 /// Share of the viewport width and height filled by [`PageCanvas::zoom_to_selection`].
 const ZOOM_SELECTION_FILL: f32 = 0.85;
+/// Synthetic pointer identifier used when routing left-click mouse drags into pen ink capture.
+const MOUSE_PEN_ID: u32 = u32::MAX;
+/// Synthetic pressure applied to mouse-driven ink strokes in write mode.
+const MOUSE_PEN_PRESSURE: f32 = 0.5;
 
 /// The pointer's shape over the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +308,18 @@ pub struct PageCanvas<H: Host> {
     drawing: draw::Drawing,
     /// The annotations the app has selected (A.13), and a drag on them.
     selected: select::Selected,
+    /// Write mode (mouse left-drag routes into pen ink capture on desktop).
+    write_mode: bool,
+    /// Whether a mouse-driven ink or eraser stroke is currently in progress.
+    mouse_ink_active: bool,
+    /// Placement mode active (sticky note, text box, typewriter, callout, stamp): clicks place directly on page.
+    placing: bool,
+    /// Sticky text markup tool applied immediately on drag-selection release.
+    sticky_markup: Option<markbar::Tool>,
+    /// Interactive distance measurement mode and active drag.
+    measure: measure::Measure,
+    /// Presentation tools, whiteboard, curtain, blank screen, and CAD blueprint state.
+    present: present::PresentState,
     /// The document's edit count the pages were drawn at: an edit draws the pages it changed again (A.1).
     edits: u64,
 }
@@ -310,6 +329,9 @@ struct PageStroke {
     page: usize,
     stroke: Stroke,
     with: Pen,
+    /// Set once the app's edit incremented the document revision; the overlay stays drawn until
+    /// all visible tiles for `page` are fresh so ink never vanishes or blinks on pen-up.
+    committed: bool,
 }
 
 /// A stroke being drawn, the pointer drawing it, and how long its samples took to reach the screen.
@@ -414,6 +436,12 @@ impl<H: Host> PageCanvas<H> {
             block_select: block_select::BlockSelectState::default(),
             drawing: draw::Drawing::default(),
             selected: select::Selected::default(),
+            write_mode: false,
+            mouse_ink_active: false,
+            placing: false,
+            sticky_markup: None,
+            measure: measure::Measure::default(),
+            present: present::PresentState::default(),
             edits: 0,
         }
     }
@@ -576,6 +604,7 @@ impl<H: Host> PageCanvas<H> {
         if self.reported_view != Some(view) {
             self.reported_view = Some(view);
             let mut json = view.to_json();
+            json["effectiveZoom"] = (self.viewport.zoom() * 100.0).into();
             json["follow"] = self.following.into();
             self.emit("view", json);
         }
@@ -741,13 +770,77 @@ impl<H: Host> PageCanvas<H> {
         })
     }
 
+    /// Enables or disables write mode (`writeMode` prop): mouse drags draw ink on desktop.
+    pub(crate) fn set_write_mode(&mut self, enabled: bool) {
+        if self.write_mode != enabled {
+            self.write_mode = enabled;
+            self.invalidate();
+        }
+    }
+
+    /// Enables or disables click-to-place mode (`placing` prop) so clicks bypass link/text hit-testing.
+    pub(crate) fn set_placing(&mut self, enabled: bool) {
+        if self.placing != enabled {
+            self.placing = enabled;
+            self.invalidate();
+        }
+    }
+
+    /// Sets or clears sticky text markup mode (`stickyMarkup` prop).
+    pub(crate) fn set_sticky_markup(&mut self, kind: Option<&str>) {
+        self.sticky_markup = kind.and_then(markbar::Tool::parse_sticky);
+    }
+
+    /// Builds a synthetic [`PenSample`] from client-pixel mouse coordinates (sub-pixel precision) for desktop write mode.
+    fn mouse_pen_sample(&self, x: f32, y: f32, contact: bool) -> PenSample {
+        PenSample {
+            id: MOUSE_PEN_ID,
+            x,
+            y,
+            pressure: Some(MOUSE_PEN_PRESSURE),
+            tilt: None,
+            time: None,
+            contact,
+            eraser: false,
+            input: 0,
+        }
+    }
+
+    /// Whether an active ink or eraser stroke is in progress (enables the low-latency paint fast path).
+    fn is_active_inking(&self) -> bool {
+        self.pen.is_some() || self.is_eraser_passing()
+    }
+
+    /// Clears any active text selection and notifies the host when it changed.
+    fn clear_text_selection(&mut self) {
+        self.selecting = false;
+        self.markbar.caret = None;
+        if self.selection.take().is_some() {
+            self.clear_external_popup();
+            self.host.selection_changed();
+            self.invalidate();
+        }
+    }
+
+    /// Whether the current active tool wants a crosshair cursor.
+    fn uses_crosshair_cursor(&self) -> bool {
+        self.is_drawing_tool()
+            || self.is_block_selecting()
+            || self.lasso_on()
+            || self.measure_mode_on()
+            || self.placing
+            || self.write_mode
+            || self.erasing_chosen()
+            || self.present.uses_crosshair()
+    }
+
     /// The pointer's shape where the mouse is.
     pub fn cursor(&self) -> Cursor {
         if self.reading.is_panning() {
             Cursor::Pan
         } else if let Some(cursor) = self.popover_cursor() {
             cursor
-        } else if self.is_drawing_tool() || self.is_block_selecting() {
+        } else if self.uses_crosshair_cursor() {
             Cursor::Cross
         } else if let Some(cursor) = self.selected_cursor() {
             cursor
@@ -766,7 +859,7 @@ impl<H: Host> PageCanvas<H> {
             Cursor::Pan
         } else if let Some(cursor) = self.popover_cursor_at(x, y) {
             cursor
-        } else if self.is_drawing_tool() || self.is_block_selecting() {
+        } else if self.uses_crosshair_cursor() {
             Cursor::Cross
         } else if let Some(cursor) = self.selected_cursor_at(x, y) {
             cursor
@@ -775,14 +868,57 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
+    /// The mouse moved to sub-pixel client coordinates `(x, y)`, or left the canvas (`None`).
+    /// Preserves full floating-point precision for pen ink capture and falls through to
+    /// [`Self::mouse_moved`] for all non-ink interactions.
+    pub fn mouse_moved_f32(&mut self, at: Option<(f32, f32)>) {
+        if self.mouse_ink_active {
+            if let Some((x, y)) = at {
+                let sample = self.mouse_pen_sample(x, y, true);
+                self.pen_moved(std::slice::from_ref(&sample));
+            }
+            return;
+        }
+        self.mouse_moved(at.map(|(x, y)| (x.round() as i32, y.round() as i32)));
+    }
+
+    /// The left button went down at sub-pixel client coordinates `(x, y)` (see [`Self::mouse_down`]).
+    pub fn mouse_down_f32(&mut self, x: f32, y: f32, time: u32, limits: ClickLimits) -> bool {
+        let (ix, iy) = (x.round() as i32, y.round() as i32);
+        self.mouse_down_inner(ix, iy, x, y, time, limits)
+    }
+
+    /// The left button came up at sub-pixel client coordinates `(x, y)` (see [`Self::mouse_up`]).
+    pub fn mouse_up_f32(&mut self, x: f32, y: f32) -> bool {
+        if self.mouse_ink_active {
+            self.mouse_ink_active = false;
+            let sample = self.mouse_pen_sample(x, y, true);
+            self.pen_moved(std::slice::from_ref(&sample));
+            self.pen_up();
+            return true;
+        }
+        self.mouse_up(x.round() as i32, y.round() as i32)
+    }
+
     /// The mouse moved to client pixel (`x`, `y`), or left the canvas (`None`). While selecting, the selection
     /// follows it. Otherwise tells the app when the link under it changes (`linkHover`: `{uri, page}`, page `null`
     /// for a link out of the document; `null` for no link).
     pub fn mouse_moved(&mut self, at: Option<(i32, i32)>) {
+        if self.present_mouse_moved(at) {
+            return;
+        }
+        if self.mouse_ink_active {
+            if let Some((x, y)) = at {
+                let sample = self.mouse_pen_sample(x as f32, y as f32, true);
+                self.pen_moved(std::slice::from_ref(&sample));
+            }
+            return;
+        }
         self.reading_mouse(at);
         if self.popover_moved(at)
             || self.guide_moved(at)
             || self.draw_moved(at)
+            || self.measure_moved(at)
             || self.select_moved(at)
             || self.block_select_moved(at)
         {
@@ -835,7 +971,25 @@ impl<H: Host> PageCanvas<H> {
     /// second, third or fourth click. Anywhere else it clears the selection. Returns whether a selection started,
     /// when the window should capture the mouse until the button comes up.
     pub fn mouse_down(&mut self, x: i32, y: i32, time: u32, limits: ClickLimits) -> bool {
+        self.mouse_down_inner(x, y, x as f32, y as f32, time, limits)
+    }
+
+    fn mouse_down_inner(
+        &mut self,
+        x: i32,
+        y: i32,
+        fx: f32,
+        fy: f32,
+        time: u32,
+        limits: ClickLimits,
+    ) -> bool {
         self.on_page = false;
+        if self.present_down(x, y) {
+            return true;
+        }
+        if self.present.blank.is_some() {
+            return false;
+        }
         if self.markbar_down(x, y) {
             return false;
         }
@@ -847,9 +1001,43 @@ impl<H: Host> PageCanvas<H> {
         if self.minimap_down(x, y)
             || self.guide_down(x, y)
             || self.draw_down(x, y, time, limits)
-            || self.select_down(x, y)
+            || self.measure_down(x, y)
         {
             return true;
+        }
+        // Snapshot mode intercepts drags before links, text, and selection grips (O.23).
+        if self.snapshot_on() {
+            if self.marquee_down(x, y) {
+                self.clear_text_selection();
+                return true;
+            }
+            return false;
+        }
+        // Active click-to-place tool intercepts clicks before links and text.
+        if self.placing {
+            self.clear_text_selection();
+            self.pressed = None;
+            self.on_page = true;
+            return false;
+        }
+        if self.select_down(x, y) {
+            return true;
+        }
+        // Lasso mode intercepts drags before links and text (H.6).
+        if self.lasso_on() {
+            if self.marquee_down(x, y) {
+                self.clear_text_selection();
+                return true;
+            }
+            return false;
+        }
+        // Write mode or active eraser routes desktop mouse drags cleanly into pen ink / erase capture.
+        if (self.write_mode || self.erasing_chosen()) && !self.is_block_selecting() {
+            let sample = self.mouse_pen_sample(fx, fy, true);
+            if self.pen_down(&sample) {
+                self.mouse_ink_active = true;
+                return true;
+            }
         }
         let clicks = self.clicks.press(time, x, y, limits);
         self.pressed = self.link_at(x, y).cloned();
@@ -890,10 +1078,21 @@ impl<H: Host> PageCanvas<H> {
     /// which decides whether to open it. A plain click that did neither goes to the app as `pagePress` (A.4).
     /// Returns whether a selection ended, when the window lets the mouse go.
     pub fn mouse_up(&mut self, x: i32, y: i32) -> bool {
+        if self.present_up(x, y) {
+            return true;
+        }
+        if self.mouse_ink_active {
+            self.mouse_ink_active = false;
+            let sample = self.mouse_pen_sample(x as f32, y as f32, true);
+            self.pen_moved(std::slice::from_ref(&sample));
+            self.pen_up();
+            return true;
+        }
         if self.popover_up()
             || self.minimap_up()
             || self.guide_up()
             || self.draw_up(x, y)
+            || self.measure_up(x, y)
             || self.select_up(x, y)
             || self.block_select_up(x, y)
         {
@@ -904,9 +1103,24 @@ impl<H: Host> PageCanvas<H> {
             if let Some(click) = self.selection.filter(|s| s.is_collapsed()) {
                 self.selection = None;
                 self.markbar_click(click);
+                if self.sticky_markup == Some(markbar::Tool::Insert) {
+                    self.use_tool(markbar::Tool::Insert);
+                    self.host.selection_changed();
+                    return true;
+                }
                 if std::mem::take(&mut self.on_page) {
                     self.page_press(x, y);
                 }
+            } else if let Some(tool) = self.sticky_markup
+                && self.selection.is_some_and(|s| !s.is_collapsed())
+            {
+                self.use_tool(tool);
+                if self.markbar.pending.is_none() && self.selection.take().is_some() {
+                    self.clear_external_popup();
+                    self.invalidate();
+                }
+                self.host.selection_changed();
+                return true;
             }
             if self.selection.is_some() {
                 self.invalidate();
@@ -929,9 +1143,15 @@ impl<H: Host> PageCanvas<H> {
 
     /// Something else took the mouse while a selection was being dragged: the selection stays as it is.
     pub fn capture_lost(&mut self) {
+        self.present_cancel();
+        if self.mouse_ink_active {
+            self.mouse_ink_active = false;
+            self.pen_up();
+        }
         self.popover_cancel();
         self.minimap_up();
         self.draw_cancel();
+        self.measure_cancel();
         self.select_cancel();
         self.block_select_cancel();
         self.selecting = false;
@@ -1077,6 +1297,9 @@ impl<H: Host> PageCanvas<H> {
         self.forget_pages();
         self.finder.forget(false);
         self.pen = None;
+        self.mouse_ink_active = false;
+        self.measure_cancel();
+        self.present_cancel();
         self.trail.clear();
         self.report_pages(None);
         self.opened_at = None;
@@ -1125,6 +1348,7 @@ impl<H: Host> PageCanvas<H> {
             log::warn!("the page canvas can't follow the new size ({err}); starting over");
             self.lose_device();
         }
+        self.report_view();
         self.invalidate();
     }
 
@@ -1163,6 +1387,7 @@ impl<H: Host> PageCanvas<H> {
     /// Multiplies the zoom by `factor` about device pixel (`x`, `y`).
     pub fn zoom_about(&mut self, factor: f32, x: f32, y: f32) {
         self.viewport.zoom_about(factor, x, y, &self.layout);
+        self.report_view();
         self.invalidate();
     }
 
@@ -1174,12 +1399,14 @@ impl<H: Host> PageCanvas<H> {
             ZoomChange::Out => viewport::step_out(zoom),
         };
         self.viewport.set_zoom(next, &self.layout);
+        self.report_view();
         self.invalidate();
     }
 
     /// Shows the page at its printed size.
     pub fn actual_size(&mut self) {
         self.viewport.set_zoom(1.0, &self.layout);
+        self.report_view();
         self.invalidate();
     }
 
@@ -1192,6 +1419,7 @@ impl<H: Host> PageCanvas<H> {
         let zoom = (percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT) / 100.0)
             .clamp(viewport::MIN_ZOOM, viewport::MAX_ZOOM);
         self.viewport.set_zoom(zoom, &self.layout);
+        self.report_view();
         self.invalidate();
     }
 
@@ -1291,6 +1519,7 @@ impl<H: Host> PageCanvas<H> {
         };
         self.viewport
             .relayout(Some(viewport::Anchor { page, across, down }), &self.layout);
+        self.report_view();
         self.invalidate();
     }
 
@@ -1330,6 +1559,7 @@ impl<H: Host> PageCanvas<H> {
             Effect::Remeasure => self.measure(),
             Effect::Fit(mode) => {
                 self.viewport.fit(mode, &self.layout);
+                self.report_view();
                 self.invalidate();
             }
         }
@@ -1461,24 +1691,26 @@ impl<H: Host> PageCanvas<H> {
         };
         // In the zoom pad, samples land in its box (H.12); worked out before the stroke is taken to write.
         let in_pad = self.pen.as_ref().is_some_and(|pen| pen.in_pad);
-        let pad_points: Vec<Option<PagePoint>> = samples
-            .iter()
-            .map(|s| in_pad.then(|| self.pad_point(s.x, s.y)).flatten())
-            .collect();
+        let pad_points: Option<Vec<Option<PagePoint>>> =
+            in_pad.then(|| samples.iter().map(|s| self.pad_point(s.x, s.y)).collect());
         let Some(pen) = &mut self.pen else {
             return;
         };
         let scale = self.viewport.scale();
-        let mut on_screen = Vec::with_capacity(samples.len());
+        let trailed = pen.with.blend == Blend::Normal;
+        let mut on_screen = Vec::with_capacity(if trailed { samples.len() } else { 0 });
         let mut newest = None;
-        for (sample, pad_point) in samples
+        for (idx, sample) in samples
             .iter()
-            .zip(pad_points)
-            .filter(|(s, _)| s.id == pen.id && s.contact)
+            .enumerate()
+            .filter(|(_, s)| s.id == pen.id && s.contact)
         {
             let (sx, sy) = (sample.x, sample.y);
-            let (x, y) = self.viewport.to_layout_point(sx, sy);
-            let on_page = pad_point.unwrap_or_else(|| placement.to_page(x, y));
+            let pad_point = pad_points.as_ref().and_then(|pts| pts[idx]);
+            let on_page = pad_point.unwrap_or_else(|| {
+                let (x, y) = self.viewport.to_layout_point(sx, sy);
+                placement.to_page(x, y)
+            });
             let time = sample
                 .time
                 .unwrap_or_else(|| pen.started.elapsed().as_secs_f64() * 1000.0);
@@ -1491,8 +1723,10 @@ impl<H: Host> PageCanvas<H> {
                 tool: Tool::Pen,
             };
             pen.with.push(&mut pen.stroke, ink);
-            let width = pen.stroke.points().last().map_or(0.0, |point| point.width);
-            on_screen.push((sx, sy, width * scale));
+            if trailed {
+                let width = pen.stroke.points().last().map_or(0.0, |point| point.width);
+                on_screen.push((sx, sy, width * scale));
+            }
             if pen
                 .recent
                 .last()
@@ -1512,10 +1746,6 @@ impl<H: Host> PageCanvas<H> {
         let Some(input) = newest else {
             return;
         };
-        let trailed = self
-            .pen
-            .as_ref()
-            .is_some_and(|pen| pen.with.blend == Blend::Normal);
         if let Some(token) = trailed.then(|| self.host.trail_add(&on_screen)).flatten() {
             self.trail.push(token);
         }
@@ -1574,6 +1804,7 @@ impl<H: Host> PageCanvas<H> {
                 page: pen.page,
                 stroke: shown,
                 with: pen.with,
+                committed: false,
             });
         }
         self.invalidate();
@@ -1835,26 +2066,37 @@ impl<H: Host> PageCanvas<H> {
             self.lose_device();
             return;
         }
-        let moving = self.advance_motion();
-        self.notice_edits();
-        // Defer full-document annotation scanning until the first page has drawn so visible pages
-        // never wait behind a background scan on huge PDFs.
-        if self.opened_at.is_none() {
-            self.update_marks();
+        let active_inking = self.is_active_inking();
+        let moving = if active_inking {
+            false
+        } else {
+            self.advance_motion()
+        };
+        if !active_inking {
+            self.notice_edits();
+            // Defer full-document annotation scanning until the first page has drawn so visible pages
+            // never wait behind a background scan on huge PDFs.
+            if self.opened_at.is_none() {
+                self.update_marks();
+            }
+            self.upload_grain();
         }
-        self.upload_grain();
         let needed = tiles::visible_tiles(&self.layout, &self.viewport);
-        self.request(&needed);
+        if !active_inking {
+            self.request(&needed);
+        }
         self.tiles.begin_frame();
         // The mini-map (R.17) over everything, before the frame ends.
         let drawn = self
             .draw(&needed)
             .and_then(|()| self.draw_block_selection())
             .and_then(|()| self.draw_shape_preview())
+            .and_then(|()| self.draw_measure())
             .and_then(|()| self.draw_selected())
             .and_then(|()| self.draw_minimap())
             .and_then(|()| self.draw_markbar())
             .and_then(|()| self.draw_popover())
+            .and_then(|()| self.draw_present_overlay(&needed))
             .and_then(|()| self.host.end());
         if let Err(err) = drawn {
             log::warn!("the page canvas lost its device ({err}); starting over");
@@ -1865,15 +2107,18 @@ impl<H: Host> PageCanvas<H> {
             // them now that the device exists and draw them on the next frame.
             self.invalidate();
         }
-        self.tiles.evict();
-        self.report_page();
-        // Every frame, moving or not: the cards follow the pages as they scroll.
-        self.report_margin();
-        if !moving {
-            self.report_view();
+        if !active_inking {
+            self.tiles.evict();
+            self.report_page();
+            // Every frame, moving or not: the cards follow the pages as they scroll.
+            self.report_margin();
+            if !moving {
+                self.report_view();
+            }
         }
-        // The next frame waits for the display's refresh (`Host::begin`), so moving pages go at its rate.
-        if moving {
+        // The next frame waits for the display's refresh (`Host::begin`), so moving pages and
+        // presentation animations (laser trail, fading ink) go at its rate.
+        if moving || self.present_animating() {
             self.invalidate();
         }
     }
@@ -1902,6 +2147,7 @@ impl<H: Host> PageCanvas<H> {
         let wanted: HashSet<TileKey> = needed.iter().copied().collect();
         self.tiles.cancel_unneeded(&wanted);
         // Schedule visible display lists and tiles FIRST so nothing locks MuPDF ahead of Page 0.
+        let effective_colors = self.effective_page_colors();
         let mut visible_ready = true;
         for key in needed {
             if self.tiles.contains(key) {
@@ -1944,7 +2190,7 @@ impl<H: Host> PageCanvas<H> {
                 x1: area.x1,
                 y1: area.y1,
             };
-            let recolor = self.page_colors.map(|colors| Recolor {
+            let recolor = effective_colors.map(|colors| Recolor {
                 colors,
                 images: Arc::clone(images),
             });
@@ -2059,6 +2305,22 @@ impl<H: Host> PageCanvas<H> {
         }
         found.draw(host, wash)?;
         aids.draw_under(host)?;
+        // Drop committed overlay strokes only once all visible tiles for their page are fresh,
+        // so ink never vanishes or blinks while MuPDF re-renders the updated PDF tiles.
+        if !self.ink.is_empty() {
+            let mut visible_pages: HashSet<usize> = HashSet::new();
+            let mut stale_pages: HashSet<usize> = HashSet::new();
+            for key in needed {
+                visible_pages.insert(key.page);
+                if !self.tiles.is_fresh(key) {
+                    stale_pages.insert(key.page);
+                }
+            }
+            self.ink.retain(|ink| {
+                !ink.committed
+                    || (visible_pages.contains(&ink.page) && stale_pages.contains(&ink.page))
+            });
+        }
         let scale = self.viewport.scale();
         // The pen's stroke runs on to where the pen is about to be; the next frame replaces that with what it did.
         let ahead = self
@@ -2093,7 +2355,13 @@ impl<H: Host> PageCanvas<H> {
                 points.push((x, y, width));
             }
             match with.blend {
-                Blend::Normal => host.polyline(&points, with.color)?,
+                Blend::Normal => {
+                    if with.opacity < 0.999 {
+                        host.polyline_alpha(&points, with.color, with.opacity)?;
+                    } else {
+                        host.polyline(&points, with.color)?;
+                    }
+                }
                 // Darkest wins, as a highlight does: text under the stroke stays readable while it is drawn.
                 Blend::Multiply => host.highlight(&segment_quads(&points), with.color, wash)?,
             }
@@ -2164,8 +2432,13 @@ impl<H: Host> PageCanvas<H> {
             })
             .map(|(page, _)| *page)
             .collect();
-        // A finished stroke on a changed page is now its annotation, drawn with the page.
-        self.ink.retain(|ink| !stale.contains(&ink.page));
+        // Keep committed overlay strokes visible until the page's replacement tiles are fresh
+        // (zero flicker on pen-up); drop any strokes on pages whose display list wasn't cached.
+        for ink in &mut self.ink {
+            if stale.contains(&ink.page) {
+                ink.committed = true;
+            }
+        }
         for page in stale {
             self.lists.remove(&page);
             self.tiles.mark_page_stale(page);
@@ -2288,15 +2561,18 @@ impl<H: Host> PageCanvas<H> {
     /// Draws the pages in `colors` (`None`: their own), rendering them again (R.14).
     pub fn set_page_colors(&mut self, colors: Option<PageColors>) {
         if self.page_colors != colors {
+            let before = self.effective_page_colors();
             self.page_colors = colors;
-            self.tiles.clear();
-            self.invalidate();
+            if self.effective_page_colors() != before {
+                self.tiles.clear();
+                self.invalidate();
+            }
         }
     }
 
     /// A page's colour before its tiles arrive, `0xRRGGBB`.
     fn paper(&self) -> u32 {
-        self.page_colors.map_or(PAPER, |colors| {
+        self.effective_page_colors().map_or(PAPER, |colors| {
             let [r, g, b] = colors.paper.map(u32::from);
             r << 16 | g << 8 | b
         })
@@ -2304,7 +2580,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// How highlights lie over the pages: translucent on dark paper, where darkest-wins would not show.
     fn wash(&self) -> Wash {
-        match self.page_colors {
+        match self.effective_page_colors() {
             Some(colors) if is_dark(colors.paper) => Wash::Translucent,
             _ => Wash::Darkest,
         }
@@ -2514,6 +2790,8 @@ mod tests {
         device_ready: bool,
         wake_tx: mpsc::Sender<()>,
         draws: Vec<(Rect, usize)>,
+        events: std::cell::RefCell<Vec<(String, JsonValue)>>,
+        polylines: Vec<(Vec<InkPixel>, u32, f32)>,
     }
 
     struct TileImage {
@@ -2529,9 +2807,15 @@ mod tests {
                     device_ready: false,
                     wake_tx,
                     draws: Vec::new(),
+                    events: std::cell::RefCell::new(Vec::new()),
+                    polylines: Vec::new(),
                 },
                 wake_rx,
             )
+        }
+
+        fn take_events(&self) -> Vec<(String, JsonValue)> {
+            std::mem::take(&mut *self.events.borrow_mut())
         }
     }
 
@@ -2545,7 +2829,9 @@ mod tests {
 
         fn invalidate(&self) {}
 
-        fn emit(&self, _name: &str, _data: JsonValue) {}
+        fn emit(&self, name: &str, data: JsonValue) {
+            self.events.borrow_mut().push((name.to_owned(), data));
+        }
 
         fn waker(&self) -> Wake {
             let tx = self.wake_tx.clone();
@@ -2581,6 +2867,7 @@ mod tests {
         fn begin(&mut self, _width: f32, _height: f32) -> Result<(), Self::Error> {
             self.device_ready = true;
             self.draws.clear();
+            self.polylines.clear();
             Ok(())
         }
 
@@ -2639,7 +2926,18 @@ mod tests {
             Ok(())
         }
 
-        fn polyline(&mut self, _points: &[InkPixel], _rgb: u32) -> Result<(), Self::Error> {
+        fn polyline(&mut self, points: &[InkPixel], rgb: u32) -> Result<(), Self::Error> {
+            self.polylines.push((points.to_vec(), rgb, 1.0));
+            Ok(())
+        }
+
+        fn polyline_alpha(
+            &mut self,
+            points: &[InkPixel],
+            rgb: u32,
+            alpha: f32,
+        ) -> Result<(), Self::Error> {
+            self.polylines.push((points.to_vec(), rgb, alpha));
             Ok(())
         }
     }
@@ -2980,5 +3278,116 @@ mod tests {
                 "{name}: device-loss recovery should re-upload and draw non-blank tiles"
             );
         }
+    }
+
+    #[test]
+    fn zoom_actions_emit_view_effective_zoom_immediately() {
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        let _ = canvas.host().take_events();
+
+        // Ctrl++ / zoom_step immediately emits view with effectiveZoom == 125.0.
+        canvas.zoom_step(ZoomChange::In);
+        let events = canvas.host().take_events();
+        let view = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "view")
+            .map(|(_, data)| data)
+            .expect("zoom_step must immediately emit view");
+        let pct = view["effectiveZoom"].as_f64().expect("effectiveZoom");
+        assert!((pct - 125.0).abs() < 0.2, "expected 125%, got {pct}");
+
+        // Ctrl+mouse wheel (zoom_about) immediately emits updated effectiveZoom.
+        canvas.zoom_about(1.2, 400.0, 500.0);
+        let events = canvas.host().take_events();
+        let view = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "view")
+            .map(|(_, data)| data)
+            .expect("zoom_about must immediately emit view");
+        let pct = view["effectiveZoom"].as_f64().expect("effectiveZoom");
+        assert!((pct - 150.0).abs() < 0.5, "expected ~150%, got {pct}");
+
+        // Direct set_zoom_percent immediately emits exact effectiveZoom.
+        canvas.set_zoom_percent(213.0);
+        let events = canvas.host().take_events();
+        let view = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "view")
+            .map(|(_, data)| data)
+            .expect("set_zoom_percent must immediately emit view");
+        let pct = view["effectiveZoom"].as_f64().expect("effectiveZoom");
+        assert!((pct - 213.0).abs() < 0.2, "expected 213%, got {pct}");
+
+        // Ctrl+- / zoom_step Out immediately steps down.
+        canvas.zoom_step(ZoomChange::Out);
+        let events = canvas.host().take_events();
+        let view = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "view")
+            .map(|(_, data)| data)
+            .expect("zoom_step Out must immediately emit view");
+        let pct = view["effectiveZoom"].as_f64().expect("effectiveZoom");
+        assert!((pct - 200.0).abs() < 0.2, "expected 200%, got {pct}");
+    }
+
+    #[test]
+    fn write_mode_subpixel_drag_draws_live_commits_ink_and_retains_without_flicker() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let doc = Arc::new(Document::open(&path).expect("corpus pdf opens"));
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        canvas.document = Some(doc);
+        canvas.set_write_mode(true);
+        let _ = canvas.host().take_events();
+
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let limits = ClickLimits {
+            time: 500,
+            width: 4,
+            height: 4,
+        };
+        let x0 = page0.x0 + 100.25;
+        let y0 = page0.y0 + 120.75;
+        assert!(canvas.mouse_down_f32(x0, y0, 10, limits));
+        assert!(canvas.is_active_inking());
+
+        canvas.mouse_moved_f32(Some((x0 + 20.5, y0 + 8.25)));
+        canvas.mouse_moved_f32(Some((x0 + 44.75, y0 + 19.5)));
+        canvas.paint();
+        assert!(
+            !canvas.host().polylines.is_empty(),
+            "live stroke must render immediately during active drag"
+        );
+
+        assert!(canvas.mouse_up_f32(x0 + 60.5, y0 + 25.0));
+        assert!(!canvas.is_active_inking());
+        let events = canvas.host().take_events();
+        assert!(
+            events.iter().any(|(name, _)| name == "ink"),
+            "pen_up must emit committed ink event"
+        );
+        assert_eq!(
+            canvas.ink.len(),
+            1,
+            "finished stroke stays retained until fresh tiles arrive"
+        );
+
+        // Even once marked committed, stroke remains drawn while tiles are not yet fresh.
+        canvas.ink[0].committed = true;
+        canvas.paint();
+        assert_eq!(
+            canvas.ink.len(),
+            1,
+            "committed stroke must remain visible until replacement tiles are fresh"
+        );
+        assert!(
+            !canvas.host().polylines.is_empty(),
+            "committed stroke must still paint while tiles refresh"
+        );
     }
 }

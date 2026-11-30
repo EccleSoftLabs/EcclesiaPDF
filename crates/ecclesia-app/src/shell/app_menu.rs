@@ -31,7 +31,7 @@ const RAIL_BOOKMARKS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-bookma
 const RAIL_ANNOTATIONS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-annotations.svg");
 const SEARCH_SVG: &[u8] = include_bytes!("../../assets/icons/search.svg");
 const BOOK_SVG: &[u8] = include_bytes!("../../assets/icons/book.svg");
-const PALETTE_SVG: &[u8] = include_bytes!("../../assets/icons/palette.svg");
+const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const CLOSE_X_SVG: &[u8] = include_bytes!("../../assets/icons/close-x.svg");
 const TRASH_SVG: &[u8] = include_bytes!("../../assets/icons/trash.svg");
 
@@ -86,7 +86,7 @@ impl ChromeIcon {
             Self::RailAnnotations => (5, RAIL_ANNOTATIONS_SVG),
             Self::RailSearch => (6, SEARCH_SVG),
             Self::RailLibrary => (7, BOOK_SVG),
-            Self::RailSettings => (8, PALETTE_SVG),
+            Self::RailSettings => (8, SETTINGS_SVG),
             Self::CloseX => (9, CLOSE_X_SVG),
             Self::Trash => (10, TRASH_SVG),
         };
@@ -175,20 +175,20 @@ pub(crate) fn workspace_dropdown_arrow() -> impl IntoElement {
         .tint_color(move || theme().sidebar_foreground)
 }
 
-/// Renders the softly rounded right-pointing triangle matching the top-left app triangle for submenu triggers.
+/// Renders the softly rounded right-pointing triangle matching the top workspace dropdown triangle size.
 pub(crate) fn submenu_arrow_right() -> impl IntoElement {
     image(triangle_right_src())
-        .w(px(7.35))
-        .h(px(9.8))
+        .w(px(10.5))
+        .h(px(14.0))
         .object_fit(ResizeMode::Contain)
         .tint_color(move || theme().popover_foreground)
 }
 
-/// Renders the softly rounded left-pointing triangle matching the top-left app triangle for submenu back rows.
+/// Renders the softly rounded left-pointing triangle matching the top workspace dropdown triangle size.
 pub(crate) fn submenu_arrow_left() -> impl IntoElement {
     image(triangle_left_src())
-        .w(px(7.35))
-        .h(px(9.8))
+        .w(px(10.5))
+        .h(px(14.0))
         .object_fit(ResizeMode::Contain)
         .tint_color(move || theme().popover_foreground)
 }

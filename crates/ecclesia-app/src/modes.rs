@@ -19,6 +19,11 @@ use crate::links::{Tone, dialog_button};
 use crate::list_dialog::{card, list_dialog};
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ChromeIcon, chrome_icon};
+use crate::toolbar_icons::{
+    DEFAULT_TOOLBAR_ICON_SIZE_PX, IconPack, MAX_TOOLBAR_ICON_SIZE_PX, MIN_TOOLBAR_ICON_SIZE_PX,
+    ToolbarDisplayStyle, active_display_style, active_pack, mode_icon_key, set_display_style,
+    set_pack, set_toolbar_icon_size, toolbar_icon, toolbar_icon_size, with_tooltip,
+};
 
 /// `mode` in `settings.toml`: the mode the window is in (absent: Read).
 pub(crate) const MODE_KEY: &str = "mode";
@@ -295,6 +300,21 @@ impl Modes {
             .unwrap_or_default()
     }
 
+    /// How toolbar items render (`IconsOnly`, `IconsAndText`, `TextOnly`).
+    pub(crate) fn display_style(self) -> ToolbarDisplayStyle {
+        active_display_style(self.live)
+    }
+
+    /// Which of the 6 icon packs the toolbar renders.
+    pub(crate) fn icon_pack(self) -> IconPack {
+        active_pack(self.live)
+    }
+
+    /// Persisted toolbar icon glyph size in points (`14..=32`, default `18`).
+    pub(crate) fn icon_size(self) -> f32 {
+        toolbar_icon_size(self.live)
+    }
+
     /// `mode`'s toolbar: the reader's, else as it comes.
     pub(crate) fn toolbar(self, mode: Mode) -> Toolbar {
         self.live
@@ -477,21 +497,38 @@ fn refused(err: &PresetError, path: &Path) -> String {
 /// move along it, the customize button, and the top-right sidebar toggle. Its bottom edge and the chosen mode take the
 /// mode's accent. `has_document` dims the tools that need one; `hidden` hides the bar (full screen); `sidebars` holds
 /// `(left_rail_visible, right_open)`; `on` says which of the tools that choose one of several (the pens) is chosen.
-pub(crate) fn mode_bar(
+/// Live zoom display and inline custom-zoom editor rendered between `view.zoom_out` and `view.zoom_in`.
+#[derive(Clone, Copy)]
+pub(crate) struct ZoomControl<F, G> {
+    pub(crate) percent: F,
+    pub(crate) set_percent: G,
+    pub(crate) editing: Signal<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mode_bar<F, G>(
     modes: Modes,
     has_document: impl Fn() -> bool + Copy + 'static,
     hidden: impl Fn() -> bool + Copy + 'static,
     sidebars: (Signal<bool>, Signal<bool>),
+    zoom: ZoomControl<F, G>,
     on: impl Fn(CommandId) -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
     pens: impl Fn() -> AnyElement + Copy + 'static,
-) -> impl IntoElement {
+) -> impl IntoElement
+where
+    F: Fn() -> f32 + Copy + 'static,
+    G: Fn(f32) + Copy + 'static,
+{
     let (left_open, right_open) = sidebars;
     let shown_tools = dynamic(move || {
         let mode = modes.current();
         let toolbar = modes.toolbar(mode);
+        let style = modes.display_style();
+        let pack = modes.icon_pack();
+        let icon_px = modes.icon_size();
         untracked(move || {
-            let tools = tools(&toolbar, has_document, on, run);
+            let tools = tools(&toolbar, style, pack, icon_px, has_document, zoom, on, run);
             // The Write mode starts with the favourite pens (H.7), before its own tools.
             if mode == Mode::Write {
                 view()
@@ -499,7 +536,7 @@ pub(crate) fn mode_bar(
                     .items_center()
                     .gap_1()
                     .child(pens())
-                    .child(rule())
+                    .child(rule(icon_px))
                     .child(tools)
                     .into_element()
             } else {
@@ -510,7 +547,7 @@ pub(crate) fn mode_bar(
     view()
         .w_full()
         .min_w(px(0.0))
-        .h(px(40.0))
+        .h(move || px((modes.icon_size() + 20.0).max(40.0)))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -522,6 +559,7 @@ pub(crate) fn mode_bar(
         .border_b_color(move || accent(modes.current()))
         .style_when(hidden, |s| s.hidden())
         .child(sidebar_toggle_button(
+            modes,
             ChromeIcon::SidebarLeft,
             "command.toggle_sidebar",
             CommandId::ToggleSidebar,
@@ -536,8 +574,8 @@ pub(crate) fn mode_bar(
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
-                .child(switcher(modes))
-                .child(rule())
+                .child(switcher(modes, run))
+                .child(dynamic(move || rule(modes.icon_size()).into_element()))
                 // A narrow window scrolls the tools sideways rather than clipping the last ones.
                 .child(
                     scroll()
@@ -549,12 +587,9 @@ pub(crate) fn mode_bar(
                         .child(shown_tools),
                 ),
         )
-        .child(bar_text_button(
-            t!("toolbar.customize"),
-            commands::label_with_shortcut(CommandId::CustomizeToolbar),
-            move || run(CommandId::CustomizeToolbar),
-        ))
+        .child(customize_bar_button(modes, run))
         .child(sidebar_toggle_button(
+            modes,
             ChromeIcon::SidebarRight,
             "command.toggle_inspector",
             CommandId::ToggleInspector,
@@ -565,99 +600,236 @@ pub(crate) fn mode_bar(
 
 /// Top-left / top-right Vivaldi-style sidebar toggle icon button on the mode bar.
 fn sidebar_toggle_button(
+    modes: Modes,
     icon: ChromeIcon,
     label_key: &'static str,
     command_id: CommandId,
     active: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    button()
-        .accessibility_label(t!(label_key))
-        .on_press(move || run(command_id))
-        .w(px(30.0))
-        .h(px(28.0))
-        .flex_shrink_0()
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .style_when(active, |s| s.bg(move || theme().sidebar_accent))
-        .hover(|s| s.bg(move || theme().accent))
-        .active(|s| s.opacity(0.7))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(chrome_icon(icon, 18.0, move || {
-            if active() {
-                theme().foreground
-            } else {
-                theme().muted_foreground
-            }
-        }))
-}
-
-/// The modes offered, as one group of toggles: the chosen one filled with its accent, the others marked by a dot of
-/// theirs.
-fn switcher(modes: Modes) -> impl IntoElement {
-    Mode::ALL
-        .into_iter()
-        .fold(toggle_group().flex_row().gap_1(), |group, mode| {
-            group.child(when(
-                move || modes.offered(mode),
-                move || mode_toggle(modes, mode),
-            ))
+    dynamic(move || {
+        let icon_px = modes.icon_size();
+        let btn_h = (icon_px + 10.0).max(28.0);
+        let btn_w = (icon_px + 10.0).max(30.0);
+        untracked(move || {
+            with_tooltip(
+                commands::label_with_shortcut(command_id),
+                button()
+                    .accessibility_label(t!(label_key))
+                    .on_press(move || run(command_id))
+                    .w(px(btn_w))
+                    .h(px(btn_h))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+                    .hover(|s| s.bg(move || theme().accent))
+                    .active(|s| s.opacity(0.7))
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(chrome_icon(icon, icon_px, move || {
+                        if active() {
+                            theme().foreground
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })),
+            )
+            .into_element()
         })
+    })
 }
 
-fn mode_toggle(modes: Modes, mode: Mode) -> impl IntoElement {
+/// Customize toolbar button on the right of the mode bar, adapting to the active display style, icon pack, and size.
+fn customize_bar_button(
+    modes: Modes,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let style = modes.display_style();
+        let pack = modes.icon_pack();
+        let icon_px = modes.icon_size();
+        let btn_h = (icon_px + 10.0).max(28.0);
+        let btn_w = (icon_px + 10.0).max(30.0);
+        let glyph_px = if style.shows_text() {
+            (icon_px - 2.0).max(12.0)
+        } else {
+            icon_px
+        };
+        untracked(move || {
+            let spoken = commands::label_with_shortcut(CommandId::CustomizeToolbar);
+            let icon = style
+                .shows_icons()
+                .then(|| {
+                    toolbar_icon(pack, "toolbar.customize", glyph_px, move || {
+                        theme().muted_foreground
+                    })
+                })
+                .flatten();
+            let mut btn = button()
+                .accessibility_label(spoken.clone())
+                .on_press(move || run(CommandId::CustomizeToolbar))
+                .h(px(btn_h))
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.7))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+            if style.shows_text() || icon.is_none() {
+                btn = btn.px_2().gap(px(5.0));
+            } else {
+                btn = btn.w(px(btn_w));
+            }
+            if let Some(el) = icon {
+                btn = btn.child(el);
+            }
+            if style.shows_text() || !style.shows_icons() {
+                btn = btn.child(
+                    text(t!("toolbar.customize"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+            with_tooltip(spoken, btn).into_element()
+        })
+    })
+}
+
+/// The modes offered, as one group of toggles: the chosen one filled with its accent, the others marked by their
+/// accent icon or dot.
+fn switcher(modes: Modes, run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement {
+    dynamic(move || {
+        let style = modes.display_style();
+        let pack = modes.icon_pack();
+        let icon_px = modes.icon_size();
+        untracked(move || {
+            Mode::ALL
+                .into_iter()
+                .fold(toggle_group().flex_row().gap_1(), |group, mode| {
+                    group.child(when(
+                        move || modes.offered(mode),
+                        move || mode_toggle(modes, mode, style, pack, icon_px, run),
+                    ))
+                })
+                .into_element()
+        })
+    })
+}
+
+fn mode_toggle(
+    modes: Modes,
+    mode: Mode,
+    style: ToolbarDisplayStyle,
+    pack: IconPack,
+    icon_px: f32,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
     let chosen = move || modes.current() == mode;
-    toggle()
+    let label = mode_name(mode);
+    let btn_h = (icon_px + 10.0).max(28.0);
+    let mode_w = (icon_px + 12.0).max(32.0);
+    let glyph_px = if style.shows_text() {
+        (icon_px - 2.0).max(12.0)
+    } else {
+        icon_px
+    };
+    let icon = style
+        .shows_icons()
+        .then(|| {
+            toolbar_icon(pack, mode_icon_key(mode), glyph_px, move || {
+                if chosen() {
+                    on_accent(mode)
+                } else {
+                    accent(mode)
+                }
+            })
+        })
+        .flatten();
+    let mut btn = toggle()
         .pressed(chosen)
-        .accessibility_label(mode_name(mode))
-        .on_change(move |_: &bool| modes.set(mode))
-        .h(px(28.0))
-        .px_3()
+        .accessibility_label(label.clone())
+        .on_change(move |_: &bool| run(CommandId::Mode(mode)))
+        .h(px(btn_h))
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .justify_center()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .pressed_style(move |s| s.bg(move || accent(mode)))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || {
-            if chosen() {
-                on_accent(mode)
-            } else {
-                accent(mode)
-            }
-        }))
-        .child(
-            text(move || mode_name(mode))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if chosen() {
-                        on_accent(mode)
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+    if let Some(el) = icon {
+        if style.shows_text() {
+            btn = btn.px_2().gap(px(5.0)).child(el).child(
+                text(move || mode_name(mode))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if chosen() {
+                            on_accent(mode)
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            );
+        } else {
+            btn = btn.w(px(mode_w)).child(el);
+        }
+    } else {
+        btn = btn
+            .px_3()
+            .gap(px(6.0))
+            .child(view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || {
+                if chosen() {
+                    on_accent(mode)
+                } else {
+                    accent(mode)
+                }
+            }))
+            .child(
+                text(move || mode_name(mode))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if chosen() {
+                            on_accent(mode)
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            );
+    }
+    with_tooltip(label, btn)
 }
 
 /// A thin upright line between runs of tools.
-fn rule() -> impl IntoElement {
+fn rule(icon_px: f32) -> impl IntoElement {
     toolbar_separator()
         .w(px(1.0))
-        .h(px(20.0))
+        .h(px((icon_px + 3.0).max(20.0)))
         .mx_1()
         .bg(move || theme().border)
 }
 
 /// `toolbar`'s tools, or a line saying it has none and how to add some.
-fn tools(
+#[allow(clippy::too_many_arguments)]
+fn tools<F, G>(
     toolbar: &Toolbar,
+    style: ToolbarDisplayStyle,
+    pack: IconPack,
+    icon_px: f32,
     has_document: impl Fn() -> bool + Copy + 'static,
+    zoom: ZoomControl<F, G>,
     on: impl Fn(CommandId) -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
-) -> View {
+) -> View
+where
+    F: Fn() -> f32 + Copy + 'static,
+    G: Fn(f32) + Copy + 'static,
+{
     if toolbar.is_empty() {
         return view().child(
             text(t!("toolbar.empty"))
@@ -666,41 +838,231 @@ fn tools(
                 .text_color(move || theme().muted_foreground),
         );
     }
-    toolbar.items().iter().fold(
+    let items = toolbar.items();
+    items.iter().enumerate().fold(
         view().flex_row().items_center().gap_1(),
-        |row, item| match item {
-            Item::Separator => row.child(rule()),
-            Item::Command(name) => match commands::find(name) {
-                Some(
-                    id @ (CommandId::Pen(_)
-                    | CommandId::Eraser(_)
-                    | CommandId::Lasso
-                    | CommandId::Tape
-                    | CommandId::Ruler
-                    | CommandId::Protractor
-                    | CommandId::Compass
-                    | CommandId::ZoomPad
-                    | CommandId::Eyedropper
-                    | CommandId::PresentLaser
-                    | CommandId::PresentSpotlight
-                    | CommandId::PresentMagnifier
-                    | CommandId::PresentBlankBlack
-                    | CommandId::PresentBlankWhite
-                    | CommandId::PresentFadingInk
-                    | CommandId::PresentWhiteboard
-                    | CommandId::PresentCurtain
-                    | CommandId::ExamMode
-                    | CommandId::ReadAloud
-                    | CommandId::ReflowMode
-                    | CommandId::BionicReading
-                    | CommandId::Snapshot
-                    | CommandId::BlockSelect),
-                ) => row.child(choice_button(id, short_label(name), move || on(id), run)),
-                Some(id) => row.child(tool_button(id, short_label(name), has_document, run)),
-                None => row,
-            },
+        |row, (idx, item)| match item {
+            Item::Separator => row.child(rule(icon_px)),
+            Item::Command(name) => {
+                let row = match commands::find(name) {
+                    Some(
+                        id @ (CommandId::Pen(_)
+                        | CommandId::Eraser(_)
+                        | CommandId::Lasso
+                        | CommandId::Tape
+                        | CommandId::Ruler
+                        | CommandId::Protractor
+                        | CommandId::Compass
+                        | CommandId::ZoomPad
+                        | CommandId::Eyedropper
+                        | CommandId::PresentLaser
+                        | CommandId::PresentSpotlight
+                        | CommandId::PresentMagnifier
+                        | CommandId::PresentBlankBlack
+                        | CommandId::PresentBlankWhite
+                        | CommandId::PresentFadingInk
+                        | CommandId::PresentWhiteboard
+                        | CommandId::PresentCurtain
+                        | CommandId::ExamMode
+                        | CommandId::ReadAloud
+                        | CommandId::ReflowMode
+                        | CommandId::BionicReading
+                        | CommandId::Snapshot
+                        | CommandId::BlockSelect
+                        | CommandId::Canvas(
+                            "highlight" | "underline" | "squiggly" | "strikeOut" | "replaceText"
+                            | "insertText" | "noteSelection" | "toggleRuler" | "toggleAutoScroll",
+                        )
+                        | CommandId::StickyNote
+                        | CommandId::TextBox
+                        | CommandId::Typewriter
+                        | CommandId::Callout
+                        | CommandId::Line
+                        | CommandId::Arrow
+                        | CommandId::Rectangle
+                        | CommandId::Ellipse
+                        | CommandId::Polygon
+                        | CommandId::PolyLine
+                        | CommandId::Cloud
+                        | CommandId::RegularPolygon
+                        | CommandId::Star
+                        | CommandId::Stamp
+                        | CommandId::MarginNotes
+                        | CommandId::CadView
+                        | CommandId::MeasureTool
+                        | CommandId::ScreencastRecord),
+                    ) => row.child(choice_button(
+                        id,
+                        name,
+                        short_label(name),
+                        style,
+                        pack,
+                        icon_px,
+                        has_document,
+                        move || on(id),
+                        run,
+                    )),
+                    Some(id) => row.child(tool_button(
+                        id,
+                        name,
+                        short_label(name),
+                        style,
+                        pack,
+                        icon_px,
+                        has_document,
+                        run,
+                    )),
+                    None => row,
+                };
+                let next_is_zoom_in = matches!(
+                    items.get(idx + 1),
+                    Some(Item::Command(next)) if next == "view.zoom_in"
+                );
+                if name == "view.zoom_out" && next_is_zoom_in {
+                    row.child(zoom_percent_box(icon_px, has_document, zoom))
+                } else {
+                    row
+                }
+            }
         },
     )
+}
+
+/// Compact inline editable zoom percentage box rendered directly between Zoom Out and Zoom In.
+/// Displays the live document zoom instantaneously (updating on Ctrl+mouse wheel, Ctrl++, Ctrl+-,
+/// Fit Width/Page, Actual Size) and lets the reader click to type any custom zoom (`10%–6400%`).
+fn zoom_percent_box<F, G>(
+    icon_px: f32,
+    has_document: impl Fn() -> bool + Copy + 'static,
+    zoom: ZoomControl<F, G>,
+) -> impl IntoElement
+where
+    F: Fn() -> f32 + Copy + 'static,
+    G: Fn(f32) + Copy + 'static,
+{
+    let btn_h = (icon_px + 10.0).max(28.0);
+    let box_w = (icon_px * 2.7).clamp(58.0, 74.0);
+    let font_px = (icon_px * 0.54).clamp(11.5, 14.0);
+    let draft = signal(String::new());
+    let last_pct = signal(untracked(zoom.percent));
+    let input_ref = element_ref();
+    let editing = zoom.editing;
+
+    // Keep the box text synchronized instantaneously whenever zoom changes externally
+    // (Ctrl+mouse wheel, Ctrl++, Ctrl+-, Fit width, Fit page, Actual size).
+    effect(move || {
+        let pct = (zoom.percent)();
+        let prev = untracked(|| last_pct.get());
+        if (pct - prev).abs() > 0.05 {
+            last_pct.set(pct);
+            if untracked(|| editing.get()) {
+                draft.set(String::new());
+            }
+        }
+    });
+
+    let commit = move || {
+        if !untracked(|| editing.get()) {
+            return;
+        }
+        let raw = untracked(|| draft.get());
+        editing.set(false);
+        if let Some(pct) = crate::goto::parse_zoom_percent(&raw) {
+            (zoom.set_percent)(pct);
+        }
+    };
+    let cancel = move || {
+        editing.set(false);
+    };
+
+    let disabled = move || !has_document();
+    view()
+        .w(px(box_w))
+        .h(px(btn_h))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(when(
+            move || !editing.get(),
+            move || {
+                with_tooltip(
+                    t!("toolbar.zoom_tooltip"),
+                    button()
+                        .test_id("toolbar.zoom_box")
+                        .accessibility_label(t!("toolbar.zoom_box"))
+                        .disabled(disabled)
+                        .on_press(move || {
+                            if !untracked(has_document) {
+                                return;
+                            }
+                            draft.set(String::new());
+                            editing.set(true);
+                            drop(set_timeout(std::time::Duration::ZERO, move || {
+                                input_ref.focus();
+                            }));
+                        })
+                        .w(px(box_w))
+                        .h(px(btn_h))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.8))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(
+                            text(move || crate::goto::format_zoom_badge((zoom.percent)()))
+                                .text_size(px(font_px))
+                                .font_weight(FontWeight::MEDIUM)
+                                .tabular_nums()
+                                .text_color(move || {
+                                    if disabled() {
+                                        theme().muted_foreground
+                                    } else {
+                                        theme().foreground
+                                    }
+                                }),
+                        ),
+                )
+            },
+        ))
+        .child(when(
+            move || editing.get(),
+            move || {
+                view()
+                    .w(px(box_w))
+                    .h(px(btn_h))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().ring)
+                    .bg(move || theme().background)
+                    .px_1()
+                    .items_center()
+                    .justify_center()
+                    .on_key_down(move |ev: &KeyEvent| {
+                        if ev.key.eq_ignore_ascii_case("escape") {
+                            cancel();
+                        }
+                    })
+                    .child(
+                        input()
+                            .test_id("toolbar.zoom_input")
+                            .element_ref(&input_ref)
+                            .label(t!("toolbar.zoom_box"))
+                            .placeholder(move || crate::goto::format_zoom_badge((zoom.percent)()))
+                            .value(move || draft.get())
+                            .on_change(move |value: &str| draft.set(value.to_owned()))
+                            .on_submit(move |_: &str| commit())
+                            .on_blur(commit)
+                            .auto_focus(true)
+                            .w_full()
+                            .text_size(px(font_px))
+                            .text_color(move || theme().foreground),
+                    )
+            },
+        ))
 }
 
 /// The bar's shorter word for a command whose palette label is long, so a full toolbar fits a laptop's width.
@@ -761,28 +1123,63 @@ fn short_label(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A tool: its short label (or its command's label); screen readers hear the full label and its shortcut.
+/// A tool: its icon and/or short label per `style`, with a hover tooltip and screen-reader name carrying its shortcut.
+#[allow(clippy::too_many_arguments)]
 fn tool_button(
     id: CommandId,
+    name: &str,
     short: Option<&'static str>,
+    style: ToolbarDisplayStyle,
+    pack: IconPack,
+    icon_px: f32,
     has_document: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let off = move || !id.is_available(has_document());
-    button()
-        .accessibility_label(commands::label_with_shortcut(id))
+    let spoken = commands::label_with_shortcut(id);
+    let btn_h = (icon_px + 10.0).max(28.0);
+    let btn_w = (icon_px + 10.0).max(30.0);
+    let glyph_px = if style.shows_text() {
+        (icon_px - 2.0).max(12.0)
+    } else {
+        icon_px
+    };
+    let icon = style
+        .shows_icons()
+        .then(|| {
+            toolbar_icon(pack, name, glyph_px, move || {
+                if off() {
+                    theme().muted_foreground
+                } else {
+                    theme().foreground
+                }
+            })
+        })
+        .flatten();
+    let show_text = style.shows_text() || icon.is_none();
+    let mut btn = button()
+        .accessibility_label(spoken.clone())
         .disabled(off)
         .on_press(move || run(id))
-        .h(px(28.0))
-        .px_2()
+        .h(px(btn_h))
         .flex_shrink_0()
+        .flex_row()
         .rounded(px(6.0))
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.7))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+    if show_text {
+        btn = btn.px_2().gap(px(5.0));
+    } else {
+        btn = btn.w(px(btn_w));
+    }
+    if let Some(el) = icon {
+        btn = btn.child(el);
+    }
+    if show_text {
+        btn = btn.child(
             text(move || short.map_or_else(|| commands::label(id), |key| t!(key)))
                 .text_size(px(13.0))
                 .text_color(move || {
@@ -792,40 +1189,86 @@ fn tool_button(
                         theme().foreground
                     }
                 }),
-        )
+        );
+    }
+    with_tooltip(spoken, btn).test_id(name)
 }
 
-/// A tool that chooses one of several (a pen): pressed while it is the one chosen, and heard so.
+/// A tool that chooses one of several (a pen, eraser, or mode toggle): pressed while chosen, with hover tooltip.
+#[allow(clippy::too_many_arguments)]
 fn choice_button(
     id: CommandId,
+    name: &str,
     short: Option<&'static str>,
+    style: ToolbarDisplayStyle,
+    pack: IconPack,
+    icon_px: f32,
+    has_document: impl Fn() -> bool + Copy + 'static,
     chosen: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    toggle()
-        .pressed(chosen)
-        .accessibility_label(commands::label_with_shortcut(id))
+    let off = move || !id.is_available(has_document());
+    let spoken = commands::label_with_shortcut(id);
+    let btn_h = (icon_px + 10.0).max(28.0);
+    let btn_w = (icon_px + 10.0).max(30.0);
+    let glyph_px = if style.shows_text() {
+        (icon_px - 2.0).max(12.0)
+    } else {
+        icon_px
+    };
+    let icon = style
+        .shows_icons()
+        .then(|| {
+            toolbar_icon(pack, name, glyph_px, move || {
+                if off() {
+                    theme().muted_foreground
+                } else if chosen() {
+                    theme().primary_foreground
+                } else {
+                    theme().foreground
+                }
+            })
+        })
+        .flatten();
+    let show_text = style.shows_text() || icon.is_none();
+    let mut btn = toggle()
+        .pressed(move || !off() && chosen())
+        .disabled(off)
+        .accessibility_label(spoken.clone())
         .on_change(move |_: &bool| run(id))
-        .h(px(28.0))
-        .px_2()
+        .h(px(btn_h))
         .flex_shrink_0()
+        .flex_row()
         .rounded(px(6.0))
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
         .pressed_style(|s| s.bg(move || theme().primary))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+    if show_text {
+        btn = btn.px_2().gap(px(5.0));
+    } else {
+        btn = btn.w(px(btn_w));
+    }
+    if let Some(el) = icon {
+        btn = btn.child(el);
+    }
+    if show_text {
+        btn = btn.child(
             text(move || short.map_or_else(|| commands::label(id), |key| t!(key)))
                 .text_size(px(13.0))
                 .text_color(move || {
-                    if chosen() {
+                    if off() {
+                        theme().muted_foreground
+                    } else if chosen() {
                         theme().primary_foreground
                     } else {
                         theme().foreground
                     }
                 }),
-        )
+        );
+    }
+    with_tooltip(spoken, btn).test_id(name)
 }
 
 /// A quiet text button on the mode bar or in the dialog's lists, showing `label` and heard as `spoken`.
@@ -874,6 +1317,208 @@ fn glyph_button(
         )
 }
 
+/// Segmented picker for toolbar display style (`Icons only`, `Icons and text`, `Text only`).
+pub(crate) fn toolbar_style_picker(live: Live) -> impl IntoElement {
+    ToolbarDisplayStyle::ALL.into_iter().fold(
+        toggle_group()
+            .flex_row()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(8.0))
+            .bg(move || theme().muted),
+        |group, style| {
+            let chosen = move || active_display_style(live) == style;
+            group.child(
+                toggle()
+                    .pressed(chosen)
+                    .accessibility_label(t!(style.label_key()))
+                    .on_change(move |_: &bool| set_display_style(live, style))
+                    .flex_1()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(
+                        text(t!(style.label_key()))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if chosen() {
+                                    theme().popover_foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    ),
+            )
+        },
+    )
+}
+
+/// Six-pack icon style switcher (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`),
+/// each button showing a live preview icon from that pack alongside its name.
+pub(crate) fn toolbar_pack_picker(live: Live) -> impl IntoElement {
+    IconPack::ALL.into_iter().fold(
+        toggle_group()
+            .flex_row()
+            .flex_wrap()
+            .p(px(3.0))
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .bg(move || theme().muted),
+        |group, pack| {
+            let chosen = move || active_pack(live) == pack;
+            let preview = toolbar_icon(pack, "mode.read", 14.0, move || {
+                if chosen() {
+                    theme().popover_foreground
+                } else {
+                    theme().muted_foreground
+                }
+            });
+            let mut btn = toggle()
+                .pressed(chosen)
+                .accessibility_label(t!(pack.label_key()))
+                .on_change(move |_: &bool| set_pack(live, pack))
+                .h(px(28.0))
+                .px_2()
+                .gap(px(5.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+            if let Some(el) = preview {
+                btn = btn.child(el);
+            }
+            group.child(
+                btn.child(
+                    text(t!(pack.label_key()))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if chosen() {
+                                theme().popover_foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+            )
+        },
+    )
+}
+
+/// Display style + 6-pack icon selector + toolbar icon size stepper shared by the customize modal and inline Settings customizer.
+fn appearance_controls(modes: Modes) -> impl IntoElement {
+    let live = modes.live;
+    view()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_end()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            text(t!("toolbar.display_style"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(toolbar_style_picker(live)),
+                )
+                .child(
+                    view()
+                        .gap_1()
+                        .child(
+                            text(t!("toolbar.icon_size"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .p(px(2.0))
+                                .rounded(px(8.0))
+                                .bg(move || theme().muted)
+                                .child(glyph_button(
+                                    "−",
+                                    t!("settings.toolbar_icon_size"),
+                                    move || {
+                                        let cur = f64::from(untracked(|| toolbar_icon_size(live)));
+                                        set_toolbar_icon_size(
+                                            live,
+                                            (cur - 2.0).max(MIN_TOOLBAR_ICON_SIZE_PX),
+                                        );
+                                    },
+                                ))
+                                .child(
+                                    text(move || format!("{:.0} px", toolbar_icon_size(live)))
+                                        .min_w(px(44.0))
+                                        .text_center()
+                                        .tabular_nums()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(glyph_button(
+                                    "+",
+                                    t!("settings.toolbar_icon_size"),
+                                    move || {
+                                        let cur = f64::from(untracked(|| toolbar_icon_size(live)));
+                                        set_toolbar_icon_size(
+                                            live,
+                                            (cur + 2.0).min(MAX_TOOLBAR_ICON_SIZE_PX),
+                                        );
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        (f64::from(toolbar_icon_size(live))
+                                            - DEFAULT_TOOLBAR_ICON_SIZE_PX)
+                                            .abs()
+                                            >= 0.5
+                                    },
+                                    move || {
+                                        bar_text_button(
+                                            t!("toolbar.reset"),
+                                            t!("toolbar.reset"),
+                                            move || {
+                                                set_toolbar_icon_size(
+                                                    live,
+                                                    DEFAULT_TOOLBAR_ICON_SIZE_PX,
+                                                );
+                                            },
+                                        )
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .gap_1()
+                .child(
+                    text(t!("toolbar.icon_pack"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(toolbar_pack_picker(live)),
+        )
+}
+
 /// Inline toolbar customizer embedded inside the Settings window so users can configure every
 /// mode's toolbar live without leaving Settings.
 pub(crate) fn inline_customize_panel(live: Live) -> View {
@@ -895,16 +1540,19 @@ pub(crate) fn inline_customize_panel(live: Live) -> View {
                 .line_height(px(18.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(appearance_controls(modes))
         .child(dialog_modes(modes))
         .child(dynamic(move || {
             let mode = editing();
             let toolbar = modes.toolbar(mode);
-            untracked(move || on_toolbar(modes, mode, &toolbar).into_element())
+            let pack = modes.icon_pack();
+            untracked(move || on_toolbar(modes, mode, &toolbar, pack).into_element())
         }))
         .child(dynamic(move || {
             let mode = editing();
             let toolbar = modes.toolbar(mode);
-            untracked(move || addable(modes, mode, &toolbar).into_element())
+            let pack = modes.icon_pack();
+            untracked(move || addable(modes, mode, &toolbar, pack).into_element())
         }))
         .child(when(
             move || modes.notice.with(Option::is_some),
@@ -960,16 +1608,19 @@ pub(crate) fn customize_dialog(modes: Modes) -> impl IntoElement {
                         .line_height(px(18.0))
                         .text_color(move || theme().muted_foreground),
                 )
+                .child(appearance_controls(modes))
                 .child(dialog_modes(modes))
                 .child(dynamic(move || {
                     let mode = editing();
                     let toolbar = modes.toolbar(mode);
-                    untracked(move || on_toolbar(modes, mode, &toolbar).into_element())
+                    let pack = modes.icon_pack();
+                    untracked(move || on_toolbar(modes, mode, &toolbar, pack).into_element())
                 }))
                 .child(dynamic(move || {
                     let mode = editing();
                     let toolbar = modes.toolbar(mode);
-                    untracked(move || addable(modes, mode, &toolbar).into_element())
+                    let pack = modes.icon_pack();
+                    untracked(move || addable(modes, mode, &toolbar, pack).into_element())
                 }))
                 .child(when(
                     move || modes.notice.with(Option::is_some),
@@ -1065,7 +1716,7 @@ fn dialog_modes(modes: Modes) -> impl IntoElement {
 
 /// What is on `mode`'s toolbar, a row each. A row's name can be dragged up or down to move it; its arrow buttons do
 /// the same from the keyboard.
-fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar) -> impl IntoElement {
+fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl IntoElement {
     let count = toolbar.items().len();
     let heading = text(t!("toolbar.on_toolbar", mode = mode_name(mode)))
         .text_size(px(12.0))
@@ -1084,7 +1735,7 @@ fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar) -> impl IntoElement {
         .iter()
         .enumerate()
         .fold(view().gap(px(0.0)), |rows, (at, item)| {
-            rows.child(toolbar_row(modes, mode, at, count, item))
+            rows.child(toolbar_row(modes, mode, at, count, item, pack))
         });
     let drag = modes.drag;
     let list = scroll().max_h(px(ROW_HEIGHT * 6.0)).child(
@@ -1115,17 +1766,66 @@ fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar) -> impl IntoElement {
     view().gap_1().child(heading).child(list)
 }
 
-fn toolbar_row(modes: Modes, mode: Mode, at: usize, count: usize, item: &Item) -> impl IntoElement {
-    let name = match item {
-        Item::Command(name) => commands::find(name)
-            .map(commands::label)
-            .unwrap_or_default(),
-        Item::Separator => t!("toolbar.separator"),
+fn toolbar_row(
+    modes: Modes,
+    mode: Mode,
+    at: usize,
+    count: usize,
+    item: &Item,
+    pack: IconPack,
+) -> impl IntoElement {
+    let (name, icon_key) = match item {
+        Item::Command(name) => (
+            commands::find(name)
+                .map(commands::label)
+                .unwrap_or_default(),
+            Some(name.as_str()),
+        ),
+        Item::Separator => (t!("toolbar.separator"), None),
     };
     let separator = *item == Item::Separator;
     let drag = modes.drag;
     let lifted = move || drag.with(|d| d.is_some_and(|d| d.from == at));
     let landing = move || drag.with(|d| d.is_some_and(|d| d.to == at && d.from != at));
+    let mut handle = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .on_press_down(move |event: &PressEvent| {
+            drag.set(Some(Drag {
+                from: at,
+                start_y: event.page_position.y.0,
+                to: at,
+            }));
+        })
+        // A grip: the row's name is where it is picked up.
+        .child(
+            text("⠿")
+                .text_size(px(13.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    if let Some(el) =
+        icon_key.and_then(|key| toolbar_icon(pack, key, 15.0, move || theme().popover_foreground))
+    {
+        handle = handle.child(el);
+    }
+    handle = handle.child(
+        text(name.clone())
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_size(px(13.0))
+            .text_color(move || {
+                if separator {
+                    theme().muted_foreground
+                } else {
+                    theme().popover_foreground
+                }
+            }),
+    );
     let mut row = view()
         .h(px(ROW_HEIGHT))
         .flex_row()
@@ -1148,42 +1848,7 @@ fn toolbar_row(modes: Modes, mode: Mode, at: usize, count: usize, item: &Item) -
                 theme().popover
             }
         })
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .on_press_down(move |event: &PressEvent| {
-                    drag.set(Some(Drag {
-                        from: at,
-                        start_y: event.page_position.y.0,
-                        to: at,
-                    }));
-                })
-                // A grip: the row's name is where it is picked up.
-                .child(
-                    text("⠿")
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(name.clone())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(13.0))
-                        .text_color(move || {
-                            if separator {
-                                theme().muted_foreground
-                            } else {
-                                theme().popover_foreground
-                            }
-                        }),
-                ),
-        );
+        .child(handle);
     if at > 0 {
         row = row.child(glyph_button(
             "↑",
@@ -1206,7 +1871,7 @@ fn toolbar_row(modes: Modes, mode: Mode, at: usize, count: usize, item: &Item) -
 }
 
 /// The commands that could go on `mode`'s toolbar, filtered by what the reader types, and a separator.
-fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar) -> impl IntoElement {
+fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl IntoElement {
     let typed = signal(String::new());
     let missing: Vec<CommandId> = COMMANDS
         .iter()
@@ -1224,25 +1889,23 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar) -> impl IntoElement {
             .find(|command| command.id == id)
             .map_or("", |command| command.name);
         rows.child(when(matches, move || {
-            view()
-                .h(px(32.0))
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .child(
-                    text(label.clone())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(13.0))
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(bar_text_button(
-                    t!("toolbar.add"),
-                    t!("toolbar.add_named", name = label.clone()),
-                    move || modes.edit(mode, |toolbar| toolbar.add(name)),
-                ))
+            let mut row = view().h(px(32.0)).flex_row().items_center().gap_2().px_2();
+            if let Some(el) = toolbar_icon(pack, name, 15.0, move || theme().popover_foreground) {
+                row = row.child(el);
+            }
+            row.child(
+                text(label.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(move || theme().popover_foreground),
+            )
+            .child(bar_text_button(
+                t!("toolbar.add"),
+                t!("toolbar.add_named", name = label.clone()),
+                move || modes.edit(mode, |toolbar| toolbar.add(name)),
+            ))
         }))
     });
     view()

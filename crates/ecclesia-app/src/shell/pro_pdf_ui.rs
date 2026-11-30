@@ -167,6 +167,9 @@ pub(crate) enum GradingTab {
     Worksheet,
 }
 
+/// A dragged measurement segment `(page, x1, y1, x2, y2)` in PDF page points.
+type MeasuredSegment = (usize, f32, f32, f32, f32);
+
 /// Persistent UI state for all Phase 7 Pro PDF, CAD, Compare, Measure, Screencast, Grading & Outline Actions tools.
 #[derive(Clone, Copy)]
 pub(crate) struct ProPdfUiState {
@@ -205,6 +208,7 @@ pub(crate) struct ProPdfUiState {
     measure_pts_per_unit: Signal<String>,
     measure_last: Signal<String>,
     measure_active: Signal<bool>,
+    measured_segment: Signal<Option<MeasuredSegment>>,
     screencast_running: Signal<bool>,
     grading_tab: Signal<GradingTab>,
     rubric: Stored<Rubric>,
@@ -283,9 +287,10 @@ impl ProPdfUiState {
             extract_rev: signal(0),
             measure_tool: signal(MeasureTool::Distance),
             measure_unit: signal(LengthUnit::Millimeters),
-            measure_pts_per_unit: signal("72.0".to_owned()),
+            measure_pts_per_unit: signal(default_ppu_string(LengthUnit::Millimeters)),
             measure_last: signal(String::new()),
             measure_active: signal(false),
+            measured_segment: signal(None),
             screencast_running: signal(false),
             grading_tab: signal(GradingTab::StampsAndRubric),
             rubric: stored(rubric),
@@ -322,19 +327,55 @@ impl ProPdfUiState {
         self.measure_active.get()
     }
 
+    /// Stores a real segment dragged on the page canvas in measure mode and opens/refreshes the
+    /// Measure readout with the calibrated distance in the selected unit (`A.23`).
+    pub(crate) fn record_canvas_measure(self, page: usize, x1: f32, y1: f32, x2: f32, y2: f32) {
+        self.measured_segment.set(Some((page, x1, y1, x2, y2)));
+        let tool = self.measure_tool.get_untracked();
+        let unit = self.measure_unit.get_untracked();
+        let ppu_raw = self.measure_pts_per_unit.get_untracked();
+        let scale = build_measure_scale(unit, &ppu_raw);
+        let readout = format_segment_readout(tool, &scale, page, x1, y1, x2, y2);
+        self.measure_last.set(readout);
+        self.active_dialog.set(ProPdfDialog::Measure);
+    }
+
     /// True if Screencast Recording is running (`L.4`).
     pub(crate) fn is_screencast_active(self) -> bool {
         self.screencast_running.get()
     }
 
-    /// Closes open Pro PDF modal.
+    /// Closes open Pro PDF modal, exiting measure mode if Measure was open.
     pub(crate) fn close(self) {
+        if self.active_dialog.get_untracked() == ProPdfDialog::Measure {
+            self.measure_active.set(false);
+        }
         self.active_dialog.set(ProPdfDialog::None);
     }
 
     /// Opens `dialog` and initializes its data from the active pane's PDF.
     pub(crate) fn open_dialog(self, dialog: ProPdfDialog, panes: Panes) {
         self.status.set(String::new());
+        if dialog == ProPdfDialog::Measure {
+            let next = !self.measure_active.get_untracked();
+            self.measure_active.set(next);
+            if next {
+                if let Some((page, x1, y1, x2, y2)) = self.measured_segment.get_untracked() {
+                    let tool = self.measure_tool.get_untracked();
+                    let unit = self.measure_unit.get_untracked();
+                    let ppu_raw = self.measure_pts_per_unit.get_untracked();
+                    let scale = build_measure_scale(unit, &ppu_raw);
+                    self.measure_last
+                        .set(format_segment_readout(tool, &scale, page, x1, y1, x2, y2));
+                } else {
+                    self.measure_last.set(String::new());
+                }
+                self.active_dialog.set(ProPdfDialog::Measure);
+            } else {
+                self.active_dialog.set(ProPdfDialog::None);
+            }
+            return;
+        }
         if let Some(path) = panes.active().tabs.shown_path() {
             match dialog {
                 ProPdfDialog::Organizer => {
@@ -356,9 +397,6 @@ impl ProPdfUiState {
                 }
                 ProPdfDialog::CompareExtract => {
                     refresh_extract(self, &path, panes.active().pages.current());
-                }
-                ProPdfDialog::Measure => {
-                    self.measure_active.set(true);
                 }
                 ProPdfDialog::Grading => {
                     self.ensure_comment_bank_loaded();
@@ -1872,79 +1910,143 @@ fn compare_extract_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElemen
     list_dialog(t!("pro.compare_extract.title"), close, body)
 }
 
+fn default_ppu_string(unit: LengthUnit) -> String {
+    match unit {
+        LengthUnit::Points => "1.0".to_owned(),
+        LengthUnit::Inches => "72.0".to_owned(),
+        LengthUnit::Feet => "864.0".to_owned(),
+        _ => format!("{:.4}", unit.points_per_unit_1_to_1()),
+    }
+}
+
+fn build_measure_scale(unit: LengthUnit, ppu_raw: &str) -> ViewportScale {
+    let ppu = ppu_raw
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| unit.points_per_unit_1_to_1())
+        .max(0.01);
+    ViewportScale {
+        viewport_rect: None,
+        points_per_unit: ppu,
+        unit,
+        scale_label: "Custom".to_owned(),
+        precision: 2,
+    }
+}
+
+fn measure_points_for_segment(
+    tool: MeasureTool,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+) -> Vec<PagePoint> {
+    let a = PagePoint { x: x1, y: y1 };
+    let b = PagePoint { x: x2, y: y2 };
+    match tool {
+        MeasureTool::Distance | MeasureTool::Perimeter => vec![a, b],
+        MeasureTool::Area => vec![a, PagePoint { x: x2, y: y1 }, b, PagePoint { x: x1, y: y2 }],
+        MeasureTool::Angle => vec![PagePoint { x: x2, y: y1 }, a, b],
+        _ => vec![a, b],
+    }
+}
+
+fn format_segment_readout(
+    tool: MeasureTool,
+    scale: &ViewportScale,
+    page: usize,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+) -> String {
+    let pts = measure_points_for_segment(tool, x1, y1, x2, y2);
+    let val = match tool {
+        MeasureTool::Distance => measure_distance(pts[0], pts[1], scale),
+        MeasureTool::Perimeter => measure_perimeter(&pts, scale),
+        MeasureTool::Area => measure_area(&pts, scale),
+        MeasureTool::Angle => measure_angle_deg(pts[0], pts[1], pts[2]),
+        _ => 0.0,
+    };
+    let formatted = format_measurement(tool, val, scale);
+    format!("p.{} — {formatted}", page + 1)
+}
+
 fn measure_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
     let close = move || state.close();
+    let measure_on_page = move || {
+        state.measure_active.set(true);
+        state.active_dialog.set(ProPdfDialog::None);
+    };
+    let select_unit = move |unit: LengthUnit| {
+        state.measure_unit.set(unit);
+        state.measure_pts_per_unit.set(default_ppu_string(unit));
+        if state.measured_segment.get_untracked().is_some() {
+            state.measure_last.set(String::new());
+        }
+    };
+    let select_tool = move |tool: MeasureTool| {
+        state.measure_tool.set(tool);
+        if state.measured_segment.get_untracked().is_some() {
+            state.measure_last.set(String::new());
+        }
+    };
 
-    let sample_and_stamp = move || {
-        let ppu: f64 = state
-            .measure_pts_per_unit
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(72.0_f64)
-            .max(0.01);
+    let stamp_measurement = move || {
+        let Some((page, x1, y1, x2, y2)) = state.measured_segment.get_untracked() else {
+            state.measure_last.set(
+                "No measurement yet — click \"Measure on Page\" and drag on any page first."
+                    .to_owned(),
+            );
+            return;
+        };
         let unit = state.measure_unit.get_untracked();
         let tool = state.measure_tool.get_untracked();
-        let scale = ViewportScale {
-            viewport_rect: Some(PageRect {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 612.0,
-                y1: 792.0,
-            }),
-            points_per_unit: ppu,
-            unit,
-            scale_label: "Custom".to_owned(),
-            precision: 2,
-        };
-        let pts = [
-            PagePoint { x: 100.0, y: 120.0 },
-            PagePoint { x: 244.0, y: 120.0 },
-            PagePoint { x: 244.0, y: 220.0 },
-        ];
-        let val = match tool {
-            MeasureTool::Distance => measure_distance(pts[0], pts[1], &scale),
-            MeasureTool::Perimeter => measure_perimeter(&pts, &scale),
-            MeasureTool::Area => measure_area(&pts, &scale),
-            MeasureTool::Angle => measure_angle_deg(pts[0], pts[1], pts[2]),
-            _ => 0.0,
-        };
-        let formatted = format_measurement(tool, val, &scale);
-        state.measure_last.set(formatted);
-        let page = panes.active().pages.current();
+        let ppu_raw = state.measure_pts_per_unit.get_untracked();
+        let scale = build_measure_scale(unit, &ppu_raw);
+        let pts = measure_points_for_segment(tool, x1, y1, x2, y2);
+        let readout = format_segment_readout(tool, &scale, page, x1, y1, x2, y2);
         if let Some(annot) = to_annotation(page, tool, &pts, &scale, "Reader") {
             panes.active().editing.apply(&Operation {
                 name: t!("pro.measure.stamp_op"),
                 changes: vec![Change::CreateAnnotation(annot)],
             });
+            state.measure_last.set(format!("Stamped: {readout}"));
+        } else {
+            state.measure_last.set(readout);
         }
     };
 
     let body = card(
         view()
-            .w(px(500.0))
+            .w(px(520.0))
             .gap_3()
+            .child(status_caption(|| {
+                "Drag on any page to measure distance".to_owned()
+            }))
             .child(
                 segmented()
                     .child(segment_owned(
                         t!("pro.measure.distance"),
                         move || state.measure_tool.get() == MeasureTool::Distance,
-                        move || state.measure_tool.set(MeasureTool::Distance),
+                        move || select_tool(MeasureTool::Distance),
                     ))
                     .child(segment_owned(
                         t!("pro.measure.perimeter"),
                         move || state.measure_tool.get() == MeasureTool::Perimeter,
-                        move || state.measure_tool.set(MeasureTool::Perimeter),
+                        move || select_tool(MeasureTool::Perimeter),
                     ))
                     .child(segment_owned(
                         t!("pro.measure.area"),
                         move || state.measure_tool.get() == MeasureTool::Area,
-                        move || state.measure_tool.set(MeasureTool::Area),
+                        move || select_tool(MeasureTool::Area),
                     ))
                     .child(segment_owned(
                         t!("pro.measure.angle"),
                         move || state.measure_tool.get() == MeasureTool::Angle,
-                        move || state.measure_tool.set(MeasureTool::Angle),
+                        move || select_tool(MeasureTool::Angle),
                     )),
             )
             .child(
@@ -1952,45 +2054,77 @@ fn measure_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
                     .child(segment_owned(
                         "mm".to_owned(),
                         move || state.measure_unit.get() == LengthUnit::Millimeters,
-                        move || state.measure_unit.set(LengthUnit::Millimeters),
+                        move || select_unit(LengthUnit::Millimeters),
                     ))
                     .child(segment_owned(
                         "cm".to_owned(),
                         move || state.measure_unit.get() == LengthUnit::Centimeters,
-                        move || state.measure_unit.set(LengthUnit::Centimeters),
+                        move || select_unit(LengthUnit::Centimeters),
                     ))
                     .child(segment_owned(
                         "m".to_owned(),
                         move || state.measure_unit.get() == LengthUnit::Meters,
-                        move || state.measure_unit.set(LengthUnit::Meters),
+                        move || select_unit(LengthUnit::Meters),
                     ))
                     .child(segment_owned(
                         "in".to_owned(),
                         move || state.measure_unit.get() == LengthUnit::Inches,
-                        move || state.measure_unit.set(LengthUnit::Inches),
+                        move || select_unit(LengthUnit::Inches),
                     ))
                     .child(segment_owned(
                         "ft".to_owned(),
                         move || state.measure_unit.get() == LengthUnit::Feet,
-                        move || state.measure_unit.set(LengthUnit::Feet),
+                        move || select_unit(LengthUnit::Feet),
                     )),
             )
             .child(labeled_field(
                 move || state.measure_pts_per_unit.get(),
                 move |v| state.measure_pts_per_unit.set(v),
-                "72.0".to_owned(),
+                "2.8346".to_owned(),
                 t!("pro.measure.scale_label"),
             ))
-            .child(when(
-                move || !state.measure_last.get().is_empty(),
-                move || status_caption(move || state.measure_last.get()),
-            ))
+            .child(dynamic(move || {
+                let notice = state.measure_last.get();
+                let readout = if let Some((page, x1, y1, x2, y2)) = state.measured_segment.get() {
+                    let tool = state.measure_tool.get();
+                    let unit = state.measure_unit.get();
+                    let ppu_raw = state.measure_pts_per_unit.get();
+                    let scale = build_measure_scale(unit, &ppu_raw);
+                    let live = format_segment_readout(tool, &scale, page, x1, y1, x2, y2);
+                    if notice.starts_with("Stamped:") {
+                        notice
+                    } else {
+                        live
+                    }
+                } else {
+                    notice
+                };
+                if readout.is_empty() {
+                    view()
+                } else {
+                    view()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(move || theme().muted)
+                        .child(
+                            text(readout)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                }
+            }))
             .child(
                 view()
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(pill_button(t!("pro.measure.stamp"), true, sample_and_stamp))
+                    .child(pill_button("Measure on Page", false, measure_on_page))
+                    .child(pill_button(
+                        t!("pro.measure.stamp"),
+                        true,
+                        stamp_measurement,
+                    ))
                     .child(pill_button(t!("action.close"), false, close)),
             ),
     );

@@ -397,7 +397,7 @@ fn narrow_unmaximized_window_keeps_chrome_controls_within_viewport() {
     let screen = app.screen();
     for selector in [
         "label:Home",
-        "text:Customize",
+        "label:Customize toolbar…",
         "label:Toggle sidebar",
         "label:Toggle inspector",
     ] {
@@ -423,7 +423,8 @@ fn narrow_unmaximized_window_keeps_chrome_controls_within_viewport() {
     app.wait_for_gone("Inspector", wait)
         .expect("right sidebar closes at 800x600");
 
-    app.press("text:Customize").expect("press Customize button");
+    app.press("label:Customize toolbar…")
+        .expect("press Customize button");
     app.wait_for("role:dialog[Customize toolbar]")
         .expect("customize toolbar dialog opens at 800x600");
     app.press_key("escape").expect("Escape");
@@ -444,7 +445,7 @@ fn page_shortcuts_work_immediately_after_clicking_toolbar_and_chrome_buttons() {
         .expect("the document opens in a tab");
 
     // Clicking toolbar / mode / rail buttons must never trap Space or block page shortcuts.
-    app.press("text:Annotate")
+    app.press("label:Annotate")
         .expect("switch to Annotate mode via mode pill");
     app.settle();
     app.press("label:Toggle inspector")
@@ -624,13 +625,13 @@ fn sumatrapdf_shortcuts_and_page_keys_work_end_to_end() {
         .expect("Rename file dialog closes");
 
     // F8 hides and shows the mode toolbar.
-    app.wait_for("text:Customize")
+    app.wait_for("label:Customize toolbar…")
         .expect("mode toolbar starts visible");
     app.press_key("f8").expect("F8 hides mode toolbar");
-    app.wait_for_gone("text:Customize", wait)
+    app.wait_for_gone("label:Customize toolbar…", wait)
         .expect("mode toolbar hides on F8");
     app.press_key("f8").expect("F8 shows mode toolbar again");
-    app.wait_for("text:Customize")
+    app.wait_for("label:Customize toolbar…")
         .expect("mode toolbar reappears on F8");
 
     // Shift+F12 opens and closes the Outline (TOC) drawer.

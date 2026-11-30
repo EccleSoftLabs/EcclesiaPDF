@@ -4,12 +4,12 @@
 //! colour picker with an opacity slider. The model is `ecclesia-features`' `annotate::colors`.
 
 use ecclesia_features::annotate::colors::{self as model, Colors, Palette, Tool, ToolStyle};
-use nsh_base::{ColorChannel, ColorPickerEvent, ColorSpace};
-use nsh_base::{color_area, color_field, color_picker, color_slider, color_swatch, theme};
+use nsh_base::{color_swatch, theme};
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
 
 use crate::bookmarks::caption;
+use crate::color_picker_ui::{FullPickerConfig, nsh_full_picker};
 use crate::list_dialog::{card, list_dialog};
 use crate::settings::{Live, Settings};
 use crate::settings_window::{segment, segmented};
@@ -147,49 +147,16 @@ pub(crate) fn inline_color_editor(live: Live) -> View {
             move || tool.set(choice),
         ))
     });
-    let picker = color_picker()
-        .value(move || Some(hsla(current())))
-        .on_change(move |event: &ColorPickerEvent| {
-            if let ColorPickerEvent::Change(value, _) = event {
-                apply_style(style_of(*value));
-            }
-        })
-        .child(
+    let picker = nsh_full_picker(
+        FullPickerConfig {
+            area_height: 136.0,
+            show_alpha: true,
+        },
+        move || hsla(current()),
+        move |value| apply_style(style_of(value)),
+        move || {
             view()
-                .gap_3()
-                .child(
-                    color_area()
-                        .accessibility_label(t!("annotation_colors.area"))
-                        .w_full()
-                        .h(px(136.0)),
-                )
-                .child(slider(ColorChannel::Hue, "annotation_colors.hue"))
-                .child(slider(ColorChannel::Alpha, "annotation_colors.opacity"))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            color_field()
-                                .accessibility_label(t!("annotation_colors.hex"))
-                                .h(px(32.0))
-                                .px_2()
-                                .flex_1()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(move || theme().input)
-                                .text_size(px(13.0)),
-                        )
-                        .child(
-                            text(move || {
-                                let percent = (opacity() * 100.0).round();
-                                t!("annotation_colors.percent", value = percent.to_string())
-                            })
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
+                .gap_2()
                 .child(caption("annotation_colors.palette"))
                 .child(swatch_row(
                     move || live.read(|s| read(s).palette.swatches(tool.get()).to_vec()),
@@ -199,8 +166,10 @@ pub(crate) fn inline_color_editor(live: Live) -> View {
                 .child(swatch_row(
                     move || live.read(|s| read(s).recent.clone()),
                     opacity,
-                )),
-        );
+                ))
+                .into_element()
+        },
+    );
     view()
         .w_full()
         .p(px(14.0))
@@ -299,57 +268,26 @@ fn form(
             move || tool.set(choice),
         ))
     });
-    let picker = color_picker()
-        .value(move || Some(hsla(current())))
-        .on_change(move |event: &ColorPickerEvent| {
-            if let ColorPickerEvent::Change(value, _) = event {
-                set(style_of(*value));
-            }
-        })
-        .child(
+    let picker = nsh_full_picker(
+        FullPickerConfig {
+            area_height: 140.0,
+            show_alpha: true,
+        },
+        move || hsla(current()),
+        move |value| set(style_of(value)),
+        move || {
             view()
-                .gap_3()
-                .child(
-                    color_area()
-                        .accessibility_label(t!("annotation_colors.area"))
-                        .w_full()
-                        .h(px(140.0)),
-                )
-                .child(slider(ColorChannel::Hue, "annotation_colors.hue"))
-                .child(slider(ColorChannel::Alpha, "annotation_colors.opacity"))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            color_field()
-                                .accessibility_label(t!("annotation_colors.hex"))
-                                .h(px(32.0))
-                                .px_2()
-                                .flex_1()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(move || theme().input)
-                                .text_size(px(13.0)),
-                        )
-                        .child(
-                            text(move || {
-                                let percent = (opacity() * 100.0).round();
-                                t!("annotation_colors.percent", value = percent.to_string())
-                            })
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
+                .gap_2()
                 .child(caption("annotation_colors.palette"))
                 .child(swatch_row(
                     move || colors.palette.swatches(tool.get()).to_vec(),
                     opacity,
                 ))
                 .child(caption("annotation_colors.recent"))
-                .child(swatch_row(move || recent.clone(), opacity)),
-        );
+                .child(swatch_row(move || recent.clone(), opacity))
+                .into_element()
+        },
+    );
     view()
         .w(px(400.0))
         .p_4()
@@ -375,17 +313,6 @@ fn form(
                 ))
                 .child(crate::shell::primary_button("annotation_colors.done", done)),
         )
-}
-
-/// A slider of one of HSB's channels, or the opacity.
-fn slider(channel: ColorChannel, label: &'static str) -> impl IntoElement {
-    color_slider()
-        .color_space(ColorSpace::Hsb)
-        .channel(channel)
-        .accessibility_label(t!(label))
-        .w_full()
-        .h(px(20.0))
-        .justify_center()
 }
 
 /// Swatches that pick their colour into the picker at the tool's `opacity`, so a press keeps it; "none yet" when

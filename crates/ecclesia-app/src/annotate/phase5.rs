@@ -8,7 +8,7 @@
 //! - H.24 Convert Lassoed Handwriting to FreeText / clipboard text
 //! - O.4 OCR current page / document to searchable PDF
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ecclesia_core::annot::{Annotation, Shape, Style, page_annotations};
 use ecclesia_core::edit::{Change, Operation};
@@ -107,6 +107,35 @@ fn to_hw_strokes(annots: &[Annotation]) -> (Vec<HandwritingStroke>, Vec<String>)
 }
 
 impl AnnotateState {
+    /// Extracts handwriting strokes from selected Ink annotations (or all Ink annotations) on `page`.
+    pub(crate) fn active_page_ink_strokes(self, page: usize) -> Vec<HandwritingStroke> {
+        let ink = page_ink_annotations(self, page);
+        let (strokes, _) = to_hw_strokes(&ink);
+        strokes
+    }
+
+    /// Returns the currently selected or active annotation's quoted text (falling back to comment
+    /// contents) for Study tools (`language_learning`, `translate_selection`).
+    pub(crate) fn selected_text_for_study(self) -> Option<String> {
+        let target = untracked(|| {
+            self.selection_popup
+                .with(|anchor| anchor.as_ref().and_then(|a| a.annotation.clone()))
+                .or_else(|| self.selected.with(|sel| sel.first().cloned()))
+                .or_else(|| {
+                    self.noting
+                        .with(|n| n.as_ref().map(|item| item.target.clone()))
+                })
+        })?;
+        let annotation = self.annotation(&target)?;
+        let quote = annotation
+            .anchor
+            .as_ref()
+            .map(|q| q.exact.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| annotation.contents.trim());
+        (!quote.is_empty()).then(|| quote.to_owned())
+    }
+
     /// Opens the Annotation Report Export dialog (plan A.26).
     pub(crate) fn open_report(self) {
         self.report_open.set(true);
@@ -375,6 +404,32 @@ pub(crate) fn report_export_dialog(state: AnnotateState) -> impl IntoElement {
     list_dialog(t!("command.annotation_report"), close, card(body))
 }
 
+/// Computes the exact `<16-hex-fnv1a>.oplog` filename used by `ecclesia_core::document::Document`
+/// (`FileId::path_key()` over the document's canonical path).
+fn oplog_filename_for_canonical_path(canonical_path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in canonical_path.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}.oplog")
+}
+
+/// Resolves the active document's own `.oplog` file from the app's configured oplog folder
+/// (`settings::folder()/oplog`) or the fallback temporary oplog folder (`temp_dir()/ecclesiapdf-oplog`).
+fn oplog_path_for_document(doc: &ecclesia_core::document::Document) -> Option<PathBuf> {
+    let filename = oplog_filename_for_canonical_path(doc.id().path());
+    if let Some(app_dir) = settings::folder() {
+        let candidate = app_dir.join("oplog").join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let temp_candidate = std::env::temp_dir()
+        .join("ecclesiapdf-oplog")
+        .join(&filename);
+    temp_candidate.is_file().then_some(temp_candidate)
+}
+
 /// Dialog: Annotation History Timeline Scrubber & non-destructive restore (plan A.27).
 pub(crate) fn history_timeline_dialog(state: AnnotateState) -> impl IntoElement {
     let close = move || state.history_open.set(false);
@@ -383,24 +438,17 @@ pub(crate) fn history_timeline_dialog(state: AnnotateState) -> impl IntoElement 
     let entries_len = signal(0_usize);
     let status = signal(String::new());
 
-    if state.editing.document().is_some() {
-        let log_dir = std::env::temp_dir().join("ecclesiapdf-oplog");
-        if let Ok(read_dir) = std::fs::read_dir(&log_dir) {
-            let newest = read_dir
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "oplog"))
-                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
-            if let Some(entry) = newest {
-                match AnnotationTimeline::from_file(&entry.path(), &[]) {
-                    Ok(tl) => {
-                        let len = tl.entries().len();
-                        entries_len.set(len);
-                        selected_step.set(len);
-                        timeline.with(|slot| *slot = Some(tl));
-                    }
-                    Err(err) => status.set(err.to_string()),
-                }
+    if let Some(doc) = state.editing.document()
+        && let Some(oplog_path) = oplog_path_for_document(&doc)
+    {
+        match AnnotationTimeline::from_file(&oplog_path, &[]) {
+            Ok(tl) => {
+                let len = tl.entries().len();
+                entries_len.set(len);
+                selected_step.set(len);
+                timeline.with(|slot| *slot = Some(tl));
             }
+            Err(err) => status.set(err.to_string()),
         }
     }
 
@@ -804,6 +852,8 @@ pub(crate) fn handwriting_convert_dialog(state: AnnotateState) -> impl IntoEleme
                 if let Some(op) = outcome.operation {
                     state.editing.apply(&op);
                     close();
+                } else if !outcome.text.is_empty() {
+                    drop(set_clipboard(outcome.text));
                 }
             }
             Err(err) => preview.set(err.to_string()),
@@ -950,4 +1000,17 @@ pub(crate) fn ocr_dialog(
                 .child(crate::shell::primary_button("ocr.run", run_ocr)),
         );
     list_dialog(t!("command.ocr_document"), close, card(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oplog_filename_matches_core_fnv1a_path_key() {
+        assert_eq!(
+            oplog_filename_for_canonical_path(Path::new("a")),
+            "af63dc4c8601ec8c.oplog"
+        );
+    }
 }

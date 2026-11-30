@@ -536,12 +536,19 @@ pub(crate) fn insert_page_dialog(
                 show_message(t!("command.insert_page"), err.to_string());
                 return;
             }
-            if let Err(err) = expdf::save_and_refresh_working_pdf(&expdf_path, &nb) {
-                show_message(t!("command.insert_page"), err.to_string());
-                return;
+            match expdf::save_and_refresh_working_pdf(&expdf_path, &nb) {
+                Ok(refreshed_working) => {
+                    if let Err(err) = ecclesia_core::shared::registry().reload(&refreshed_working) {
+                        log::warn!("notebooks: reload after insert_page failed: {err}");
+                    }
+                    state.editing.on_external_reload(&refreshed_working);
+                    close();
+                    reload_doc(expdf_path);
+                }
+                Err(err) => {
+                    show_message(t!("command.insert_page"), err);
+                }
             }
-            close();
-            reload_doc(expdf_path);
         } else if let Ok(bytes) = std::fs::read(&working) {
             match insert_page_in_pdf(&bytes, pos, &src) {
                 Ok((updated, _)) => {
@@ -549,6 +556,10 @@ pub(crate) fn insert_page_dialog(
                         show_message(t!("command.insert_page"), err.to_string());
                         return;
                     }
+                    if let Err(err) = ecclesia_core::shared::registry().reload(&working) {
+                        log::warn!("notebooks: reload after insert_page failed: {err}");
+                    }
+                    state.editing.on_external_reload(&working);
                     close();
                     reload_doc(working);
                 }
@@ -629,15 +640,23 @@ pub(crate) fn margins_dialog(
                 Some(m) => expand_page_margins_notebook(&mut nb, page, m).map(|_| ()),
                 None => remove_added_margins_notebook(&mut nb, page),
             };
-            if let Err(err) = res.and_then(|()| {
-                expdf::save_and_refresh_working_pdf(&expdf_path, &nb)
-                    .map_err(ecclesia_core::notebook::NotebookError::InvalidFormat)
-            }) {
+            if let Err(err) = res {
                 show_message(t!("command.expand_margins"), err.to_string());
                 return;
             }
-            close();
-            reload_doc(expdf_path);
+            match expdf::save_and_refresh_working_pdf(&expdf_path, &nb) {
+                Ok(refreshed_working) => {
+                    if let Err(err) = ecclesia_core::shared::registry().reload(&refreshed_working) {
+                        log::warn!("notebooks: reload after expand_margins failed: {err}");
+                    }
+                    state.editing.on_external_reload(&refreshed_working);
+                    close();
+                    reload_doc(expdf_path);
+                }
+                Err(err) => {
+                    show_message(t!("command.expand_margins"), err);
+                }
+            }
         } else if let Ok(bytes) = std::fs::read(&working) {
             let res = match exp {
                 Some(m) => expand_page_margins_pdf(&bytes, page, m).map(|(b, _)| b),
@@ -649,6 +668,10 @@ pub(crate) fn margins_dialog(
                         show_message(t!("command.expand_margins"), err.to_string());
                         return;
                     }
+                    if let Err(err) = ecclesia_core::shared::registry().reload(&working) {
+                        log::warn!("notebooks: reload after expand_margins failed: {err}");
+                    }
+                    state.editing.on_external_reload(&working);
                     close();
                     reload_doc(working);
                 }

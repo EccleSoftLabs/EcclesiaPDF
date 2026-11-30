@@ -205,6 +205,9 @@ pub(crate) fn favorites_bar(state: AnnotateState) -> impl IntoElement {
         let bar = favorites(state.live);
         let chosen = bar.chosen();
         let on_pen = state.eraser.get().is_none() && !state.lasso.get();
+        let pack = crate::toolbar_icons::active_pack(state.live);
+        let icon_px = crate::toolbar_icons::toolbar_icon_size(state.live);
+        let add_side = (icon_px + 11.0).max(28.0);
         untracked(move || {
             bar.pens()
                 .iter()
@@ -212,15 +215,23 @@ pub(crate) fn favorites_bar(state: AnnotateState) -> impl IntoElement {
                 .fold(
                     view().flex_row().items_center().gap_1(),
                     |row, (index, pen)| {
-                        row.child(pen_button(state, index, *pen, on_pen && index == chosen))
+                        row.child(pen_button(
+                            state,
+                            index,
+                            *pen,
+                            on_pen && index == chosen,
+                            pack,
+                            icon_px,
+                        ))
                     },
                 )
-                .child(
+                .child(crate::toolbar_icons::with_tooltip(
+                    commands::label_with_shortcut(CommandId::SavePen),
                     button()
                         .accessibility_label(t!("command.save_pen"))
                         .on_press(move || state.save_pen())
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .w(px(add_side))
+                        .h(px(add_side))
                         .rounded(px(6.0))
                         .items_center()
                         .justify_center()
@@ -228,42 +239,64 @@ pub(crate) fn favorites_bar(state: AnnotateState) -> impl IntoElement {
                         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                         .child(
                             text("+")
-                                .text_size(px(16.0))
+                                .text_size(px((icon_px - 1.0).max(15.0)))
                                 .text_color(move || theme().muted_foreground),
                         ),
-                )
+                ))
                 .into_element()
         })
     })
 }
 
-/// One saved pen: a dot in its colour, as wide as it writes (within reason); pressed when in hand. A drag along the
+/// One saved pen: its pen-kind icon above a colour/width swatch bar; pressed when in hand. A drag along the
 /// bar moves it; the context menu edits or removes it.
 fn pen_button(
     state: AnnotateState,
     index: usize,
     pen: Favorite,
     in_hand: bool,
+    pack: crate::toolbar_icons::IconPack,
+    icon_px: f32,
 ) -> impl IntoElement {
     let offset = animated_value(0.0);
-    let dot = (pen.size * 2.0).clamp(6.0, 18.0);
-    let content = toggle()
+    let label = describe(pen);
+    let btn_side = (icon_px + 13.0).max(30.0);
+    let pen_glyph = (icon_px - 2.0).max(12.0);
+    let swatch_w = (icon_px - 1.0).max(15.0);
+    let swatch_h = (pen.size * 0.7).clamp(2.5, 4.5);
+    let icon = crate::toolbar_icons::command_icon_key(CommandId::Pen(pen.kind)).and_then(|key| {
+        crate::toolbar_icons::toolbar_icon(pack, key, pen_glyph, move || theme().foreground)
+    });
+    let mut content = toggle()
         .pressed(move || in_hand)
-        .accessibility_label(describe(pen))
+        .accessibility_label(label.clone())
         .on_change(move |_: &bool| state.choose_favorite(index))
-        .w(px(30.0))
-        .h(px(30.0))
+        .w(px(btn_side))
+        .h(px(btn_side))
         .rounded(px(8.0))
         .items_center()
         .justify_center()
+        .gap(px(2.0))
         .hover(|s| s.bg(move || theme().accent))
         .pressed_style(|s| {
             s.bg(move || theme().muted)
                 .border_2()
                 .border_color(move || theme().primary)
         })
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+    if let Some(el) = icon {
+        content = content.child(el).child(
+            view()
+                .w(px(swatch_w))
+                .h(px(swatch_h))
+                .rounded_full()
+                .bg(Hsla::from(rgb(pen.color)))
+                .border_1()
+                .border_color(move || theme().border),
+        );
+    } else {
+        let dot = (pen.size * 2.0).clamp(6.0, 18.0);
+        content = content.child(
             view()
                 .w(px(dot))
                 .h(px(dot))
@@ -272,8 +305,10 @@ fn pen_button(
                 .border_1()
                 .border_color(move || theme().border),
         );
+    }
     // The drag follows the pointer natively; where it ends, the pen moves that many places.
     let content = view()
+        .tooltip(crate::toolbar_icons::bar_tooltip(label))
         .pan_values(Some(&offset), None)
         .bind_translate_x(&offset)
         .on_pan_end(move |event: &PanEvent| {

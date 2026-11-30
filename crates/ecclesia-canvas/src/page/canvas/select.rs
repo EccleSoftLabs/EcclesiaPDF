@@ -115,6 +115,11 @@ impl<H: Host> PageCanvas<H> {
         self.selected.lasso || self.selected.snapshot
     }
 
+    /// Whether snapshot mode is on (O.23).
+    pub(super) fn snapshot_on(&self) -> bool {
+        self.selected.snapshot
+    }
+
     /// Whether a drag on a page marks a region to snapshot (the `snapshot` prop, O.23).
     pub(crate) fn set_snapshot(&mut self, on: bool) {
         self.selected.snapshot = on;
