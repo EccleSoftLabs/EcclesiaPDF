@@ -98,6 +98,23 @@ impl<H: Host> PageCanvas<H> {
                 self.set_finger_draws(value.and_then(JsonValue::as_bool).unwrap_or(false))
             }
             "snapshot" => self.set_snapshot(value.and_then(JsonValue::as_bool).unwrap_or(false)),
+            "writeMode" => self.set_write_mode(value.and_then(JsonValue::as_bool).unwrap_or(false)),
+            "placing" => self.set_placing(match value {
+                Some(JsonValue::Bool(on)) => *on,
+                Some(JsonValue::String(s)) => !s.is_empty(),
+                _ => false,
+            }),
+            "stickyMarkup" => self.set_sticky_markup(text),
+            "measureMode" => {
+                self.set_measure_mode(value.and_then(JsonValue::as_bool).unwrap_or(false))
+            }
+            "presentTool" => self.set_present_tool(text),
+            "presentBlank" => self.set_present_blank(text),
+            "presentCurtain" => self.set_present_curtain(text),
+            "presentWhiteboard" => self.set_present_whiteboard(text),
+            "presentCad" => {
+                self.set_present_cad(value.and_then(JsonValue::as_bool).unwrap_or(false))
+            }
             "guide" => self.set_guide(text),
             "zoomPad" => self.set_zoom_pad(value.and_then(JsonValue::as_bool).unwrap_or(false)),
             "paperTexture" => {
@@ -232,6 +249,8 @@ impl<H: Host> PageCanvas<H> {
                 },
             },
             "reload" => canvas.reload(),
+            "clearSlideInk" => canvas.clear_slide_ink(),
+            "clearWhiteboard" => canvas.clear_whiteboard(),
             _ => match ViewCommand::parse(name) {
                 Some(command) => canvas.view_command(command),
                 None => log::warn!("page canvas: unknown command `{name}`"),

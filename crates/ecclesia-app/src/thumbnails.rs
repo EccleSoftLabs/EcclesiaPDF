@@ -21,9 +21,55 @@ use nsh_core::prelude::*;
 use crate::goto::PageState;
 use crate::tabs::TabState;
 
-/// The box a thumbnail's page frame fits in, in points: a Letter sheet's shape.
-const BOX_WIDTH: f32 = 136.0;
-const BOX_HEIGHT: f32 = 176.0;
+/// Reference Letter-sheet aspect ratio (`width`, `height`) and width clamps for page thumbnails.
+const LETTER_RATIO: f32 = 176.0 / 136.0;
+const MIN_TILE_WIDTH: f32 = 96.0;
+const MAX_TILE_WIDTH: f32 = 260.0;
+/// Drawer width thresholds at which the Pages sidebar switches from 1 → 2 → 3 thumbnails per row.
+const TWO_COL_MIN_WIDTH: f32 = 310.0;
+const THREE_COL_MIN_WIDTH: f32 = 470.0;
+
+/// How many page thumbnails fit per row for a left drawer of `drawer_width` points (`1`, `2`, or `3`).
+pub(crate) fn columns_for_width(drawer_width: f32) -> usize {
+    if drawer_width >= THREE_COL_MIN_WIDTH {
+        3
+    } else if drawer_width >= TWO_COL_MIN_WIDTH {
+        2
+    } else {
+        1
+    }
+}
+
+/// Thumbnail frame box `(width, height)` for `cols` columns inside `drawer_width`, filling each column
+/// with tight side margins while keeping the Letter aspect ratio and never overflowing horizontally.
+fn cell_box(drawer_width: f32, cols: usize) -> (f32, f32) {
+    let cols_f = cols.max(1) as f32;
+    let gaps = 6.0 * cols.saturating_sub(1) as f32;
+    // Account for 5 px resize edge, 12 px outer horizontal padding (6 px each side), ~8 px scrollbar gutter,
+    // and 8 px ring/frame border per tile.
+    let avail = ((drawer_width - 26.0 - gaps) / cols_f) - 8.0;
+    let w = avail.clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH).floor();
+    let h = (w * LETTER_RATIO).round();
+    (w, h)
+}
+
+/// Maps a visible virtual-row range (`start_row..=end_row`) with `cols` pages per row to the inclusive page range.
+fn page_range_for_rows(
+    rows: std::ops::RangeInclusive<usize>,
+    cols: usize,
+    page_count: usize,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    if page_count == 0 || cols == 0 {
+        return None;
+    }
+    let first = (*rows.start()).saturating_mul(cols).min(page_count - 1);
+    let last = (*rows.end())
+        .saturating_add(1)
+        .saturating_mul(cols)
+        .saturating_sub(1)
+        .min(page_count - 1);
+    Some(first..=last)
+}
 
 /// The document thumbnails are made from, found once its pages are reported.
 struct Source {
@@ -224,36 +270,88 @@ fn open_source(path: Option<PathBuf>, folder: PathBuf) -> Option<Source> {
     })
 }
 
-/// The sidebar's list of pages. `go` gets the index of a page pressed.
+/// The sidebar's grid of pages: 1, 2, or 3 pages per row depending on `drawer_width`. `go` gets the index of a page
+/// pressed.
 pub(crate) fn thumbnail_list(
     thumbs: Thumbnails,
     pages: PageState,
+    drawer_width: Option<Signal<f32>>,
     go: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
-    virtual_list(
-        move || pages.count(),
-        move |at: Position| row(at, thumbs, pages, go),
-    )
-    .on_viewable_items_change(move |items: &ViewableItems| {
-        thumbs.request(items.indices(), pages.count());
+    let initial_cols = columns_for_width(drawer_width.map_or(260.0, |w| w.get_untracked()));
+    let cols_sig = signal(initial_cols);
+    if let Some(width_sig) = drawer_width {
+        effect(move || {
+            let next = columns_for_width(width_sig.get());
+            if cols_sig.get_untracked() != next {
+                cols_sig.set(next);
+            }
+        });
+    }
+    dynamic(move || {
+        let cols = cols_sig.get();
+        untracked(move || {
+            virtual_list(
+                move || pages.count().div_ceil(cols),
+                move |at: Position| grid_row(at, cols, drawer_width, thumbs, pages, go),
+            )
+            .on_viewable_items_change(move |items: &ViewableItems| {
+                let count = pages.count();
+                if let Some(shown_pages) = page_range_for_rows(items.indices(), cols, count) {
+                    thumbs.request(shown_pages, count);
+                }
+            })
+            .label(t!("thumbnails.title"))
+            .py_2()
+            .flex_1()
+            .into_element()
+        })
     })
-    .label(t!("thumbnails.title"))
-    .py_2()
-    .flex_1()
 }
 
-/// One page: its frame (white until rendered), then its label.
-fn row(
+/// One virtual row containing `cols` page tiles (or trailing spacers on an incomplete last row).
+fn grid_row(
     at: Position,
+    cols: usize,
+    drawer_width: Option<Signal<f32>>,
     thumbs: Thumbnails,
     pages: PageState,
     go: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
-    let index = move || at.index();
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .items_start()
+        .gap(px(6.0))
+        .px(px(6.0));
+    for col in 0..cols {
+        let page_index = move || at.index().saturating_mul(cols).saturating_add(col);
+        row = row.child(view().flex_1().min_w(px(0.0)).child(when(
+            move || page_index() < pages.count(),
+            move || page_tile(page_index, cols, drawer_width, thumbs, pages, go),
+        )));
+    }
+    row
+}
+
+/// One page tile: its frame (white until rendered), then its label.
+fn page_tile(
+    index: impl Fn() -> usize + Copy + 'static,
+    cols: usize,
+    drawer_width: Option<Signal<f32>>,
+    thumbs: Thumbnails,
+    pages: PageState,
+    go: impl Fn(usize) + Copy + 'static,
+) -> impl IntoElement {
     let current = move || pages.current() == index();
+    let box_dims = move || {
+        let width = drawer_width.map_or(260.0, |w| w.get());
+        cell_box(width, cols)
+    };
     let size = move || {
         let (width, height) = pages.size(index());
-        thumbnails::frame(width, height, BOX_WIDTH, BOX_HEIGHT)
+        let (max_w, max_h) = box_dims();
+        thumbnails::frame(width, height, max_w, max_h)
     };
     let label = move || {
         let page = pages.describe(index());
@@ -295,8 +393,8 @@ fn row(
         })
         .child(picture);
     let frame_box = view()
-        .w(px(BOX_WIDTH + 8.0))
-        .h(px(BOX_HEIGHT + 8.0))
+        .w(move || px(box_dims().0 + 8.0))
+        .h(move || px(box_dims().1 + 8.0))
         .items_center()
         .justify_center()
         .child(ring);
@@ -304,7 +402,7 @@ fn row(
         .text_size(px(12.0))
         .tabular_nums()
         .truncate()
-        .max_w(px(BOX_WIDTH))
+        .max_w(move || px(box_dims().0))
         .style_when(current, |s| s.font_weight(FontWeight::SEMIBOLD))
         .text_color(move || {
             if current() {
@@ -313,19 +411,62 @@ fn row(
                 theme().muted_foreground
             }
         });
-    view().px_2().child(
-        button()
-            .accessibility_label(label)
-            .on_press(move || go(index()))
-            .w_full()
-            .py_2()
-            .gap_1()
-            .rounded(px(8.0))
-            .items_center()
-            .hover(|s| s.bg(move || theme().sidebar_accent))
-            .active(|s| s.opacity(0.8))
-            .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-            .child(frame_box)
-            .child(caption),
-    )
+    button()
+        .accessibility_label(label)
+        .on_press(move || go(index()))
+        .w_full()
+        .py_2()
+        .gap_1()
+        .rounded(px(8.0))
+        .items_center()
+        .hover(|s| s.bg(move || theme().sidebar_accent))
+        .active(|s| s.opacity(0.8))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(frame_box)
+        .child(caption)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_scale_from_one_to_three_with_drawer_width() {
+        assert_eq!(columns_for_width(180.0), 1);
+        assert_eq!(columns_for_width(260.0), 1);
+        assert_eq!(columns_for_width(309.0), 1);
+        assert_eq!(columns_for_width(310.0), 2);
+        assert_eq!(columns_for_width(469.0), 2);
+        assert_eq!(columns_for_width(470.0), 3);
+        assert_eq!(columns_for_width(640.0), 3);
+    }
+
+    #[test]
+    fn cell_box_fits_columns_within_drawer_width() {
+        for (width, cols) in [(260.0, 1), (310.0, 2), (420.0, 2), (470.0, 3), (640.0, 3)] {
+            let (bw, bh) = cell_box(width, cols);
+            assert!(
+                (MIN_TILE_WIDTH..=MAX_TILE_WIDTH).contains(&bw),
+                "bw={bw} for ({width}, {cols})"
+            );
+            assert!(
+                bw * (cols as f32) < width,
+                "row must fit inside drawer: {bw}*{cols} vs {width}"
+            );
+            assert!(bh > bw, "portrait aspect preserved: {bw}x{bh}");
+        }
+        let (bw_default, _) = cell_box(260.0, 1);
+        assert!(
+            bw_default >= 210.0,
+            "expected wide 1-col thumbnail, got {bw_default}"
+        );
+    }
+
+    #[test]
+    fn row_range_maps_to_exact_clamped_page_range() {
+        assert_eq!(page_range_for_rows(0..=1, 3, 10), Some(0..=5));
+        assert_eq!(page_range_for_rows(2..=3, 3, 10), Some(6..=9));
+        assert_eq!(page_range_for_rows(0..=0, 2, 1), Some(0..=0));
+        assert_eq!(page_range_for_rows(0..=0, 2, 0), None);
+    }
 }

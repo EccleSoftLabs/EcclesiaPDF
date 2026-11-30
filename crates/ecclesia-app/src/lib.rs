@@ -7,6 +7,7 @@ mod annotate;
 mod attachments;
 mod autoreload;
 mod bookmarks;
+mod color_picker_ui;
 mod commands;
 mod editing;
 mod expdf;
@@ -41,6 +42,7 @@ mod study_ui;
 mod tabs;
 mod theme;
 mod thumbnails;
+mod toolbar_icons;
 mod windows;
 mod workspaces;
 

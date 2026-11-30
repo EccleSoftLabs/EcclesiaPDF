@@ -5,10 +5,12 @@
 //! The window keeps the list in a signal and changes it at once, and the library's writer saves each change behind
 //! it, so a click never waits on the disk. The list is read from the library the first time a view shows it.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ecclesia_store::recent::{self, RECENT_KEPT, RecentFile};
+use ecclesia_store::workspaces;
 use nsh_core::element::desktop::on_app_quit;
 use nsh_core::prelude::*;
 
@@ -22,6 +24,9 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 pub(crate) struct RecentState {
     /// The list, once read.
     files: Signal<Option<Vec<RecentFile>>>,
+    /// Normalized path keys explicitly removed/cleared in this session so open tabs don't re-seed
+    /// them until the user explicitly opens or views them again.
+    dismissed: Stored<HashSet<String>>,
 }
 
 impl std::fmt::Debug for RecentState {
@@ -35,23 +40,48 @@ impl RecentState {
     pub(crate) fn new() -> Self {
         Self {
             files: signal(None),
+            dismissed: stored(HashSet::new()),
         }
     }
 
     /// Reads the list from the library, the first time it is needed: a view calls it as it is made.
+    /// Also backfills any files currently open in any workspace (including inactive workspaces)
+    /// that have not yet been recorded in `recent`, so books opened in other workspaces always
+    /// appear on the Home page.
     pub(crate) fn load(self) {
         if untracked(|| self.files.with(Option::is_some)) {
             return;
         }
-        let files = crate::library::store()
-            .and_then(|store| match store.read(recent::load) {
-                Ok(files) => Some(files),
-                Err(err) => {
-                    log::warn!("recent: can't read the list: {err}");
-                    None
-                }
+        let (mut files, workspace_tabs) = crate::library::store()
+            .map(|store| {
+                let loaded = match store.read(recent::load) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        log::warn!("recent: can't read the list: {err}");
+                        Vec::new()
+                    }
+                };
+                let open_tabs = match store.read(workspaces::all_open_tabs) {
+                    Ok(tabs) => tabs,
+                    Err(err) => {
+                        log::warn!("recent: can't read workspace tabs: {err}");
+                        Vec::new()
+                    }
+                };
+                (loaded, open_tabs)
             })
             .unwrap_or_default();
+
+        let base_seen = now();
+        let seeded = merge_missing_workspace_tabs(&mut files, &workspace_tabs, base_seen);
+        if !seeded.is_empty() {
+            save(move |tx| {
+                for (path, page, seen) in seeded {
+                    recent::seed_missing(tx, &path, page, seen)?;
+                }
+                Ok(())
+            });
+        }
         self.files.set(Some(files));
     }
 
@@ -69,7 +99,7 @@ impl RecentState {
     /// Marks `path` completed or active on the home library.
     pub(crate) fn set_completed(self, path: PathBuf, completed: bool) {
         self.change(|files| {
-            for file in files.iter_mut().filter(|file| file.path == path) {
+            for file in files.iter_mut().filter(|file| same_path(&file.path, &path)) {
                 file.completed = completed;
             }
         });
@@ -78,18 +108,70 @@ impl RecentState {
 
     /// Takes `path` off the list.
     pub(crate) fn remove(self, path: PathBuf) {
-        self.change(|files| files.retain(|file| file.path != path));
+        self.dismissed.with(|set| {
+            set.insert(path_key(&path));
+        });
+        self.change(|files| files.retain(|file| !same_path(&file.path, &path)));
         save(move |tx| recent::remove(tx, &path));
     }
 
     /// Takes every unpinned file off the list.
     pub(crate) fn clear(self) {
-        self.change(|files| files.retain(|file| file.pinned));
+        self.change(|files| {
+            self.dismissed.with(|set| {
+                for file in files.iter().filter(|file| !file.pinned) {
+                    set.insert(path_key(&file.path));
+                }
+            });
+            files.retain(|file| file.pinned);
+        });
         save(recent::clear);
+    }
+
+    /// Immediately ensures every open tab in `places` (from any pane or workspace) is present on
+    /// the Home page's recent list without waiting for the active-tab debounce or overwriting
+    /// existing entries' timestamps/metadata.
+    pub(crate) fn note_opened(self, places: &[(PathBuf, usize)]) {
+        if places.is_empty() {
+            return;
+        }
+        let candidates: Vec<(PathBuf, usize)> = self.dismissed.with(|dismissed| {
+            places
+                .iter()
+                .filter(|(path, _)| !dismissed.contains(&path_key(path)))
+                .cloned()
+                .collect()
+        });
+        if candidates.is_empty() {
+            return;
+        }
+        let base_seen = now();
+        let mut to_seed: Vec<(PathBuf, usize, i64)> = Vec::new();
+        let loaded = untracked(|| self.files.with(Option::is_some));
+        if loaded {
+            self.change(|files| {
+                to_seed = merge_missing_workspace_tabs(files, &candidates, base_seen);
+            });
+        } else {
+            for (offset, (path, page)) in candidates.into_iter().enumerate() {
+                to_seed.push((path, page, base_seen.saturating_sub(offset as i64)));
+            }
+        }
+        if !to_seed.is_empty() {
+            save(move |tx| {
+                for (path, page, seen) in to_seed {
+                    recent::seed_missing(tx, &path, page, seen)?;
+                }
+                Ok(())
+            });
+        }
     }
 
     /// Notes that `path` is shown at `page` of `total_pages`.
     fn visit(self, path: PathBuf, page: usize, total_pages: usize) {
+        self.dismissed.with(|set| {
+            set.remove(&path_key(&path));
+        });
         let seen = now();
         self.change(|files| visit(files, &path, page, total_pages, seen));
         save(move |tx| recent::visit_with_pages(tx, &path, page, total_pages, seen));
@@ -105,9 +187,14 @@ impl RecentState {
     }
 }
 
-/// Keeps the list as tabs are shown: the shown file and its page are noted a second after they last change, and as
-/// the app quits.
+/// Keeps the list as tabs are opened and shown: any file opened in any pane or workspace is seeded
+/// immediately so background/multi-file/cross-workspace tabs always appear on Home, and the shown
+/// file's exact page and total page count are saved a second after they last change (and on quit).
 pub(crate) fn keep(state: RecentState, tabs: TabState) {
+    effect(move || {
+        let places = tabs.open_places();
+        state.note_opened(&places);
+    });
     let pending = stored(None::<Spawned<()>>);
     let latest = stored(None::<(PathBuf, usize, usize)>);
     effect(move || {
@@ -165,10 +252,63 @@ fn now() -> i64 {
         })
 }
 
+fn path_key(path: &Path) -> String {
+    if cfg!(windows) {
+        path.to_string_lossy().to_ascii_lowercase()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Appends any workspace tab not already in `files` (preserving existing entries untouched), sorts
+/// and trims to [`RECENT_KEPT`], and returns the newly seeded `(path, page, seen)` tuples.
+fn merge_missing_workspace_tabs(
+    files: &mut Vec<RecentFile>,
+    workspace_tabs: &[(PathBuf, usize)],
+    base_seen: i64,
+) -> Vec<(PathBuf, usize, i64)> {
+    let mut existing: HashSet<String> = files.iter().map(|f| path_key(&f.path)).collect();
+    let mut seeded = Vec::new();
+    for (path, page) in workspace_tabs {
+        let key = path_key(path);
+        if existing.insert(key) {
+            let seen = base_seen.saturating_sub(i64::try_from(seeded.len()).unwrap_or(0));
+            files.push(RecentFile {
+                path: path.clone(),
+                page: *page,
+                seen,
+                pinned: false,
+                total_pages: 0,
+                open_count: 1,
+                completed: false,
+            });
+            seeded.push((path.clone(), *page, seen));
+        }
+    }
+    if !seeded.is_empty() {
+        sort(files);
+        let mut unpinned = 0;
+        files.retain(|file| {
+            unpinned += usize::from(!file.pinned);
+            file.pinned || unpinned <= RECENT_KEPT
+        });
+    }
+    seeded
+}
+
 /// `files` with `path` shown at `seen` and left at `page` of `total_pages`: the library's
 /// [`recent::visit_with_pages`], in the window.
 fn visit(files: &mut Vec<RecentFile>, path: &Path, page: usize, total_pages: usize, seen: i64) {
-    let existing = files.iter().find(|file| file.path == path);
+    let existing = files.iter().find(|file| same_path(&file.path, path));
     let pinned = existing.is_some_and(|file| file.pinned);
     let prev_total = existing.map_or(0, |file| file.total_pages);
     let open_count = existing.map_or(1, |file| file.open_count.saturating_add(1));
@@ -178,7 +318,7 @@ fn visit(files: &mut Vec<RecentFile>, path: &Path, page: usize, total_pages: usi
     } else {
         prev_total
     };
-    files.retain(|file| file.path != path);
+    files.retain(|file| !same_path(&file.path, path));
     files.push(RecentFile {
         path: path.to_path_buf(),
         page,
@@ -198,7 +338,7 @@ fn visit(files: &mut Vec<RecentFile>, path: &Path, page: usize, total_pages: usi
 
 /// `files` with `path` pinned or not.
 fn pin(files: &mut [RecentFile], path: &Path, pinned: bool) {
-    for file in files.iter_mut().filter(|file| file.path == path) {
+    for file in files.iter_mut().filter(|file| same_path(&file.path, path)) {
         file.pinned = pinned;
     }
     sort(files);
@@ -268,5 +408,22 @@ mod tests {
         }
         assert_eq!(files.len(), RECENT_KEPT);
         assert_eq!(files[0].path, PathBuf::from((RECENT_KEPT + 1).to_string()));
+    }
+
+    #[test]
+    fn workspace_tabs_not_in_recent_are_merged_without_overwriting_existing() {
+        let mut files = vec![file("a", 50, true), file("b", 40, false)];
+        let ws_tabs = vec![
+            (PathBuf::from("b.pdf"), 12),
+            (PathBuf::from("other_ws_book.pdf"), 7),
+        ];
+        let seeded = merge_missing_workspace_tabs(&mut files, &ws_tabs, 100);
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].0, PathBuf::from("other_ws_book.pdf"));
+        assert_eq!(seeded[0].1, 7);
+        // Existing `b.pdf` keeps its original seen=40 and page=0; new book from other workspace is present.
+        assert_eq!(names(&files), "a other_ws_book b");
+        assert_eq!(files[1].page, 7);
+        assert_eq!(files[2].seen, 40);
     }
 }

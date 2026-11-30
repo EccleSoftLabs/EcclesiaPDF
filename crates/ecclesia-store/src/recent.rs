@@ -100,6 +100,28 @@ pub fn visit_with_pages(
     Ok(())
 }
 
+/// Adds `path` to the recent list only if it is not already recorded, preserving any existing
+/// `seen` timestamp, pin, completion flag, page count, and open count.
+///
+/// # Errors
+///
+/// SQLite failed.
+pub fn seed_missing(tx: &Transaction<'_>, path: &Path, page: usize, seen: i64) -> Result<bool> {
+    let file = file_id(tx, path)?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO recent (file, seen, page, total_pages) VALUES (?1, ?2, ?3, 0)",
+        params![file, seen, page],
+    )?;
+    if inserted > 0 {
+        tx.execute(
+            "DELETE FROM recent WHERE pinned = 0 AND file NOT IN
+             (SELECT file FROM recent WHERE pinned = 0 ORDER BY seen DESC, file DESC LIMIT ?1)",
+            [RECENT_KEPT],
+        )?;
+    }
+    Ok(inserted > 0)
+}
+
 /// Marks `path` completed or active on the home library.
 ///
 /// # Errors

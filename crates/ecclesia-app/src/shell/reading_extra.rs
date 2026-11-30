@@ -15,7 +15,7 @@ use ecclesia_core::formats_extra::{
 use ecclesia_core::remote::{RemoteStreamCache, UreqTransport};
 use ecclesia_features::read::columns::{ColumnScrollNavigator, ColumnScrollTarget, detect_columns};
 use ecclesia_features::reflow::bionic::BionicMode;
-use ecclesia_features::reflow::{ReflowBlock, ReflowConfig, ReflowPage, ReflowTheme};
+use ecclesia_features::reflow::{ReflowBlock, ReflowPage, ReflowTheme};
 use ecclesia_features::synctex::{EditorPreset, SyncTexIndex};
 use ecclesia_mupdf::PageRect;
 use nsh_base::{input, theme};
@@ -101,6 +101,9 @@ impl ReadingExtraState {
         let next = !untracked(|| self.bionic_on.get());
         self.bionic_on.set(next);
         settings::mutate(|s| s.set_flag(BIONIC_ENABLED, Some(next)));
+        if next {
+            self.reflow_open.set(true);
+        }
     }
 
     pub(crate) fn open_synctex(self) {
@@ -172,19 +175,21 @@ pub(crate) fn reflow_dialog(
     let close = move || state.reflow_open.set(false);
     let blocks_sig = signal(Vec::<ReflowBlock>::new());
 
-    if let Some(ref p) = path
-        && let Ok(doc) = ecclesia_mupdf::Document::open(p)
-        && let Ok(pg) = doc.load_page(page)
-        && let Ok(stext) = pg.text(None)
-    {
-        let bounds = pg.bounds().unwrap_or(PageRect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 612.0,
-            y1: 792.0,
-        });
-        let extracted = ReflowPage::extract(page, &stext.layout(), bounds, &[]);
-        blocks_sig.set(extracted.blocks);
+    if let Some(ref p) = path {
+        let resolved = crate::expdf::resolve_open_path(p);
+        if let Ok(doc) = ecclesia_mupdf::Document::open(&resolved)
+            && let Ok(pg) = doc.load_page(page)
+            && let Ok(stext) = pg.text(None)
+        {
+            let bounds = pg.bounds().unwrap_or(PageRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 612.0,
+                y1: 792.0,
+            });
+            let extracted = ReflowPage::extract(page, &stext.layout(), bounds, &[]);
+            blocks_sig.set(extracted.blocks);
+        }
     }
 
     let body = view()
@@ -272,13 +277,7 @@ pub(crate) fn reflow_dialog(
                         .text_color(move || theme().muted_foreground),
                 );
             }
-            let cfg = ReflowConfig {
-                font_size_pt: font_sz,
-                theme: reflow_theme,
-                bionic,
-                ..ReflowConfig::default()
-            };
-            let _ = cfg;
+            let fg = Hsla::from(rgb(fg_u32));
             list.into_iter().fold(
                 view()
                     .p_4()
@@ -286,20 +285,18 @@ pub(crate) fn reflow_dialog(
                     .rounded(px(8.0))
                     .bg(Hsla::from(rgb(bg_u32))),
                 |col, blk| {
-                    let display_text = match bionic {
-                        BionicMode::On { .. } => {
-                            format_bionic_plain(&blk.plain_text, state.bionic_strength.get())
-                        }
-                        BionicMode::Off => blk.plain_text.clone(),
-                    };
-                    if display_text.trim().is_empty() {
+                    let plain = blk.plain_text.trim();
+                    if plain.is_empty() {
                         return col;
                     }
-                    col.child(
-                        text(display_text)
-                            .text_size(px(font_sz))
-                            .text_color(Hsla::from(rgb(fg_u32))),
-                    )
+                    match bionic {
+                        BionicMode::On { strength } => {
+                            col.child(render_bionic_paragraph(plain, strength, font_sz, fg))
+                        }
+                        BionicMode::Off => {
+                            col.child(text(plain.to_owned()).text_size(px(font_sz)).text_color(fg))
+                        }
+                    }
                 },
             )
         })))
@@ -312,7 +309,8 @@ pub(crate) fn reflow_dialog(
     list_dialog(t!("command.reflow_mode"), close, card(body))
 }
 
-fn format_bionic_plain(input: &str, strength: f32) -> String {
+/// Splits each whitespace-delimited word into its bold fixation prefix and normal remainder.
+fn bionic_word_spans(input: &str, strength: f32) -> Vec<(String, String)> {
     let ratio = strength.clamp(0.25, 0.7);
     input
         .split_whitespace()
@@ -321,10 +319,39 @@ fn format_bionic_plain(input: &str, strength: f32) -> String {
             let prefix_len = ((chars.len() as f32 * ratio).ceil() as usize).clamp(1, chars.len());
             let head: String = chars[..prefix_len].iter().collect();
             let tail: String = chars[prefix_len..].iter().collect();
-            format!("*{head}*{tail}")
+            (head, tail)
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect()
+}
+
+/// Renders a paragraph as native NSH rich text with bold fixation prefixes and normal suffixes.
+fn render_bionic_paragraph(input: &str, strength: f32, font_sz: f32, fg: Hsla) -> Text {
+    let mut para = text("").text_size(px(font_sz)).text_color(fg);
+    for (idx, (head, tail)) in bionic_word_spans(input, strength).into_iter().enumerate() {
+        if idx > 0 {
+            para = para.child(
+                text(" ")
+                    .text_size(px(font_sz))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(fg),
+            );
+        }
+        para = para.child(
+            text(head)
+                .text_size(px(font_sz))
+                .font_weight(FontWeight::BOLD)
+                .text_color(fg),
+        );
+        if !tail.is_empty() {
+            para = para.child(
+                text(tail)
+                    .text_size(px(font_sz))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(fg),
+            );
+        }
+    }
+    para
 }
 
 /// Configured SyncTeX editor preset from `settings.toml` (R.27).
@@ -711,9 +738,18 @@ mod tests {
 
     #[test]
     fn bionic_formatting_highlights_word_prefixes() {
-        let out = format_bionic_plain("Reading speed matters", 0.5);
-        assert!(out.contains("*Read*ing"));
-        assert!(out.contains("*Spe*ed") || out.contains("*spe*ed"));
+        let spans = bionic_word_spans("Reading speed matters", 0.5);
+        assert_eq!(
+            spans,
+            vec![
+                ("Read".to_owned(), "ing".to_owned()),
+                ("spe".to_owned(), "ed".to_owned()),
+                ("matt".to_owned(), "ers".to_owned()),
+            ]
+        );
+        for (head, tail) in &spans {
+            assert!(!head.contains('*') && !tail.contains('*'));
+        }
     }
 
     #[test]

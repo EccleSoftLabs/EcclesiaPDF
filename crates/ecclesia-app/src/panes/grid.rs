@@ -601,6 +601,9 @@ pub(crate) fn pages_view(
     } = pane;
     let reading = shared.reading;
     let canvas_ref = canvas;
+    effect(move || {
+        present.sync_document(tabs.shown_path(), pane.pages.count(), pane.pages.current());
+    });
     let label = move || {
         let name = tabs.shown_name().unwrap_or_default();
         t!("document.canvas", name = name)
@@ -608,13 +611,15 @@ pub(crate) fn pages_view(
     let canvas = build_page_canvas(pane, reading, hidden, on_event, label);
     let canvas_host = view()
         .flex_1()
+        .size_full()
         .min_w(px(0.0))
         .overflow_hidden()
         .relative()
         .child(canvas)
         .child(crate::annotate::selection_popup::selection_popup_overlay(
             annotate, canvas_ref, study, bookmarks,
-        ));
+        ))
+        .child(crate::present_ui::present_overlays(present, canvas_ref));
     let pages = view()
         .flex_1()
         .min_w(px(0.0))
@@ -624,7 +629,6 @@ pub(crate) fn pages_view(
         .label(move || SharedString::from(label()))
         .child(crate::annotate::ink_tools::eyedropper_bar(annotate))
         .child(crate::study_ui::study_bars(study))
-        .child(crate::present_ui::present_overlays(present))
         .child(canvas_host);
     // The notes beside the pages (A.11), outside the focus stop so a click on a card leaves the pages' keys alone.
     view()
@@ -707,6 +711,73 @@ fn apply_annotate_canvas_props(
         })
 }
 
+/// Applies mode, sticky markup, presentation, CAD, and measurement props to a [`NativeView`],
+/// split out to keep debug-mode stack frames bounded.
+#[inline(never)]
+fn apply_mode_and_present_canvas_props(
+    canvas: NativeView,
+    pane: Pane,
+    modes: Option<crate::modes::Modes>,
+    tools: Option<crate::shell::CanvasTools>,
+) -> NativeView {
+    let Pane {
+        annotate,
+        present,
+        snapshot,
+        ..
+    } = pane;
+    canvas
+        .prop("writeMode", move || {
+            let in_write =
+                modes.is_some_and(|m| m.current() == ecclesia_features::modes::Mode::Write);
+            let armed_place = tools.is_some_and(|t| t.armed_placing.get().is_some());
+            let measuring = tools.is_some_and(|t| t.pro_pdf.is_measure_active());
+            let active = in_write
+                && !annotate.is_on(CommandId::Lasso)
+                && !annotate.is_on(CommandId::Tape)
+                && !annotate.is_on(CommandId::BlockSelect)
+                && !annotate.is_on(CommandId::Eyedropper)
+                && annotate.drawing_prop().is_null()
+                && !armed_place
+                && !snapshot.is_on()
+                && !measuring;
+            JsonValue::from(active)
+        })
+        .prop("stickyMarkup", move || {
+            tools
+                .and_then(|t| t.sticky_markup.get())
+                .map_or(JsonValue::Null, JsonValue::from)
+        })
+        .prop("presentTool", move || {
+            present
+                .canvas_tool_prop()
+                .map_or(JsonValue::Null, JsonValue::from)
+        })
+        .prop("presentBlank", move || {
+            present
+                .canvas_blank_prop()
+                .map_or(JsonValue::Null, JsonValue::from)
+        })
+        .prop("presentCurtain", move || {
+            present
+                .canvas_curtain_prop()
+                .map_or(JsonValue::Null, JsonValue::from)
+        })
+        .prop("presentWhiteboard", move || {
+            present
+                .canvas_whiteboard_prop()
+                .map_or(JsonValue::Null, JsonValue::from)
+        })
+        .prop("presentCad", move || {
+            let on = tools.is_some_and(|t| t.pro_pdf.is_cad_active(t.live));
+            JsonValue::from(on)
+        })
+        .prop("measureMode", move || {
+            let on = tools.is_some_and(|t| t.pro_pdf.is_measure_active());
+            JsonValue::from(on)
+        })
+}
+
 /// Builds the native [`crate::PAGE_CANVAS`] element with all props and event wiring.
 #[inline(never)]
 fn build_page_canvas(
@@ -731,10 +802,13 @@ fn build_page_canvas(
         snapshot,
         ..
     } = pane;
+    let modes = use_context::<crate::modes::Modes>();
+    let tools = use_context::<crate::shell::CanvasTools>();
     let canvas_ref = canvas;
     let el = native(crate::PAGE_CANVAS).element_ref(&canvas);
     let el = apply_reading_canvas_props(el, pane, reading, label);
     let el = apply_annotate_canvas_props(el, pane, hidden);
+    let el = apply_mode_and_present_canvas_props(el, pane, modes, tools);
     el.label(move || SharedString::from(label()))
         .on_native_event(move |event: &NativeEvent| {
             match &*event.name {
@@ -760,8 +834,51 @@ fn build_page_canvas(
                     }
                 }
                 "penContact" => {
-                    if let Some(modes) = use_context::<crate::modes::Modes>() {
+                    if let Some(modes) = modes.or_else(use_context::<crate::modes::Modes>) {
                         modes.pen_contact();
+                    }
+                }
+                "pagePress" => {
+                    if let Some(tools) = tools
+                        && let Some(cmd) = untracked(|| tools.armed_placing.get())
+                        && matches!(
+                            cmd,
+                            CommandId::StickyNote
+                                | CommandId::TextBox
+                                | CommandId::Typewriter
+                                | CommandId::Callout
+                                | CommandId::Stamp
+                        )
+                    {
+                        tools.armed_placing.set(None);
+                    }
+                }
+                "pageDraw" => {
+                    if let Some(tools) = tools {
+                        tools.armed_placing.set(None);
+                    }
+                }
+                "measurePoints" => {
+                    if let Some(tools) = tools {
+                        let page = event
+                            .data
+                            .get("page")
+                            .and_then(JsonValue::as_u64)
+                            .and_then(|p| usize::try_from(p).ok())
+                            .unwrap_or(0);
+                        let num = |k: &str| {
+                            event
+                                .data
+                                .get(k)
+                                .and_then(JsonValue::as_f64)
+                                .filter(|v| v.is_finite())
+                                .map(|v| v as f32)
+                        };
+                        if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                            (num("x1"), num("y1"), num("x2"), num("y2"))
+                        {
+                            tools.pro_pdf.record_canvas_measure(page, x1, y1, x2, y2);
+                        }
                     }
                 }
                 "snapshot" => snapshot.taken(&event.data),
@@ -780,6 +897,7 @@ fn build_page_canvas(
             copy_selection(event);
         })
         .flex_1()
+        .size_full()
         .style_when(move || hidden() || !tabs.has_shown(), |s| s.invisible())
         .into_element()
 }

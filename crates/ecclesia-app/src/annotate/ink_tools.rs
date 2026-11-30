@@ -38,7 +38,9 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
+use super::selection_popup::{picker_icon_glyph, selected_picker_icon};
 use crate::bookmarks::{caption, field};
+use crate::color_picker_ui::{FullPickerConfig, hex_from_hsla, hsla_from_rgb24, nsh_full_picker};
 use crate::editing::show_message;
 use crate::list_dialog::{card, list_dialog};
 use crate::settings::{Live, write_atomically};
@@ -319,6 +321,7 @@ pub(crate) fn restyle_dialog(state: AnnotateState) -> impl IntoElement {
     let filter_hex = signal(String::new());
     let category_filter = signal(None::<InkCategory>);
     let new_color_hex = signal(String::from("#1d4ed8"));
+    let active_picker = signal(None::<u8>); // 0 = filter, 1 = new_color
     let apply_color = signal(true);
     let width_mode = signal(0_u8); // 0=keep, 1=thinner, 2=thicker, 3=set 2pt
     let target_pen = signal(None::<PenKind>);
@@ -404,11 +407,34 @@ pub(crate) fn restyle_dialog(state: AnnotateState) -> impl IntoElement {
         )
         .child(caption("ink_tools.restyle.filter_color"))
         .child(
-            field(input().value(move || filter_hex.get()))
-                .on_change(move |s: &str| filter_hex.set(s.to_owned()))
-                .placeholder(t!("ink_tools.restyle.filter_placeholder"))
-                .label(t!("ink_tools.restyle.filter_color")),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view().flex_1().child(
+                        field(input().value(move || filter_hex.get()))
+                            .on_change(move |s: &str| filter_hex.set(s.to_owned()))
+                            .placeholder(t!("ink_tools.restyle.filter_placeholder"))
+                            .label(t!("ink_tools.restyle.filter_color")),
+                    ),
+                )
+                .child(hex_picker_toggle_button(
+                    state.live,
+                    filter_hex,
+                    0x1d_4ed8,
+                    "ink_tools.restyle.filter_color",
+                    move || active_picker.get() == Some(0),
+                    move || {
+                        active_picker
+                            .update(|cur| *cur = if *cur == Some(0) { None } else { Some(0) });
+                    },
+                )),
         )
+        .child(when(
+            move || active_picker.get() == Some(0),
+            move || inline_hex_full_picker(filter_hex, 0x1d_4ed8, move || active_picker.set(None)),
+        ))
         .child(
             segmented()
                 .child(segment_of(
@@ -446,8 +472,25 @@ pub(crate) fn restyle_dialog(state: AnnotateState) -> impl IntoElement {
                             .on_change(move |s: &str| new_color_hex.set(s.to_owned()))
                             .label(t!("ink_tools.restyle.new_color")),
                     ),
-                ),
+                )
+                .child(hex_picker_toggle_button(
+                    state.live,
+                    new_color_hex,
+                    0x1d_4ed8,
+                    "ink_tools.restyle.new_color",
+                    move || active_picker.get() == Some(1),
+                    move || {
+                        active_picker
+                            .update(|cur| *cur = if *cur == Some(1) { None } else { Some(1) });
+                    },
+                )),
         )
+        .child(when(
+            move || active_picker.get() == Some(1),
+            move || {
+                inline_hex_full_picker(new_color_hex, 0x1d_4ed8, move || active_picker.set(None))
+            },
+        ))
         .child(caption("ink_tools.restyle.width"))
         .child(
             segmented()
@@ -548,6 +591,7 @@ pub(crate) fn fill_dialog(state: AnnotateState) -> impl IntoElement {
     let kind = signal(FillKind::Linear);
     let start_hex = signal(String::from("#fef08a"));
     let end_hex = signal(String::from("#f59e0b"));
+    let active_picker = signal(None::<u8>); // 0 = start, 1 = end
     let even_odd = signal(false);
     let extend_both = signal(true);
     let opacity_pct = signal(65.0_f32);
@@ -730,9 +774,29 @@ pub(crate) fn fill_dialog(state: AnnotateState) -> impl IntoElement {
                         .gap_1()
                         .child(caption("ink_tools.fill.start"))
                         .child(
-                            field(input().value(move || start_hex.get()))
-                                .on_change(move |s: &str| start_hex.set(s.to_owned()))
-                                .label(t!("ink_tools.fill.start")),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    view().flex_1().child(
+                                        field(input().value(move || start_hex.get()))
+                                            .on_change(move |s: &str| start_hex.set(s.to_owned()))
+                                            .label(t!("ink_tools.fill.start")),
+                                    ),
+                                )
+                                .child(hex_picker_toggle_button(
+                                    state.live,
+                                    start_hex,
+                                    0xfe_f08a,
+                                    "ink_tools.fill.start",
+                                    move || active_picker.get() == Some(0),
+                                    move || {
+                                        active_picker.update(|cur| {
+                                            *cur = if *cur == Some(0) { None } else { Some(0) };
+                                        });
+                                    },
+                                )),
                         ),
                 )
                 .child(
@@ -741,12 +805,40 @@ pub(crate) fn fill_dialog(state: AnnotateState) -> impl IntoElement {
                         .gap_1()
                         .child(caption("ink_tools.fill.end"))
                         .child(
-                            field(input().value(move || end_hex.get()))
-                                .on_change(move |s: &str| end_hex.set(s.to_owned()))
-                                .label(t!("ink_tools.fill.end")),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    view().flex_1().child(
+                                        field(input().value(move || end_hex.get()))
+                                            .on_change(move |s: &str| end_hex.set(s.to_owned()))
+                                            .label(t!("ink_tools.fill.end")),
+                                    ),
+                                )
+                                .child(hex_picker_toggle_button(
+                                    state.live,
+                                    end_hex,
+                                    0xf5_9e0b,
+                                    "ink_tools.fill.end",
+                                    move || active_picker.get() == Some(1),
+                                    move || {
+                                        active_picker.update(|cur| {
+                                            *cur = if *cur == Some(1) { None } else { Some(1) };
+                                        });
+                                    },
+                                )),
                         ),
                 ),
         )
+        .child(when(
+            move || active_picker.get() == Some(0),
+            move || inline_hex_full_picker(start_hex, 0xfe_f08a, move || active_picker.set(None)),
+        ))
+        .child(when(
+            move || active_picker.get() == Some(1),
+            move || inline_hex_full_picker(end_hex, 0xf5_9e0b, move || active_picker.set(None)),
+        ))
         .child(
             segmented()
                 .child(segment_of(
@@ -1368,6 +1460,109 @@ impl ReplayFrameExt for ReplayPlayer {
     fn seek_frame_at_current(&self) -> ecclesia_ink::replay::ReplayFrame {
         self.timeline().frame_at(self.position_ms())
     }
+}
+
+/// Swatch + colour-picker icon button beside a `#rrggbb` input that toggles the inline NSH Full
+/// Picker (Option B).
+fn hex_picker_toggle_button(
+    live: Live,
+    hex_signal: Signal<String>,
+    fallback: u32,
+    label_key: &'static str,
+    open: impl Fn() -> bool + Copy + 'static,
+    on_toggle: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .flex_shrink_0()
+        .child(
+            button()
+                .accessibility_label(t!("settings.reading_pick_color", name = t!(label_key)))
+                .on_press(on_toggle)
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(move || if open() { theme().ring } else { theme().border })
+                .bg(move || {
+                    let parsed = parse_hex(hex_signal.get().trim()).unwrap_or(fallback);
+                    hsla_from_rgb24(parsed, 1.0)
+                }),
+        )
+        .child(
+            button()
+                .accessibility_label(t!("settings.reading_pick_color", name = t!(label_key)))
+                .on_press(on_toggle)
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || if open() { theme().ring } else { theme().input })
+                .bg(move || {
+                    if open() {
+                        theme().accent
+                    } else {
+                        theme().background
+                    }
+                })
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(move || theme().accent))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(dynamic(move || {
+                    let icon = live.read(selected_picker_icon);
+                    picker_icon_glyph(icon, 16.0)
+                })),
+        )
+}
+
+/// Inline NSH Full Picker (Option B) card wired directly to a `#rrggbb` [`Signal<String>`].
+fn inline_hex_full_picker(
+    hex_signal: Signal<String>,
+    fallback: u32,
+    on_done: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .p(px(12.0))
+        .gap_2()
+        .rounded(px(10.0))
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            view().flex_row().items_center().justify_end().child(
+                button()
+                    .accessibility_label(t!("settings.reading_picker_done"))
+                    .on_press(on_done)
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(move || t!("settings.reading_picker_done"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            ),
+        )
+        .child(nsh_full_picker(
+            FullPickerConfig {
+                area_height: 124.0,
+                show_alpha: false,
+            },
+            move || {
+                let parsed = parse_hex(hex_signal.get().trim()).unwrap_or(fallback);
+                hsla_from_rgb24(parsed, 1.0)
+            },
+            move |chosen| hex_signal.set(hex_from_hsla(chosen)),
+            || view().into_element(),
+        ))
 }
 
 #[cfg(test)]

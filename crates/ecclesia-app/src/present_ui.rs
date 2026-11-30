@@ -5,16 +5,23 @@
 //! - Temporary & Fading slide ink + Keep/Discard prompt on exit (G.5)
 //! - Temporary Whiteboard overlay & export to `.expdf` (G.6)
 //! - Curtain reveal overlay (Top/Bottom/Left/Right) + keyboard step reveal (G.7)
-//! - Secondary Presenter View window with next-slide preview, notes & elapsed timer (G.8)
+//! - Secondary Presenter View window with live current/next slide previews, notes & live elapsed timer (G.8)
 
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use base64::Engine as _;
 use ecclesia_core::edit::Change;
 use ecclesia_features::present::{
     ActivePointerTool, ClickerKey, CurtainDirection, CurtainReveal, InkPersistence, LaserPointer,
     MagnifierLens, PresentAction, PresentSession, PresenterNotes, PresenterTimer, ScreenBlank,
     SlideInkLayer, Spotlight, WhiteboardBackground, WhiteboardDeck,
 };
-use ecclesia_mupdf::PagePoint;
+use ecclesia_mupdf::{Background, Matrix, PagePoint};
 use nsh_base::{button, theme};
+use nsh_core::JsonValue;
 use nsh_core::element::desktop::{OpenChange, open_window};
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
@@ -23,15 +30,17 @@ use crate::annotate::AnnotateState;
 use crate::commands::CommandId;
 use crate::editing::show_message;
 use crate::list_dialog::{card, list_dialog};
-use crate::settings_window::{segment_of, segmented};
 use crate::tabs::{Tone, action_button};
 
-/// Presentation & Classroom session state attached to the main window.
+/// Presentation & Classroom session state attached to a pane.
 #[derive(Clone, Copy)]
 pub(crate) struct PresentState {
     annotate: AnnotateState,
     active: Signal<bool>,
     session: Stored<Option<PresentSession>>,
+    doc_path: Signal<Option<PathBuf>>,
+    page_count: Signal<usize>,
+    current_page: Signal<usize>,
     blank: Signal<ScreenBlank>,
     pointer_tool: Signal<ActivePointerTool>,
     laser: Stored<LaserPointer>,
@@ -42,12 +51,14 @@ pub(crate) struct PresentState {
     slide_ink: Stored<SlideInkLayer>,
     whiteboard: Stored<WhiteboardDeck>,
     showing_whiteboard: Signal<bool>,
+    whiteboard_style: Signal<&'static str>,
     curtain: Stored<CurtainReveal>,
     curtain_active: Signal<bool>,
     curtain_fraction: Signal<f32>,
     curtain_dir: Signal<CurtainDirection>,
     notes: Stored<PresenterNotes>,
     timer: Stored<PresenterTimer>,
+    timer_paused: Signal<bool>,
     presenter_open: Signal<bool>,
     keep_prompt_open: Signal<bool>,
 }
@@ -59,6 +70,9 @@ impl PresentState {
             annotate,
             active: signal(false),
             session: stored(None),
+            doc_path: signal(None),
+            page_count: signal(0),
+            current_page: signal(0),
             blank: signal(ScreenBlank::None),
             pointer_tool: signal(ActivePointerTool::None),
             laser: stored(LaserPointer::default()),
@@ -69,24 +83,77 @@ impl PresentState {
             slide_ink: stored(SlideInkLayer::new()),
             whiteboard: stored(WhiteboardDeck::new()),
             showing_whiteboard: signal(false),
+            whiteboard_style: signal("white"),
             curtain: stored(CurtainReveal::default()),
             curtain_active: signal(false),
             curtain_fraction: signal(0.0),
             curtain_dir: signal(CurtainDirection::TopToBottom),
             notes: stored(PresenterNotes::new()),
             timer: stored(PresenterTimer::default()),
+            timer_paused: signal(false),
             presenter_open: signal(false),
             keep_prompt_open: signal(false),
         }
     }
 
+    /// Keeps document metadata and active slide index synchronized for Presenter View and clicker navigation.
+    pub(crate) fn sync_document(
+        self,
+        path: Option<PathBuf>,
+        page_count: usize,
+        current_page: usize,
+    ) {
+        if untracked(|| self.doc_path.with(|p| *p != path)) {
+            self.doc_path.set(path);
+        }
+        if untracked(|| self.page_count.get()) != page_count {
+            self.page_count.set(page_count);
+        }
+        if untracked(|| self.current_page.get()) != current_page {
+            self.current_page.set(current_page);
+        }
+        self.session.with(|slot| {
+            if let Some(sess) = slot.as_mut() {
+                if sess.page_count() != page_count.max(1) {
+                    *sess = PresentSession::start(page_count.max(1), current_page);
+                } else if sess.current_page() != current_page {
+                    let _ = sess.go_to(current_page);
+                }
+            }
+        });
+    }
+
+    /// Whether presentation state is currently active.
+    pub(crate) fn is_active(self) -> bool {
+        self.active.get()
+    }
+
+    /// Auto-activates presentation state and starts the session timer if not already active.
+    fn ensure_active(self) {
+        if !untracked(|| self.active.get()) {
+            let count = untracked(|| self.page_count.get()).max(1);
+            let page = untracked(|| self.current_page.get()).min(count - 1);
+            self.session.with(|slot| {
+                *slot = Some(PresentSession::start(count, page));
+            });
+            self.active.set(true);
+            self.timer.with(|t| t.start(now_ms()));
+            self.timer_paused.set(false);
+        }
+    }
+
     /// Starts or refreshes presentation state for a document with `page_count` pages at `start_page` (G.1).
     pub(crate) fn start(self, page_count: usize, start_page: usize) {
-        let sess = PresentSession::start(page_count.max(1), start_page);
+        let count = page_count.max(1);
+        let page = start_page.min(count - 1);
+        let sess = PresentSession::start(count, page);
         self.session.with(|slot| *slot = Some(sess));
+        self.page_count.set(page_count);
+        self.current_page.set(page);
         self.blank.set(ScreenBlank::None);
         self.active.set(true);
         self.timer.with(|t| t.start(now_ms()));
+        self.timer_paused.set(false);
     }
 
     /// Ends presentation mode; prompts to Keep or Discard any temporary slide ink first (G.5).
@@ -103,6 +170,7 @@ impl PresentState {
         self.active.set(false);
         self.blank.set(ScreenBlank::None);
         self.pointer_tool.set(ActivePointerTool::None);
+        self.ink_persistence.set(InkPersistence::Temporary);
         self.showing_whiteboard.set(false);
         self.curtain_active.set(false);
         self.keep_prompt_open.set(false);
@@ -137,7 +205,7 @@ impl PresentState {
         if !untracked(|| self.active.get()) {
             return false;
         }
-        // Curtain reveal steps with Up/Down when curtain overlay is active (G.7).
+        // Curtain reveal steps with Up/Down/Left/Right when curtain overlay is active (G.7).
         if untracked(|| self.curtain_active.get()) {
             match key {
                 "ArrowDown" | "Down" | "ArrowRight" | "Right" => {
@@ -168,6 +236,7 @@ impl PresentState {
         });
         match action {
             PresentAction::PageChanged(page) => {
+                self.current_page.set(page);
                 goto_page(page);
                 true
             }
@@ -191,7 +260,29 @@ impl PresentState {
         } else {
             tool
         };
+        if next != ActivePointerTool::None {
+            self.ensure_active();
+            self.ink_persistence.set(InkPersistence::Temporary);
+        }
         self.pointer_tool.set(next);
+    }
+
+    /// Toggles the Laser Pointer overlay tool (G.2).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_laser(self) {
+        self.select_pointer_tool(ActivePointerTool::Laser);
+    }
+
+    /// Toggles the Spotlight overlay tool (G.3).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_spotlight(self) {
+        self.select_pointer_tool(ActivePointerTool::Spotlight);
+    }
+
+    /// Toggles the Magnifier Lens overlay tool (G.4).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_magnifier(self) {
+        self.select_pointer_tool(ActivePointerTool::Magnifier);
     }
 
     /// Toggles Black or White blank screen (G.1).
@@ -202,16 +293,41 @@ impl PresentState {
         } else {
             screen
         };
+        if next != ScreenBlank::None {
+            self.ensure_active();
+        }
         self.blank.set(next);
+    }
+
+    /// Toggles solid black blank screen (G.1).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_blank_black(self) {
+        self.toggle_blank(ScreenBlank::Black);
+    }
+
+    /// Toggles solid white blank screen (G.1).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_blank_white(self) {
+        self.toggle_blank(ScreenBlank::White);
     }
 
     /// Switches between Temporary and Fading slide ink persistence (G.5).
     pub(crate) fn toggle_ink_persistence(self) {
         let next = match untracked(|| self.ink_persistence.get()) {
-            InkPersistence::Temporary => InkPersistence::Fading { lifetime_ms: 3_500 },
+            InkPersistence::Temporary => {
+                self.ensure_active();
+                self.pointer_tool.set(ActivePointerTool::None);
+                InkPersistence::Fading { lifetime_ms: 3_500 }
+            }
             InkPersistence::Fading { .. } => InkPersistence::Temporary,
         };
         self.ink_persistence.set(next);
+    }
+
+    /// Toggles Fading Slide Ink mode (G.5).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_fading_ink(self) {
+        self.toggle_ink_persistence();
     }
 
     /// Opens a temporary Whiteboard page or returns to slides (G.6).
@@ -221,11 +337,29 @@ impl PresentState {
             self.whiteboard.with(WhiteboardDeck::return_to_slides);
             self.showing_whiteboard.set(false);
         } else {
+            self.ensure_active();
             let page = self.annotate.active_page();
             self.whiteboard
                 .with(|deck| deck.insert_and_activate(page, bg));
+            self.whiteboard_style.set(whiteboard_style_id(bg));
             self.showing_whiteboard.set(true);
         }
+    }
+
+    /// Switches the active whiteboard canvas background style (`"white" | "grid" | "ruled" | "dotted" | "blackboard"`).
+    pub(crate) fn set_whiteboard_style(self, style: &'static str) {
+        self.whiteboard_style.set(style);
+        let bg = match style {
+            "grid" => WhiteboardBackground::Grid,
+            "ruled" => WhiteboardBackground::Lined,
+            "dotted" => WhiteboardBackground::Dot,
+            _ => WhiteboardBackground::Blank,
+        };
+        self.whiteboard.with(|deck| {
+            if let Some(page) = deck.active_page_mut() {
+                page.background = bg;
+            }
+        });
     }
 
     /// Exports temporary whiteboard pages as a standalone `.expdf` notebook (G.6).
@@ -259,6 +393,7 @@ impl PresentState {
     pub(crate) fn toggle_curtain(self) {
         let on = !untracked(|| self.curtain_active.get());
         if on {
+            self.ensure_active();
             self.curtain.with(|c| c.enable());
             self.curtain_fraction
                 .set(self.curtain.with(|c| c.revealed_fraction()));
@@ -268,16 +403,24 @@ impl PresentState {
         self.curtain_active.set(on);
     }
 
+    /// Changes the curtain reveal direction (G.7).
+    pub(crate) fn set_curtain_direction(self, dir: CurtainDirection) {
+        self.curtain_dir.set(dir);
+        self.curtain.with(|c| c.direction = dir);
+    }
+
     /// Opens the secondary Presenter View window via NSH `open_window` (G.8).
     pub(crate) fn open_presenter_view(self) {
         if untracked(|| self.presenter_open.get()) {
             return;
         }
+        self.timer.with(|t| t.start(now_ms()));
+        self.timer_paused.set(false);
         let opened = open_window(
             nsh_core::element::desktop::window()
                 .id("presenter-view".to_owned())
                 .title(move || t!("present.presenter_view.title"))
-                .default_size(size(px(760.0), px(520.0)))
+                .default_size(size(px(820.0), px(580.0)))
                 .on_open_change(move |chg: &OpenChange| {
                     if !chg.open {
                         self.presenter_open.set(false);
@@ -295,17 +438,67 @@ impl PresentState {
         self.keep_prompt_open.get()
     }
 
-    /// Whether a full-screen overlay (`blank`, `whiteboard`, `curtain`) needs the native canvas hidden or covered.
+    /// Whether a blocking Present modal needs keyboard focus away from the canvas.
+    /// Blank, whiteboard, and curtain overlays render inside the native canvas itself so they
+    /// never hide the canvas or block slide keyboard navigation.
     pub(crate) fn is_overlay_active(self) -> bool {
-        self.blank.get() != ScreenBlank::None
-            || self.showing_whiteboard.get()
-            || self.curtain_active.get()
-            || self.keep_prompt_open.get()
+        self.keep_prompt_open.get()
     }
 
     /// Active pointer overlay tool for UI pressed states.
     pub(crate) fn pointer_tool(self) -> ActivePointerTool {
         self.pointer_tool.get()
+    }
+
+    /// Value for the page canvas `"presentTool"` prop: `"laser" | "spotlight" | "magnifier" | "fadingInk"`.
+    pub(crate) fn canvas_tool_prop(self) -> Option<&'static str> {
+        if !self.active.get() {
+            return None;
+        }
+        match self.pointer_tool.get() {
+            ActivePointerTool::Laser => Some("laser"),
+            ActivePointerTool::Spotlight => Some("spotlight"),
+            ActivePointerTool::Magnifier => Some("magnifier"),
+            ActivePointerTool::None => match self.ink_persistence.get() {
+                InkPersistence::Fading { .. } => Some("fadingInk"),
+                InkPersistence::Temporary => None,
+            },
+        }
+    }
+
+    /// Value for the page canvas `"presentBlank"` prop: `"black" | "white"`.
+    pub(crate) fn canvas_blank_prop(self) -> Option<&'static str> {
+        if !self.active.get() {
+            return None;
+        }
+        match self.blank.get() {
+            ScreenBlank::Black => Some("black"),
+            ScreenBlank::White => Some("white"),
+            ScreenBlank::None => None,
+        }
+    }
+
+    /// Value for the page canvas `"presentCurtain"` prop: `"top:<f>" | "bottom:<f>" | "left:<f>" | "right:<f>"`.
+    pub(crate) fn canvas_curtain_prop(self) -> Option<String> {
+        if !self.active.get() || !self.curtain_active.get() {
+            return None;
+        }
+        let dir = match self.curtain_dir.get() {
+            CurtainDirection::TopToBottom => "top",
+            CurtainDirection::BottomToTop => "bottom",
+            CurtainDirection::LeftToRight => "left",
+            CurtainDirection::RightToLeft => "right",
+        };
+        let frac = self.curtain_fraction.get().clamp(0.0, 1.0);
+        Some(format!("{dir}:{frac:.3}"))
+    }
+
+    /// Value for the page canvas `"presentWhiteboard"` prop: `"white" | "grid" | "ruled" | "dotted" | "blackboard"`.
+    pub(crate) fn canvas_whiteboard_prop(self) -> Option<&'static str> {
+        if !self.active.get() || !self.showing_whiteboard.get() {
+            return None;
+        }
+        Some(self.whiteboard_style.get())
     }
 
     /// Whether a Present toolbar command should appear toggled on (G.1–G.7).
@@ -344,126 +537,198 @@ impl PresentState {
     }
 }
 
+fn whiteboard_style_id(bg: WhiteboardBackground) -> &'static str {
+    match bg {
+        WhiteboardBackground::Blank => "white",
+        WhiteboardBackground::Grid => "grid",
+        WhiteboardBackground::Lined => "ruled",
+        WhiteboardBackground::Dot => "dotted",
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Overlay layers rendered in Present mode: Black/White screen, Whiteboard, Curtain, and Pointer reticle (G.1–G.7).
-pub(crate) fn present_overlays(state: PresentState) -> impl IntoElement {
-    dynamic(move || {
-        if !state.active.get() {
-            return view();
-        }
-        let mut root = view().gap_0();
-        // Blank screen overlay (G.1)
-        match state.blank.get() {
-            ScreenBlank::Black => {
-                return view()
-                    .flex_1()
-                    .bg(Hsla::from(rgb(0x00_00_00)))
-                    .items_center()
-                    .justify_center()
-                    .child(action_button(
-                        "present.resume_slides",
-                        Tone::Plain,
-                        move || {
-                            state.toggle_blank(ScreenBlank::None);
-                        },
-                    ));
+/// Compact pill button used inside the floating Present HUD.
+fn hud_chip(
+    label: impl Into<SharedString>,
+    active: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    button()
+        .accessibility_label(label.clone())
+        .on_press(on_press)
+        .h(px(26.0))
+        .px_2p5()
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if active {
+                theme().primary
+            } else {
+                theme().secondary
             }
-            ScreenBlank::White => {
-                return view()
-                    .flex_1()
-                    .bg(Hsla::from(rgb(0xff_ff_ff)))
-                    .items_center()
-                    .justify_center()
-                    .child(action_button(
-                        "present.resume_slides",
-                        Tone::Plain,
-                        move || {
-                            state.toggle_blank(ScreenBlank::None);
-                        },
-                    ));
+        })
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.7))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active {
+                        theme().primary_foreground
+                    } else {
+                        theme().secondary_foreground
+                    }
+                }),
+        )
+}
+
+/// Floating pill container inside [`present_overlays`].
+fn hud_pill() -> View {
+    view()
+        .pointer_events(PointerEvents::Auto)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .rounded_full()
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().border)
+        .shadow_lg()
+}
+
+/// Compact floating HUD overlays rendered over the page canvas in Present mode (G.1–G.7).
+/// Mounted inside the canvas's relative container with `PointerEvents::BoxNone` so clicks pass
+/// straight through to the PDF canvas everywhere except on the floating HUD buttons.
+pub(crate) fn present_overlays(state: PresentState, canvas: ElementRef) -> impl IntoElement {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .justify_end()
+        .items_center()
+        .pb_4()
+        .child(dynamic(move || {
+            if !state.active.get() {
+                return view().pointer_events(PointerEvents::None);
             }
-            ScreenBlank::None => {}
-        }
-        // Temporary whiteboard (G.6)
-        if state.showing_whiteboard.get() {
-            return view()
-                .flex_1()
-                .bg(Hsla::from(rgb(0xff_ff_ff)))
-                .p_4()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
+            let blank = state.blank.get();
+            let wb = state.showing_whiteboard.get();
+            let curtain = state.curtain_active.get();
+            let tool = state.pointer_tool();
+            let fading = matches!(state.ink_persistence.get(), InkPersistence::Fading { .. });
+            if blank == ScreenBlank::None
+                && !wb
+                && !curtain
+                && tool == ActivePointerTool::None
+                && !fading
+            {
+                return view().pointer_events(PointerEvents::None);
+            }
+
+            let mut stack = view()
+                .pointer_events(PointerEvents::BoxNone)
+                .items_center()
+                .gap_2();
+
+            // Blank screen quick-resume pill (G.1)
+            if blank != ScreenBlank::None {
+                let title = match blank {
+                    ScreenBlank::Black => format!(
+                        "{} — Click or press Esc to resume",
+                        t!("command.present.blank_black")
+                    ),
+                    ScreenBlank::White => format!(
+                        "{} — Click or press Esc to resume",
+                        t!("command.present.blank_white")
+                    ),
+                    ScreenBlank::None => String::new(),
+                };
+                stack = stack.child(
+                    hud_pill()
                         .child(
-                            text(move || t!("command.whiteboard"))
-                                .flex_1()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Hsla::from(rgb(0x11_18_27))),
+                            text(title)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().popover_foreground),
                         )
-                        .child(action_button(
-                            "present.whiteboard.export",
-                            Tone::Plain,
-                            move || state.export_whiteboard(),
-                        ))
-                        .child(action_button(
-                            "present.resume_slides",
-                            Tone::Plain,
-                            move || state.toggle_whiteboard(WhiteboardBackground::Blank),
-                        )),
+                        .child(hud_chip(t!("present.resume_slides"), true, move || {
+                            state.toggle_blank(ScreenBlank::None);
+                        })),
                 );
-        }
-        // Curtain reveal controls strip (G.7)
-        if state.curtain_active.get() {
-            let pct = (state.curtain_fraction.get() * 100.0).round() as u32;
-            root = root.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .bg(move || theme().muted)
-                    .border_b_1()
-                    .border_b_color(move || theme().border)
-                    .child(
-                        text(move || t!("present.curtain.revealed", percent = pct))
-                            .text_size(px(13.0))
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        segmented()
-                            .child(segment_of(
-                                move || t!("present.curtain.top"),
-                                move || state.curtain_dir.get() == CurtainDirection::TopToBottom,
-                                move || {
-                                    state.curtain_dir.set(CurtainDirection::TopToBottom);
-                                    state
-                                        .curtain
-                                        .with(|c| c.direction = CurtainDirection::TopToBottom);
-                                },
-                            ))
-                            .child(segment_of(
-                                move || t!("present.curtain.left"),
-                                move || state.curtain_dir.get() == CurtainDirection::LeftToRight,
-                                move || {
-                                    state.curtain_dir.set(CurtainDirection::LeftToRight);
-                                    state
-                                        .curtain
-                                        .with(|c| c.direction = CurtainDirection::LeftToRight);
-                                },
-                            )),
-                    )
-                    .child(action_button(
-                        "present.curtain.step_more",
-                        Tone::Plain,
+            }
+
+            // Whiteboard floating controls pill (G.6)
+            if wb {
+                let current_style = state.whiteboard_style.get();
+                let mut pill = hud_pill().child(
+                    text(t!("command.whiteboard"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground),
+                );
+                for (id, label) in [
+                    ("white", "White"),
+                    ("grid", "Grid"),
+                    ("ruled", "Ruled"),
+                    ("dotted", "Dotted"),
+                    ("blackboard", "Blackboard"),
+                ] {
+                    pill = pill.child(hud_chip(label, current_style == id, move || {
+                        state.set_whiteboard_style(id);
+                    }));
+                }
+                pill = pill
+                    .child(hud_chip("Clear", false, move || {
+                        canvas.command("clearWhiteboard", JsonValue::Null);
+                    }))
+                    .child(hud_chip(
+                        t!("present.whiteboard.export"),
+                        false,
+                        move || {
+                            state.export_whiteboard();
+                        },
+                    ))
+                    .child(hud_chip(t!("present.resume_slides"), false, move || {
+                        state.toggle_whiteboard(WhiteboardBackground::Blank);
+                    }));
+                stack = stack.child(pill);
+            }
+
+            // Curtain reveal controls pill (G.7)
+            if curtain {
+                let pct = (state.curtain_fraction.get() * 100.0).round() as u32;
+                let dir = state.curtain_dir.get();
+                let mut pill = hud_pill().child(
+                    text(t!("present.curtain.revealed", percent = pct))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(move || theme().popover_foreground),
+                );
+                for (d, label) in [
+                    (CurtainDirection::TopToBottom, "Top"),
+                    (CurtainDirection::BottomToTop, "Bottom"),
+                    (CurtainDirection::LeftToRight, "Left"),
+                    (CurtainDirection::RightToLeft, "Right"),
+                ] {
+                    pill = pill.child(hud_chip(label, dir == d, move || {
+                        state.set_curtain_direction(d);
+                    }));
+                }
+                pill = pill
+                    .child(hud_chip(
+                        t!("present.curtain.step_more"),
+                        false,
                         move || {
                             let f = state.curtain.with(|c| {
                                 c.step_reveal();
@@ -472,9 +737,9 @@ pub(crate) fn present_overlays(state: PresentState) -> impl IntoElement {
                             state.curtain_fraction.set(f);
                         },
                     ))
-                    .child(action_button(
-                        "present.curtain.step_less",
-                        Tone::Plain,
+                    .child(hud_chip(
+                        t!("present.curtain.step_less"),
+                        false,
                         move || {
                             let f = state.curtain.with(|c| {
                                 c.step_hide();
@@ -482,54 +747,45 @@ pub(crate) fn present_overlays(state: PresentState) -> impl IntoElement {
                             });
                             state.curtain_fraction.set(f);
                         },
-                    )),
-            );
-        }
-        // Active pointer overlay status (G.2–G.4)
-        let tool = state.pointer_tool();
-        if tool != ActivePointerTool::None {
-            let (tool_key, coords) = match tool {
-                ActivePointerTool::Laser => {
-                    ("command.present.laser", state.laser.with(|l| l.position))
+                    ))
+                    .child(hud_chip("×", false, move || {
+                        state.toggle_curtain();
+                    }));
+                stack = stack.child(pill);
+            }
+
+            // Active pointer / fading slide ink pill (G.2–G.5)
+            if tool != ActivePointerTool::None || fading {
+                let label = match tool {
+                    ActivePointerTool::Laser => t!("command.present.laser"),
+                    ActivePointerTool::Spotlight => t!("command.present.spotlight"),
+                    ActivePointerTool::Magnifier => t!("command.present.magnifier"),
+                    ActivePointerTool::None => t!("command.present.fading_ink"),
+                };
+                let mut pill = hud_pill().child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                );
+                if fading {
+                    pill = pill.child(hud_chip("Clear ink", false, move || {
+                        canvas.command("clearSlideInk", JsonValue::Null);
+                    }));
                 }
-                ActivePointerTool::Spotlight => (
-                    "command.present.spotlight",
-                    state.spotlight.with(|s| Some(s.overlay().center)),
-                ),
-                ActivePointerTool::Magnifier => (
-                    "command.present.magnifier",
-                    state.magnifier.with(|m| Some(m.center)),
-                ),
-                ActivePointerTool::None => ("", None),
-            };
-            let pos = state
-                .pointer_pos
-                .get()
-                .or_else(|| coords.map(|p| (p.x, p.y)));
-            let label = match pos {
-                Some((x, y)) => format!("{} ({:.0}, {:.0})", t!(tool_key), x, y),
-                None => t!(tool_key),
-            };
-            root = root.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_1()
-                    .bg(move || theme().muted)
-                    .border_b_1()
-                    .border_b_color(move || theme().border)
-                    .child(
-                        text(label)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().foreground),
-                    ),
-            );
-        }
-        root
-    })
+                pill = pill.child(hud_chip("×", false, move || {
+                    if tool != ActivePointerTool::None {
+                        state.select_pointer_tool(ActivePointerTool::None);
+                    }
+                    if fading {
+                        state.ink_persistence.set(InkPersistence::Temporary);
+                    }
+                }));
+                stack = stack.child(pill);
+            }
+
+            stack
+        }))
 }
 
 /// Dialog prompting whether to Keep or Discard temporary presentation ink (G.5).
@@ -572,10 +828,95 @@ pub(crate) fn keep_ink_dialog(state: PresentState) -> impl IntoElement {
     list_dialog(t!("present.ink.keep_title"), close, card(body))
 }
 
-/// Secondary Presenter View window body: slide indicator, speaker notes & elapsed timer (G.8).
+/// Renders one slide page of `path` to a PNG data URI for the Presenter View preview cards.
+fn render_slide_preview_uri(
+    path: &std::path::Path,
+    page: usize,
+    target_width: f32,
+) -> Option<String> {
+    let resolved = crate::expdf::resolve_open_path(path);
+    let doc = ecclesia_mupdf::Document::open(&resolved).ok()?;
+    let loaded = doc.load_page(page).ok()?;
+    let bounds = loaded.bounds().ok()?;
+    let w = (bounds.x1 - bounds.x0).max(1.0);
+    let scale = (target_width / w).clamp(0.15, 2.0);
+    let png = loaded
+        .render(&Matrix::scale(scale, scale), Background::White)
+        .ok()?
+        .to_png()
+        .ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ))
+}
+
+/// Secondary Presenter View window body: live current & next slide previews, speaker notes & live 1s elapsed timer (G.8).
 fn presenter_window_content(state: PresentState) -> impl IntoElement {
-    let page = move || state.annotate.active_page() + 1;
+    let tick = signal(0u64);
+    let alive = Rc::new(Cell::new(true));
+    let alive_timer = Rc::clone(&alive);
+    let alive_render = Rc::clone(&alive);
+    cleanup(move || alive.set(false));
+
+    // Live 1-second timer tick so the elapsed clock updates continuously while Presenter View is open.
+    spawn(async move {
+        loop {
+            let _ = blocking(|| std::thread::sleep(Duration::from_secs(1))).await;
+            if !alive_timer.get() {
+                break;
+            }
+            tick.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+
+    let current_preview = signal(None::<String>);
+    let next_preview = signal(None::<String>);
+    let render_gen = stored(0u64);
+
+    // Re-render current and next slide previews asynchronously whenever the slide or document changes.
+    effect(move || {
+        let path = state.doc_path.get();
+        let cur = state.current_page.get();
+        let count = state.page_count.get();
+        let generation = render_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        let Some(path) = path else {
+            current_preview.set(None);
+            next_preview.set(None);
+            return;
+        };
+        let has_next = cur + 1 < count;
+        let alive_check = Rc::clone(&alive_render);
+        spawn(async move {
+            let rendered = blocking(move || {
+                let cur_uri = render_slide_preview_uri(&path, cur, 420.0);
+                let next_uri = if has_next {
+                    render_slide_preview_uri(&path, cur + 1, 280.0)
+                } else {
+                    None
+                };
+                (cur_uri, next_uri)
+            })
+            .await;
+            if !alive_check.get() {
+                return;
+            }
+            if render_gen.with(|g| *g) == generation
+                && let Ok((cur_uri, next_uri)) = rendered
+            {
+                current_preview.set(cur_uri);
+                next_preview.set(next_uri);
+            }
+        });
+    });
+
     let note_draft = signal(String::new());
+    let slide_index = move || state.current_page.get();
+    let total_slides = move || state.page_count.get().max(1);
+
     view()
         .flex_1()
         .p_4()
@@ -587,51 +928,168 @@ fn presenter_window_content(state: PresentState) -> impl IntoElement {
                 .items_center()
                 .gap_3()
                 .child(
-                    text(move || t!("present.presenter_view.slide", page = page()))
-                        .flex_1()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                    text(move || {
+                        format!(
+                            "{} / {}",
+                            t!("present.presenter_view.slide", page = slide_index() + 1),
+                            total_slides()
+                        )
+                    })
+                    .flex_1()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
                 )
                 .child(
                     text(move || {
-                        let elapsed = state.timer.with(|t| t.elapsed(now_ms()));
-                        let secs = elapsed.as_secs();
-                        format!("{:02}:{:02}", secs / 60, secs % 60)
+                        let _ = tick.get();
+                        state.timer.with(|t| t.format_elapsed(now_ms()))
                     })
-                    .text_size(px(18.0))
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .tabular_nums()
                     .text_color(move || theme().primary),
-                ),
+                )
+                .child(dynamic(move || {
+                    let paused = state.timer_paused.get();
+                    hud_chip(if paused { "Resume" } else { "Pause" }, paused, move || {
+                        if paused {
+                            state.timer.with(|t| t.start(now_ms()));
+                            state.timer_paused.set(false);
+                        } else {
+                            state.timer.with(|t| t.pause(now_ms()));
+                            state.timer_paused.set(true);
+                        }
+                        tick.update(|n| *n = n.wrapping_add(1));
+                    })
+                    .into_element()
+                }))
+                .child(hud_chip(
+                    t!("present.presenter_view.reset_timer"),
+                    false,
+                    move || {
+                        state.timer.with(|t| t.reset());
+                        state.timer.with(|t| t.start(now_ms()));
+                        state.timer_paused.set(false);
+                        tick.update(|n| *n = n.wrapping_add(1));
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_3()
+                .h(px(220.0))
+                .child(slide_preview_card(
+                    move || {
+                        format!(
+                            "Current — Slide {} of {}",
+                            slide_index() + 1,
+                            total_slides()
+                        )
+                    },
+                    current_preview,
+                    move || format!("Slide {}", slide_index() + 1),
+                    true,
+                ))
+                .child(slide_preview_card(
+                    move || {
+                        let next = slide_index() + 1;
+                        let total = total_slides();
+                        if next < total {
+                            format!("Next — Slide {} of {}", next + 1, total)
+                        } else {
+                            "Next — End of presentation".to_owned()
+                        }
+                    },
+                    next_preview,
+                    move || {
+                        let next = slide_index() + 1;
+                        if next < total_slides() {
+                            format!("Slide {}", next + 1)
+                        } else {
+                            "End of presentation".to_owned()
+                        }
+                    },
+                    false,
+                )),
         )
         .child(
             nsh_base::input()
                 .value(move || {
-                    let p = state.annotate.active_page();
+                    let p = slide_index();
                     state
                         .notes
                         .with(|n| n.note_for(p).map(str::to_owned))
                         .unwrap_or_else(|| note_draft.get())
                 })
                 .multiline(true)
-                .h(px(260.0))
+                .flex_1()
+                .min_h(px(160.0))
                 .on_change(move |txt: &str| {
-                    let p = state.annotate.active_page();
+                    let p = untracked(slide_index);
                     note_draft.set(txt.to_owned());
                     state.notes.with(|n| n.set_note(p, txt));
                 })
                 .placeholder(t!("present.presenter_view.notes_placeholder"))
                 .label(t!("present.presenter_view.notes")),
         )
+}
+
+/// Preview card displaying either the current or next slide in the Presenter View window.
+fn slide_preview_card(
+    heading: impl Fn() -> String + Copy + 'static,
+    preview_uri: Signal<Option<String>>,
+    fallback: impl Fn() -> String + Copy + 'static,
+    primary_card: bool,
+) -> View {
+    let mut card_view = view()
+        .p_2()
+        .gap_1p5()
+        .rounded(px(8.0))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || {
+            if primary_card {
+                theme().primary
+            } else {
+                theme().border
+            }
+        });
+    if primary_card {
+        card_view = card_view.flex_1();
+    } else {
+        card_view = card_view.w(px(270.0)).flex_shrink_0();
+    }
+    card_view
         .child(
-            view().flex_row().gap_2().child(
-                button()
-                    .on_press(move || {
-                        state.timer.with(|t| t.reset());
-                        state.timer.with(|t| t.start(now_ms()));
-                    })
-                    .child(text(move || t!("present.presenter_view.reset_timer"))),
-            ),
+            text(heading)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(move || theme().muted)
+                .items_center()
+                .justify_center()
+                .child(dynamic(move || match preview_uri.get() {
+                    Some(uri) => image(uri)
+                        .w_full()
+                        .h_full()
+                        .object_fit(ResizeMode::Contain)
+                        .into_element(),
+                    None => text(fallback)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground)
+                        .into_element(),
+                })),
         )
 }
 

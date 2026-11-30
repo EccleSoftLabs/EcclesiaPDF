@@ -250,6 +250,7 @@ impl Pane {
             || self.study.any_dialog_open()
             || self.outline_extra.any_dialog_open()
             || self.reading_extra.any_dialog_open()
+            || self.attachments.is_open()
     }
 }
 

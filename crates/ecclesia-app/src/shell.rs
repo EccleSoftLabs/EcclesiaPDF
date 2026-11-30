@@ -79,8 +79,8 @@ const LEFT_DRAWER_DEFAULT_WIDTH: f32 = 260.0;
 /// Minimum user-resized width of the expandable left sidebar drawer.
 const LEFT_DRAWER_MIN_WIDTH: f32 = 180.0;
 
-/// Maximum user-resized width of the expandable left sidebar drawer.
-const LEFT_DRAWER_MAX_WIDTH: f32 = 480.0;
+/// Maximum user-resized width of the expandable left sidebar drawer (fits up to 3 page thumbnails per row).
+const LEFT_DRAWER_MAX_WIDTH: f32 = 640.0;
 
 /// Width of the docked right vertical sidebar.
 const RIGHT_SIDEBAR_WIDTH: f32 = 290.0;
@@ -202,6 +202,52 @@ pub(crate) struct App {
     open_windows: Stored<usize>,
     /// Standalone Settings window handle owned by `"main"`, closed when `"main"` closes.
     main_settings: Stored<Option<SettingsWindow>>,
+}
+
+/// Reactive window-level tool state shared between [`window_shell`] and [`crate::panes::grid`] via context.
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasTools {
+    /// Active sticky text-markup mode (`"highlight" | "underline" | "squiggly" | "strikeout" | "replace" | "insert" | "note"`).
+    pub(crate) sticky_markup: Signal<Option<&'static str>>,
+    /// Currently armed Annotate click-to-place tool (`StickyNote`, `TextBox`, `Typewriter`, `Callout`, `Stamp`).
+    pub(crate) armed_placing: Signal<Option<CommandId>>,
+    /// Pro PDF UI controller for reactive `presentCad`, `measureMode`, and `measurePoints` forwarding.
+    pub(crate) pro_pdf: pro_pdf_ui::ProPdfUiState,
+    /// Live settings handle for `pro_pdf.is_cad_active(live)`.
+    pub(crate) live: settings::Live,
+}
+
+/// Maps a canvas text-markup command name to the locked `"stickyMarkup"` canvas prop identifier.
+fn sticky_markup_key(name: &str) -> Option<&'static str> {
+    match name {
+        "highlight" => Some("highlight"),
+        "underline" => Some("underline"),
+        "squiggly" => Some("squiggly"),
+        "strikeOut" => Some("strikeout"),
+        "replaceText" => Some("replace"),
+        "insertText" => Some("insert"),
+        "noteSelection" => Some("note"),
+        _ => None,
+    }
+}
+
+/// Whether an Annotate shape drawing command is currently armed on `annotate`.
+fn shape_command_is_on(annotate: crate::annotate::AnnotateState, id: CommandId) -> bool {
+    let Some(kind) = annotate.drawing_prop().as_str().and_then(ShapeKind::parse) else {
+        return false;
+    };
+    match id {
+        CommandId::Line => kind == ShapeKind::Line,
+        CommandId::Arrow => kind == ShapeKind::Arrow,
+        CommandId::Rectangle => kind == ShapeKind::Rectangle && !annotate.is_on(CommandId::Tape),
+        CommandId::Ellipse => kind == ShapeKind::Ellipse,
+        CommandId::Polygon => kind == ShapeKind::Polygon,
+        CommandId::PolyLine => kind == ShapeKind::PolyLine,
+        CommandId::Cloud => kind == ShapeKind::Cloud,
+        CommandId::RegularPolygon => matches!(kind, ShapeKind::Regular(_)),
+        CommandId::Star => matches!(kind, ShapeKind::Star(_)),
+        _ => false,
+    }
 }
 
 /// Which window a shell is in.
@@ -415,6 +461,16 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     // K.18: the mode and its toolbar; the tab strip and the panes find it in the context (the accent, the pen).
     let modes = Modes::new(live);
     provide_context(modes);
+    let sticky_markup = signal(None::<&'static str>);
+    let armed_placing = signal(None::<CommandId>);
+    let reading_ruler_on = signal(false);
+    let auto_scroll_on = signal(false);
+    provide_context(CanvasTools {
+        sticky_markup,
+        armed_placing,
+        pro_pdf: pro_pdf_ui,
+        live,
+    });
     effect(move || {
         let tabs = panes.active().tabs;
         if tabs.count() >= 2 {
@@ -476,13 +532,15 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     }
     let sidebar_focused =
         move || sidebars.left_drawer_focused.get() || sidebars.right_sidebar_focused.get();
+    let zoom_editing = signal(false);
     // Move keyboard focus onto the active pane's pages whenever a document tab is shown (switching
     // tabs, leaving Home, or closing a dialog/popover), deferred one tick so it lands after the
     // clicked chrome button or closing modal settles.
     effect(move || {
         let pane = panes.slots()[panes.active_cell()];
         let shown = pane.tabs.shown_path().is_some() && !pane.home_open.get();
-        let blocked = dialog_open() || reading_theme_open.get() || pane.find.is_open();
+        let blocked =
+            dialog_open() || reading_theme_open.get() || pane.find.is_open() || zoom_editing.get();
         if shown && !blocked && !untracked(sidebar_focused) {
             let focus = pane.focus;
             drop(set_timeout(std::time::Duration::ZERO, move || {
@@ -490,6 +548,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
+                    && !untracked(|| zoom_editing.get())
                 {
                     focus.focus();
                 }
@@ -497,9 +556,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         }
     });
     // Reactive page-shortcut mode: mounts page bindings only while a document is shown outside
-    // dialogs, popovers, and focused sidebar lists (or Escape-only while full screen on Home).
+    // dialogs, popovers, inline toolbar inputs, and focused sidebar lists (or Escape-only while full screen on Home).
     let page_key_state = computed(move || {
-        if dialog_open() || reading_theme_open.get() {
+        if dialog_open() || reading_theme_open.get() || zoom_editing.get() {
             return commands::PageKeyState::Inactive;
         }
         let pane = panes.slots()[panes.active_cell()];
@@ -521,6 +580,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::ReplayGuide => onboarding.replay(),
             CommandId::Mode(mode) => {
                 let prev = untracked(|| modes.current());
+                if mode != prev {
+                    sticky_markup.set(None);
+                    armed_placing.set(None);
+                }
                 modes.set(mode);
                 if mode == Mode::Present && prev != Mode::Present {
                     pane.present.start(pane.pages.count(), pane.pages.current());
@@ -532,6 +595,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 let prev = untracked(|| modes.current());
                 modes.step(back);
                 let next = untracked(|| modes.current());
+                if next != prev {
+                    sticky_markup.set(None);
+                    armed_placing.set(None);
+                }
                 if next == Mode::Present && prev != Mode::Present {
                     pane.present.start(pane.pages.count(), pane.pages.current());
                 } else if prev == Mode::Present && next != Mode::Present {
@@ -637,11 +704,17 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     pane.find.run(crate::find::FindAction::Close);
                     return;
                 }
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                reading_ruler_on.set(false);
+                auto_scroll_on.set(false);
                 pane.annotate.clear_selection();
                 pane.annotate.clear_block_select();
                 to_canvas("leaveModes");
                 if untracked(|| modes.current()) == Mode::Present {
                     modes.set(Mode::Read);
+                    pane.present.end();
+                } else if untracked(|| pane.present.is_active()) {
                     pane.present.end();
                 }
                 full_screen.leave();
@@ -649,19 +722,46 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             // A.13: with annotations selected, copy and the arrow keys are theirs. In Present mode,
             // navigation keys first step the curtain reveal or slide deck before scrolling the canvas.
             CommandId::Canvas(name) => {
-                if untracked(|| modes.current()) == Mode::Present
+                if (untracked(|| modes.current()) == Mode::Present
+                    || untracked(|| pane.present.is_active()))
                     && !untracked(dialog_open)
                     && let Some(key_name) = present_nav_key(name)
                     && pane.present.handle_key(
                         key_name,
                         move |page| pane.go_to(page),
                         move || {
-                            modes.set(Mode::Read);
+                            if untracked(|| modes.current()) == Mode::Present {
+                                modes.set(Mode::Read);
+                            }
                             pane.present.end();
                         },
                     )
                 {
                     return;
+                }
+                if let Some(kind) = sticky_markup_key(name) {
+                    let has_text_selection = untracked(|| {
+                        pane.annotate
+                            .selection_popup_anchor()
+                            .is_some_and(|anchor| anchor.annotation.is_none())
+                    });
+                    if has_text_selection {
+                        to_canvas(name);
+                    } else {
+                        let next =
+                            (untracked(|| sticky_markup.get()) != Some(kind)).then_some(kind);
+                        sticky_markup.set(next);
+                        if next.is_some() {
+                            armed_placing.set(None);
+                            pane.annotate.clear_block_select();
+                        }
+                    }
+                    return;
+                }
+                if name == "toggleRuler" {
+                    reading_ruler_on.update(|on| *on = !*on);
+                } else if name == "toggleAutoScroll" {
+                    auto_scroll_on.update(|on| *on = !*on);
                 }
                 if !pane.annotate.selection_command(name) {
                     to_canvas(name);
@@ -696,27 +796,76 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Outline(action) => pane.outline.run(action, pane.canvas),
             CommandId::Bookmark(action) => pane.bookmarks.run(action, pane.canvas),
             CommandId::Find(action) => pane.find.run(action),
-            CommandId::StickyNote => pane.annotate.place(Placing::Sticky),
-            CommandId::TextBox => pane.annotate.place(Placing::Text(Kind::Box)),
-            CommandId::Typewriter => pane.annotate.place(Placing::Text(Kind::Typewriter)),
-            CommandId::Callout => pane.annotate.place(Placing::Text(Kind::Callout)),
-            CommandId::Line => pane.annotate.place(Placing::Shape(ShapeKind::Line)),
-            CommandId::Arrow => pane.annotate.place(Placing::Shape(ShapeKind::Arrow)),
-            CommandId::Rectangle => pane.annotate.place(Placing::Shape(ShapeKind::Rectangle)),
-            CommandId::Ellipse => pane.annotate.place(Placing::Shape(ShapeKind::Ellipse)),
-            CommandId::Polygon => pane.annotate.place(Placing::Shape(ShapeKind::Polygon)),
-            CommandId::PolyLine => pane.annotate.place(Placing::Shape(ShapeKind::PolyLine)),
-            CommandId::Cloud => pane.annotate.place(Placing::Shape(ShapeKind::Cloud)),
-            CommandId::RegularPolygon => pane
-                .annotate
-                .place(Placing::Shape(pane.annotate.regular_polygon())),
-            CommandId::Star => pane.annotate.place(Placing::Shape(pane.annotate.star())),
-            CommandId::Stamp => pane.annotate.place(Placing::Stamp),
-            CommandId::Pen(kind) => pane.annotate.choose_pen(kind),
-            CommandId::Eraser(eraser) => pane.annotate.choose_eraser(eraser),
-            CommandId::Lasso => pane.annotate.toggle_lasso(),
-            CommandId::BlockSelect => pane.annotate.toggle_block_select(),
-            CommandId::Tape => pane.annotate.place(Placing::Tape),
+            CommandId::StickyNote
+            | CommandId::TextBox
+            | CommandId::Typewriter
+            | CommandId::Callout
+            | CommandId::Stamp => {
+                let what = match id {
+                    CommandId::StickyNote => Placing::Sticky,
+                    CommandId::TextBox => Placing::Text(Kind::Box),
+                    CommandId::Typewriter => Placing::Text(Kind::Typewriter),
+                    CommandId::Callout => Placing::Text(Kind::Callout),
+                    _ => Placing::Stamp,
+                };
+                sticky_markup.set(None);
+                if pane.editing.document().is_some() {
+                    let next = (untracked(|| armed_placing.get()) != Some(id)).then_some(id);
+                    armed_placing.set(next);
+                } else {
+                    armed_placing.set(None);
+                }
+                pane.annotate.place(what);
+            }
+            CommandId::Line
+            | CommandId::Arrow
+            | CommandId::Rectangle
+            | CommandId::Ellipse
+            | CommandId::Polygon
+            | CommandId::PolyLine
+            | CommandId::Cloud
+            | CommandId::RegularPolygon
+            | CommandId::Star => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                let shape = match id {
+                    CommandId::Line => ShapeKind::Line,
+                    CommandId::Arrow => ShapeKind::Arrow,
+                    CommandId::Rectangle => ShapeKind::Rectangle,
+                    CommandId::Ellipse => ShapeKind::Ellipse,
+                    CommandId::Polygon => ShapeKind::Polygon,
+                    CommandId::PolyLine => ShapeKind::PolyLine,
+                    CommandId::Cloud => ShapeKind::Cloud,
+                    CommandId::RegularPolygon => pane.annotate.regular_polygon(),
+                    _ => pane.annotate.star(),
+                };
+                pane.annotate.place(Placing::Shape(shape));
+            }
+            CommandId::Pen(kind) => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.choose_pen(kind);
+            }
+            CommandId::Eraser(eraser) => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.choose_eraser(eraser);
+            }
+            CommandId::Lasso => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.toggle_lasso();
+            }
+            CommandId::BlockSelect => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.toggle_block_select();
+            }
+            CommandId::Tape => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.place(Placing::Tape);
+            }
             CommandId::ZoomPad => pane.annotate.toggle_zoom_pad(),
             CommandId::Ruler => pane.annotate.toggle_guide(GuideKind::Ruler),
             CommandId::Protractor => pane.annotate.toggle_guide(GuideKind::Protractor),
@@ -726,7 +875,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Thinner => pane.annotate.scale_selection_width(lasso::THINNER),
             CommandId::Thicker => pane.annotate.scale_selection_width(lasso::THICKER),
             CommandId::DuplicateSelection => pane.annotate.duplicate_selection(),
-            CommandId::Snapshot => pane.snapshot.toggle(),
+            CommandId::Snapshot => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.snapshot.toggle();
+            }
             CommandId::Attachments => pane.attachments.show(),
             CommandId::SavePen => pane.annotate.save_pen(),
             CommandId::EditPen => pane.annotate.edit_pen(),
@@ -762,7 +915,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::StraightenInk => pane.annotate.straighten_ink_selection(),
             CommandId::RestyleInk => pane.annotate.open_restyle(),
             CommandId::InkFill => pane.annotate.open_fill(),
-            CommandId::Eyedropper => pane.annotate.toggle_eyedropper(),
+            CommandId::Eyedropper => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
+                pane.annotate.toggle_eyedropper();
+            }
             CommandId::ColorPalettes => pane.annotate.open_palettes(),
             CommandId::InkReplay => pane.annotate.open_replay(),
             CommandId::VectorizeInk => pane.annotate.vectorize_shapes(),
@@ -894,6 +1051,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::OutlineAction, panes);
             }
             CommandId::MeasureTool => {
+                sticky_markup.set(None);
+                armed_placing.set(None);
                 pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::Measure, panes);
             }
             CommandId::ComparePdfs | CommandId::ExtractTablesFigures => {
@@ -1087,12 +1246,21 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }
         })
         .on_key_down(move |ev: &KeyEvent| {
-            if untracked(|| modes.current()) == Mode::Present && !untracked(dialog_open) {
-                let pane = panes.active();
+            let pane = panes.active();
+            if (untracked(|| modes.current()) == Mode::Present
+                || untracked(|| pane.present.is_active()))
+                && !untracked(dialog_open)
+            {
                 let _ = pane.present.handle_key(
                     &ev.key,
                     move |page| pane.go_to(page),
-                    move || run(CommandId::Mode(Mode::Read)),
+                    move || {
+                        if untracked(|| modes.current()) == Mode::Present {
+                            run(CommandId::Mode(Mode::Read));
+                        } else {
+                            pane.present.end();
+                        }
+                    },
                 );
             }
         })
@@ -1109,12 +1277,44 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             move || {
                 modes::mode_bar(
                     modes,
-                    move || panes.active().pages.count() > 0,
+                    move || {
+                        let pane = panes.active();
+                        !pane.home_open.get() && (pane.tabs.has_shown() || pane.pages.count() > 0)
+                    },
                     move || full_screen.is_on(),
                     (sidebars.left_rail_visible, sidebars.right_open),
+                    modes::ZoomControl {
+                        percent: move || panes.slots()[panes.active_cell()].pages.zoom_percent(),
+                        set_percent: move |pct| {
+                            let pane = panes.active();
+                            pane.pages.set_zoom_percent_preview(pct);
+                            pane.canvas
+                                .command("setZoom", serde_json::json!({ "percent": pct }));
+                            pane.focus.focus();
+                        },
+                        editing: zoom_editing,
+                    },
                     move |id| {
                         let pane = panes.slots()[panes.active_cell()];
                         pane.annotate.is_on(id)
+                            || shape_command_is_on(pane.annotate, id)
+                            || (matches!(
+                                id,
+                                CommandId::StickyNote
+                                    | CommandId::TextBox
+                                    | CommandId::Typewriter
+                                    | CommandId::Callout
+                                    | CommandId::Stamp
+                            ) && armed_placing.get() == Some(id))
+                            || (id == CommandId::MarginNotes && pane.annotate.margin_shown())
+                            || matches!(
+                                id,
+                                CommandId::Canvas(name)
+                                    if sticky_markup_key(name).is_some()
+                                        && sticky_markup.get() == sticky_markup_key(name)
+                            )
+                            || (id == CommandId::Canvas("toggleRuler") && reading_ruler_on.get())
+                            || (id == CommandId::Canvas("toggleAutoScroll") && auto_scroll_on.get())
                             || pane.present.is_on(id)
                             || pane.study.is_on(id)
                             || (id == CommandId::ReflowMode && pane.reading_extra.is_reflow_open())
@@ -1123,7 +1323,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             || (id == CommandId::MeasureTool && pro_pdf_ui.is_measure_active())
                             || (id == CommandId::ScreencastRecord
                                 && pro_pdf_ui.is_screencast_active())
-                            || id == CommandId::Snapshot && pane.snapshot.is_on()
+                            || (id == CommandId::Snapshot && pane.snapshot.is_on())
                     },
                     run,
                     // H.7: the favourite pens lead the Write mode's toolbar.
@@ -1136,7 +1336,14 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 )
             },
         ))
-        .child(workspace_body(sidebars, dialog_open, panes, shared, run))
+        .child(workspace_body(
+            sidebars,
+            live,
+            dialog_open,
+            panes,
+            shared,
+            run,
+        ))
         // O.22: a print job's progress, below the pages (they are a window over the app's).
         .child(print_strip(printing))
         // U.9: a tip, once, below the pages.
@@ -1928,6 +2135,7 @@ fn palette_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement 
 /// optional right vertical sidebar.
 fn workspace_body(
     state: SidebarState,
+    live: settings::Live,
     dialog_open: impl Fn() -> bool + Copy + 'static,
     panes: Panes,
     shared: Shared,
@@ -1965,7 +2173,7 @@ fn workspace_body(
         })
         .child(when(
             move || state.left_rail_visible.get() && !full_screen.is_on(),
-            move || left_icon_rail(state.left_expanded, run),
+            move || left_icon_rail(state.left_expanded, live, run),
         ))
         .child(when(
             move || {
@@ -1973,7 +2181,7 @@ fn workspace_body(
                     && !full_screen.is_on()
                     && state.left_expanded.with(Option::is_some)
             },
-            move || left_drawer(state, panes, run),
+            move || left_drawer(state, live, panes, run),
         ))
         .child(
             view()
@@ -1985,112 +2193,139 @@ fn workspace_body(
         )
         .child(when(
             move || state.right_open.get() && !full_screen.is_on(),
-            move || right_sidebar(state, panes, run),
+            move || right_sidebar(state, live, panes, run),
         ))
 }
 
-/// Vivaldi-style thin vertical left icon rail (`38px`) with pinned panel toggles at top and quick shortcuts below.
+/// Vivaldi-style thin vertical left icon rail with pinned panel toggles at top and quick shortcuts below,
+/// scaling cleanly with the user's `sidebar_icon_size` setting.
 fn left_icon_rail(
     expanded: Signal<Option<Panel>>,
+    live: settings::Live,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    let mut rail = view()
-        .w(px(LEFT_RAIL_WIDTH))
-        .flex_shrink(0.0)
-        .py_1p5()
-        .gap_1()
-        .items_center()
-        .bg(move || theme().sidebar)
-        .border_r_1()
-        .border_r_color(move || theme().border);
-
-    for panel in Panel::LEFT_RAIL {
-        let active = move || expanded.get() == Some(panel);
-        rail = rail.child(
-            view()
-                .w_full()
-                .h(px(32.0))
-                .flex_row()
+    dynamic(move || {
+        let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
+        let btn_side = (icon_px + 10.0).max(30.0);
+        let row_h = btn_side + 2.0;
+        let rail_w = (btn_side + 8.0).max(LEFT_RAIL_WIDTH);
+        let pill_h = icon_px.clamp(16.0, 26.0);
+        untracked(move || {
+            let mut rail = view()
+                .w(px(rail_w))
+                .flex_shrink(0.0)
+                .py_1p5()
+                .gap_1()
                 .items_center()
-                .pl(px(1.0))
-                .gap(px(2.0))
-                .child(view().w(px(2.0)).h(px(18.0)).rounded_full().bg(move || {
-                    if active() {
-                        theme().primary
-                    } else {
-                        theme().sidebar
-                    }
-                }))
-                .child(
-                    button()
-                        .accessibility_label(panel.title())
-                        .on_press(move || {
-                            expanded.update(|current| {
-                                if *current == Some(panel) {
-                                    *current = None;
-                                } else {
-                                    *current = Some(panel);
-                                }
-                            });
-                        })
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(6.0))
-                        .items_center()
-                        .justify_center()
-                        .style_when(active, |s| s.bg(move || theme().sidebar_accent))
-                        .hover(|s| s.bg(move || theme().sidebar_accent))
-                        .active(|s| s.opacity(0.75))
-                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                        .child(app_menu::chrome_icon(panel.rail_icon(), 18.0, move || {
-                            if active() {
-                                theme().sidebar_foreground
-                            } else {
-                                theme().muted_foreground
-                            }
-                        })),
-                ),
-        );
-    }
+                .bg(move || theme().sidebar)
+                .border_r_1()
+                .border_r_color(move || theme().border);
 
-    rail.child(view().flex_1())
-        .child(rail_quick_button(
-            ChromeIcon::RailLibrary,
-            CommandId::OpenLibrary,
-            run,
-        ))
-        .child(rail_quick_button(
-            ChromeIcon::RailSettings,
-            CommandId::OpenSettings,
-            run,
-        ))
+            for panel in Panel::LEFT_RAIL {
+                let active = move || expanded.get() == Some(panel);
+                rail = rail.child(
+                    view()
+                        .w_full()
+                        .h(px(row_h))
+                        .flex_row()
+                        .items_center()
+                        .pl(px(1.0))
+                        .gap(px(2.0))
+                        .child(view().w(px(2.0)).h(px(pill_h)).rounded_full().bg(move || {
+                            if active() {
+                                theme().primary
+                            } else {
+                                theme().sidebar
+                            }
+                        }))
+                        .child(crate::toolbar_icons::with_right_tooltip(
+                            panel.title(),
+                            button()
+                                .accessibility_label(panel.title())
+                                .on_press(move || {
+                                    expanded.update(|current| {
+                                        if *current == Some(panel) {
+                                            *current = None;
+                                        } else {
+                                            *current = Some(panel);
+                                        }
+                                    });
+                                })
+                                .w(px(btn_side))
+                                .h(px(btn_side))
+                                .rounded(px(6.0))
+                                .items_center()
+                                .justify_center()
+                                .style_when(active, |s| s.bg(move || theme().sidebar_accent))
+                                .hover(|s| s.bg(move || theme().sidebar_accent))
+                                .active(|s| s.opacity(0.75))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .child(app_menu::chrome_icon(
+                                    panel.rail_icon(),
+                                    icon_px,
+                                    move || {
+                                        if active() {
+                                            theme().sidebar_foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    },
+                                )),
+                        )),
+                );
+            }
+
+            rail.child(view().flex_1())
+                .child(rail_quick_button(
+                    ChromeIcon::RailLibrary,
+                    CommandId::OpenLibrary,
+                    icon_px,
+                    btn_side,
+                    run,
+                ))
+                .child(rail_quick_button(
+                    ChromeIcon::RailSettings,
+                    CommandId::OpenSettings,
+                    icon_px,
+                    btn_side,
+                    run,
+                ))
+                .into_element()
+        })
+    })
 }
 
 /// Bottom quick-action icon button on the left icon rail (Library, Settings).
 fn rail_quick_button(
     icon: ChromeIcon,
     command_id: CommandId,
+    icon_px: f32,
+    btn_side: f32,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    button()
-        .accessibility_label(commands::label(command_id))
-        .on_press(move || run(command_id))
-        .w(px(30.0))
-        .h(px(30.0))
-        .rounded(px(6.0))
-        .items_center()
-        .justify_center()
-        .hover(|s| s.bg(move || theme().sidebar_accent))
-        .active(|s| s.opacity(0.75))
-        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(app_menu::chrome_icon(icon, 18.0, move || {
-            theme().muted_foreground
-        }))
+    crate::toolbar_icons::with_right_tooltip(
+        commands::label_with_shortcut(command_id),
+        button()
+            .accessibility_label(commands::label(command_id))
+            .on_press(move || run(command_id))
+            .w(px(btn_side))
+            .h(px(btn_side))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(move || theme().sidebar_accent))
+            .active(|s| s.opacity(0.75))
+            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+            .child(app_menu::chrome_icon(icon, icon_px, move || {
+                theme().muted_foreground
+            })),
+    )
 }
 
 /// Expandable wide left sidebar drawer rendered beside the thin icon rail with header close button and drag handle.
 fn left_drawer(
     state: SidebarState,
+    live: settings::Live,
     panes: Panes,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
@@ -2116,13 +2351,19 @@ fn left_drawer(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().sidebar_foreground),
         )
-        .child(drawer_close_button(move || state.left_expanded.set(None)));
+        .child(drawer_close_button(live, move || {
+            state.left_expanded.set(None)
+        }));
 
     let body = view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let Some(panel) = state.left_expanded.get() else {
             return view().into_element();
         };
-        untracked(move || of_active(panes, move |pane| side_panel(panel, pane, panes, run)))
+        untracked(move || {
+            of_active(panes, move |pane| {
+                side_panel(panel, pane, panes, Some(state.left_drawer_width), run)
+            })
+        })
     }));
 
     let resize_edge = view()
@@ -2163,6 +2404,7 @@ fn left_drawer(
 /// Docked right vertical sidebar with header tabs (`Inspector`, `Annotations`, `Results`) and a close button.
 fn right_sidebar(
     state: SidebarState,
+    live: settings::Live,
     panes: Panes,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
@@ -2213,11 +2455,11 @@ fn right_sidebar(
 
     header = header
         .child(view().flex_1())
-        .child(drawer_close_button(move || right_open.set(false)));
+        .child(drawer_close_button(live, move || right_open.set(false)));
 
     let body = view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let panel = right_panel.get();
-        untracked(move || of_active(panes, move |pane| side_panel(panel, pane, panes, run)))
+        untracked(move || of_active(panes, move |pane| side_panel(panel, pane, panes, None, run)))
     }));
 
     view()
@@ -2231,9 +2473,20 @@ fn right_sidebar(
         .child(body)
 }
 
-/// Compact `×` close button in the left drawer and right sidebar headers.
-fn drawer_close_button(on_close: impl Fn() + 'static) -> impl IntoElement {
-    app_menu::close_x_button(t!("sidebar.close_panel"), 24.0, 12.0, 5.0, on_close)
+/// Compact `×` close button in the left drawer and right sidebar headers, scaling with `sidebar_icon_size`.
+fn drawer_close_button(
+    live: settings::Live,
+    on_close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
+        let glyph = (icon_px * 0.67).clamp(11.0, 18.0);
+        let btn = (icon_px + 6.0).clamp(24.0, 34.0);
+        untracked(move || {
+            app_menu::close_x_button(t!("sidebar.close_panel"), btn, glyph, 5.0, on_close)
+                .into_element()
+        })
+    })
 }
 
 /// The one button of a panel's message, in the primary colour, labelled by the translation `key`.
@@ -2264,13 +2517,16 @@ fn side_panel(
     panel: Panel,
     pane: Pane,
     panes: Panes,
+    drawer_width: Option<Signal<f32>>,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let shown = move || pane.tabs.has_shown();
     let go = move |index: usize| pane.go_to(index);
     let elsewhere = move |place: Place| panes.open_elsewhere(pane.cell, place);
     when(shown, move || match panel {
-        Panel::Pages => thumbnails::thumbnail_list(pane.thumbs, pane.pages, go).into_element(),
+        Panel::Pages => {
+            thumbnails::thumbnail_list(pane.thumbs, pane.pages, drawer_width, go).into_element()
+        }
         Panel::Outline => {
             outline::outline_panel(pane.outline, go, run, elsewhere, pane.focus).into_element()
         }

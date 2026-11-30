@@ -18,8 +18,7 @@ use ecclesia_features::read::links::DEFAULT_PROTOCOLS;
 use ecclesia_features::read::ruler::{self, MAX_HEIGHT, MIN_HEIGHT};
 use ecclesia_features::split::Follow;
 use nsh_base::{
-    ColorChannel, ColorPickerEvent, ColorSpace, SliderValue, button, color_area, color_picker,
-    color_slider, color_swatch, input, number_input, slider, switch, theme, toggle,
+    SliderValue, button, color_swatch, input, number_input, slider, switch, theme, toggle,
 };
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::{OpenChange, WindowRef, current_window, open_window};
@@ -32,6 +31,7 @@ use crate::annotate::selection_popup::{
     selection_popup_settings_rows,
 };
 use crate::autoreload::{AUTO_RELOAD_MODE, AutoReloadMode};
+use crate::color_picker_ui::{FullPickerConfig, hex_from_hsla, nsh_full_picker};
 use crate::commands::{COMMANDS, CommandId};
 use crate::home::{
     DEFAULT_HOME_MAX_RECENT, DEFAULT_HOME_THUMB_SIZE, HOME_DESIGN_STYLE, HOME_FIXED_HEADER,
@@ -694,7 +694,7 @@ fn settings_body(
         .flex_1()
         .flex_row()
         .min_h(px(0.0))
-        .child(sidebar(active_section, search_query))
+        .child(sidebar(live, active_section, search_query))
         .child(right_pane)
 }
 
@@ -709,27 +709,37 @@ fn sidebar_group_label(key: &'static str) -> View {
 }
 
 /// Left sidebar with Settings title, live search bar, grouped section list (General vs. Advanced), and footer.
-fn sidebar(active_section: Signal<SettingsSection>, search_query: Signal<String>) -> View {
-    let mut nav_list = view()
-        .gap(px(2.0))
-        .px(px(10.0))
-        .py(px(4.0))
-        .child(sidebar_group_label("settings.nav.general"));
-    for section in SettingsSection::GENERAL {
-        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
-    }
-    nav_list = nav_list
-        .child(
-            view()
-                .my(px(8.0))
-                .mx(px(10.0))
-                .h(px(1.0))
-                .bg(move || theme().border),
-        )
-        .child(sidebar_group_label("settings.nav.advanced"));
-    for section in SettingsSection::ADVANCED {
-        nav_list = nav_list.child(sidebar_row(section, active_section, search_query));
-    }
+fn sidebar(
+    live: Live,
+    active_section: Signal<SettingsSection>,
+    search_query: Signal<String>,
+) -> View {
+    let nav_list = dynamic(move || {
+        let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
+        untracked(move || {
+            let mut list = view()
+                .gap(px(2.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .child(sidebar_group_label("settings.nav.general"));
+            for section in SettingsSection::GENERAL {
+                list = list.child(sidebar_row(section, active_section, search_query, icon_px));
+            }
+            list = list
+                .child(
+                    view()
+                        .my(px(8.0))
+                        .mx(px(10.0))
+                        .h(px(1.0))
+                        .bg(move || theme().border),
+                )
+                .child(sidebar_group_label("settings.nav.advanced"));
+            for section in SettingsSection::ADVANCED {
+                list = list.child(sidebar_row(section, active_section, search_query, icon_px));
+            }
+            list.into_element()
+        })
+    });
 
     let header = view()
         .px(px(16.0))
@@ -742,7 +752,7 @@ fn sidebar(active_section: Signal<SettingsSection>, search_query: Signal<String>
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().sidebar_foreground),
         )
-        .child(search_field(search_query));
+        .child(search_field(live, search_query));
 
     let footer = view()
         .p(px(12.0))
@@ -788,20 +798,26 @@ fn sidebar(active_section: Signal<SettingsSection>, search_query: Signal<String>
 }
 
 /// Search field in the sidebar header that filters across all settings live.
-fn search_field(search_query: Signal<String>) -> View {
+fn search_field(live: Live, search_query: Signal<String>) -> View {
     let has_query = move || search_query.with(|q| !q.is_empty());
     view()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .h(px(30.0))
+        .h(move || px((crate::toolbar_icons::sidebar_icon_size(live) + 12.0).max(34.0)))
         .px(px(8.0))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().background)
-        .child(chrome_icon(ChromeIcon::RailSearch, 14.0, move || {
-            theme().muted_foreground
+        .child(dynamic(move || {
+            let icon_px = crate::toolbar_icons::sidebar_icon_size(live).clamp(16.0, 26.0);
+            untracked(move || {
+                chrome_icon(ChromeIcon::RailSearch, icon_px, move || {
+                    theme().muted_foreground
+                })
+                .into_element()
+            })
         }))
         .child(
             input()
@@ -830,12 +846,14 @@ fn sidebar_row(
     section: SettingsSection,
     active_section: Signal<SettingsSection>,
     search_query: Signal<String>,
+    icon_px: f32,
 ) -> View {
     let active =
         move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
+    let row_h = (icon_px + 14.0).max(SIDEBAR_ROW_HEIGHT);
     view()
         .relative()
-        .h(px(SIDEBAR_ROW_HEIGHT))
+        .h(px(row_h))
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -865,7 +883,7 @@ fn sidebar_row(
                 .bg(move || theme().primary)
                 .opacity(move || if active() { 1.0_f32 } else { 0.0 }),
         )
-        .child(chrome_icon(section.icon(), 15.0, move || {
+        .child(chrome_icon(section.icon(), icon_px, move || {
             if active() {
                 theme().primary
             } else {
@@ -1355,29 +1373,133 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
         live.read(|s| s.text(RULER_COLOR).map(str::to_ascii_lowercase))
             .unwrap_or_else(|| default_color.clone())
     };
-    let swatches = RULER_COLORS
-        .iter()
-        .fold(view().flex_row().gap_2(), |swatches, &(hex, name)| {
-            let color = color.clone();
-            swatches.child(
-                toggle()
-                    .pressed(move || color() == hex)
-                    .accessibility_label(t!(name))
-                    .on_change(move |_: &bool| {
-                        live.change(|s| {
-                            let is_default = hex == format!("#{:06x}", default.color);
-                            s.set_text(RULER_COLOR, (!is_default).then_some(hex));
-                        });
-                    })
-                    .size(px(26.0))
-                    .rounded_full()
-                    .bg(Hsla::parse_hex(hex).expect("a built-in colour"))
+    let ruler_picker_open = signal(false);
+    let default_ruler_rgb = default.color;
+    let swatches = {
+        let mut row = RULER_COLORS.iter().fold(
+            view().flex_row().items_center().gap_2(),
+            |swatches, &(hex, name)| {
+                let color = color.clone();
+                swatches.child(
+                    toggle()
+                        .pressed(move || color() == hex)
+                        .accessibility_label(t!(name))
+                        .on_change(move |_: &bool| {
+                            live.change(|s| {
+                                let is_default = hex == format!("#{:06x}", default.color);
+                                s.set_text(RULER_COLOR, (!is_default).then_some(hex));
+                            });
+                        })
+                        .size(px(26.0))
+                        .rounded_full()
+                        .bg(Hsla::parse_hex(hex).expect("a built-in colour"))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .pressed_style(|s| s.border_2().border_color(move || theme().foreground))
+                        .focus_visible(|s| s.border_2().border_color(move || theme().ring)),
+                )
+            },
+        );
+        row = row.child(
+            button()
+                .accessibility_label(t!(
+                    "settings.reading_pick_color",
+                    name = t!("settings.ruler_color")
+                ))
+                .on_press(move || ruler_picker_open.update(|open| *open = !*open))
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    if ruler_picker_open.get() {
+                        theme().ring
+                    } else {
+                        theme().input
+                    }
+                })
+                .bg(move || {
+                    if ruler_picker_open.get() {
+                        theme().accent
+                    } else {
+                        theme().background
+                    }
+                })
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(move || theme().accent))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(dynamic(move || {
+                    let icon = live.read(selected_picker_icon);
+                    picker_icon_glyph(icon, 16.0)
+                })),
+        );
+        view().items_end().gap_2().child(row).child(when(
+            move || ruler_picker_open.get(),
+            move || {
+                view()
+                    .w(px(300.0))
+                    .p(px(12.0))
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(move || theme().popover)
                     .border_1()
                     .border_color(move || theme().border)
-                    .pressed_style(|s| s.border_2().border_color(move || theme().foreground))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring)),
-            )
-        });
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || t!("settings.ruler_color"))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .child(
+                                button()
+                                    .accessibility_label(t!("settings.reading_picker_done"))
+                                    .on_press(move || ruler_picker_open.set(false))
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(move || t!("settings.reading_picker_done"))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            ),
+                    )
+                    .child(nsh_full_picker(
+                        FullPickerConfig {
+                            area_height: 132.0,
+                            show_alpha: false,
+                        },
+                        move || {
+                            live.read(|s| s.text(RULER_COLOR).and_then(|c| Hsla::parse_hex(c).ok()))
+                                .unwrap_or_else(|| {
+                                    Hsla::from(nsh_core::color::rgb(default_ruler_rgb))
+                                })
+                        },
+                        move |chosen| {
+                            let hex_code = hex_from_hsla(chosen);
+                            let default_hex = format!("#{:06x}", default.color);
+                            live.change(|s| {
+                                s.set_text(
+                                    RULER_COLOR,
+                                    (hex_code != default_hex).then_some(hex_code.as_str()),
+                                );
+                            });
+                        },
+                        || view().into_element(),
+                    ))
+            },
+        ))
+    };
     let opacity_shown = signal(None::<f64>);
     let opacity = move || {
         opacity_shown.get().unwrap_or_else(|| {
@@ -2465,6 +2587,52 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     "settings.finger_draws",
                     move || live.read(|s| s.flag(FINGER_DRAWS).unwrap_or(false)),
                     move |on| live.change(|s| s.set_flag(FINGER_DRAWS, on.then_some(true))),
+                ),
+            ),
+            RowItem::new(
+                "settings.toolbar_style",
+                "settings.toolbar_style_hint",
+                view()
+                    .w(px(300.0))
+                    .child(crate::modes::toolbar_style_picker(live)),
+            ),
+            RowItem::new(
+                "settings.toolbar_icon_pack",
+                "settings.toolbar_icon_pack_hint",
+                view()
+                    .w(px(360.0))
+                    .child(crate::modes::toolbar_pack_picker(live)),
+            ),
+            RowItem::new(
+                "settings.toolbar_icon_size",
+                "settings.toolbar_icon_size_hint",
+                number_field(
+                    live,
+                    "settings.toolbar_icon_size",
+                    crate::toolbar_icons::TOOLBAR_ICON_SIZE_PX,
+                    crate::toolbar_icons::DEFAULT_TOOLBAR_ICON_SIZE_PX,
+                    (
+                        crate::toolbar_icons::MIN_TOOLBAR_ICON_SIZE_PX,
+                        crate::toolbar_icons::MAX_TOOLBAR_ICON_SIZE_PX,
+                    ),
+                    2.0,
+                    "settings.unit.px",
+                ),
+            ),
+            RowItem::new(
+                "settings.sidebar_icon_size",
+                "settings.sidebar_icon_size_hint",
+                number_field(
+                    live,
+                    "settings.sidebar_icon_size",
+                    crate::toolbar_icons::SIDEBAR_ICON_SIZE_PX,
+                    crate::toolbar_icons::DEFAULT_SIDEBAR_ICON_SIZE_PX,
+                    (
+                        crate::toolbar_icons::MIN_SIDEBAR_ICON_SIZE_PX,
+                        crate::toolbar_icons::MAX_SIDEBAR_ICON_SIZE_PX,
+                    ),
+                    2.0,
+                    "settings.unit.px",
                 ),
             ),
             RowItem::new(
@@ -3988,40 +4156,25 @@ fn custom_reading_theme_control(
                                     ),
                             ),
                     )
-                    .child(
-                        color_picker()
-                            .value(move || Some(rgb_to_hsla(current_rgb())))
-                            .on_change(move |event: &ColorPickerEvent| {
-                                if let ColorPickerEvent::Change(value, _) = event {
-                                    apply_rgb(hsla_to_rgb(*value));
-                                }
-                            })
-                            .child(
-                                view()
-                                    .gap_2p5()
-                                    .child(
-                                        color_area()
-                                            .accessibility_label(t!("annotation_colors.area"))
-                                            .w_full()
-                                            .h(px(132.0)),
-                                    )
-                                    .child(
-                                        color_slider()
-                                            .color_space(ColorSpace::Hsb)
-                                            .channel(ColorChannel::Hue)
-                                            .accessibility_label(t!("annotation_colors.hue"))
-                                            .w_full()
-                                            .h(px(20.0))
-                                            .justify_center(),
-                                    )
-                                    .child(
-                                        text(move || t!("settings.reading_picker_presets"))
-                                            .text_size(px(11.5))
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                                    .child(presets),
-                            ),
-                    )
+                    .child(nsh_full_picker(
+                        FullPickerConfig {
+                            area_height: 132.0,
+                            show_alpha: false,
+                        },
+                        move || rgb_to_hsla(current_rgb()),
+                        move |value| apply_rgb(hsla_to_rgb(value)),
+                        move || {
+                            view()
+                                .gap_1p5()
+                                .child(
+                                    text(move || t!("settings.reading_picker_presets"))
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(presets)
+                                .into_element()
+                        },
+                    ))
             },
         ))
 }

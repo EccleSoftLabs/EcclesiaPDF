@@ -126,6 +126,11 @@ impl<H: Host> PageCanvas<H> {
         self.erasers.chosen.is_some()
     }
 
+    /// Whether an active eraser stroke is currently in progress.
+    pub(super) fn is_eraser_passing(&self) -> bool {
+        self.erasers.pass.is_some()
+    }
+
     /// The swath of the pass under way, as screen quads and their colour, to draw darkest-wins; `None` without one.
     pub(super) fn eraser_swath(&self) -> Option<(Vec<ScreenQuad>, u32)> {
         let pass = self.erasers.pass.as_ref()?;

@@ -230,6 +230,71 @@ pub fn tabs_elsewhere(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every distinct file currently open across all workspaces, with the saved page number from its
+/// tab view JSON (`0` when absent). Used to ensure files opened in other workspaces also appear on
+/// the Home page even if their active-tab timer never fired.
+///
+/// # Errors
+///
+/// SQLite failed.
+pub fn all_open_tabs(conn: &Connection) -> Result<Vec<(PathBuf, usize)>> {
+    let mut query = conn.prepare(
+        "SELECT f.path, t.view
+         FROM workspace w
+         JOIN workspace_tab t ON t.workspace = w.id
+         JOIN file f ON f.id = t.file
+         ORDER BY w.position, w.id, t.pane, t.position",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok((
+            PathBuf::from(row.get::<_, String>(0)?),
+            row.get::<_, String>(1)?,
+        ))
+    })?;
+    let mut out: Vec<(PathBuf, usize)> = Vec::new();
+    for entry in rows {
+        let (path, view) = entry?;
+        let page = parse_view_page(&view);
+        if let Some((_, prev_page)) = out
+            .iter_mut()
+            .find(|(existing, _)| same_path(existing, &path))
+        {
+            if page > *prev_page {
+                *prev_page = page;
+            }
+        } else {
+            out.push((path, page));
+        }
+    }
+    Ok(out)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Extracts `"page": <n>` from a saved tab's JSON view blob without pulling `serde_json` into the store crate.
+fn parse_view_page(view: &str) -> usize {
+    let Some(pos) = view.find("\"page\"") else {
+        return 0;
+    };
+    let rest = &view[pos + 6..];
+    let Some(colon) = rest.find(':') else {
+        return 0;
+    };
+    let digits: String = rest[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +448,25 @@ mod tests {
         let listed = tabs_elsewhere(&conn, thesis).expect("list");
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|(id, _)| *id != thesis));
+    }
+
+    #[test]
+    fn all_open_tabs_collects_and_deduplicates_files_across_all_workspaces() {
+        let mut conn = database();
+        let thesis = change(&mut conn, |tx| create(tx, &look("Thesis")));
+        let mut thesis_tabs = one_tab("C:/Thesis/draft.pdf");
+        thesis_tabs.panes[0].open[0].view = "{\"page\":14}".to_owned();
+        change(&mut conn, |tx| {
+            workspace::save_panes(tx, WorkspaceId::DEFAULT, &one_tab("C:/Home/a.pdf"))?;
+            workspace::save_panes(tx, thesis, &thesis_tabs)
+        });
+        let all = all_open_tabs(&conn).expect("all_open_tabs");
+        assert_eq!(
+            all,
+            vec![
+                (PathBuf::from("C:/Home/a.pdf"), 0),
+                (PathBuf::from("C:/Thesis/draft.pdf"), 14),
+            ]
+        );
     }
 }

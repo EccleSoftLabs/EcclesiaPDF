@@ -201,6 +201,12 @@ impl<J, B> TileCache<J, B> {
         )
     }
 
+    /// True when `key` holds a freshly rendered bitmap for the current document revision
+    /// (not stale and not awaiting refresh).
+    pub fn is_fresh(&self, key: &TileKey) -> bool {
+        matches!(self.slots.get(key), Some(Slot::Ready { .. }))
+    }
+
     /// `key` is rendering through `job`, retaining any previous bitmap on screen until `job` finishes.
     pub fn request(&mut self, key: TileKey, job: J) {
         let next = match self.slots.remove(&key) {

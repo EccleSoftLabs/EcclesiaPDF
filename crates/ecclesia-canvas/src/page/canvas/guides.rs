@@ -370,7 +370,9 @@ fn on_body(guide: &Guide, p: Point) -> bool {
             let (cos, sin) = (angle.cos(), angle.sin());
             let along = (p.x - origin.x) * cos + (p.y - origin.y) * sin;
             let across = -(p.x - origin.x) * sin + (p.y - origin.y) * cos;
-            (0.0..=length).contains(&along) && (-RULER_WIDTH..=0.0).contains(&across)
+            // Leave a thin margin along the drawing edge (`across = 0`) so pen/mouse ink drawn
+            // directly against the ruler's edge is not intercepted as a ruler body drag.
+            (0.0..=length).contains(&along) && (-RULER_WIDTH..=-2.5).contains(&across)
         }
         Guide::Protractor { centre, radius, .. } => distance(p, centre) <= radius,
         Guide::Compass { centre, .. } => distance(p, centre) <= HANDLE_REACH * 1.5,

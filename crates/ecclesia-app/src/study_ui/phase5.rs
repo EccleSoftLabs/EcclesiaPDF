@@ -447,10 +447,29 @@ pub(crate) fn assignments_dialog(state: StudyState) -> impl IntoElement {
     list_dialog(t!("command.assignments"), close, card(body))
 }
 
+fn compact_lookup_text(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn bounded_translate_text(raw: &str) -> String {
+    raw.trim().chars().take(4000).collect()
+}
+
 /// Dialog: Language Learning Tap-to-Lookup, Pronunciation, Deck Capture & Parallel Pane (plan S.15).
 pub(crate) fn language_learning_dialog(state: StudyState) -> impl IntoElement {
     let close = move || state.language_open.set(false);
-    let word = signal(String::new());
+    let initial_word = state
+        .annotate
+        .selected_text_for_study()
+        .map(|s| compact_lookup_text(&s))
+        .unwrap_or_default();
+    let word = signal(initial_word);
     let deck_name = signal(String::from("Language Deck"));
     let lookup_result = signal(String::new());
     let parallel_sample = signal(String::new());
@@ -500,6 +519,20 @@ pub(crate) fn language_learning_dialog(state: StudyState) -> impl IntoElement {
             parallel_sample.set(format!("{}  |  {}", card_info.surface_word, meaning_str));
         }
     };
+
+    if !untracked(|| word.get()).trim().is_empty() {
+        inspect_action();
+    } else {
+        let clip = clipboard_string();
+        spawn(async move {
+            let text = clip.await;
+            let candidate = compact_lookup_text(&text);
+            if !candidate.is_empty() && untracked(|| word.get()).trim().is_empty() {
+                word.set(candidate);
+                inspect_action();
+            }
+        });
+    }
 
     let speak_action = move || {
         let w = untracked(|| word.get());
@@ -680,7 +713,12 @@ pub(crate) fn language_learning_dialog(state: StudyState) -> impl IntoElement {
 /// Dialog: Translate Selection Popover across 73 languages with Bergamot offline packs (plan S.16).
 pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
     let close = move || state.translate_open.set(false);
-    let source_text = signal(String::new());
+    let initial_source = state
+        .annotate
+        .selected_text_for_study()
+        .map(|s| bounded_translate_text(&s))
+        .unwrap_or_default();
+    let source_text = signal(initial_source);
     let target_idx = signal(3_usize); // default Arabic or quick language switch
     let online_consent = signal(
         settings::shared()
@@ -688,6 +726,17 @@ pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
             .unwrap_or(false),
     );
     let translated = signal(String::new());
+
+    if untracked(|| source_text.get()).trim().is_empty() {
+        let clip = clipboard_string();
+        spawn(async move {
+            let text = clip.await;
+            let candidate = bounded_translate_text(&text);
+            if !candidate.is_empty() && untracked(|| source_text.get()).trim().is_empty() {
+                source_text.set(candidate);
+            }
+        });
+    }
 
     let run_translate = move || {
         let text_in = untracked(|| source_text.get());

@@ -54,6 +54,20 @@ const TOOLS: [Tool; 7] = [
 const MARKUPS: usize = 4;
 
 impl Tool {
+    /// Parses a `stickyMarkup` prop value into its markup tool.
+    pub(super) fn parse_sticky(name: &str) -> Option<Self> {
+        match name {
+            "highlight" => Some(Self::Mark(Markup::Highlight)),
+            "underline" => Some(Self::Mark(Markup::Underline)),
+            "squiggly" => Some(Self::Mark(Markup::Squiggly)),
+            "strikeout" | "strikeOut" => Some(Self::Mark(Markup::StrikeOut)),
+            "replace" | "replaceText" => Some(Self::Replace),
+            "insert" | "insertText" => Some(Self::Insert),
+            "note" | "noteSelection" => Some(Self::Note),
+            _ => None,
+        }
+    }
+
     /// The tool whose colour it draws in.
     fn color_tool(self) -> ColorTool {
         match self {
