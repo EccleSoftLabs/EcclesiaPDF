@@ -27,7 +27,7 @@ Also supports silent and scripted deployments:
   - Skip file assoc:   msiexec /i EcclesiaPDF-....msi REGISTERFILETYPES="" /qn
   - Combined:          msiexec /i EcclesiaPDF-....msi ALLUSERS=1 MSIINSTALLPERUSER="" INSTALLDIR="C:\Apps\EcclesiaPDF" /qn
 
-Preserves DD3 release naming (EcclesiaPDF-vYY-MM-DD.N-vSEMVER-windows-x64.msi), DD28 ARPPRODUCTICON, Start Menu
+Preserves DD3 release naming (EcclesiaPDF-vYY-MM-DD.N-vSEMVER-win-x64.msi), DD28 ARPPRODUCTICON, Start Menu
 shortcut (resolves to User or Common Start Menu based on ALLUSERS), UpgradeCode upgrade/downgrade guards, app-local
 Visual C++ runtime DLLs, and uninstall preservation of user settings and library data.
 
@@ -547,7 +547,7 @@ try {
     }
     New-Item -ItemType Directory -Force $OutDir | Out-Null
     $OutDir = (Resolve-Path $OutDir).Path
-    $name = "EcclesiaPDF-v$Date.$Release-v$version-windows-x64"
+    $name = "EcclesiaPDF-v$Date.$Release-v$version-win-x64"
     $msi = Join-Path $OutDir "$name.msi"
 }
 finally { Pop-Location }
