@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Document Comment &amp; Margin Icons — Design Preview</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 32px 48px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #f4f1e8;
+    color: #1f2421;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+  p.lead { margin: 0 0 24px; color: #5b5952; font-size: 14px; line-height: 1.5; }
+  h2 { margin: 30px 0 12px; font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #5b5952; }
+
+  .cards-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(260px, 1fr));
+    gap: 18px;
+  }
+  .icon-card {
+    background: #fff;
+    border: 1px solid #e0dad0;
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.04);
+  }
+  .card-top { display: flex; align-items: center; justify-content: space-between; }
+  .pill {
+    font-size: 11.5px; font-weight: 700; padding: 3px 10px;
+    border-radius: 999px; background: #1f2421; color: #fff;
+  }
+  .pill.warn { background: #b45309; }
+  .pill.tip { background: #15803d; }
+  .pill.note { background: #4338ca; }
+  .pill.extra { background: #475569; }
+  .code { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: #6e6c65; }
+  .title { font-size: 16px; font-weight: 650; }
+  .desc { font-size: 12.5px; color: #615f58; margin: 3px 0 0; line-height: 1.4; }
+
+  .sizes-box {
+    border-radius: 10px;
+    padding: 14px 12px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-around;
+    gap: 10px;
+  }
+  .sizes-box.light { background: #ffffff; border: 1px solid #e6e2d8; }
+  .sizes-box.dark { background: #212121; border: 1px solid #353535; color: #d8e2e6; }
+  .sz { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .sz span { font-size: 10.5px; opacity: 0.7; font-family: ui-monospace, Consolas, monospace; }
+
+  /* Reference-style Callout Cards */
+  .callouts { display: flex; flex-direction: column; gap: 14px; }
+  .callout {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 14px 20px;
+    border-radius: 18px;
+    border: 1.5px solid;
+    font-size: 13.5px;
+    line-height: 1.48;
+  }
+  .callout.warn { background: #ffffcc; border-color: #ece650; }
+  .callout.tip  { background: #dcf9dc; border-color: #88d688; }
+  .callout.note { background: #e8e8fa; border-color: #a6a6d6; }
+  .callout-icon { flex-shrink: 0; width: 42px; height: 42px; display: flex; align-items: center; justify-content: center; }
+
+  /* Simulated PDF Page with Automatic Left / Right Margin Placement */
+  .page-stage {
+    background: #dcd8ce;
+    border: 1px solid #cbc6ba;
+    border-radius: 14px;
+    padding: 26px 20px;
+    display: flex;
+    justify-content: center;
+  }
+  .pdf-page {
+    position: relative;
+    width: 720px;
+    background: #ffffff;
+    border-radius: 3px;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.14);
+    padding: 42px 72px;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 13.5px;
+    line-height: 1.72;
+    color: #242424;
+  }
+  .pdf-page h3 {
+    margin: 0 0 10px;
+    font-size: 17px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .pdf-page p { margin: 0 0 14px; position: relative; }
+  .hl-warn { background: rgba(250, 204, 21, 0.38); border-radius: 2px; padding: 0 2px; }
+  .hl-tip  { background: rgba(74, 222, 128, 0.30); border-radius: 2px; padding: 0 2px; }
+  .hl-note { background: rgba(129, 140, 248, 0.25); border-radius: 2px; padding: 0 2px; }
+
+  .margin-marker {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: transform 0.12s ease, background 0.12s ease;
+  }
+  .margin-marker:hover {
+    transform: scale(1.14);
+    background: rgba(0, 0, 0, 0.06);
+  }
+  .margin-marker.left  { left: 22px; }
+  .margin-marker.right { right: 22px; }
+  .margin-guide-left, .margin-guide-right {
+    position: absolute;
+    top: 16px; bottom: 16px;
+    width: 1px;
+    border-left: 1px dashed rgba(0,0,0,0.11);
+    pointer-events: none;
+  }
+  .margin-guide-left  { left: 60px; }
+  .margin-guide-right { right: 60px; }
+
+  .margin-badge-label {
+    position: absolute;
+    top: 10px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #9a968c;
+  }
+  .margin-badge-label.left { left: 10px; }
+  .margin-badge-label.right { right: 10px; }
+
+  .popover-demo {
+    position: absolute;
+    right: -18px;
+    top: 158px;
+    transform: translateX(100%);
+    width: 220px;
+    background: #dcf9dc;
+    border: 1.5px solid #88d688;
+    border-radius: 12px;
+    padding: 10px 12px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.12);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px;
+    line-height: 1.45;
+    color: #1f2421;
+  }
+  @media (max-width: 1180px) {
+    .popover-demo { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Document Comment &amp; Margin Icons — Design Preview</h1>
+  <p class="lead">
+    Crafted directly from your reference images as crisp, scalable vector SVGs (sharp from <strong>18 px</strong> margin markers up to <strong>64 px</strong> detail).
+    Each comment type carries its icon + matching soft callout tint and snaps automatically to the <strong>left or right page margin</strong>—whichever edge is closer to the annotated text or click point.
+  </p>
+
+  <h2>1. Core 3 Comment Icons (From Your Reference Images)</h2>
+  <div class="cards-3">
+
+    <!-- WARNING -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill warn">Warning</span>
+        <span class="code">comment-warning.svg</span>
+      </div>
+      <div>
+        <div class="title">Warning / Caution</div>
+        <p class="desc">Plump rounded amber-gold triangle, thick rounded black outline, bold exclamation mark &amp; soft shadow.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="18" height="18"><use href="#icon-warning"/></svg>
+          <span>18 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-warning"/></svg>
+          <span>24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="34" height="34"><use href="#icon-warning"/></svg>
+          <span>34 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="56" height="56"><use href="#icon-warning"/></svg>
+          <span>56 px</span>
+        </div>
+      </div>
+      <div class="sizes-box dark">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-warning"/></svg>
+          <span>Dark 24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="44" height="44"><use href="#icon-warning"/></svg>
+          <span>Dark 44 px</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- TIP / LIGHTBULB -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill tip">Tip / Idea</span>
+        <span class="code">comment-tip.svg</span>
+      </div>
+      <div>
+        <div class="title">Tip / Light Bulb</div>
+        <p class="desc">Glossy cool-white glass bulb with soft inner sheen, delicate filament &amp; threaded metallic silver base.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="18" height="18"><use href="#icon-tip"/></svg>
+          <span>18 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-tip"/></svg>
+          <span>24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="34" height="34"><use href="#icon-tip"/></svg>
+          <span>34 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="56" height="56"><use href="#icon-tip"/></svg>
+          <span>56 px</span>
+        </div>
+      </div>
+      <div class="sizes-box dark">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-tip"/></svg>
+          <span>Dark 24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="44" height="44"><use href="#icon-tip"/></svg>
+          <span>Dark 44 px</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- NOTE / PINNED STICKY -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill note">Note</span>
+        <span class="code">comment-note.svg</span>
+      </div>
+      <div>
+        <div class="title">Pinned Sticky Note</div>
+        <p class="desc">Cream-yellow curled sticky note with handwritten &ldquo;note&rdquo; label &amp; glossy 3D red pushpin on top-left.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="18" height="18"><use href="#icon-note"/></svg>
+          <span>18 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-note"/></svg>
+          <span>24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="34" height="34"><use href="#icon-note"/></svg>
+          <span>34 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="56" height="56"><use href="#icon-note"/></svg>
+          <span>56 px</span>
+        </div>
+      </div>
+      <div class="sizes-box dark">
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-note"/></svg>
+          <span>Dark 24 px</span>
+        </div>
+        <div class="sz">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="44" height="44"><use href="#icon-note"/></svg>
+          <span>Dark 44 px</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <h2>2. Callout Card Preview (Matching Your Reference Style)</h2>
+  <div class="callouts">
+    <div class="callout warn">
+      <div class="callout-icon">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="40" height="40"><use href="#icon-warning"/></svg>
+      </div>
+      <div>The modules <code>efivars</code> and <code>efivarfs</code> need to be loaded every time before we use the <strong>efibootmgr</strong> command, here called by <code>grub-install</code>. Actually, it would have been loaded automatically, but we mention this explicitly for completeness.</div>
+    </div>
+    <div class="callout tip">
+      <div class="callout-icon">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="40" height="40"><use href="#icon-tip"/></svg>
+      </div>
+      <div>The <code>grub-install</code> command above generates lots of output. You can redirect it to a log file to check it out later and observe how <strong>efibootmgr</strong> registers the EFI binary into UEFI firmware settings.</div>
+    </div>
+    <div class="callout note">
+      <div class="callout-icon">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="40" height="40"><use href="#icon-note"/></svg>
+      </div>
+      <div>It is recommended to shrink the Windows partition from inside Windows itself using its disk manager, and then create the remaining partitions with GParted or <code>gdisk</code>/<code>cgdisk</code>.</div>
+    </div>
+  </div>
+
+  <h2>3. Nearest-Margin Placement Preview (Left vs Right Margin on a PDF Page)</h2>
+  <div class="page-stage">
+    <div class="pdf-page">
+      <div class="margin-guide-left"></div>
+      <div class="margin-guide-right"></div>
+      <div class="margin-badge-label left">Left Margin</div>
+      <div class="margin-badge-label right">Right Margin</div>
+
+      <!-- Warning icon snapped to LEFT margin (closer to left-side annotation) -->
+      <div class="margin-marker left" style="top: 78px;" title="Warning comment — closer to left margin">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-warning"/></svg>
+      </div>
+
+      <!-- Tip icon snapped to RIGHT margin (closer to right-side annotation) -->
+      <div class="margin-marker right" style="top: 158px;" title="Tip comment — closer to right margin">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-tip"/></svg>
+      </div>
+
+      <!-- Note icon snapped to LEFT margin (closer to left-side annotation) -->
+      <div class="margin-marker left" style="top: 238px;" title="Note comment — closer to left margin">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="24" height="24"><use href="#icon-note"/></svg>
+      </div>
+
+      <h3>4.2 Boundary-Layer Discretization &amp; Stability</h3>
+      <p>
+        <span class="hl-warn">Verify that CFL &lt; 0.5 before marching</span> across steep interface gradients; otherwise spurious capillary waves amplify exponentially along the free surface and corrupt the pressure Poisson projection.
+      </p>
+      <p>
+        In practice, reusing the Krylov subspace basis across consecutive time steps reduces linear solver iterations by nearly 40% while preserving <span class="hl-tip">second-order temporal accuracy</span>.
+      </p>
+      <p>
+        <span class="hl-note">Compare Eq. (14) with Section 3.1</span> for the non-dimensional Weber number scaling used in the axisymmetric benchmark case and check table entries before finalizing the manuscript.
+      </p>
+    </div>
+  </div>
+
+  <h2>4. Optional Matching Companion Icons (Let Me Know If You Want These Too!)</h2>
+  <div class="cards-3">
+    <!-- QUESTION -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill extra">Optional · Question</span>
+        <span class="code">comment-question.svg</span>
+      </div>
+      <div>
+        <div class="title">Question / Clarify</div>
+        <p class="desc">Glossy sky-blue circle badge with crisp white question mark &amp; subtle drop shadow.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz"><svg viewBox="0 0 48 48" width="24" height="24"><use href="#icon-question"/></svg><span>24 px</span></div>
+        <div class="sz"><svg viewBox="0 0 48 48" width="44" height="44"><use href="#icon-question"/></svg><span>44 px</span></div>
+      </div>
+    </div>
+
+    <!-- IMPORTANT / STAR -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill extra">Optional · Important</span>
+        <span class="code">comment-important.svg</span>
+      </div>
+      <div>
+        <div class="title">Important / Key Point</div>
+        <p class="desc">Soft crimson-coral rounded badge with crisp white star / highlight emblem.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz"><svg viewBox="0 0 48 48" width="24" height="24"><use href="#icon-important"/></svg><span>24 px</span></div>
+        <div class="sz"><svg viewBox="0 0 48 48" width="44" height="44"><use href="#icon-important"/></svg><span>44 px</span></div>
+      </div>
+    </div>
+
+    <!-- CHECK / VERIFIED -->
+    <div class="icon-card">
+      <div class="card-top">
+        <span class="pill extra">Optional · Verified</span>
+        <span class="code">comment-check.svg</span>
+      </div>
+      <div>
+        <div class="title">Check / Resolved</div>
+        <p class="desc">Glossy emerald-teal badge with bold white checkmark for verified items or completed revisions.</p>
+      </div>
+      <div class="sizes-box light">
+        <div class="sz"><svg viewBox="0 0 48 48" width="24" height="24"><use href="#icon-check"/></svg><span>24 px</span></div>
+        <div class="sz"><svg viewBox="0 0 48 48" width="44" height="44"><use href="#icon-check"/></svg><span>44 px</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Shared SVG Symbol Definitions (exact self-contained vector designs) -->
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <defs>
+    <!-- 1. WARNING ICON DEFS -->
+    <linearGradient id="warn-fill" x1="25%" y1="12%" x2="78%" y2="92%">
+      <stop offset="0%" stop-color="#ffd95a"/>
+      <stop offset="52%" stop-color="#f7ad22"/>
+      <stop offset="100%" stop-color="#e3880b"/>
+    </linearGradient>
+    <radialGradient id="soft-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="70%" stop-color="#000000" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 2. TIP / LIGHT BULB DEFS -->
+    <radialGradient id="bulb-glass" cx="38%" cy="32%" r="64%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#f1f4fa"/>
+      <stop offset="82%" stop-color="#d5ddeb"/>
+      <stop offset="100%" stop-color="#b4bfd1"/>
+    </radialGradient>
+    <radialGradient id="bulb-glow" cx="50%" cy="44%" r="45%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bulb-base" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8b94a3"/>
+      <stop offset="28%" stop-color="#eef2f7"/>
+      <stop offset="62%" stop-color="#adb5c2"/>
+      <stop offset="100%" stop-color="#5d6573"/>
+    </linearGradient>
+
+    <!-- 3. PINNED STICKY NOTE DEFS -->
+    <linearGradient id="note-paper" x1="12%" y1="8%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#fdf9d4"/>
+      <stop offset="68%" stop-color="#f4eb9e"/>
+      <stop offset="100%" stop-color="#dfd374"/>
+    </linearGradient>
+    <radialGradient id="pin-red" cx="34%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#ff8a75"/>
+      <stop offset="32%" stop-color="#ec2d1e"/>
+      <stop offset="78%" stop-color="#b9160d"/>
+      <stop offset="100%" stop-color="#750d07"/>
+    </radialGradient>
+
+    <!-- OPTIONAL COMPANION DEFS -->
+    <radialGradient id="q-blue" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="45%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </radialGradient>
+    <radialGradient id="imp-red" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#fda4af"/>
+      <stop offset="45%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#881337"/>
+    </radialGradient>
+    <radialGradient id="chk-green" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="45%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#14532d"/>
+    </radialGradient>
+  </defs>
+
+  <!-- ICON 1: WARNING TRIANGLE -->
+  <symbol id="icon-warning" viewBox="0 0 48 48">
+    <ellipse cx="24.5" cy="41.8" rx="17" ry="3.6" fill="url(#soft-shadow)"/>
+    <!-- Plump rounded warning triangle with thick black outline -->
+    <path d="M24 6.8 C27.2 6.8 29.6 8.8 31.8 12.8 L40.6 28.8 C43.0 33.2 41.3 38.6 36.2 39.2 C32.0 39.7 16.0 39.7 11.8 39.2 C6.7 38.6 5.0 33.2 7.4 28.8 L16.2 12.8 C18.4 8.8 20.8 6.8 24 6.8 Z"
+          fill="url(#warn-fill)" stroke="#111111" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <!-- Subtle inner top highlight sheen -->
+    <path d="M24 10.6 C25.7 10.6 27.1 11.8 28.6 14.4 L36.6 29.0 C37.2 30.1 36.8 31.1 35.8 31.2"
+          fill="none" stroke="#fff7c2" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>
+    <!-- Bold tapered exclamation stem -->
+    <path d="M21.9 18.2 C21.8 16.8 22.8 15.8 24 15.8 C25.2 15.8 26.2 16.8 26.1 18.2 L25.4 27.2 C25.3 28.2 24.7 28.8 24 28.8 C23.3 28.8 22.7 28.2 22.6 27.2 Z"
+          fill="#111111"/>
+    <!-- Bold exclamation dot -->
+    <circle cx="24" cy="33.5" r="2.45" fill="#111111"/>
+  </symbol>
+
+  <!-- ICON 2: TIP / LIGHT BULB -->
+  <symbol id="icon-tip" viewBox="0 0 48 48">
+    <ellipse cx="24" cy="44.2" rx="9.5" ry="2.4" fill="url(#soft-shadow)"/>
+    <!-- Glass bulb body -->
+    <path d="M24 4.2 C15.4 4.2 9.4 10.5 9.4 18.4 C9.4 23.4 12.1 27.0 14.5 29.8 C15.8 31.3 16.7 32.8 16.9 34.6 L31.1 34.6 C31.3 32.8 32.2 31.3 33.5 29.8 C35.9 27.0 38.6 23.4 38.6 18.4 C38.6 10.5 32.6 4.2 24 4.2 Z"
+          fill="url(#bulb-glass)" stroke="#7c8799" stroke-width="1.5" stroke-linejoin="round"/>
+    <!-- Soft inner glow -->
+    <ellipse cx="22" cy="16.5" rx="9.5" ry="8.5" fill="url(#bulb-glow)"/>
+    <!-- Delicate inner filament & support wires -->
+    <path d="M20.6 34.2 L20.0 23.8 L22.0 21.8 L24.0 23.5 L26.0 21.8 L28.0 23.8 L27.4 34.2"
+          fill="none" stroke="#9aa6ba" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <!-- Glossy glass specular highlight -->
+    <path d="M14.2 16.8 C14.3 11.9 17.6 8.3 22.3 7.7"
+          fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" opacity="0.9"/>
+    <circle cx="14.6" cy="21.0" r="1.25" fill="#ffffff" opacity="0.8"/>
+    <!-- Metallic threaded screw base -->
+    <path d="M16.8 34.3 L31.2 34.3 L30.5 40.6 C30.4 41.5 29.5 42.2 28.4 42.2 L19.6 42.2 C18.5 42.2 17.6 41.5 17.5 40.6 Z"
+          fill="url(#bulb-base)" stroke="#555e6b" stroke-width="1.3" stroke-linejoin="round"/>
+    <!-- Screw thread grooves -->
+    <line x1="17.2" y1="36.6" x2="30.8" y2="36.6" stroke="#535c69" stroke-width="1.15" stroke-linecap="round"/>
+    <line x1="17.5" y1="39.2" x2="30.5" y2="39.2" stroke="#535c69" stroke-width="1.15" stroke-linecap="round"/>
+    <!-- Bottom electrical contact nub -->
+    <path d="M20.5 42.2 L27.5 42.2 L26.3 44.1 C25.9 44.6 25.0 44.8 24 44.8 C23.0 44.8 22.1 44.6 21.7 44.1 Z"
+          fill="#4a515d" stroke="#393f49" stroke-width="0.9" stroke-linejoin="round"/>
+  </symbol>
+
+  <!-- ICON 3: PINNED STICKY NOTE -->
+  <symbol id="icon-note" viewBox="0 0 48 48">
+    <!-- Soft curled-paper shadow -->
+    <path d="M12.5 41.8 Q25.5 45.2 41.0 41.8 L39.5 36.0 L13.5 37.5 Z" fill="url(#soft-shadow)"/>
+    <!-- Curled yellow sticky note square -->
+    <path d="M12.0 13.8 L37.6 13.8 L38.6 37.8 C38.8 39.4 39.2 40.4 39.8 41.1 C33.5 41.8 26.8 40.8 18.8 41.5 C15.2 41.8 12.2 42.2 10.6 42.5 C11.4 38.0 11.8 27.5 12.0 13.8 Z"
+          fill="url(#note-paper)" stroke="#4f4a36" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"/>
+    <!-- Subtle top adhesive crease -->
+    <line x1="13.2" y1="15.8" x2="36.4" y2="15.8" stroke="#ffffff" stroke-width="1.0" opacity="0.7"/>
+    <!-- Handwritten lowercase "note" strokes across middle -->
+    <g fill="none" stroke="#5a5543" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+      <!-- n -->
+      <path d="M15.6 31.8 L15.7 26.8 M15.7 28.4 C16.3 26.8 18.9 26.6 19.3 28.4 L19.4 31.8"/>
+      <!-- o -->
+      <ellipse cx="23.1" cy="29.3" rx="2.0" ry="2.4"/>
+      <!-- t -->
+      <path d="M27.8 24.4 L27.8 31.4 C27.8 32.0 28.6 32.2 29.4 31.9 M26.2 27.1 L29.6 26.9"/>
+      <!-- e -->
+      <path d="M31.5 29.3 L34.9 29.1 C34.9 27.4 33.9 26.8 32.8 26.9 C31.5 27.0 31.1 28.3 31.3 29.8 C31.5 31.4 32.8 32.1 34.7 31.6"/>
+    </g>
+    <!-- Cast shadow of pushpin on the sticky note -->
+    <ellipse cx="20.4" cy="18.2" rx="4.2" ry="2.2" transform="rotate(24 20.4 18.2)" fill="#000000" opacity="0.22"/>
+    <!-- Metallic pin needle entering paper -->
+    <path d="M17.2 15.8 L20.0 18.5" stroke="#3f3d36" stroke-width="2.0" stroke-linecap="round"/>
+    <!-- Glossy 3D red pushpin head -->
+    <circle cx="14.6" cy="12.4" r="6.2" fill="url(#pin-red)" stroke="#4c0d08" stroke-width="1.45"/>
+    <!-- Bright specular highlight on red pin -->
+    <ellipse cx="12.5" cy="10.2" rx="2.2" ry="1.4" transform="rotate(-32 12.5 10.2)" fill="#ffffff" opacity="0.72"/>
+  </symbol>
+
+  <!-- OPTIONAL COMPANION 1: QUESTION -->
+  <symbol id="icon-question" viewBox="0 0 48 48">
+    <ellipse cx="24" cy="42.5" rx="14" ry="3" fill="url(#soft-shadow)"/>
+    <circle cx="24" cy="23" r="17.5" fill="url(#q-blue)" stroke="#172554" stroke-width="2.2"/>
+    <path d="M18.8 18.2 C18.8 14.8 21.2 12.8 24.4 12.8 C27.6 12.8 29.8 14.8 29.8 17.6 C29.8 20.2 28.0 21.4 26.0 22.6 C24.6 23.4 24.0 24.3 24.0 26.0"
+          fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>
+    <circle cx="24.0" cy="31.8" r="2.3" fill="#ffffff"/>
+  </symbol>
+
+  <!-- OPTIONAL COMPANION 2: IMPORTANT / STAR -->
+  <symbol id="icon-important" viewBox="0 0 48 48">
+    <ellipse cx="24" cy="42.5" rx="14" ry="3" fill="url(#soft-shadow)"/>
+    <circle cx="24" cy="23" r="17.5" fill="url(#imp-red)" stroke="#4c0519" stroke-width="2.2"/>
+    <path d="M24 12.0 L27.1 18.6 L34.3 19.5 L29.0 24.5 L30.4 31.6 L24 28.1 L17.6 31.6 L19.0 24.5 L13.7 19.5 L20.9 18.6 Z"
+          fill="#ffffff" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+  </symbol>
+
+  <!-- OPTIONAL COMPANION 3: CHECK / VERIFIED -->
+  <symbol id="icon-check" viewBox="0 0 48 48">
+    <ellipse cx="24" cy="42.5" rx="14" ry="3" fill="url(#soft-shadow)"/>
+    <circle cx="24" cy="23" r="17.5" fill="url(#chk-green)" stroke="#052e16" stroke-width="2.2"/>
+    <path d="M16.2 23.6 L21.6 29.0 L32.4 17.2"
+          fill="none" stroke="#ffffff" stroke-width="4.0" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+</svg>
+</body>
+</html>

@@ -17,6 +17,8 @@ pub mod formats;
 pub mod formats_extra;
 pub mod forms;
 pub mod headers;
+pub mod markdown_math;
+pub mod markdown_pdf;
 pub mod notebook;
 mod oplog;
 pub mod outline;

@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <!-- Soft bottom drop shadow -->
+    <radialGradient id="nv2-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.33"/>
+      <stop offset="70%" stop-color="#000000" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Glossy rounded sticky-note pad body -->
+    <linearGradient id="nv2-body" x1="15%" y1="10%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#fefce8"/>
+      <stop offset="52%" stop-color="#fef08a"/>
+      <stop offset="100%" stop-color="#f6d242"/>
+    </linearGradient>
+    <!-- Soft honey-gold top adhesive header band -->
+    <linearGradient id="nv2-header" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+    <!-- Subtle bottom-right lifted curl highlight -->
+    <linearGradient id="nv2-curl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fef9c3" stop-opacity="0"/>
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#d97706" stop-opacity="0.34"/>
+    </linearGradient>
+    <!-- Classic red pushpin head (SumatraPDF silhouette) -->
+    <linearGradient id="nv2-pin-cap" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#ffaa96"/>
+      <stop offset="34%" stop-color="#f43526"/>
+      <stop offset="80%" stop-color="#be1612"/>
+      <stop offset="100%" stop-color="#7f0e0b"/>
+    </linearGradient>
+    <linearGradient id="nv2-pin-body" x1="14%" y1="0%" x2="86%" y2="100%">
+      <stop offset="0%" stop-color="#ff8672"/>
+      <stop offset="40%" stop-color="#e1261b"/>
+      <stop offset="82%" stop-color="#a8130f"/>
+      <stop offset="100%" stop-color="#700b09"/>
+    </linearGradient>
+    <linearGradient id="nv2-needle" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="45%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <!-- Clip path for clean top adhesive header band -->
+    <clipPath id="nv2-pad-clip">
+      <path d="M13.0 14.5 L35.0 14.5 C37.6 14.5 39.6 16.5 39.6 19.1 L39.6 36.8 C39.6 39.4 37.8 41.2 35.2 41.7 C29.5 42.4 18.5 42.4 12.8 41.7 C10.2 41.2 8.4 39.4 8.4 36.8 L8.4 19.1 C8.4 16.5 10.4 14.5 13.0 14.5 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Soft lifted paper shadow -->
+  <ellipse cx="24.0" cy="43.5" rx="16.0" ry="2.8" fill="url(#nv2-shadow)"/>
+
+  <!-- Modern glossy rounded sticky-note pad -->
+  <path d="M13.0 14.5 L35.0 14.5 C37.6 14.5 39.6 16.5 39.6 19.1 L39.6 36.8 C39.6 39.4 37.8 41.2 35.2 41.7 C29.5 42.4 18.5 42.4 12.8 41.7 C10.2 41.2 8.4 39.4 8.4 36.8 L8.4 19.1 C8.4 16.5 10.4 14.5 13.0 14.5 Z"
+        fill="url(#nv2-body)"/>
+
+  <!-- Top adhesive header band + subtle bottom curl gloss clipped to pad -->
+  <g clip-path="url(#nv2-pad-clip)">
+    <rect x="8.0" y="14.2" width="32.0" height="7.8" fill="url(#nv2-header)"/>
+    <line x1="8.0" y1="22.0" x2="40.0" y2="22.0" stroke="#b47b09" stroke-width="1.15" opacity="0.65"/>
+    <!-- Glossy top highlight arc -->
+    <rect x="10.2" y="15.8" width="27.6" height="2.0" rx="1.0" fill="#ffffff" opacity="0.52"/>
+    <!-- Subtle bottom-right lifted curl sheen -->
+    <path d="M25.5 42.5 C31.0 40.9 36.2 38.0 39.8 33.8 L40.2 42.5 Z" fill="url(#nv2-curl)"/>
+  </g>
+
+  <!-- Crisp outer border of sticky pad -->
+  <path d="M13.0 14.5 L35.0 14.5 C37.6 14.5 39.6 16.5 39.6 19.1 L39.6 36.8 C39.6 39.4 37.8 41.2 35.2 41.7 C29.5 42.4 18.5 42.4 12.8 41.7 C10.2 41.2 8.4 39.4 8.4 36.8 L8.4 19.1 C8.4 16.5 10.4 14.5 13.0 14.5 Z"
+        fill="none" stroke="#6b4a12" stroke-width="1.9" stroke-linejoin="round"/>
+
+  <!-- Ultra-legible note text lines -->
+  <g stroke="#714b12" stroke-width="2.35" stroke-linecap="round">
+    <line x1="14.2" y1="27.2" x2="33.8" y2="27.2"/>
+    <line x1="14.2" y1="32.5" x2="33.8" y2="32.5"/>
+    <line x1="14.2" y1="37.7" x2="25.8" y2="37.7"/>
+  </g>
+
+  <!-- Subtle shadow & pinhole under the centered-top pushpin -->
+  <ellipse cx="25.2" cy="20.1" rx="6.0" ry="2.1" transform="rotate(10 25.2 20.1)" fill="#5c3a08" opacity="0.26"/>
+  <circle cx="22.8" cy="21.5" r="1.4" fill="#5c3a08" opacity="0.58"/>
+
+  <!-- Centered-top SumatraPDF Enhanced red pushpin (+15 deg jaunty tilt) -->
+  <g transform="translate(24.0 17.0) rotate(15) scale(0.97)">
+    <!-- Steel needle piercing into header band -->
+    <path d="M-1.25 0.6 L1.25 0.6 L0.4 5.0 C0.28 5.55 -0.28 5.55 -0.4 5.0 Z"
+          fill="url(#nv2-needle)" stroke="#334155" stroke-width="0.95" stroke-linejoin="round"/>
+    <!-- Flared SumatraPDF soft pushpin neck & skirt -->
+    <path d="M-3.0 -8.4 L-3.0 -4.8 C-3.0 -3.6 -6.8 -3.0 -6.8 -0.4 L-6.8 0.8 L6.8 0.8 L6.8 -0.4 C6.8 -3.0 3.0 -3.6 3.0 -4.8 L3.0 -8.4 Z"
+          fill="url(#nv2-pin-body)" stroke="#580c09" stroke-width="1.45" stroke-linejoin="round"/>
+    <!-- Rounded pill cap -->
+    <rect x="-5.6" y="-13.0" width="11.2" height="5.0" rx="2.5"
+          fill="url(#nv2-pin-cap)" stroke="#580c09" stroke-width="1.45"/>
+    <!-- Glossy specular highlights -->
+    <rect x="-3.8" y="-11.9" width="6.0" height="1.6" rx="0.8" fill="#ffffff" opacity="0.72"/>
+    <path d="M-4.7 -0.8 C-4.2 -2.2 -2.4 -2.8 -1.8 -3.8" fill="none" stroke="#ffffff" stroke-width="1.15" stroke-linecap="round" opacity="0.6"/>
+  </g>
+</svg>

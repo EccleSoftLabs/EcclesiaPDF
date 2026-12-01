@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="note-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="70%" stop-color="#000000" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="note-paper" x1="12%" y1="8%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#fdf9d4"/>
+      <stop offset="68%" stop-color="#f4eb9e"/>
+      <stop offset="100%" stop-color="#dfd374"/>
+    </linearGradient>
+    <linearGradient id="pin-body-red" x1="18%" y1="10%" x2="88%" y2="90%">
+      <stop offset="0%" stop-color="#ff6b57"/>
+      <stop offset="38%" stop-color="#e3291c"/>
+      <stop offset="78%" stop-color="#b4150c"/>
+      <stop offset="100%" stop-color="#760b06"/>
+    </linearGradient>
+    <radialGradient id="pin-cap-red" cx="34%" cy="28%" r="68%">
+      <stop offset="0%" stop-color="#ff9985"/>
+      <stop offset="30%" stop-color="#f03324"/>
+      <stop offset="74%" stop-color="#b8160d"/>
+      <stop offset="100%" stop-color="#6e0a05"/>
+    </radialGradient>
+    <linearGradient id="pin-steel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e8edf5"/>
+      <stop offset="50%" stop-color="#8b94a3"/>
+      <stop offset="100%" stop-color="#3a404a"/>
+    </linearGradient>
+  </defs>
+  <!-- Exact original sticky note shadow & paper -->
+  <path d="M12.5 41.8 Q25.5 45.2 41.0 41.8 L39.5 36.0 L13.5 37.5 Z" fill="url(#note-shadow)"/>
+  <path d="M12.0 13.8 L37.6 13.8 L38.6 37.8 C38.8 39.4 39.2 40.4 39.8 41.1 C33.5 41.8 26.8 40.8 18.8 41.5 C15.2 41.8 12.2 42.2 10.6 42.5 C11.4 38.0 11.8 27.5 12.0 13.8 Z"
+        fill="url(#note-paper)" stroke="#4f4a36" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"/>
+  <line x1="13.2" y1="15.8" x2="36.4" y2="15.8" stroke="#ffffff" stroke-width="1.0" opacity="0.7"/>
+  <!-- Exact original hand-lettered "note" -->
+  <g fill="none" stroke="#5a5543" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M15.6 31.8 L15.7 26.8 M15.7 28.4 C16.3 26.8 18.9 26.6 19.3 28.4 L19.4 31.8"/>
+    <ellipse cx="23.1" cy="29.3" rx="2.0" ry="2.4"/>
+    <path d="M27.8 24.4 L27.8 31.4 C27.8 32.0 28.6 32.2 29.4 31.9 M26.2 27.1 L29.6 26.9"/>
+    <path d="M31.5 29.3 L34.9 29.1 C34.9 27.4 33.9 26.8 32.8 26.9 C31.5 27.0 31.1 28.3 31.3 29.8 C31.5 31.4 32.8 32.1 34.7 31.6"/>
+  </g>
+  <!-- Cast shadow on note paper -->
+  <ellipse cx="20.6" cy="19.8" rx="4.5" ry="2.2" transform="rotate(-19.0 20.6 19.8)" fill="#000000" opacity="0.24"/>
+  <!-- Pin hole dot -->
+  <circle cx="17.0" cy="18.8" r="1.1" fill="#3a3322" opacity="0.72"/>
+  <!-- Pin Type 2: SumatraPDF Enhanced Sculpted Pushpin (PinnedNoteIcon.h geometry) -->
+  <g transform="translate(17.00, 18.80) rotate(-38) scale(0.840) translate(-12.0, -23.6)">
+    <!-- Steel needle -->
+    <path d="M13.3 18.6 L14.9 19.3 L12.0 24.0 Z" fill="url(#pin-steel)" stroke="#2c313a" stroke-width="0.75" stroke-linejoin="round"/>
+    <!-- Sculpted tapered pin barrel & flange -->
+    <path d="M9.6 15.2 L12.8 6.2 L18.2 7.2 L17.2 17.2 L14.0 20.1 Z"
+          fill="url(#pin-body-red)" stroke="#52120b" stroke-width="1.25" stroke-linejoin="round"/>
+    <!-- Domed SumatraPDF pin head -->
+    <path d="M12.8 6.2 C11.7 0.2 21.0 0.2 21.0 5.3 C21.0 8.5 18.0 11.4 15.8 10.3 Z"
+          fill="url(#pin-cap-red)" stroke="#52120b" stroke-width="1.25" stroke-linejoin="round"/>
+    <!-- Glossy highlights -->
+    <ellipse cx="15.8" cy="4.2" rx="2.3" ry="1.2" transform="rotate(-20 15.8 4.2)" fill="#ffffff" opacity="0.75"/>
+    <path d="M12.4 13.6 L14.0 8.8" stroke="#ffb3a3" stroke-width="0.95" stroke-linecap="round" opacity="0.6"/>
+  </g>
+</svg>

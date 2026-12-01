@@ -9,6 +9,7 @@
 
 use ecclesia_core::transform::Rotation;
 use ecclesia_features::annotate::edit::Grip;
+use ecclesia_features::annotate::lasso::GROUP;
 use ecclesia_mupdf::{PagePoint, PageRect};
 use serde_json::Value;
 
@@ -144,14 +145,43 @@ impl<H: Host> PageCanvas<H> {
         Some(grip_cursor(grip, self.view.rotation))
     }
 
-    /// Page, id and bounds of the single selected annotation when exactly one annotation is
-    /// selected and no drag is under way, for anchoring the external floating selection popup.
-    pub(super) fn single_selected_bounds(&self) -> Option<(usize, &str, PageRect)> {
-        if self.selected.drag.is_some() || self.selected.items.len() != 1 {
+    /// Page, id, selected annotation count, and bounds of the selected annotation(s) when at least
+    /// one annotation is selected and no drag, lasso loop, or marquee is under way, for anchoring
+    /// the external floating selection popup.
+    pub(super) fn selected_popup_bounds(&self) -> Option<(usize, &str, usize, PageRect)> {
+        if self.selected.drag.is_some()
+            || self.selected.looping.is_some()
+            || self.selected.marquee.is_some()
+            || self.selected.items.is_empty()
+        {
             return None;
         }
-        let item = self.selected.items.first()?;
-        Some((self.selected.page, item.id.as_str(), item.bounds))
+        let first = self.selected.items.first()?;
+        if self.selected.items.len() == 1 {
+            return Some((self.selected.page, first.id.as_str(), 1, first.bounds));
+        }
+        if first.id == GROUP {
+            let count = (self.selected.items.len() - 1).max(1);
+            Some((self.selected.page, first.id.as_str(), count, first.bounds))
+        } else {
+            let bounds = self
+                .selected
+                .items
+                .iter()
+                .map(|item| item.bounds)
+                .reduce(|a, b| PageRect {
+                    x0: a.x0.min(b.x0),
+                    y0: a.y0.min(b.y0),
+                    x1: a.x1.max(b.x1),
+                    y1: a.y1.max(b.y1),
+                })?;
+            Some((
+                self.selected.page,
+                first.id.as_str(),
+                self.selected.items.len(),
+                bounds,
+            ))
+        }
     }
 
     /// The left button went down at client pixel (`x`, `y`): on a selected annotation's grip, or inside one, a drag

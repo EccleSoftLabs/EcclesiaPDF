@@ -757,7 +757,12 @@ mod tests {
             "four crisp rectangular border edges drawn"
         );
 
-        canvas.mark_with_color(Markup::Highlight, Some(0xFF_CA28), NoteMode::Plain);
+        canvas.mark_with_color(
+            Markup::Highlight,
+            Some(0xFF_CA28),
+            NoteMode::Plain,
+            Some("CalloutIdea".to_owned()),
+        );
         assert!(!canvas.has_block_selection());
 
         let events = canvas.host().take_events();
@@ -768,6 +773,7 @@ mod tests {
         assert_eq!(markup.1["kind"], "highlight");
         assert_eq!(markup.1["block"], true);
         assert_eq!(markup.1["note"], false);
+        assert_eq!(markup.1["icon"], "CalloutIdea");
         let pages = markup.1["pages"].as_array().expect("pages array");
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0]["page"], 0);

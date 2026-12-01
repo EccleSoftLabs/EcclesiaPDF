@@ -9,6 +9,7 @@
 //! `annotate::markup`, `annotate::replace`, `annotate::colors`, `annotate::notes`, `annotate::sticky` and
 //! `annotate::freetext` and `annotate::shapes`.
 
+pub(crate) mod callout;
 pub(crate) mod colors;
 mod exchange;
 pub(crate) mod favorites;
@@ -95,7 +96,7 @@ pub(crate) enum Placing {
     Tape,
 }
 
-/// Which color channel of a clicked highlight or block highlight the custom color dialog edits.
+/// Which color channel of a clicked highlight, block highlight, or lasso selection the custom color dialog edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetColorSlot {
     /// Text markup color (highlight, underline, squiggly, or strikeout).
@@ -104,6 +105,8 @@ pub(crate) enum TargetColorSlot {
     BlockFill,
     /// Block highlight border/edge color.
     BlockEdge,
+    /// All currently selected / lassoed annotations.
+    Selection,
 }
 
 /// A pane's annotating: its document's edits, the replacement or insertion waiting for its text, the tool whose
@@ -116,8 +119,8 @@ pub(crate) struct AnnotateState {
     asking: Signal<Option<replace::Request>>,
     /// The tool the colour dialog opened on (A.3).
     picking: Signal<Option<ColorTool>>,
-    /// Optional clicked highlight target and color channel being edited by the custom colour dialog.
-    picking_target: Signal<Option<(Target, TargetColorSlot)>>,
+    /// Optional clicked highlight target (or selection) and color channel being edited by the custom colour dialog.
+    picking_target: Signal<Option<(Option<Target>, TargetColorSlot)>>,
     /// The note open in the inspector (A.4).
     noting: Signal<Option<note::Noting>>,
     /// Its text as typed, saved when the reader is done.
@@ -126,9 +129,16 @@ pub(crate) struct AnnotateState {
     reveals: Signal<u64>,
     /// What the next click on the page places (A.5, A.6), if anything.
     placing: Signal<Option<Placing>>,
-    /// The pages in view, whose notes the margin column shows (A.11), and how each one's points map to the screen.
+    /// The pages in view, whose notes the margin column shows (A.11), and how each one's points map to the screen
+    /// together with `(page_w, page_h)` in page points.
     shown_pages: Signal<Vec<usize>>,
-    page_maps: Signal<Vec<(usize, ToScreen)>>,
+    page_maps: Signal<Vec<(usize, ToScreen, f32, f32)>>,
+    /// Most recently reported canvas viewport size in logical DIPs, used when opening callout cards from margin icons.
+    last_viewport: Signal<(f32, f32)>,
+    /// Optional callout icon queued when a reader picks one of the 9 callout types from the selection popup.
+    pending_callout_icon: Signal<Option<callout::CommentKind>>,
+    /// One-shot target whose inline Callout Card should stay open across the next `selectionPopup` round-trip.
+    pending_open_callout: Signal<Option<Target>>,
     /// The annotations selected on the pages (A.13), all on one page.
     selected: Signal<Vec<Target>>,
     /// The annotation list (A.14).
@@ -202,6 +212,9 @@ impl AnnotateState {
             placing: signal(None),
             shown_pages: signal(Vec::new()),
             page_maps: signal(Vec::new()),
+            last_viewport: signal((1200.0, 800.0)),
+            pending_callout_icon: signal(None),
+            pending_open_callout: signal(None),
             selected: signal(Vec::new()),
             listing: list::Listing::new(),
             stamp: signal(stamps::Choice::default()),
@@ -242,8 +255,89 @@ impl AnnotateState {
 
     /// Hides the floating text-selection popup and closes any open inline comment card immediately.
     pub(crate) fn dismiss_selection_popup(self) {
+        self.pending_open_callout.set(None);
         self.popup_comment_open.set(false);
         self.selection_popup.set(None);
+    }
+
+    /// Snapshot of currently visible page transforms `(page, to_screen, page_w, page_h)` (tracked).
+    pub(crate) fn page_maps_snapshot(self) -> Vec<(usize, ToScreen, f32, f32)> {
+        self.page_maps.get()
+    }
+
+    /// Queues a callout comment kind for the next `markup` event triggered from the callout picker.
+    pub(crate) fn set_pending_callout_icon(self, kind: Option<callout::CommentKind>) {
+        self.pending_callout_icon.set(kind);
+    }
+
+    /// Computes a [`selection_popup::SelectionPopupAnchor`] for `annotation` using the latest visible
+    /// page transform in `page_maps`, or `None` if its page is not currently mapped.
+    fn anchor_for_annotation(
+        self,
+        annotation: &Annotation,
+        view_w: f32,
+        view_h: f32,
+    ) -> Option<selection_popup::SelectionPopupAnchor> {
+        let bounds = edit::bounds(annotation)?;
+        let to_screen = untracked(|| {
+            self.page_maps.with(|maps| {
+                maps.iter()
+                    .find(|(page, ..)| *page == annotation.page)
+                    .map(|(_, map, ..)| *map)
+            })
+        })?;
+        let corners = edit::corners(bounds).map(|pt| to_screen.apply(pt));
+        let min_x = corners.iter().map(|p| p.0).reduce(f32::min)?;
+        let max_x = corners.iter().map(|p| p.0).reduce(f32::max)?;
+        let min_y = corners.iter().map(|p| p.1).reduce(f32::min)?;
+        let max_y = corners.iter().map(|p| p.1).reduce(f32::max)?;
+        Some(selection_popup::SelectionPopupAnchor {
+            x: (min_x + max_x) * 0.5,
+            top_y: min_y,
+            bottom_y: max_y,
+            view_w: view_w.max(360.0),
+            view_h: view_h.max(240.0),
+            editable: self.editing.can_edit(),
+            block: annotation.block_highlight.is_some(),
+            annotation: Some(Target {
+                page: annotation.page,
+                id: annotation.id.clone(),
+            }),
+            annotation_count: 1,
+        })
+    }
+
+    /// Selects `target` and opens its styled inline Callout Card directly over the page canvas.
+    pub(crate) fn open_callout_card(self, target: &Target) {
+        let Some(annotation) = self.annotation(target) else {
+            return;
+        };
+        let (view_w, view_h) = untracked(|| self.last_viewport.get());
+        let anchor = self
+            .anchor_for_annotation(&annotation, view_w, view_h)
+            .or_else(|| {
+                untracked(|| self.selection_popup.get()).map(|mut prev| {
+                    prev.annotation = Some(target.clone());
+                    prev.annotation_count = 1;
+                    prev.editable = self.editing.can_edit();
+                    prev.block = annotation.block_highlight.is_some();
+                    prev
+                })
+            });
+        let selection_changed = untracked(|| {
+            self.selected
+                .with(|sel| sel.as_slice() != std::slice::from_ref(target))
+        });
+        if selection_changed {
+            self.selected.set(vec![target.clone()]);
+            self.pending_open_callout.set(Some(target.clone()));
+        } else {
+            self.pending_open_callout.set(None);
+        }
+        if let Some(anchor) = anchor {
+            self.selection_popup.set(Some(anchor));
+        }
+        self.popup_comment_open.set(true);
     }
 
     /// Whether the inline quick-comment card below the clicked-highlight popup is open (tracked).
@@ -823,6 +917,15 @@ impl AnnotateState {
         );
     }
 
+    /// Updates `target`'s callout comment type (`annotation.icon`) and paired highlight color as one
+    /// undoable edit.
+    pub(crate) fn set_target_comment_kind(self, target: &Target, kind: callout::CommentKind) {
+        let rgb = ToolStyle::new(kind.highlight_hex(), 0.5).rgb();
+        self.change_target(target, t!("annotate.callout.kind_edit"), |annotation| {
+            markup::set_icon_and_color(annotation, kind.pdf_name(), rgb)
+        });
+    }
+
     /// Converts `target`'s text markup style (highlight, underline, squiggly, or strikeout) as one undoable edit.
     pub(crate) fn set_target_markup_kind(self, target: &Target, kind: Markup) {
         self.change_target(
@@ -899,8 +1002,15 @@ impl AnnotateState {
 
     /// Opens the colour dialog targeting `target`'s `slot` color channel.
     pub(crate) fn pick_for_target(self, target: Target, slot: TargetColorSlot, tool: ColorTool) {
-        self.picking_target.set(Some((target, slot)));
+        self.picking_target.set(Some((Some(target), slot)));
         self.picking.set(Some(tool));
+    }
+
+    /// Opens the colour dialog targeting all currently selected / lassoed annotations.
+    pub(crate) fn pick_for_selection(self) {
+        self.picking_target
+            .set(Some((None, TargetColorSlot::Selection)));
+        self.picking.set(Some(ColorTool::Shape));
     }
 
     /// The canvas's `annotationColors` prop.
@@ -931,12 +1041,19 @@ impl AnnotateState {
             "margin" => self.margin_moved(&event.data),
             "selectionPopup" => {
                 let next = selection_popup::SelectionPopupAnchor::parse(&event.data);
+                if let Some(ref anchor) = next {
+                    self.last_viewport.set((anchor.view_w, anchor.view_h));
+                }
                 let prev_target = untracked(|| {
                     self.selection_popup
                         .with(|anchor| anchor.as_ref().and_then(|a| a.annotation.clone()))
                 });
                 let next_target = next.as_ref().and_then(|a| a.annotation.clone());
-                if prev_target != next_target {
+                let pending_callout = untracked(|| self.pending_open_callout.get());
+                if next_target.is_some() && next_target == pending_callout {
+                    self.pending_open_callout.set(None);
+                    self.popup_comment_open.set(true);
+                } else if prev_target != next_target {
                     self.popup_comment_open.set(false);
                 }
                 self.selection_popup.set(next);
@@ -977,10 +1094,18 @@ impl AnnotateState {
         };
         let author = author();
         let kind = request.kind;
+        let pending_icon = untracked(|| self.pending_callout_icon.get());
+        self.pending_callout_icon.set(None);
+        let icon_owned = request
+            .icon
+            .clone()
+            .or_else(|| pending_icon.map(|k| k.pdf_name().to_owned()));
+        let has_icon = icon_owned.is_some();
         let marking = Marking {
             kind,
             style: style(request.color, request.opacity),
             author: &author,
+            icon: icon_owned.as_deref(),
         };
         let noted = data.get("note").and_then(JsonValue::as_bool) == Some(true);
         // Drop the MuPDF mutex before calling `place_changes`, which locks it again to read layers.
@@ -988,8 +1113,8 @@ impl AnnotateState {
         let changes = self.place_changes(raw_changes);
         let target = notes::marked(&changes);
         let made = self.editing.apply(&Operation::new(name(kind), changes));
-        if let (true, true, Some(target)) = (made, noted, target) {
-            self.open_note(&target);
+        if let (true, true, Some(target)) = (made, noted || has_icon, target) {
+            self.open_callout_card(&target);
         }
     }
 
@@ -1018,15 +1143,15 @@ impl AnnotateState {
     }
 }
 
-/// The colour dialog (A.3), on the tool it was opened for (or targeting a clicked highlight's color channel).
+/// The colour dialog (A.3), on the tool it was opened for (or targeting a clicked highlight or lasso selection).
 pub(crate) fn color_dialog(state: AnnotateState) -> impl IntoElement {
     let target_pick = untracked(|| state.picking_target.get());
     let initial_color = target_pick.as_ref().and_then(|(target, slot)| {
-        let annotation = state.annotation(target)?;
         let rgb = match slot {
-            TargetColorSlot::Highlight => annotation.style.color,
-            TargetColorSlot::BlockFill => annotation.fill,
-            TargetColorSlot::BlockEdge => annotation.style.color,
+            TargetColorSlot::Selection => state.selection().into_iter().find_map(|a| a.style.color),
+            TargetColorSlot::Highlight => state.annotation(target.as_ref()?)?.style.color,
+            TargetColorSlot::BlockFill => state.annotation(target.as_ref()?)?.fill,
+            TargetColorSlot::BlockEdge => state.annotation(target.as_ref()?)?.style.color,
         }?;
         Some(note::packed(rgb))
     });
@@ -1040,14 +1165,23 @@ pub(crate) fn color_dialog(state: AnnotateState) -> impl IntoElement {
             if let Some((target, slot)) = untracked(|| state.picking_target.get()) {
                 state.picking_target.set(None);
                 match slot {
+                    TargetColorSlot::Selection => {
+                        state.recolor_selection_hex(style.color);
+                    }
                     TargetColorSlot::Highlight => {
-                        state.recolor_target_highlight(&target, style.color);
+                        if let Some(target) = target {
+                            state.recolor_target_highlight(&target, style.color);
+                        }
                     }
                     TargetColorSlot::BlockFill => {
-                        state.set_target_block_fill(&target, Some(style.color));
+                        if let Some(target) = target {
+                            state.set_target_block_fill(&target, Some(style.color));
+                        }
                     }
                     TargetColorSlot::BlockEdge => {
-                        state.set_target_block_edge(&target, Some(style.color));
+                        if let Some(target) = target {
+                            state.set_target_block_edge(&target, Some(style.color));
+                        }
                     }
                 }
             }
@@ -1288,6 +1422,7 @@ mod tests {
             kind: text_request.kind,
             style: style(text_request.color, text_request.opacity),
             author: "tester",
+            icon: None,
         };
 
         // Regression check: collecting changes releases `shared` before reading layers (no mutex self-deadlock).

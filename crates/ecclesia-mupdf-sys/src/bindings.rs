@@ -1294,6 +1294,22 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn ex_html_to_paged_pdf(
+        ctx: *mut fz_context,
+        html: *const ::core::ffi::c_char,
+        css: *const ::core::ffi::c_char,
+        page_w: f32,
+        page_h: f32,
+        margin_x: f32,
+        margin_top: f32,
+        margin_bottom: f32,
+        font_size: f32,
+        page_numbers: ::core::ffi::c_int,
+        out: *mut *mut fz_buffer,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
     pub fn ex_buffer_data(
         ctx: *mut fz_context,
         buf: *mut fz_buffer,

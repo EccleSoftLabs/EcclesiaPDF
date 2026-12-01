@@ -116,11 +116,30 @@ impl AnnotateState {
     }
 
     /// Gives the selection the colour `rgb`.
-    fn recolor_selection(self, rgb: [f32; 3]) {
+    pub(crate) fn recolor_selection(self, rgb: [f32; 3]) {
         self.apply(
             t!("select.recolor"),
             model::recolored(&self.selection(), rgb),
         );
+    }
+
+    /// Gives the selection the `0xRRGGBB` colour `hex`.
+    pub(crate) fn recolor_selection_hex(self, hex: u32) {
+        self.recolor_selection(ToolStyle::new(hex, 1.0).rgb());
+    }
+
+    /// Summary of the current annotation selection for floating popups: `(count, can_rotate, has_width)`.
+    pub(crate) fn selected_annotations_info(self) -> (usize, bool, bool) {
+        let selection = self.selection();
+        let count = selection.len();
+        let can_rotate = count > 0 && selection.iter().all(model::can_rotate);
+        let has_width = selection.iter().any(|a| a.shape.has_width());
+        (count, can_rotate, has_width)
+    }
+
+    /// Copies the currently selected annotations to the app & system clipboards.
+    pub(crate) fn copy_selected(self) {
+        self.copy();
     }
 
     /// Duplicates the selection a little down and right, and selects the copies; the clipboard keeps what it had.

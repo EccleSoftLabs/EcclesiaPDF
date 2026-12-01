@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <!-- Ground shadow under sticky note -->
+    <radialGradient id="nv1-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.32"/>
+      <stop offset="70%" stop-color="#000000" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Warm cream-butter sticky paper -->
+    <linearGradient id="nv1-paper" x1="10%" y1="6%" x2="90%" y2="96%">
+      <stop offset="0%" stop-color="#fffde4"/>
+      <stop offset="48%" stop-color="#fef08a"/>
+      <stop offset="100%" stop-color="#f2cf46"/>
+    </linearGradient>
+    <!-- Peeled corner underside gradient -->
+    <linearGradient id="nv1-fold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fef9c3"/>
+      <stop offset="45%" stop-color="#eab308"/>
+      <stop offset="100%" stop-color="#b47808"/>
+    </linearGradient>
+    <!-- Glossy SumatraPDF red/coral pushpin cap -->
+    <linearGradient id="nv1-pin-cap" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#ffaa94"/>
+      <stop offset="34%" stop-color="#f43c2c"/>
+      <stop offset="80%" stop-color="#c41914"/>
+      <stop offset="100%" stop-color="#840f0b"/>
+    </linearGradient>
+    <!-- Pushpin neck & flared collar -->
+    <linearGradient id="nv1-pin-body" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#ff8672"/>
+      <stop offset="38%" stop-color="#e52a1e"/>
+      <stop offset="78%" stop-color="#b01410"/>
+      <stop offset="100%" stop-color="#760d0a"/>
+    </linearGradient>
+    <!-- Metallic steel pin needle -->
+    <linearGradient id="nv1-needle" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="45%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Soft ground shadow -->
+  <ellipse cx="25.8" cy="43.1" rx="15.5" ry="2.7" fill="url(#nv1-shadow)"/>
+
+  <!-- Sticky note sheet with peeled bottom-right corner -->
+  <path d="M13.5 12.6 L38.7 12.6 C40.3 12.6 41.5 13.8 41.5 15.4 L41.5 32.8 L32.3 42.0 L13.5 42.0 C11.9 42.0 10.7 40.8 10.7 39.2 L10.7 15.4 C10.7 13.8 11.9 12.6 13.5 12.6 Z"
+        fill="url(#nv1-paper)" stroke="#6b4b12" stroke-width="1.85" stroke-linejoin="round"/>
+
+  <!-- Inner top-edge light sheen -->
+  <path d="M13.7 14.4 L38.5 14.4" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" opacity="0.8"/>
+
+  <!-- Subtle shadow cast under the folded corner -->
+  <path d="M31.8 41.3 L30.4 33.4 C30.3 32.4 31.0 31.7 32.0 31.8 L40.8 32.6 L32.3 41.3 Z"
+        fill="#92600a" opacity="0.24"/>
+
+  <!-- Folded / peeled corner flap -->
+  <path d="M32.3 42.0 L32.8 34.4 C32.9 33.3 33.6 32.7 34.7 32.6 L41.5 32.8 Z"
+        fill="url(#nv1-fold)" stroke="#6b4b12" stroke-width="1.65" stroke-linejoin="round"/>
+
+  <!-- Crisp ruled note lines -->
+  <g stroke="#785014" stroke-width="2.2" stroke-linecap="round">
+    <line x1="16.0" y1="25.6" x2="35.8" y2="25.6"/>
+    <line x1="16.0" y1="30.6" x2="35.8" y2="30.6"/>
+    <line x1="16.0" y1="35.6" x2="27.6" y2="35.6"/>
+  </g>
+
+  <!-- Pin cast shadow onto sticky paper -->
+  <ellipse cx="23.2" cy="20.8" rx="5.4" ry="2.3" transform="rotate(14 23.2 20.8)" fill="#5c3a08" opacity="0.25"/>
+  <!-- Tiny pinhole anchor mark -->
+  <circle cx="21.4" cy="21.8" r="1.4" fill="#5c3a08" opacity="0.58"/>
+
+  <!-- SumatraPDF Enhanced soft pushpin silhouette, angled top-left (-35 deg) -->
+  <g transform="translate(18.2 17.6) rotate(-35) scale(1.06)">
+    <!-- Tapered steel needle -->
+    <path d="M-1.2 0 L1.2 0 L0.38 5.2 C0.26 5.75 -0.26 5.75 -0.38 5.2 Z"
+          fill="url(#nv1-needle)" stroke="#334155" stroke-width="0.92" stroke-linejoin="round"/>
+    <!-- Flared waist & bell collar (SumatraPDF PinIconStyle::Soft) -->
+    <path d="M-2.7 -9.2 L-2.7 -5.5 C-2.7 -4.4 -6.2 -3.8 -6.2 -1.1 L-6.2 0.2 L6.2 0.2 L6.2 -1.1 C6.2 -3.8 2.7 -4.4 2.7 -5.5 L2.7 -9.2 Z"
+          fill="url(#nv1-pin-body)" stroke="#5c0d0a" stroke-width="1.38" stroke-linejoin="round"/>
+    <!-- Rounded pill cap -->
+    <rect x="-5.2" y="-13.6" width="10.4" height="4.9" rx="2.45"
+          fill="url(#nv1-pin-cap)" stroke="#5c0d0a" stroke-width="1.38"/>
+    <!-- Specular gloss on cap & collar -->
+    <rect x="-3.5" y="-12.4" width="5.5" height="1.55" rx="0.78" fill="#ffffff" opacity="0.72"/>
+    <path d="M-4.3 -1.2 C-3.9 -2.5 -2.2 -3.1 -1.6 -4.0" fill="none" stroke="#ffffff" stroke-width="1.15" stroke-linecap="round" opacity="0.6"/>
+  </g>
+</svg>

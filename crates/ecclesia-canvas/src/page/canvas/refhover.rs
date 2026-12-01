@@ -7,9 +7,11 @@
 //! renders it on the render pool. The canvas only asks, and draws what comes back.
 //!
 //! Parity with SumatraPDF Enhanced:
-//! - Configurable maximum width as a percentage of page width (`40%..=100%`, default `90%`).
+//! - Configurable maximum initial width as a percentage of page width (`40%..=90%`, default `90%`),
+//!   centered horizontally on the document page.
 //! - Vivid red `0.7 pt` anti-aliased rounded bounding box (`#FF3030`) with rounded corners.
-//! - Interactive edge & corner drag resizing with live flicker-free re-rendering.
+//! - Interactive edge & corner drag resizing (which can expand past `90%` up to the viewport
+//!   margins) with live flicker-free re-rendering.
 //! - Mouse-wheel scrolling (with continuous page rollover) and `Ctrl+wheel` zooming inside the popover.
 
 use std::collections::HashMap;
@@ -196,7 +198,6 @@ enum AskKind {
         region: PageRect,
         base_zoom: f32,
         user_zoom: f32,
-        page_screen_width: f32,
     },
     /// The pointer left: dismiss the popover after [`LINGER`].
     Dismiss,
@@ -250,8 +251,10 @@ struct Rendered {
     base_zoom: f32,
     /// User zoom multiplier (1.0 initially, adjusted via Ctrl+wheel).
     user_zoom: f32,
-    /// Visible width of the source page on screen when opened, for max-width clamping.
-    page_screen_width: f32,
+    /// Source document page (0-based) that triggered this popover, when freshly resolved.
+    src_page: Option<usize>,
+    /// Laid-out screen rectangle of the source document page when asked, in view pixels.
+    page_screen_rect: Option<Rect>,
     /// Whether this result places a fresh popover or refreshes the open frame in place.
     placement: PlacementMode,
 }
@@ -272,15 +275,17 @@ pub(super) struct Popover<I> {
     base_zoom: f32,
     /// User zoom multiplier adjusted by Ctrl+wheel inside the popover.
     user_zoom: f32,
-    /// Visible width of the source page on screen when opened, for max-width clamping.
-    page_screen_width: f32,
+    /// Laid-out screen rectangle of the source document page when opened, for centering and initial width capping.
+    page_screen_rect: Option<Rect>,
+    /// Whether the user has manually resized this popover with the mouse after it opened.
+    user_resized: bool,
 }
 
 /// The canvas's hover state.
 pub(super) struct RefHover<I> {
     /// `None`: hover is off.
     delay: Option<Duration>,
-    /// Maximum popover width as a percentage of page width (`40.0..=100.0`, default `90.0`).
+    /// Maximum initial popover width as a percentage of page width (`40.0..=90.0`, default `90.0`).
     max_width_pct: f32,
     asks: Option<Sender<Ask>>,
     answers: Option<Receiver<Answer>>,
@@ -334,26 +339,41 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
-    /// Sets the maximum reference preview width as a percentage of the page width (`40.0..=100.0`,
-    /// default `90.0`).
+    /// Sets the maximum initial reference preview width as a percentage of the page width
+    /// (`40.0..=90.0`, default `90.0`).
     pub fn set_hover_max_width_pct(&mut self, pct: f32) {
         let clamped = if pct.is_finite() {
             pct.clamp(resolve::MIN_MAX_WIDTH_PCT, resolve::MAX_MAX_WIDTH_PCT)
         } else {
             DEFAULT_MAX_WIDTH_PCT
         };
+        let changed = (self.refhover.max_width_pct - clamped).abs() >= f32::EPSILON;
         self.refhover.max_width_pct = clamped;
-        let Some(page_screen_width) = self.refhover.shown.as_ref().map(|p| p.page_screen_width)
+        if !changed {
+            return;
+        }
+        let Some((page_screen_rect, user_resized)) = self
+            .refhover
+            .shown
+            .as_ref()
+            .map(|p| (p.page_screen_rect, p.user_resized))
         else {
             return;
         };
-        let max_w = self.max_popover_width(Some(page_screen_width));
+        if user_resized {
+            return;
+        }
         let scale = self.dpi_scale();
+        let (view_w, _) = self.viewport_size();
+        let max_w = initial_max_popover_width(view_w, page_screen_rect, clamped, scale);
+        let cap_w = pixel_width_cap(max_w);
         let chrome = PopoverChrome::at_scale(scale);
         let rerender = if let Some(popover) = &mut self.refhover.shown
-            && popover.frame.width() > max_w
+            && popover.frame.width() > cap_w
         {
-            popover.frame.x1 = (popover.frame.x0 + max_w).round();
+            let left = centered_popover_left(view_w, page_screen_rect, cap_w, scale);
+            popover.frame.x0 = left;
+            popover.frame.x1 = left + cap_w;
             let zoom = popover.base_zoom * popover.user_zoom;
             let content = PixelSize::new(
                 (popover.frame.width() - 2.0 * chrome.content_inset).max(1.0),
@@ -362,19 +382,13 @@ impl<H: Host> PageCanvas<H> {
             self.bounds.get(popover.page).copied().map(|bounds| {
                 let region = resolve::resized_region(popover.region, zoom, content, bounds);
                 popover.region = region;
-                (
-                    popover.page,
-                    region,
-                    popover.base_zoom,
-                    popover.user_zoom,
-                    popover.page_screen_width,
-                )
+                (popover.page, region, popover.base_zoom, popover.user_zoom)
             })
         } else {
             None
         };
-        if let Some((page, region, base_zoom, user_zoom, page_w)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom, page_w);
+        if let Some((page, region, base_zoom, user_zoom)) = rerender {
+            self.request_popover_rerender(page, region, base_zoom, user_zoom);
             self.invalidate();
         }
     }
@@ -424,25 +438,14 @@ impl<H: Host> PageCanvas<H> {
                 let scale = self.dpi_scale();
                 let chrome = PopoverChrome::at_scale(scale);
                 let (view_w, view_h) = self.viewport_size();
-                let margin = VIEWPORT_MARGIN * scale;
-                let page_screen_width = self.refhover.shown.as_ref().map(|p| p.page_screen_width);
-                let max_w = self.max_popover_width(page_screen_width);
-                let min_w = (MIN_POPOVER_WIDTH * scale).min(max_w).max(1.0);
-                let max_h = (view_h - 2.0 * margin).max(MIN_POPOVER_HEIGHT * scale);
-                let min_h = (MIN_POPOVER_HEIGHT * scale).min(max_h).max(1.0);
+                let bounds = manual_resize_bounds(view_w, view_h, scale);
                 let dx = x as f32 - drag.start_point.0;
                 let dy = y as f32 - drag.start_point.1;
-                let bounds = ResizeBounds {
-                    min_w,
-                    max_w,
-                    min_h,
-                    max_h,
-                    view_w,
-                    view_h,
-                    margin,
-                };
                 let new_frame = resize_frame(drag.start_frame, drag.edge, dx, dy, bounds);
                 let rerender = if let Some(popover) = &mut self.refhover.shown {
+                    if new_frame != popover.frame {
+                        popover.user_resized = true;
+                    }
                     popover.frame = new_frame;
                     let zoom = popover.base_zoom * popover.user_zoom;
                     let due = drag
@@ -472,7 +475,6 @@ impl<H: Host> PageCanvas<H> {
                                 new_region,
                                 popover.base_zoom,
                                 popover.user_zoom,
-                                popover.page_screen_width,
                             ))
                         } else {
                             None
@@ -484,8 +486,8 @@ impl<H: Host> PageCanvas<H> {
                     None
                 };
                 self.refhover.resizing = Some(drag);
-                if let Some((page, region, base_zoom, user_zoom, page_w)) = rerender {
-                    self.request_popover_rerender(page, region, base_zoom, user_zoom, page_w);
+                if let Some((page, region, base_zoom, user_zoom)) = rerender {
+                    self.request_popover_rerender(page, region, base_zoom, user_zoom);
                 }
                 self.invalidate();
             }
@@ -539,19 +541,13 @@ impl<H: Host> PageCanvas<H> {
                         y: settled.y0,
                     },
                 );
-                Some((
-                    popover.page,
-                    settled,
-                    popover.base_zoom,
-                    popover.user_zoom,
-                    popover.page_screen_width,
-                ))
+                Some((popover.page, settled, popover.base_zoom, popover.user_zoom))
             })
         } else {
             None
         };
-        if let Some((page, region, base_zoom, user_zoom, page_w)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom, page_w);
+        if let Some((page, region, base_zoom, user_zoom)) = rerender {
+            self.request_popover_rerender(page, region, base_zoom, user_zoom);
         }
         self.invalidate();
         true
@@ -622,7 +618,6 @@ impl<H: Host> PageCanvas<H> {
                     next_region,
                     popover.base_zoom,
                     popover.user_zoom,
-                    popover.page_screen_width,
                 ))
             }
             PopoverWheel::Scroll { delta_y } => {
@@ -704,18 +699,12 @@ impl<H: Host> PageCanvas<H> {
                         y: next_region.y0,
                     },
                 );
-                Some((
-                    page,
-                    next_region,
-                    popover.base_zoom,
-                    popover.user_zoom,
-                    popover.page_screen_width,
-                ))
+                Some((page, next_region, popover.base_zoom, popover.user_zoom))
             }
         };
 
-        if let Some((page, region, base_zoom, user_zoom, page_w)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom, page_w);
+        if let Some((page, region, base_zoom, user_zoom)) = rerender {
+            self.request_popover_rerender(page, region, base_zoom, user_zoom);
         }
         true
     }
@@ -766,7 +755,6 @@ impl<H: Host> PageCanvas<H> {
         region: PageRect,
         base_zoom: f32,
         user_zoom: f32,
-        page_screen_width: f32,
     ) {
         self.refhover.generation += 1;
         self.refhover.ready = None;
@@ -775,25 +763,11 @@ impl<H: Host> PageCanvas<H> {
             region,
             base_zoom,
             user_zoom,
-            page_screen_width,
         };
         let Some(ask) = self.ask(kind, Duration::ZERO, (0, 0)) else {
             return;
         };
         self.send_ask(ask);
-    }
-
-    /// Maximum allowed popover width in physical device pixels for the configured setting and
-    /// current viewport/page dimensions.
-    fn max_popover_width(&self, page_screen_width: Option<f32>) -> f32 {
-        let scale = self.dpi_scale();
-        let (view_w, _) = self.viewport_size();
-        let frac = self.refhover.max_width_pct / 100.0;
-        let view_cap = (view_w - 2.0 * VIEWPORT_MARGIN * scale).max(1.0);
-        match page_screen_width.filter(|w| w.is_finite() && *w > 0.0) {
-            Some(page_w) => (page_w * frac).min(view_cap),
-            None => (view_w * frac).min(view_cap),
-        }
     }
 
     /// What is under client pixel (`x`, `y`): a link into this document, or text.
@@ -951,34 +925,33 @@ impl<H: Host> PageCanvas<H> {
         let chrome = PopoverChrome::at_scale(scale);
         let inset = chrome.content_inset;
         let (view_w, view_h) = self.viewport_size();
-        let margin = VIEWPORT_MARGIN * scale;
-        let max_w = self.max_popover_width(Some(rendered.page_screen_width));
-        let max_h = (view_h - 2.0 * margin).max(1.0);
         let raw_w = slices.iter().map(|s| s.1).fold(0.0, f32::max) + 2.0 * inset;
         let raw_h = slices.iter().map(|s| s.2).sum::<f32>() + 2.0 * inset;
-        let width = raw_w.min(max_w);
-        let height = raw_h.min(max_h);
-        let gap = resolve::size::POINTER_GAP * scale / 2.0;
-        let (x, y) = rendered.at;
-        let below = y + gap;
-        let top = if below + height <= view_h - margin || y - gap < view_h - below {
-            below.min((view_h - margin - height).max(margin.min(view_h - height).max(0.0)))
-        } else {
-            (y - gap - height).max(margin.min((view_h - height).max(0.0)))
-        };
-        let max_left = (view_w - margin - width).max(0.0);
-        let min_left = margin.min(max_left);
-        let left = (x - width / 2.0).clamp(min_left, max_left);
+        let page_screen_rect = rendered
+            .src_page
+            .and_then(|page| self.layout.page(page))
+            .map(|page| self.viewport.to_screen(&page))
+            .filter(|r| r.x0.is_finite() && r.x1.is_finite() && r.width() > 0.0)
+            .or(rendered.page_screen_rect);
+        let frame = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (raw_w, raw_h),
+            pointer: rendered.at,
+            page_rect: page_screen_rect,
+            viewport: (view_w, view_h),
+            max_width_pct: self.refhover.max_width_pct,
+            dpi_scale: scale,
+        });
         self.refhover.shown = Some(Popover {
             slices,
-            frame: Rect::new(left.round(), top.round(), width.round(), height.round()),
+            frame,
             target: rendered.target,
             visible: self.viewport.visible(),
             page: rendered.page,
             region: rendered.region,
             base_zoom: rendered.base_zoom,
             user_zoom: rendered.user_zoom,
-            page_screen_width: rendered.page_screen_width,
+            page_screen_rect,
+            user_resized: false,
         });
         self.refhover.resizing = None;
         true
@@ -1129,6 +1102,193 @@ fn hit_test_popover(frame: &Rect, x: f32, y: f32, dpi_scale: f32) -> PopoverHit 
         Some(edge) => PopoverHit::Edge(edge),
         None => PopoverHit::Interior,
     }
+}
+
+/// Inputs for computing the initial screen frame of a freshly opened reference popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct InitialPopoverLayout {
+    /// Natural outer `(width, height)` in device pixels (rendered slices + chrome padding).
+    raw_size: (f32, f32),
+    /// Hovered pointer position `(x, y)` in view device pixels.
+    pointer: (f32, f32),
+    /// Laid-out screen rectangle of the document page under the cursor, if known.
+    page_rect: Option<Rect>,
+    /// Canvas viewport `(width, height)` in device pixels.
+    viewport: (f32, f32),
+    /// Configured initial max-width percentage (clamped to `40.0..=90.0`).
+    max_width_pct: f32,
+    /// Display DPI scale factor (`1.0` at 96 dpi).
+    dpi_scale: f32,
+}
+
+/// Returns a positive, finite DPI scale factor, defaulting to `1.0`.
+fn sanitize_scale(dpi_scale: f32) -> f32 {
+    if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    }
+}
+
+/// Converts a positive finite pixel limit into a whole-pixel cap that never rounds above `limit`.
+fn pixel_width_cap(limit: f32) -> f32 {
+    if !limit.is_finite() || limit <= 0.0 {
+        return 0.0;
+    }
+    if limit >= 1.0 { limit.floor() } else { limit }
+}
+
+/// Maximum allowed initial popover outer width in device pixels.
+///
+/// Strictly `<= 90%` of the document page width (and `<= 90%` of the viewport width and
+/// `<= view_w - 2 * margin`), even if a higher percentage is configured.
+fn initial_max_popover_width(
+    view_w: f32,
+    page_rect: Option<Rect>,
+    max_width_pct: f32,
+    dpi_scale: f32,
+) -> f32 {
+    let scale = sanitize_scale(dpi_scale);
+    let view_w = if view_w.is_finite() && view_w > 0.0 {
+        view_w
+    } else {
+        0.0
+    };
+    let pct = if max_width_pct.is_finite() && max_width_pct > 0.0 {
+        max_width_pct
+    } else {
+        DEFAULT_MAX_WIDTH_PCT
+    };
+    let frac = pct.clamp(resolve::MIN_MAX_WIDTH_PCT, resolve::MAX_MAX_WIDTH_PCT) / 100.0;
+    let margin = VIEWPORT_MARGIN * scale;
+    let view_margin_cap = (view_w - 2.0 * margin).max(1.0);
+    let view_pct_cap = (view_w * frac).min(view_margin_cap);
+    match page_rect
+        .map(|r| r.width())
+        .filter(|w| w.is_finite() && *w > 0.0)
+    {
+        Some(page_w) => (page_w * frac).min(view_pct_cap).max(0.0),
+        None => view_pct_cap.max(0.0),
+    }
+}
+
+/// Computes the horizontal left coordinate for a popover of outer `width` centered on the
+/// document page (falling back to viewport center when `page_rect` is unavailable), clamped so
+/// the popover stays inside the viewport margins.
+fn centered_popover_left(view_w: f32, page_rect: Option<Rect>, width: f32, dpi_scale: f32) -> f32 {
+    let scale = sanitize_scale(dpi_scale);
+    let view_w = if view_w.is_finite() && view_w > 0.0 {
+        view_w
+    } else {
+        0.0
+    };
+    let margin = VIEWPORT_MARGIN * scale;
+    let center_x = page_rect
+        .filter(|r| r.x0.is_finite() && r.x1.is_finite() && r.width() > 0.0)
+        .map_or(view_w * 0.5, |r| 0.5 * (r.x0 + r.x1));
+    let max_left = (view_w - margin - width).max(0.0);
+    let min_left = margin.min(max_left);
+    let hi_left = max_left.floor().max(0.0);
+    let lo_left = min_left.ceil().min(hi_left);
+    (center_x - width * 0.5).round().clamp(lo_left, hi_left)
+}
+
+/// Computes the initial screen frame of a freshly opened reference popover:
+/// - Total outer width (including border and chrome padding) never exceeds `90%` of the document
+///   page width (or `90%` of the viewport width).
+/// - Horizontally centered on the document page (clamped only to stay inside viewport margins).
+/// - Vertically placed below or above the hovered pointer so it does not cover the reference link.
+fn initial_popover_frame(layout: InitialPopoverLayout) -> Rect {
+    let scale = sanitize_scale(layout.dpi_scale);
+    let view_w = if layout.viewport.0.is_finite() && layout.viewport.0 > 0.0 {
+        layout.viewport.0
+    } else {
+        0.0
+    };
+    let view_h = if layout.viewport.1.is_finite() && layout.viewport.1 > 0.0 {
+        layout.viewport.1
+    } else {
+        0.0
+    };
+    let margin = VIEWPORT_MARGIN * scale;
+    let max_w = initial_max_popover_width(view_w, layout.page_rect, layout.max_width_pct, scale);
+    let cap_w = pixel_width_cap(max_w);
+    let raw_w = if layout.raw_size.0.is_finite() && layout.raw_size.0 > 0.0 {
+        layout.raw_size.0.ceil()
+    } else {
+        1.0
+    };
+    let width = raw_w.min(cap_w);
+
+    let max_h = (view_h - 2.0 * margin).max(1.0);
+    let cap_h = pixel_width_cap(max_h);
+    let raw_h = if layout.raw_size.1.is_finite() && layout.raw_size.1 > 0.0 {
+        layout.raw_size.1.ceil()
+    } else {
+        1.0
+    };
+    let height = raw_h.min(cap_h);
+
+    let gap = resolve::size::POINTER_GAP * scale / 2.0;
+    let y = if layout.pointer.1.is_finite() {
+        layout.pointer.1
+    } else {
+        view_h * 0.5
+    };
+    let below = y + gap;
+    let max_top = (view_h - margin - height).max(0.0);
+    let min_top = margin.min(max_top);
+    let hi_top = max_top.floor().max(0.0);
+    let lo_top = min_top.ceil().min(hi_top);
+    let top = if below + height <= view_h - margin || y - gap < view_h - below {
+        below.round().clamp(lo_top, hi_top)
+    } else {
+        (y - gap - height).round().clamp(lo_top, hi_top)
+    };
+
+    let left = centered_popover_left(view_w, layout.page_rect, width, scale);
+    Rect::new(left, top, width, height)
+}
+
+/// Computes viewport-bounded resize limits for interactive mouse-drag resizing after a popover is
+/// open. Unlike initial placement (strictly capped at `<= 90%`), manual dragging can expand wider
+/// than `90%` of the page width up to the viewport width minus margins.
+fn manual_resize_bounds(view_w: f32, view_h: f32, dpi_scale: f32) -> ResizeBounds {
+    let scale = sanitize_scale(dpi_scale);
+    let view_w = if view_w.is_finite() && view_w > 0.0 {
+        view_w
+    } else {
+        0.0
+    };
+    let view_h = if view_h.is_finite() && view_h > 0.0 {
+        view_h
+    } else {
+        0.0
+    };
+    let margin = VIEWPORT_MARGIN * scale;
+    let max_w = (view_w - 2.0 * margin).max(1.0);
+    let min_w = (MIN_POPOVER_WIDTH * scale).min(max_w).max(1.0);
+    let max_h = (view_h - 2.0 * margin).max(1.0);
+    let min_h = (MIN_POPOVER_HEIGHT * scale).min(max_h).max(1.0);
+    ResizeBounds {
+        min_w,
+        max_w,
+        min_h,
+        max_h,
+        view_w,
+        view_h,
+        margin,
+    }
+}
+
+/// Converts a `Room::page` rectangle into `Some(Rect)` when it describes a positive-width page.
+fn screen_page_rect(page: RectF) -> Option<Rect> {
+    (page.x.is_finite()
+        && page.y.is_finite()
+        && page.dx.is_finite()
+        && page.dy.is_finite()
+        && page.dx > 0.0)
+        .then(|| Rect::new(page.x, page.y, page.dx, page.dy.max(0.0)))
 }
 
 /// Viewport and size limits applied while dragging a popover resize edge or corner.
@@ -1311,7 +1471,6 @@ impl Server {
                 region,
                 base_zoom,
                 user_zoom,
-                page_screen_width,
             } => {
                 let shown = Shown {
                     page,
@@ -1337,7 +1496,8 @@ impl Server {
                     region,
                     base_zoom,
                     user_zoom,
-                    page_screen_width,
+                    src_page: None,
+                    page_screen_rect: None,
                     placement: PlacementMode::KeepFrame,
                 })
             }
@@ -1403,7 +1563,8 @@ impl Server {
             region,
             base_zoom: zoom,
             user_zoom: 1.0,
-            page_screen_width: ask.room.page.dx,
+            src_page: Some(src_page),
+            page_screen_rect: screen_page_rect(ask.room.page),
             placement: PlacementMode::Auto,
         })
     }
@@ -1626,5 +1787,182 @@ mod tests {
         let at_200 = PopoverChrome::at_scale(2.0);
         assert!((at_200.border_px - (0.7 * 192.0 / 72.0)).abs() < 1e-5);
         assert!((at_200.outer_radius - 12.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn initial_popover_centers_horizontally_on_document_page_regardless_of_link_x() {
+        let page = Rect::new(200.0, 40.0, 800.0, 1000.0); // x: 200..1000, center = 600
+        let page_center_x = 0.5 * (page.x0 + page.x1);
+
+        // Hovering near far-left margin of the page (x = 212) still centers popup on the page.
+        let left_link = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (480.0, 180.0),
+            pointer: (212.0, 260.0),
+            page_rect: Some(page),
+            viewport: (1200.0, 900.0),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(left_link.width(), 480.0);
+        assert_eq!(0.5 * (left_link.x0 + left_link.x1), page_center_x);
+        assert_eq!(left_link.x0, 360.0);
+        assert_eq!(left_link.x1, 840.0);
+        // Smart vertical placement: below pointer without covering the hovered link.
+        assert!(left_link.y0 >= 260.0 + 15.0);
+
+        // Hovering near far-right margin of the page (x = 988) produces identical horizontal centering.
+        let right_link = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (480.0, 180.0),
+            pointer: (988.0, 820.0),
+            page_rect: Some(page),
+            viewport: (1200.0, 900.0),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(right_link.x0, left_link.x0);
+        assert_eq!(right_link.x1, left_link.x1);
+        assert_eq!(0.5 * (right_link.x0 + right_link.x1), page_center_x);
+        // Near bottom of viewport: flips above pointer so it does not cover the hovered link.
+        assert!(right_link.y1 <= 820.0 - 15.0);
+
+        // Two-page facing spread: centers on whichever page contains the hovered link.
+        let right_spread_page = Rect::new(720.0, 40.0, 580.0, 800.0); // x: 720..1300, center = 1010
+        let spread = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (400.0, 160.0),
+            pointer: (1285.0, 300.0),
+            page_rect: Some(right_spread_page),
+            viewport: (1400.0, 900.0),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(spread.x0, 810.0);
+        assert_eq!(spread.x1, 1210.0);
+        assert_eq!(0.5 * (spread.x0 + spread.x1), 1010.0);
+
+        // Fallback when page rect is unavailable: centers horizontally on the viewport.
+        let fallback = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (400.0, 160.0),
+            pointer: (60.0, 300.0),
+            page_rect: None,
+            viewport: (1200.0, 900.0),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(fallback.x0, 400.0);
+        assert_eq!(fallback.x1, 800.0);
+        assert_eq!(0.5 * (fallback.x0 + fallback.x1), 600.0);
+    }
+
+    #[test]
+    fn initial_popover_width_never_exceeds_90_percent_of_document_page() {
+        let page = Rect::new(200.0, 40.0, 800.0, 1000.0); // 90% = 720.0
+
+        // Wide destination crop with default 90% setting is strictly capped at 720px and centered.
+        let wide_default = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (1100.0, 220.0),
+            pointer: (220.0, 300.0),
+            page_rect: Some(page),
+            viewport: (1200.0, 900.0),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert!(wide_default.width() <= page.width() * 0.90);
+        assert_eq!(wide_default.width(), 720.0);
+        assert_eq!(wide_default.x0, 240.0);
+        assert_eq!(wide_default.x1, 960.0);
+
+        // Even when >90% (100% or 150%) is requested, initial popup NEVER exceeds 90%.
+        for requested in [95.0_f32, 100.0, 150.0] {
+            let capped = initial_popover_frame(InitialPopoverLayout {
+                raw_size: (1100.0, 220.0),
+                pointer: (950.0, 300.0),
+                page_rect: Some(page),
+                viewport: (1200.0, 900.0),
+                max_width_pct: requested,
+                dpi_scale: 1.0,
+            });
+            assert!(
+                capped.width() <= page.width() * 0.90,
+                "requested {requested}% produced width {} > 90% of {}",
+                capped.width(),
+                page.width()
+            );
+            assert_eq!(capped.width(), 720.0);
+        }
+
+        // Fractional 90% limit (795 * 0.90 = 715.5) floors to 715px so rounding never exceeds 90%.
+        let odd_page = Rect::new(100.0, 40.0, 795.0, 1000.0);
+        let odd_frame = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (900.0, 200.0),
+            pointer: (150.0, 250.0),
+            page_rect: Some(odd_page),
+            viewport: (1200.0, 900.0),
+            max_width_pct: 100.0,
+            dpi_scale: 1.0,
+        });
+        assert!(odd_frame.width() <= odd_page.width() * 0.90);
+        assert_eq!(odd_frame.width(), 715.0);
+
+        // Zoomed-in page wider than viewport is also capped at <= 90% of viewport width.
+        let zoomed_page = Rect::new(-400.0, 0.0, 1800.0, 2200.0);
+        let zoomed_frame = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (1600.0, 200.0),
+            pointer: (200.0, 250.0),
+            page_rect: Some(zoomed_page),
+            viewport: (1000.0, 800.0),
+            max_width_pct: 90.0,
+            dpi_scale: 1.0,
+        });
+        assert!(zoomed_frame.width() <= 1000.0 * 0.90);
+        assert_eq!(zoomed_frame.width(), 900.0);
+        assert!(zoomed_frame.x0 >= VIEWPORT_MARGIN);
+        assert!(zoomed_frame.x1 <= 1000.0 - VIEWPORT_MARGIN);
+    }
+
+    #[test]
+    fn manual_mouse_resize_can_expand_popover_beyond_90_percent_and_reopen_resets() {
+        let page = Rect::new(200.0, 40.0, 800.0, 1000.0); // 90% = 720.0
+        let view_w = 1200.0;
+        let view_h = 900.0;
+
+        // Opens centered at the 90% initial cap (x: 240..960, width = 720).
+        let initial = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (1000.0, 220.0),
+            pointer: (250.0, 250.0),
+            page_rect: Some(page),
+            viewport: (view_w, view_h),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(initial.width(), 720.0);
+
+        // Dragging the right edge with the mouse expands past 90% (and even past 100% of page width)
+        // up to the viewport margin.
+        let bounds = manual_resize_bounds(view_w, view_h, 1.0);
+        let expanded_right = resize_frame(initial, ResizeEdge::Right, 220.0, 0.0, bounds);
+        assert!(expanded_right.width() > page.width() * 0.90);
+        assert_eq!(expanded_right.x0, 240.0);
+        assert_eq!(expanded_right.x1, 1180.0);
+        assert_eq!(expanded_right.width(), 940.0);
+
+        // Dragging the left edge further expands up to the full viewport width minus margins.
+        let expanded_both = resize_frame(expanded_right, ResizeEdge::Left, -500.0, 0.0, bounds);
+        assert_eq!(expanded_both.x0, VIEWPORT_MARGIN);
+        assert_eq!(expanded_both.x1, 1180.0);
+        assert_eq!(expanded_both.width(), 1172.0);
+        assert!(expanded_both.width() <= view_w - 2.0 * VIEWPORT_MARGIN);
+
+        // Reopening a fresh popup resets cleanly back to centered and <= 90%.
+        let reopened = initial_popover_frame(InitialPopoverLayout {
+            raw_size: (1000.0, 220.0),
+            pointer: (950.0, 250.0),
+            page_rect: Some(page),
+            viewport: (view_w, view_h),
+            max_width_pct: DEFAULT_MAX_WIDTH_PCT,
+            dpi_scale: 1.0,
+        });
+        assert_eq!(reopened.width(), 720.0);
+        assert_eq!(reopened.x0, 240.0);
+        assert_eq!(reopened.x1, 960.0);
     }
 }

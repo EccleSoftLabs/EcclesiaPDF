@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="rf-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="68%" stop-color="#000000" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Rich flowing 3D silk crimson gradient across wave crest -> fold trough -> fluttering tail -->
+    <linearGradient id="rf-silk" x1="8%" y1="15%" x2="96%" y2="85%">
+      <stop offset="0%" stop-color="#ff6b7d"/>
+      <stop offset="22%" stop-color="#ef233c"/>
+      <stop offset="46%" stop-color="#c8102e"/>
+      <stop offset="64%" stop-color="#8f0d22"/>
+      <stop offset="82%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#9f1239"/>
+    </linearGradient>
+    <!-- Soft vertical shading inside the silk fold -->
+    <linearGradient id="rf-fold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4c0519" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#4c0519" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#4c0519" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Sunlit highlight crest on the front wave -->
+    <linearGradient id="rf-shine" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.58"/>
+      <stop offset="55%" stop-color="#ffc2cb" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Brushed metallic flagpole -->
+    <linearGradient id="rf-pole" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="35%" stop-color="#f8fafc"/>
+      <stop offset="68%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <!-- Gleaming golden-brass finial orb -->
+    <radialGradient id="rf-gold" cx="35%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#fef9c3"/>
+      <stop offset="40%" stop-color="#fbbf24"/>
+      <stop offset="85%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#78350f"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Soft grounded shadow beneath pole & fluttering banner -->
+  <ellipse cx="19.5" cy="43.6" rx="13.5" ry="2.6" fill="url(#rf-shadow)"/>
+
+  <!-- Subtle dark folded under-edge peeking behind the tail for 3D depth -->
+  <path d="M26.5 28.4 C31.0 29.8 35.8 29.4 40.2 27.6 L38.4 25.0 C34.6 26.2 30.2 26.2 26.5 25.4 Z"
+        fill="#6b0a1c" opacity="0.85"/>
+
+  <!-- Main flowing silk crimson flag with subtle swallowtail notch -->
+  <path d="M13.6 9.6
+           C19.6 6.8 25.2 12.2 31.6 10.8
+           C35.2 10.0 38.2 8.8 40.8 7.8
+           C41.8 7.4 42.6 8.3 42.2 9.3
+           L38.3 18.8
+           L42.0 26.6
+           C42.5 27.6 41.7 28.6 40.6 28.9
+           C36.6 30.1 32.8 30.2 28.8 29.2
+           C23.6 27.8 18.8 26.8 13.6 29.6 Z"
+        fill="url(#rf-silk)" stroke="#5c0719" stroke-width="1.85" stroke-linejoin="round"/>
+
+  <!-- Front wave sunlit silk sheen -->
+  <path d="M15.4 11.4 C19.8 9.2 23.6 11.6 26.8 12.6 L25.6 26.4 C22.0 25.8 18.4 25.6 15.2 27.2 Z"
+        fill="url(#rf-shine)"/>
+
+  <!-- Deep silk wave fold shadow crease -->
+  <path d="M24.2 11.6 C27.2 12.2 29.6 12.0 32.2 11.4 L30.6 28.6 C28.0 28.2 25.6 27.4 23.2 26.8 Z"
+        fill="url(#rf-fold)"/>
+
+  <!-- Crisp upper silk rim highlight -->
+  <path d="M15.6 11.1 C20.4 9.0 25.6 13.2 31.6 12.0 C34.8 11.4 37.5 10.4 39.6 9.6"
+        fill="none" stroke="#ffdbe1" stroke-width="1.45" stroke-linecap="round" opacity="0.72"/>
+
+  <!-- Brushed metallic flagpole -->
+  <rect x="9.8" y="8.2" width="3.9" height="34.4" rx="1.95" fill="url(#rf-pole)" stroke="#334155" stroke-width="1.35"/>
+
+  <!-- Two subtle brass mounting rings fastening the flag to the pole -->
+  <rect x="9.3" y="11.2" width="4.9" height="1.9" rx="0.95" fill="#fbbf24" stroke="#78350f" stroke-width="0.8"/>
+  <rect x="9.3" y="26.4" width="4.9" height="1.9" rx="0.95" fill="#fbbf24" stroke="#78350f" stroke-width="0.8"/>
+
+  <!-- Gleaming golden-brass finial orb on top of pole -->
+  <circle cx="11.75" cy="7.2" r="3.1" fill="url(#rf-gold)" stroke="#78350f" stroke-width="1.25"/>
+  <circle cx="10.7" cy="6.1" r="0.95" fill="#ffffff" opacity="0.85"/>
+</svg>

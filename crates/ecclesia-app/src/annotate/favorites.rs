@@ -270,7 +270,18 @@ fn pen_button(
     let mut content = toggle()
         .pressed(move || in_hand)
         .accessibility_label(label.clone())
-        .on_change(move |_: &bool| state.choose_favorite(index))
+        .on_change(move |_: &bool| {
+            let currently_in_hand = untracked(|| {
+                state.eraser.get().is_none()
+                    && !state.lasso.get()
+                    && favorites(state.live).chosen() == index
+            });
+            if currently_in_hand {
+                state.editing_pen.set(Some(index));
+            } else {
+                state.choose_favorite(index);
+            }
+        })
         .w(px(btn_side))
         .h(px(btn_side))
         .rounded(px(8.0))
@@ -421,14 +432,33 @@ pub(crate) fn pen_dialog(state: AnnotateState) -> impl IntoElement {
                         .flex_row()
                         .justify_end()
                         .gap_2()
-                        .child(action_button(
-                            "favorites.remove",
-                            Tone::Destructive,
-                            move || {
-                                change(state.live, |bar| bar.remove(index));
-                                close();
-                            },
-                        ))
+                        .child(
+                            button()
+                                .accessibility_label(t!("favorites.remove"))
+                                .disabled(move || favorites(state.live).pens().len() <= 1)
+                                .on_press(move || {
+                                    if untracked(|| favorites(state.live).pens().len() <= 1) {
+                                        return;
+                                    }
+                                    change(state.live, |bar| bar.remove(index));
+                                    close();
+                                })
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded(px(8.0))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(move || theme().muted))
+                                .active(|s| s.opacity(0.7))
+                                .disabled_style(|s| s.opacity(0.45))
+                                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                                .child(
+                                    text(move || t!("favorites.remove"))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().destructive),
+                                ),
+                        )
                         .child(action_button("favorites.done", Tone::Plain, close)),
                 );
             list_dialog(t!("favorites.title"), close, card(content))

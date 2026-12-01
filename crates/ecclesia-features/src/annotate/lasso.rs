@@ -166,7 +166,11 @@ pub fn recolored(annotations: &[Annotation], color: [f32; 3]) -> Vec<Change> {
         .iter()
         .filter_map(|a| {
             let mut after = a.clone();
-            after.style.color = Some(color);
+            if a.block_highlight.is_some() {
+                after.fill = Some(color);
+            } else {
+                after.style.color = Some(color);
+            }
             edit::change(a, after)
         })
         .collect()
@@ -346,5 +350,44 @@ mod tests {
         locked.locked = true;
         assert!(rotated(std::slice::from_ref(&locked), 90.0).is_empty());
         assert!(group_resized(&[locked], 2, pt(40.0, 40.0)).is_empty());
+    }
+
+    #[test]
+    fn multi_ink_rotation_turns_all_strokes_and_returns_on_reverse() {
+        // Symmetric two-stroke group keeps an invariant AABB centre across arbitrary angles,
+        // so +15° followed by -15° restores every vertex to its exact starting coordinates.
+        let a = ink("a", &[(0.0, 0.0), (20.0, 20.0)]);
+        let b = ink("b", &[(20.0, 0.0), (0.0, 20.0)]);
+        let fwd = rotated(&[a.clone(), b.clone()], 15.0);
+        let turned: Vec<Annotation> = updated(&fwd).into_iter().cloned().collect();
+        assert_eq!(turned.len(), 2);
+        let back = rotated(&turned, -15.0);
+        let restored = updated(&back);
+        assert_eq!(restored.len(), 2);
+        if let (Shape::Ink(orig), Shape::Ink(after)) = (&a.shape, &restored[0].shape) {
+            assert!((orig[0][0].x - after[0][0].x).abs() < 1e-3);
+            assert!((orig[0][0].y - after[0][0].y).abs() < 1e-3);
+            assert!((orig[0][1].x - after[0][1].x).abs() < 1e-3);
+            assert!((orig[0][1].y - after[0][1].y).abs() < 1e-3);
+        } else {
+            panic!("expected ink shapes");
+        }
+
+        // Asymmetric L-shape preserves exact segment orientation & length on +15° / -15°.
+        let l1 = ink("l1", &[(0.0, 0.0), (20.0, 0.0)]);
+        let l2 = ink("l2", &[(20.0, 0.0), (20.0, 20.0)]);
+        let l_fwd: Vec<Annotation> = updated(&rotated(&[l1, l2], 15.0))
+            .into_iter()
+            .cloned()
+            .collect();
+        let l_back = rotated(&l_fwd, -15.0);
+        let l_restored = updated(&l_back);
+        if let Shape::Ink(after) = &l_restored[0].shape {
+            let dx = after[0][1].x - after[0][0].x;
+            let dy = after[0][1].y - after[0][0].y;
+            assert!((dx - 20.0).abs() < 1e-3 && dy.abs() < 1e-3);
+        } else {
+            panic!("expected ink shape");
+        }
     }
 }

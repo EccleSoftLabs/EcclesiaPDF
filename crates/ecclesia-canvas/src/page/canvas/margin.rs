@@ -1,7 +1,8 @@
-//! Margin notes (A.11): while the app shows its margin column (the `margin` prop), the canvas tells it where each
-//! page it shows is (`margin`: `{pages: [{page, m: [a, b, c, d, e, f]}]}`, each map from the page's points to the
-//! app's pixels from the canvas's top-left corner), whenever that moves, so the cards stay level with their notes
-//! while the pages scroll and zoom. The model is `ecclesia-features`' `annotate::margin`.
+//! Margin notes and nearest-margin callout overlays (A.11): whenever a fixed-page document is open, the canvas
+//! tells the app where each visible page is (`margin`: `{pages: [{page, m: [a, b, c, d, e, f], w, h}]}`, each map
+//! from the page's points to the app's pixels from the canvas's top-left corner, plus page width and height in
+//! points), ONLY when those maps actually change, so margin cards and nearest-margin callout icons stay aligned as
+//! pages scroll and zoom. The model is `ecclesia-features`' `annotate::margin`.
 
 use ecclesia_features::annotate::margin::ToScreen;
 use ecclesia_mupdf::PagePoint;
@@ -10,46 +11,69 @@ use super::PageCanvas;
 use crate::page::host::Host;
 use crate::page::placement::Placement;
 
-/// The margin column is shown: what it was last told, each shown page and its map (`None`: nothing yet).
+/// Last-reported visible page transforms and page sizes, plus whether the app's side margin column is shown.
 #[derive(Debug, Default)]
 pub(super) struct Margin {
-    reported: Option<Vec<(usize, ToScreen)>>,
+    /// Whether the app's side margin column is shown (the `margin` prop).
+    shown: bool,
+    /// Last reported `(page, to_screen, page_width_pt, page_height_pt)` list (`None`: nothing reported yet).
+    reported: Option<Vec<(usize, ToScreen, f32, f32)>>,
 }
 
 impl<H: Host> PageCanvas<H> {
-    /// Whether the app shows its margin column (the `margin` prop). Turned on, the pages are reported at once.
+    /// Whether the app shows its margin column (the `margin` prop). Turning it on forces a fresh report on the next
+    /// frame so the column immediately receives current visible page geometry.
     pub(crate) fn set_margin(&mut self, on: bool) {
-        if on != self.margin.is_some() {
-            self.margin = on.then(Margin::default);
+        if on != self.margin.shown {
+            self.margin.shown = on;
+            if on {
+                self.margin.reported = None;
+            }
             self.invalidate();
         }
     }
 
-    /// Reports where the shown pages are when it changed, while the margin column is shown.
+    /// Reports where the shown fixed pages are whenever the visible page transforms or sizes changed,
+    /// even when the side margin column (`self.margin.shown`) is hidden, so nearest-margin callout icons
+    /// always have up-to-date page geometry. Strictly deduplicated to emit zero redundant events.
     pub(super) fn report_margin(&mut self) {
-        if self.margin.is_none() {
+        let shown = self.shown_maps();
+        if shown.is_empty() && self.margin.reported.as_ref().is_none_or(Vec::is_empty) {
             return;
         }
-        let shown = self.shown_maps();
-        if self
-            .margin
-            .as_ref()
-            .is_some_and(|margin| margin.reported.as_ref() == Some(&shown))
-        {
+        if self.margin.reported.as_ref() == Some(&shown) {
             return;
         }
         let pages: Vec<_> = shown
             .iter()
-            .map(|(page, map)| serde_json::json!({ "page": page, "m": map.to_json() }))
+            .map(|(page, map, w, h)| {
+                serde_json::json!({
+                    "page": page,
+                    "m": map.to_json(),
+                    "w": w,
+                    "h": h,
+                })
+            })
             .collect();
         self.emit("margin", serde_json::json!({ "pages": pages }));
-        self.margin = Some(Margin {
-            reported: Some(shown),
-        });
+        self.margin.reported = Some(shown);
     }
 
-    /// Each page on screen and how its points map to the app's pixels. A reflowed book (R.28) has no notes.
-    fn shown_maps(&self) -> Vec<(usize, ToScreen)> {
+    /// Clears cached margin geometry and emits an empty `margin` event if pages were previously reported.
+    pub(super) fn clear_margin(&mut self) {
+        let had_pages = self
+            .margin
+            .reported
+            .take()
+            .is_some_and(|reported| !reported.is_empty());
+        if had_pages {
+            self.emit("margin", serde_json::json!({ "pages": [] }));
+        }
+    }
+
+    /// Each fixed page on screen, how its points map to the app's pixels, and its width/height in page points.
+    /// A reflowed book (R.28) has no fixed-page margin geometry.
+    fn shown_maps(&self) -> Vec<(usize, ToScreen, f32, f32)> {
         if self.reflow.is_some() {
             return Vec::new();
         }
@@ -59,6 +83,7 @@ impl<H: Host> PageCanvas<H> {
         self.layout
             .pages_in(&visible)
             .filter_map(|(page, _)| {
+                let bounds = self.bounds.get(page)?;
                 let placement =
                     Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page)?;
                 let screen = |x: f32, y: f32| {
@@ -69,6 +94,8 @@ impl<H: Host> PageCanvas<H> {
                 Some((
                     page,
                     ToScreen::through(screen(0.0, 0.0), screen(1.0, 0.0), screen(0.0, 1.0)),
+                    bounds.width(),
+                    bounds.height(),
                 ))
             })
             .collect()

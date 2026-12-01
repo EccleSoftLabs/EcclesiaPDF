@@ -616,6 +616,9 @@ pub(crate) fn pages_view(
         .overflow_hidden()
         .relative()
         .child(canvas)
+        .child(crate::annotate::callout::comment_margin_icons_overlay(
+            annotate,
+        ))
         .child(crate::annotate::selection_popup::selection_popup_overlay(
             annotate, canvas_ref, study, bookmarks,
         ))

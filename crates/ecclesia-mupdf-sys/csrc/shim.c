@@ -1947,6 +1947,135 @@ int ex_html_to_pdf(fz_context *ctx, const char *html, const char *css, float wid
 	return 0;
 }
 
+int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, float page_w, float page_h,
+	float margin_x, float margin_top, float margin_bottom, float font_size, int page_numbers,
+	fz_buffer **out, ex_error *err)
+{
+	fz_buffer *text = NULL;
+	fz_story *story = NULL;
+	fz_display_list **lists = NULL;
+	int count = 0;
+	int cap = 0;
+	fz_buffer *buf = NULL;
+	fz_document_writer *wri = NULL;
+	fz_var(text);
+	fz_var(story);
+	fz_var(lists);
+	fz_var(count);
+	fz_var(buf);
+	fz_var(wri);
+	fz_try(ctx)
+	{
+		fz_rect mediabox;
+		fz_rect content;
+		int more;
+		int i;
+		if (page_w < 72.0f) page_w = 595.28f;
+		if (page_h < 72.0f) page_h = 841.89f;
+		if (font_size < 6.0f) font_size = 12.0f;
+		if (margin_x < 0.0f || margin_x * 2.0f >= page_w - 36.0f) margin_x = 36.0f;
+		if (margin_top < 0.0f) margin_top = 36.0f;
+		if (margin_bottom < 0.0f) margin_bottom = 48.0f;
+		if (margin_top + margin_bottom >= page_h - 36.0f) {
+			margin_top = 36.0f;
+			margin_bottom = 48.0f;
+		}
+		mediabox = fz_make_rect(0, 0, page_w, page_h);
+		content = fz_make_rect(margin_x, margin_top, page_w - margin_x, page_h - margin_bottom);
+		text = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)html, strlen(html));
+		story = fz_new_story(ctx, text, css ? css : "", font_size, NULL);
+
+		do {
+			fz_rect filled = fz_empty_rect;
+			fz_display_list *dl = NULL;
+			fz_device *dl_dev = NULL;
+			fz_var(dl);
+			fz_var(dl_dev);
+			more = fz_place_story(ctx, story, content, &filled);
+			fz_try(ctx)
+			{
+				dl = fz_new_display_list(ctx, mediabox);
+				dl_dev = fz_new_list_device(ctx, dl);
+				fz_draw_story(ctx, story, dl_dev, fz_identity);
+				fz_close_device(ctx, dl_dev);
+			}
+			fz_always(ctx)
+				fz_drop_device(ctx, dl_dev);
+			fz_catch(ctx)
+			{
+				fz_drop_display_list(ctx, dl);
+				fz_rethrow(ctx);
+			}
+			if (count == cap) {
+				int next_cap = cap ? cap * 2 : 8;
+				lists = fz_realloc_array(ctx, lists, (size_t)next_cap, fz_display_list *);
+				cap = next_cap;
+			}
+			lists[count++] = dl;
+		} while (more && count < 4096);
+
+		buf = fz_new_buffer(ctx, 8192);
+		wri = fz_new_pdf_writer_with_output(ctx, fz_new_output_with_buffer(ctx, buf), "compress");
+		for (i = 0; i < count; i++) {
+			fz_device *dev = fz_begin_page(ctx, wri, mediabox);
+			fz_run_display_list(ctx, lists[i], dev, fz_identity, mediabox, NULL);
+			if (page_numbers) {
+				char footer[256];
+				fz_buffer *fbuf = NULL;
+				fz_story *fstory = NULL;
+				fz_rect ffilled = fz_empty_rect;
+				fz_rect fbox = fz_make_rect(
+					margin_x,
+					fz_min(page_h - 28.0f, page_h - margin_bottom + 14.0f),
+					page_w - margin_x,
+					page_h - 8.0f
+				);
+				fz_var(fbuf);
+				fz_var(fstory);
+				snprintf(
+					footer,
+					sizeof(footer),
+					"<p style=\"text-align:center;font-family:sans-serif;font-size:10pt;color:#555555;margin:0;\">%d/%d</p>",
+					i + 1,
+					count
+				);
+				fz_try(ctx)
+				{
+					fbuf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)footer, strlen(footer));
+					fstory = fz_new_story(ctx, fbuf, "", 10.0f, NULL);
+					fz_place_story(ctx, fstory, fbox, &ffilled);
+					fz_draw_story(ctx, fstory, dev, fz_identity);
+				}
+				fz_always(ctx)
+				{
+					fz_drop_story(ctx, fstory);
+					fz_drop_buffer(ctx, fbuf);
+				}
+				fz_catch(ctx)
+					fz_rethrow(ctx);
+			}
+			fz_end_page(ctx, wri);
+		}
+		fz_close_document_writer(ctx, wri);
+		*out = buf;
+		buf = NULL;
+	}
+	fz_always(ctx)
+	{
+		int i;
+		fz_drop_document_writer(ctx, wri);
+		fz_drop_buffer(ctx, buf);
+		for (i = 0; i < count; i++)
+			fz_drop_display_list(ctx, lists[i]);
+		fz_free(ctx, lists);
+		fz_drop_story(ctx, story);
+		fz_drop_buffer(ctx, text);
+	}
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	return 0;
+}
+
 int ex_new_document_writer(fz_context *ctx, const char *path, const char *format, const char *options,
 	fz_document_writer **out, ex_error *err)
 {

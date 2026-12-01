@@ -121,7 +121,7 @@ struct SelectionPopupGeometry {
     view_h: i32,
     editable: bool,
     block: bool,
-    annotation: Option<(usize, String)>,
+    annotation: Option<(usize, String, usize)>,
 }
 
 /// The bar's state.
@@ -137,6 +137,8 @@ pub(super) struct MarkBar {
     hover: Option<Hit>,
     /// A tool waiting for the text of selected pages that aren't read yet.
     pub(super) pending: Option<Tool>,
+    /// Optional callout comment icon requested by `markWithColor` for the next emitted `markup` event.
+    pub(super) pending_icon: Option<String>,
     /// Where the last plain click in the text put the caret, for inserting text there (A.2).
     pub(super) caret: Option<TextPos>,
     /// When `true`, the app renders an external floating selection popup instead of the canvas-drawn bar.
@@ -151,6 +153,7 @@ impl<H: Host> PageCanvas<H> {
     /// exact, suffix, start}}]}` in page points, colour channels 0 to 1. The selection then goes. Pages of the
     /// selection whose text isn't read yet are waited for.
     pub fn mark(&mut self, kind: Markup) {
+        self.markbar.pending_icon = None;
         self.use_tool(Tool::Mark(kind));
     }
 
@@ -158,6 +161,7 @@ impl<H: Host> PageCanvas<H> {
     /// [`Self::propose_insert`]) for the selection's last page, and the app asks for the new text.
     // shortcut: one page; a selection across pages proposes replacing its last page's part.
     pub fn propose_replace(&mut self) {
+        self.markbar.pending_icon = None;
         self.use_tool(Tool::Replace);
     }
 
@@ -166,18 +170,27 @@ impl<H: Host> PageCanvas<H> {
     /// `quads` and `quote` the text struck out (empty for an insert), `foot` the bottom of the edge the text goes
     /// in at, all in page points; `selected` the text replaced. The app asks for the text.
     pub fn propose_insert(&mut self) {
+        self.markbar.pending_icon = None;
         self.use_tool(Tool::Insert);
     }
 
     /// Highlights the selected text and asks for its note (A.4): the `markup` event (see [`Self::mark`]) carries
     /// `note: true`, and the app opens the new highlight's note.
     pub fn note_selection(&mut self) {
+        self.markbar.pending_icon = None;
         self.use_tool(Tool::Note);
     }
 
     /// Marks the selected text with `kind`, optionally choosing `color` first (and emitting `toolColor` so the app
-    /// persists the swatch) and optionally opening its note ([`NoteMode::OpenNote`]).
-    pub(crate) fn mark_with_color(&mut self, kind: Markup, color: Option<u32>, mode: NoteMode) {
+    /// persists the swatch), optionally opening its note ([`NoteMode::OpenNote`]), and optionally attaching a callout
+    /// comment `icon` name on the emitted `markup` event.
+    pub(crate) fn mark_with_color(
+        &mut self,
+        kind: Markup,
+        color: Option<u32>,
+        mode: NoteMode,
+        icon: Option<String>,
+    ) {
         let tool = match mode {
             NoteMode::Plain => Tool::Mark(kind),
             NoteMode::OpenNote => Tool::Note,
@@ -193,6 +206,7 @@ impl<H: Host> PageCanvas<H> {
                 serde_json::json!({ "tool": color_tool.name(), "color": colors::hex(rgb) }),
             );
         }
+        self.markbar.pending_icon = icon;
         self.use_tool(tool);
     }
 
@@ -221,7 +235,7 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// Computes and emits deduplicated logical-DIP anchor geometry for the external text,
-    /// rectangular block, or single-annotation selection popup.
+    /// rectangular block, or selected-annotation / lasso-group popup.
     pub(super) fn update_external_popup(&mut self) {
         let s = self.dpi_scale().max(f32::EPSILON);
         let anchor = if !self.selecting && self.selection.is_some_and(|sel| !sel.is_collapsed()) {
@@ -237,7 +251,7 @@ impl<H: Host> PageCanvas<H> {
             }
         } else if let Some((cx, top, bottom)) = self.block_selection_screen_bounds() {
             Some((cx / s, top / s, bottom / s, true, None))
-        } else if let Some((page, id, rect)) = self.single_selected_bounds() {
+        } else if let Some((page, id, count, rect)) = self.selected_popup_bounds() {
             let id = id.to_owned();
             Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page).map(
                 |placement| {
@@ -274,7 +288,7 @@ impl<H: Host> PageCanvas<H> {
                     let center_x = ((min_x + max_x) * 0.5) / s;
                     let top_y = min_y / s;
                     let bottom_y = max_y / s;
-                    (center_x, top_y, bottom_y, false, Some((page, id)))
+                    (center_x, top_y, bottom_y, false, Some((page, id, count)))
                 },
             )
         } else {
@@ -306,7 +320,7 @@ impl<H: Host> PageCanvas<H> {
         }
         self.markbar.last_popup = Some(next);
         let payload = match annotation {
-            Some((page, id)) => serde_json::json!({
+            Some((page, id, count)) => serde_json::json!({
                 "visible": true,
                 "x": center_x,
                 "topY": top_y,
@@ -315,7 +329,7 @@ impl<H: Host> PageCanvas<H> {
                 "viewH": view_h,
                 "editable": editable,
                 "block": block,
-                "annotation": { "page": page, "id": id },
+                "annotation": { "page": page, "id": id, "count": count },
             }),
             None => serde_json::json!({
                 "visible": true,
@@ -335,34 +349,40 @@ impl<H: Host> PageCanvas<H> {
     /// unread pages' text first on text selections.
     pub(super) fn use_tool(&mut self, tool: Tool) {
         if !self.can_mark() {
+            self.markbar.pending_icon = None;
             return;
         }
         let selection = self.selection.filter(|s| !s.is_collapsed());
         if selection.is_none() && self.has_block_selection() {
             if matches!(tool, Tool::Mark(Markup::Highlight) | Tool::Note) {
                 self.mark_block_selection(tool);
+            } else {
+                self.markbar.pending_icon = None;
             }
             return;
         }
         let needed = match (selection, tool, self.markbar.caret) {
             (Some(selection), _, _) => selection.pages(),
             (None, Tool::Insert, Some(caret)) => caret.page..caret.page + 1,
-            _ => return,
+            _ => {
+                self.markbar.pending_icon = None;
+                return;
+            }
         };
         if needed.clone().any(|page| self.texts.get(page).is_none()) {
             self.markbar.pending = Some(tool);
             return;
         }
         self.markbar.pending = None;
+        let icon = self.markbar.pending_icon.take();
         let event = match (tool, selection) {
-            (Tool::Mark(kind), Some(selection)) => self.markup_event(kind, selection),
-            (Tool::Note, Some(selection)) => {
-                self.markup_event(Markup::Highlight, selection)
-                    .map(|(name, mut data)| {
-                        data["note"] = serde_json::Value::Bool(true);
-                        (name, data)
-                    })
-            }
+            (Tool::Mark(kind), Some(selection)) => self.markup_event(kind, selection, icon),
+            (Tool::Note, Some(selection)) => self
+                .markup_event(Markup::Highlight, selection, icon)
+                .map(|(name, mut data)| {
+                    data["note"] = serde_json::Value::Bool(true);
+                    (name, data)
+                }),
             (Tool::Replace, Some(selection)) => self.replace_event(selection),
             (Tool::Insert, selection) => self.insert_event(selection),
             _ => None,
@@ -370,11 +390,13 @@ impl<H: Host> PageCanvas<H> {
         let Some((name, data)) = event else {
             return;
         };
-        self.emit(name, data);
         self.selection = None;
         self.markbar.caret = None;
         self.markbar.frame = None;
+        // Dismiss the old selection popup before emitting `markup` so callout comments open
+        // immediately without being cleared by a trailing `selectionPopup { visible: false }`.
         self.clear_external_popup();
+        self.emit(name, data);
         self.host.selection_changed();
         self.invalidate();
     }
@@ -382,6 +404,7 @@ impl<H: Host> PageCanvas<H> {
     /// Highlights the active rectangular block selection with exact rectangular quads per page
     /// (works over text, whitespace, figures, formulas, and scanned pages).
     fn mark_block_selection(&mut self, tool: Tool) {
+        let icon = self.markbar.pending_icon.take();
         let regions: Vec<_> = self.block_regions().to_vec();
         if regions.is_empty() {
             return;
@@ -397,20 +420,21 @@ impl<H: Host> PageCanvas<H> {
             })
             .collect();
         let style = self.tool_style(Tool::Mark(Markup::Highlight));
-        self.emit(
-            "markup",
-            serde_json::json!({
-                "note": matches!(tool, Tool::Note),
-                "kind": "highlight",
-                "block": true,
-                "color": style.rgb(),
-                "opacity": style.opacity,
-                "pages": pages,
-            }),
-        );
+        let mut data = serde_json::json!({
+            "note": matches!(tool, Tool::Note),
+            "kind": "highlight",
+            "block": true,
+            "color": style.rgb(),
+            "opacity": style.opacity,
+            "pages": pages,
+        });
+        if let Some(icon) = icon {
+            data["icon"] = serde_json::Value::String(icon);
+        }
         self.clear_block_selection();
         self.markbar.frame = None;
         self.clear_external_popup();
+        self.emit("markup", data);
         self.invalidate();
     }
 
@@ -418,6 +442,7 @@ impl<H: Host> PageCanvas<H> {
         &self,
         kind: Markup,
         selection: Selection,
+        icon: Option<String>,
     ) -> Option<(&'static str, serde_json::Value)> {
         let flat = self.flat_text();
         let mut pages = Vec::new();
@@ -435,13 +460,16 @@ impl<H: Host> PageCanvas<H> {
             return None;
         }
         let style = self.tool_style(Tool::Mark(kind));
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "note": false,
             "kind": kind_name(kind),
             "color": style.rgb(),
             "opacity": style.opacity,
             "pages": pages,
         });
+        if let Some(icon) = icon {
+            data["icon"] = serde_json::Value::String(icon);
+        }
         Some(("markup", data))
     }
 
@@ -583,6 +611,7 @@ impl<H: Host> PageCanvas<H> {
                 if let Some(index) = TOOLS.iter().position(|&t| t == tool) {
                     self.markbar.current = index;
                 }
+                self.markbar.pending_icon = None;
                 self.use_tool(tool);
                 true
             }
@@ -600,6 +629,7 @@ impl<H: Host> PageCanvas<H> {
                     "toolColor",
                     serde_json::json!({ "tool": tool.color_tool().name(), "color": colors::hex(color) }),
                 );
+                self.markbar.pending_icon = None;
                 self.use_tool(tool);
                 true
             }

@@ -37,7 +37,7 @@ impl<H: Host> PageCanvas<H> {
     /// marks (R.17), `[{page, x, y, color}]` in page points with a `#rrggbb` colour (entries that don't parse are
     /// left out). `hoverDelay`: how long the pointer rests on a link or citation before its preview shows (R.25), in
     /// milliseconds; `false` turns previews off; `null` or anything else: the default. `hoverMaxWidthPct`: maximum
-    /// reference preview width as a percentage of the page width (`40..=100`, default `90`). `edits`: a number the app
+    /// initial reference preview width as a percentage of the page width (`40..=90`, default `90`). `edits`: a number the app
     /// moves with every edit, undo or redo (A.1), so the pages they changed are drawn again. `annotationColors`: the
     /// tools' colours (A.3), as `ecclesia-features`' `Colors::to_json` writes them; `null`: the defaults. `drawing`: the
     /// drawing tool on (A.8, A.9, A.10), a `shapes::Kind`'s name; anything else: none. `margin`: `true` while the app
@@ -200,7 +200,7 @@ impl<H: Host> PageCanvas<H> {
             "insertText" => canvas.propose_insert(),
             "noteSelection" => canvas.note_selection(),
             "markWithColor" => match mark_with_color_args(args) {
-                Some((kind, color, mode)) => canvas.mark_with_color(kind, color, mode),
+                Some((kind, color, mode, icon)) => canvas.mark_with_color(kind, color, mode, icon),
                 None => log::warn!("page canvas: markWithColor without a valid kind: {args}"),
             },
             "selectAll" => canvas.select_page(),
@@ -259,8 +259,10 @@ impl<H: Host> PageCanvas<H> {
     }
 }
 
-/// Parses `markWithColor` command arguments: `{kind, color?, note?}`.
-fn mark_with_color_args(args: &JsonValue) -> Option<(Markup, Option<u32>, NoteMode)> {
+/// Parses `markWithColor` command arguments: `{kind, color?, note?, icon?}`.
+fn mark_with_color_args(
+    args: &JsonValue,
+) -> Option<(Markup, Option<u32>, NoteMode, Option<String>)> {
     let (kind, mut mode) = match args.get("kind").and_then(JsonValue::as_str)? {
         "highlight" => (Markup::Highlight, NoteMode::Plain),
         "underline" => (Markup::Underline, NoteMode::Plain),
@@ -276,7 +278,12 @@ fn mark_with_color_args(args: &JsonValue) -> Option<(Markup, Option<u32>, NoteMo
         .get("color")
         .and_then(JsonValue::as_str)
         .and_then(parse_rgb);
-    Some((kind, color, mode))
+    let icon = args
+        .get("icon")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((kind, color, mode, icon))
 }
 
 /// The page, point and zoom of a `goToPoint` command; `None` without a page or a point.
@@ -455,15 +462,32 @@ mod tests {
                 "color": "#ffca28",
                 "note": false
             })),
-            Some((Markup::Highlight, Some(0xffca28), NoteMode::Plain))
+            Some((Markup::Highlight, Some(0xffca28), NoteMode::Plain, None))
         );
         assert_eq!(
             mark_with_color_args(&serde_json::json!({ "kind": "note" })),
-            Some((Markup::Highlight, None, NoteMode::OpenNote))
+            Some((Markup::Highlight, None, NoteMode::OpenNote, None))
         );
         assert_eq!(
-            mark_with_color_args(&serde_json::json!({ "kind": "underline", "color": "#ef4444" })),
-            Some((Markup::Underline, Some(0xef4444), NoteMode::Plain))
+            mark_with_color_args(&serde_json::json!({
+                "kind": "note",
+                "color": "#f59e0b",
+                "icon": "CalloutWarning"
+            })),
+            Some((
+                Markup::Highlight,
+                Some(0xf59e0b),
+                NoteMode::OpenNote,
+                Some("CalloutWarning".to_owned()),
+            ))
+        );
+        assert_eq!(
+            mark_with_color_args(&serde_json::json!({
+                "kind": "underline",
+                "color": "#ef4444",
+                "icon": ""
+            })),
+            Some((Markup::Underline, Some(0xef4444), NoteMode::Plain, None))
         );
         assert_eq!(
             mark_with_color_args(&serde_json::json!({ "kind": "unknown" })),

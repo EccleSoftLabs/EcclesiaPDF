@@ -25,6 +25,8 @@ pub struct Marking<'a> {
     pub style: Style,
     /// Who marks it.
     pub author: &'a str,
+    /// Optional callout icon name (e.g. `"CalloutWarning"`), assigned to created annotations.
+    pub icon: Option<&'a str>,
 }
 
 /// A markup the page canvas asks for (its `markup` event): what to mark, in which colour, and on which pages.
@@ -39,6 +41,8 @@ pub struct Request {
     /// Whether this request marks a rectangular block selection (preserving exact quad geometry
     /// without merging into adjacent single-line text markups).
     pub block: bool,
+    /// Optional callout icon name (e.g. `"CalloutWarning"`).
+    pub icon: Option<String>,
     /// The selection on each page it covers.
     pub pages: Vec<PageRequest>,
 }
@@ -70,6 +74,12 @@ impl Request {
         let color = color(value.get("color")?)?;
         let opacity = opacity(value);
         let block = value.get("block").and_then(Value::as_bool).unwrap_or(false);
+        let icon = value
+            .get("icon")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let pages = value
             .get("pages")
             .and_then(Value::as_array)
@@ -82,6 +92,7 @@ impl Request {
             color,
             opacity,
             block,
+            icon,
             pages,
         })
     }
@@ -170,9 +181,11 @@ pub fn mark(
     if quads.is_empty() {
         return Vec::new();
     }
+    let target_icon = marking.icon.unwrap_or("");
     let mut touched = existing.iter().filter(|annotation| {
         annotation.page == page
             && annotation.style.color == marking.style.color
+            && annotation.icon == target_icon
             && matches!(&annotation.shape, Shape::Markup(kind, theirs)
                 if *kind == marking.kind && any_touch(theirs, &quads))
     });
@@ -184,6 +197,9 @@ pub fn mark(
             marking.author,
         );
         annotation.anchor = quote;
+        if let Some(icon) = marking.icon {
+            annotation.icon = icon.to_owned();
+        }
         return vec![Change::CreateAnnotation(annotation)];
     };
     let others: Vec<&Annotation> = touched.collect();
@@ -232,7 +248,30 @@ pub fn mark_block(
     annotation.multiply = true;
     annotation.block_highlight = Some(BlockHighlightShape::Rectangle);
     annotation.anchor = quote;
+    if let Some(icon) = marking.icon {
+        annotation.icon = icon.to_owned();
+    }
     vec![Change::CreateAnnotation(annotation)]
+}
+
+/// The change that updates an annotation's callout `icon` and highlight/fill `color` together
+/// as one undoable edit; `None` when `annotation` is locked or unchanged.
+#[must_use]
+pub fn set_icon_and_color(annotation: &Annotation, icon: &str, color: [f32; 3]) -> Option<Change> {
+    if annotation.locked {
+        return None;
+    }
+    let color = color.map(|channel| channel.clamp(0.0, 1.0));
+    let mut after = annotation.clone();
+    after.icon = icon.to_owned();
+    if matches!(annotation.shape, Shape::Markup(..)) {
+        after.style.color = Some(color);
+    } else if annotation.block_highlight.is_some() {
+        after.fill = Some(color);
+    } else {
+        after.style.color = Some(color);
+    }
+    super::edit::change(annotation, after)
 }
 
 /// The change that recolours a text markup's colour or a block highlight's background fill;
@@ -432,6 +471,7 @@ mod tests {
                 ..Style::default()
             },
             author: "reader",
+            icon: None,
         }
     }
 
@@ -731,5 +771,54 @@ mod tests {
         assert!(set_block_fill(&locked, None).is_none());
         assert!(set_block_edge(&locked, Some(GREEN)).is_none());
         assert!(set_block_shape(&locked, BlockHighlightShape::Oval).is_none());
+        assert!(set_icon_and_color(&locked, "CalloutWarning", GREEN).is_none());
+    }
+
+    #[test]
+    fn icon_is_parsed_from_request_and_assigned_without_merging_plain_highlights() {
+        let value = serde_json::json!({
+            "kind": "highlight",
+            "color": [1.0, 0.83, 0.0],
+            "icon": "CalloutWarning",
+            "pages": [
+                {"page": 0, "quads": [[10, 100, 50, 100, 10, 112, 50, 112]]}
+            ]
+        });
+        let request = Request::parse(&value).expect("icon request parses");
+        assert_eq!(request.icon.as_deref(), Some("CalloutWarning"));
+
+        let plain = made(&mark(
+            marking(YELLOW),
+            0,
+            vec![run(10.0, 50.0, 0)],
+            None,
+            &[],
+        ));
+        assert!(plain.icon.is_empty());
+
+        let with_icon = Marking {
+            icon: request.icon.as_deref(),
+            ..marking(YELLOW)
+        };
+        let callout = made(&mark(
+            with_icon,
+            0,
+            vec![run(51.0, 90.0, 0)],
+            None,
+            std::slice::from_ref(&plain),
+        ));
+        assert_eq!(callout.icon, "CalloutWarning");
+        assert_ne!(callout.id, plain.id);
+
+        let block_callout = made(&mark_block(with_icon, 0, vec![run(10.0, 50.0, 0)], None));
+        assert_eq!(block_callout.icon, "CalloutWarning");
+
+        let Some(Change::UpdateAnnotation(switched)) =
+            set_icon_and_color(&callout, "CalloutTip", GREEN)
+        else {
+            panic!("expected icon+color update");
+        };
+        assert_eq!(switched.icon, "CalloutTip");
+        assert_eq!(switched.style.color, Some(GREEN));
     }
 }

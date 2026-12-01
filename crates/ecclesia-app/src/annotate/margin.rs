@@ -8,9 +8,11 @@ use ecclesia_features::annotate::margin::{self, Outline, ToScreen};
 use ecclesia_features::annotate::notes::{self, Target};
 use nsh_base::{button, input, theme};
 use nsh_core::JsonValue;
+use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
+use super::callout::{self, CALLOUT_MUTED_INK, CommentKind};
 use super::note::Noting;
 use crate::bookmarks::field;
 use crate::tabs::{Tone, action_button};
@@ -34,12 +36,18 @@ const PER_LINE: usize = 34;
 const EDITOR: f32 = 120.0;
 const BUTTONS: f32 = 40.0;
 
+/// Fallback A4 page dimensions in points when a `margin` event omits `w`/`h`.
+const DEFAULT_PAGE_W: f32 = 595.28;
+const DEFAULT_PAGE_H: f32 = 841.89;
+
 /// A note on a page in view, for its card.
 #[derive(Debug, Clone, PartialEq)]
 struct Card {
     noting: Noting,
     author: String,
     text: String,
+    /// Optional colorful callout kind when the annotation has a callout icon.
+    callout: Option<CommentKind>,
     /// The outline of what the note is about.
     outline: Outline,
 }
@@ -53,6 +61,9 @@ impl Card {
     fn height(&self, open: bool) -> f32 {
         let body = if open {
             EDITOR + BUTTONS
+        } else if self.callout.is_some() {
+            let lines = margin::lines(&self.text, PER_LINE.saturating_sub(4).max(18), LINES).max(2);
+            lines as f32 * LINE + 4.0
         } else {
             margin::lines(&self.text, PER_LINE, LINES) as f32 * LINE
         };
@@ -73,25 +84,38 @@ impl AnnotateState {
             .change(|s| s.set_flag(MARGIN_NOTES, on.then_some(true)));
     }
 
-    /// The canvas's `margin` prop: whether it reports its pages to the column.
+    /// The canvas's `margin` prop: always enabled so both the page-edge callout icon overlay and
+    /// the optional margin column receive visible page transforms as pages scroll and zoom.
     pub(crate) fn margin_prop(self) -> JsonValue {
-        JsonValue::from(self.margin_shown())
+        let _ = self;
+        JsonValue::from(true)
     }
 
-    /// The canvas's pages moved (`margin`: `{pages: [{page, m}]}`): the cards follow, and the notes are read again
-    /// when other pages came into view.
+    /// The canvas's pages moved (`margin`: `{pages: [{page, m, w?, h?}]}`): the cards and margin
+    /// callout icons follow, and the notes are read again when other pages come into view.
     pub(super) fn margin_moved(self, data: &JsonValue) {
-        let maps: Vec<(usize, ToScreen)> = data
+        let maps: Vec<(usize, ToScreen, f32, f32)> = data
             .get("pages")
             .and_then(JsonValue::as_array)
             .into_iter()
             .flatten()
             .filter_map(|entry| {
                 let page = usize::try_from(entry.get("page")?.as_u64()?).ok()?;
-                Some((page, ToScreen::from_json(entry.get("m")?)?))
+                let to_screen = ToScreen::from_json(entry.get("m")?)?;
+                let w = entry
+                    .get("w")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map_or(DEFAULT_PAGE_W, |v| v as f32);
+                let h = entry
+                    .get("h")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map_or(DEFAULT_PAGE_H, |v| v as f32);
+                Some((page, to_screen, w, h))
             })
             .collect();
-        let pages: Vec<usize> = maps.iter().map(|(page, _)| *page).collect();
+        let pages: Vec<usize> = maps.iter().map(|(page, ..)| *page).collect();
         if untracked(|| self.shown_pages.with(|shown| *shown != pages)) {
             self.shown_pages.set(pages);
         }
@@ -116,6 +140,7 @@ impl AnnotateState {
                 noting: Noting::of(&annotation),
                 author: annotation.author.clone(),
                 text: notes::normalize(&annotation.contents),
+                callout: CommentKind::from_pdf_name(&annotation.icon),
                 outline: margin::outline(&annotation.shape),
             })
             .collect()
@@ -126,6 +151,9 @@ impl AnnotateState {
 pub(crate) fn margin_column(state: AnnotateState) -> impl IntoElement {
     // Read again when other pages come into view or the document is edited, not as the pages scroll.
     let cards = computed(move || {
+        if !state.margin_shown() {
+            return Vec::new();
+        }
         let pages = state.shown_pages.get();
         state.editing.revision();
         state.cards(&pages)
@@ -141,8 +169,8 @@ pub(crate) fn margin_column(state: AnnotateState) -> impl IntoElement {
                 .map(|card| margin::Card {
                     anchor: maps
                         .iter()
-                        .find(|(page, _)| *page == card.target().page)
-                        .and_then(|(_, map)| card.outline.top(*map))
+                        .find(|(page, ..)| *page == card.target().page)
+                        .and_then(|(_, map, ..)| card.outline.top(*map))
                         .unwrap_or_default(),
                     height: card.height(open.as_ref() == Some(card.target())),
                 })
@@ -195,8 +223,9 @@ fn card_view(
         })
     };
     let open = move || open.get();
+    let callout_kind = card.callout;
     let color = card.noting.color();
-    let kind = card.noting.kind_name();
+    let kind = callout_kind.map_or_else(|| card.noting.kind_name(), |k| t!(k.label_key()));
     let heading = if card.author.is_empty() {
         kind.clone()
     } else {
@@ -216,6 +245,7 @@ fn card_view(
         let card = card.clone();
         move || card.height(open())
     };
+    let inner_width = WIDTH - 2.0 * GAP - 2.0 * PAD;
     let body = dynamic(move || {
         if open() {
             let editor = field(input().value(move || state.draft.get()))
@@ -227,7 +257,7 @@ fn card_view(
                 .auto_focus(true);
             view()
                 .gap_2()
-                .child(card_heading(color, heading.clone()))
+                .child(card_heading(color, heading.clone(), callout_kind.is_some()))
                 .child(editor)
                 .child(
                     view()
@@ -240,22 +270,32 @@ fn card_view(
                 .into_element()
         } else {
             let target = target.clone();
-            button()
+            let mut btn = button()
                 .accessibility_label(spoken.clone())
                 .on_press(move || state.open_note(&target))
                 .w_full()
                 .items_start()
+                .gap(px(4.0))
                 .rounded(px(6.0))
                 .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                .child(card_heading(color, heading.clone()))
-                .child(
+                .child(card_heading(color, heading.clone(), callout_kind.is_some()));
+            if let Some(kind) = callout_kind {
+                btn = btn.child(callout::callout_text_body(
+                    kind,
+                    &card.text,
+                    28.0,
+                    inner_width,
+                ));
+            } else {
+                btn = btn.child(
                     text(card.text.clone())
                         .number_of_lines(LINES as u32)
                         .text_size(px(13.0))
                         .line_height(px(LINE))
                         .text_color(move || theme().card_foreground),
-                )
-                .into_element()
+                );
+            }
+            btn.into_element()
         }
     });
     view()
@@ -269,15 +309,29 @@ fn card_view(
         .p(px(PAD))
         .rounded(px(8.0))
         .border_1()
-        .border_color(move || if open() { theme().ring } else { theme().border })
-        .bg(move || theme().card)
+        .border_color(move || {
+            if open() {
+                theme().ring
+            } else if let Some(kind) = callout_kind {
+                AdaptiveColor::from(Hsla::from(rgb(kind.card_border())))
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if let Some(kind) = callout_kind {
+                AdaptiveColor::from(Hsla::from(rgb(kind.card_bg())))
+            } else {
+                theme().card
+            }
+        })
         .shadow_xs()
         .child(body)
         .into_element()
 }
 
 /// A card's first line: its annotation's colour, kind and author.
-fn card_heading(color: u32, heading: String) -> View {
+fn card_heading(color: u32, heading: String, on_pastel: bool) -> View {
     view()
         .flex_row()
         .items_center()
@@ -296,6 +350,12 @@ fn card_heading(color: u32, heading: String) -> View {
                 .number_of_lines(1u32)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || {
+                    if on_pastel {
+                        AdaptiveColor::from(Hsla::from(rgb(CALLOUT_MUTED_INK)))
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
         )
 }
