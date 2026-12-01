@@ -1026,6 +1026,16 @@ fn presenter_window_content(state: PresentState) -> impl IntoElement {
                 .multiline(true)
                 .flex_1()
                 .min_h(px(160.0))
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().input)
+                .focus(|s| s.border_color(move || theme().ring))
+                .bg(move || theme().card)
+                .text_size(px(14.0))
+                .text_color(move || theme().card_foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().card_foreground))
                 .on_change(move |txt: &str| {
                     let p = untracked(slide_index);
                     note_draft.set(txt.to_owned());

@@ -123,14 +123,13 @@ impl AnnotateState {
         self.fill_open.set(true);
     }
 
-    /// Toggles the page eyedropper color sampler (H.17).
+    /// Toggles the page eyedropper color sampler (H.17), clearing conflicting pointer tools when enabled.
     pub(crate) fn toggle_eyedropper(self) {
-        let next = !untracked(|| self.eyedropper_active.get());
-        self.eyedropper_active.set(next);
-        if next {
-            self.eraser.set(None);
-            self.lasso.set(false);
-            self.placing.set(None);
+        if untracked(|| self.eyedropper_active.get()) {
+            self.eyedropper_active.set(false);
+        } else {
+            self.clear_pointer_tools();
+            self.eyedropper_active.set(true);
         }
     }
 

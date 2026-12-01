@@ -327,6 +327,14 @@ impl ProPdfUiState {
         self.measure_active.get()
     }
 
+    /// Exits Calibrated Measurement mode and closes the Measure dialog if open (`A.23`).
+    pub(crate) fn clear_measure(self) {
+        self.measure_active.set(false);
+        if self.active_dialog.get_untracked() == ProPdfDialog::Measure {
+            self.active_dialog.set(ProPdfDialog::None);
+        }
+    }
+
     /// Stores a real segment dragged on the page canvas in measure mode and opens/refreshes the
     /// Measure readout with the calibrated distance in the selected unit (`A.23`).
     pub(crate) fn record_canvas_measure(self, page: usize, x1: f32, y1: f32, x2: f32, y2: f32) {
@@ -432,29 +440,18 @@ impl ProPdfUiState {
         self.active_dialog.set(ProPdfDialog::EditAndExport);
     }
 
-    /// Toggles CAD drawing enhancement override (`R.26`).
+    /// Toggles CAD drawing enhancement override (`R.26`) cleanly ON/OFF without opening a modal.
     pub(crate) fn toggle_cad_mode(self, panes: Panes, live: Live) {
+        let currently_active = untracked(|| self.is_cad_active(live));
         if let Some(path) = panes.active().tabs.shown_path() {
             refresh_preflight_and_cad(self, &path, panes.active().pages.current());
         }
-        let next = match self.cad_override.get_untracked() {
-            CadEnhanceOverride::Auto => {
-                if cad_enhance_active(
-                    self.cad_detect.get_untracked(),
-                    cad_mode_from_live(live),
-                    CadEnhanceOverride::Auto,
-                ) {
-                    CadEnhanceOverride::ForceOff
-                } else {
-                    CadEnhanceOverride::ForceOn
-                }
-            }
-            CadEnhanceOverride::ForceOn => CadEnhanceOverride::ForceOff,
-            CadEnhanceOverride::ForceOff => CadEnhanceOverride::Auto,
-            _ => CadEnhanceOverride::Auto,
+        let next = if currently_active {
+            CadEnhanceOverride::ForceOff
+        } else {
+            CadEnhanceOverride::ForceOn
         };
         self.cad_override.set(next);
-        self.active_dialog.set(ProPdfDialog::PreflightCad);
     }
 }
 

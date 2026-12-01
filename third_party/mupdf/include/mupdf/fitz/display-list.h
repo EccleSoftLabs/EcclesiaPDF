@@ -137,6 +137,14 @@ fz_image *fz_new_image_from_display_list(fz_context *ctx, float w, float h, fz_d
 fz_image *fz_unwrap_display_list_image(fz_context *ctx, fz_image *image, fz_matrix *ctm);
 
 /**
+	EcclesiaPDF: if `image` wraps a vector display list (e.g. an inline SVG),
+	replay its display list directly into `dev` mapped onto the unit square
+	transformed by `ctm`, keeping native vector text and paths instead of
+	rasterizing to a bitmap. Returns 1 if handled, 0 for normal images.
+*/
+int fz_run_display_list_image(fz_context *ctx, fz_device *dev, fz_image *image, fz_matrix ctm, float alpha);
+
+/**
 	Check for a display list being empty
 
 	list: The list to check.

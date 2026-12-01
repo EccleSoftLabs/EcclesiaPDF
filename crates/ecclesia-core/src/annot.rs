@@ -438,6 +438,9 @@ pub struct Annotation {
     /// Whether this annotation is a resizable, re-shapable block highlight, and its current shape.
     /// Kept in the private key so PDF viewers still render it as a native filled shape.
     pub block_highlight: Option<BlockHighlightShape>,
+    /// Optional user-dragged display position for this annotation's margin/callout icon in PDF
+    /// page coordinates (`None` = automatic nearest left/right page margin placement).
+    pub icon_pos: Option<PagePoint>,
 }
 
 impl Annotation {
@@ -473,6 +476,7 @@ impl Annotation {
             widths: Vec::new(),
             tape: false,
             block_highlight: None,
+            icon_pos: None,
         }
     }
 
@@ -549,6 +553,16 @@ impl Annotation {
         let block_highlight = private
             .and_then(|object| object.get("blockHighlight")?.as_str())
             .and_then(BlockHighlightShape::from_name);
+        let callout_icon = private
+            .and_then(|object| object.get("callout_icon")?.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let icon = if data.icon.is_empty() {
+            callout_icon.unwrap_or_default()
+        } else {
+            data.icon.clone()
+        };
+        let icon_pos = private.and_then(|object| point_from_json(object.get("icon_pos")?));
         let text = if data.kind == AnnotKind::FreeText {
             TextStyle {
                 font: Font::of(&data.font),
@@ -583,7 +597,7 @@ impl Annotation {
             state: Status::from_name(&data.state),
             layer: (!data.layer.is_empty()).then(|| data.layer.clone()),
             category,
-            icon: data.icon.clone(),
+            icon,
             open: data.open,
             text,
             ends: data.ends,
@@ -595,6 +609,7 @@ impl Annotation {
             widths: ink_widths(&data.strokes, &data.widths),
             tape,
             block_highlight,
+            icon_pos,
         })
     }
 
@@ -662,7 +677,8 @@ impl Annotation {
         }
     }
 
-    /// The private key's text: the tags, the anchor and the category, empty when there are none.
+    /// The private key's text: the tags, the anchor, the category, callout icon metadata and icon
+    /// placement, empty when there are none.
     fn private_json(&self) -> String {
         let mut object = Map::new();
         if !self.tags.is_empty() {
@@ -679,6 +695,17 @@ impl Annotation {
         }
         if let Some(shape) = self.block_highlight {
             object.insert("blockHighlight".into(), json!(shape.name()));
+        }
+        if !self.icon.is_empty()
+            && !matches!(self.shape, Shape::Boxed(Boxed::Note | Boxed::Stamp, _))
+        {
+            object.insert("callout_icon".into(), json!(self.icon));
+        }
+        if let Some(pos) = self.icon_pos
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+        {
+            object.insert("icon_pos".into(), json!([pos.x, pos.y]));
         }
         if object.is_empty() {
             String::new()
@@ -707,7 +734,7 @@ impl Annotation {
                 json!([r.x0, r.y0, r.x1, r.y1, tip.x, tip.y]),
             ),
         };
-        json!({
+        let mut value = json!({
             "id": self.id,
             "page": self.page,
             "shape": shape,
@@ -743,7 +770,15 @@ impl Annotation {
                 "color": self.text.color,
                 "align": format!("{:?}", self.text.align),
             })),
-        })
+        });
+        if let Some(pos) = self.icon_pos
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("icon_pos".into(), json!([pos.x, pos.y]));
+        }
+        value
     }
 
     /// The annotation the log, or the annotation clipboard, wrote as `value`.
@@ -874,6 +909,8 @@ impl Annotation {
                 .get("blockHighlight")
                 .and_then(Value::as_str)
                 .and_then(BlockHighlightShape::from_name),
+            // Earlier logs had no custom icon placement.
+            icon_pos: object.get("icon_pos").and_then(point_from_json),
         })
     }
 }
@@ -1156,19 +1193,19 @@ fn floats(value: &Value) -> Option<Vec<f32>> {
         .collect()
 }
 
+fn point_from_json(value: &Value) -> Option<PagePoint> {
+    match floats(value)?[..] {
+        [x, y] if x.is_finite() && y.is_finite() => Some(PagePoint { x, y }),
+        _ => None,
+    }
+}
+
 fn points_to_json(points: &[PagePoint]) -> Value {
     Value::Array(points.iter().map(|p| json!([p.x, p.y])).collect())
 }
 
 fn points_from_json(value: &Value) -> Option<Vec<PagePoint>> {
-    value
-        .as_array()?
-        .iter()
-        .map(|point| match floats(point)?[..] {
-            [x, y] => Some(PagePoint { x, y }),
-            _ => None,
-        })
-        .collect()
+    value.as_array()?.iter().map(point_from_json).collect()
 }
 
 fn quad_to_json(q: &Quad) -> Value {

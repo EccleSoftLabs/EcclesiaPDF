@@ -29,10 +29,12 @@ use ecclesia_features::read::refhover::resolve::{
 };
 use ecclesia_features::read::refhover::{PageText, RectF};
 use ecclesia_mupdf::{DeviceRect, DisplayList, Link, PagePoint, PageRect, Pixmap};
+use ecclesia_text::{Granularity, PageText as SelectPageText, Selection, TextPos};
 
-use super::{Cursor, PageCanvas, Waker};
+use super::{Cursor, PageCanvas, SELECTION, Waker};
 use crate::Rect;
-use crate::page::host::{Host, PopoverWheel, Wash};
+use crate::page::clicks::ClickLimits;
+use crate::page::host::{Host, PopoverWheel, Quad as ScreenQuad, Wash};
 
 /// How long the pointer rests before a popover shows, as in Enhanced (its `CitationHoverDelay`).
 pub(in crate::page) const DEFAULT_DELAY: Duration = Duration::from_millis(300);
@@ -64,6 +66,9 @@ const MIN_POPOVER_HEIGHT: f32 = 100.0;
 const VIEWPORT_MARGIN: f32 = 8.0;
 /// Minimum interval between live re-render requests while actively dragging a resize edge.
 const RESIZE_RENDER_THROTTLE: Duration = Duration::from_millis(45);
+/// Minimum pointer drag distance in layout pixels (96 dpi) before an interior press becomes a
+/// text-selection drag rather than a plain click-to-jump.
+const SELECT_DRAG_THRESHOLD: f32 = 4.0;
 
 /// Physical-pixel geometry of the popover's rounded `0.7 pt` red bounding box and inner surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,10 +154,11 @@ enum PopoverHit {
 pub(super) enum PopoverPress {
     /// Press landed outside the popover; continue normal canvas handling.
     Ignored,
-    /// Press landed strictly inside the popover and jumped to the previewed target.
-    Navigated,
     /// Press grabbed a resize edge or corner; host should capture the mouse.
     StartedResize,
+    /// Press landed inside the popover to start a text-selection drag or click-to-jump;
+    /// host should capture the mouse until release.
+    StartedSelect,
 }
 
 /// Active mouse drag resizing the popover frame.
@@ -163,6 +169,70 @@ struct ResizeDrag {
     start_frame: Rect,
     start_region: PageRect,
     last_render: Option<Instant>,
+}
+
+/// Pending interior click or active text-selection drag inside an open popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PopoverSelectDrag {
+    start_point: (f32, f32),
+    anchor: Option<TextPos>,
+    granularity: Granularity,
+    moved: bool,
+    had_selection: bool,
+}
+
+/// Pure geometry of a single rendered slice inside a popover, independent of GPU textures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SliceMetrics {
+    width: f32,
+    height: f32,
+    page: usize,
+    region: PageRect,
+}
+
+/// Screen-pixel destination rectangle and exact PDF mapping for one visible popover slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SliceLayout {
+    dest: Rect,
+    page: usize,
+    region: PageRect,
+}
+
+impl SliceLayout {
+    /// Maps a client-pixel point `(sx, sy)` inside `self.dest` to PDF page points.
+    fn screen_to_page(&self, sx: f32, sy: f32) -> PagePoint {
+        let u = (sx - self.dest.x0) / self.dest.width();
+        let v = (sy - self.dest.y0) / self.dest.height();
+        PagePoint {
+            x: self.region.x0 + u * self.region.width(),
+            y: self.region.y0 + v * self.region.height(),
+        }
+    }
+
+    /// Maps a PDF page-point `p` to client pixels relative to `self.dest`.
+    fn page_to_screen(&self, p: PagePoint) -> (f32, f32) {
+        let u = (p.x - self.region.x0) / self.region.width();
+        let v = (p.y - self.region.y0) / self.region.height();
+        (
+            self.dest.x0 + u * self.dest.width(),
+            self.dest.y0 + v * self.dest.height(),
+        )
+    }
+}
+
+/// Saved open-popover geometry preserved across an in-place document reload so the preview
+/// re-renders without flickering closed.
+pub(super) struct ReloadedPopover {
+    frame: Rect,
+    target: (usize, PagePoint),
+    page: usize,
+    region: PageRect,
+    continuation: Option<PageRect>,
+    base_zoom: f32,
+    user_zoom: f32,
+    page_screen_rect: Option<Rect>,
+    user_resized: bool,
+    pinned: bool,
 }
 
 /// Whether a rendered result places a fresh popover or swaps slices inside the open frame.
@@ -192,10 +262,11 @@ enum Source {
 enum AskKind {
     /// Resolve and render a hovered link or plain-text citation after `delay`.
     Resolve(Source),
-    /// Re-render an already-open popover's region immediately (resize, wheel scroll, or zoom).
+    /// Re-render an already-open popover's region immediately (resize, wheel scroll, zoom, or edit).
     Rerender {
         page: usize,
         region: PageRect,
+        continuation: Option<PageRect>,
         base_zoom: f32,
         user_zoom: f32,
     },
@@ -236,9 +307,17 @@ struct Answer {
     shown: Option<Rendered>,
 }
 
+/// One rendered pixmap slice and the exact PDF page/region/revision it came from.
+struct RenderedSlice {
+    pixmap: Pixmap,
+    page: usize,
+    region: PageRect,
+    revision: u64,
+}
+
 /// A popover's slices, rendered, and where it goes.
 struct Rendered {
-    slices: Vec<Pixmap>,
+    slices: Vec<RenderedSlice>,
     /// The pointer it was asked for, in view pixels.
     at: (f32, f32),
     /// The target, for an interior click on the popover to go to.
@@ -247,6 +326,8 @@ struct Rendered {
     page: usize,
     /// Currently rendered primary region, in page points.
     region: PageRect,
+    /// Optional second column/continuation slice on the destination page, in page points.
+    continuation: Option<PageRect>,
     /// Base zoom (device pixels per PDF point) chosen when opened.
     base_zoom: f32,
     /// User zoom multiplier (1.0 initially, adjusted via Ctrl+wheel).
@@ -257,11 +338,34 @@ struct Rendered {
     page_screen_rect: Option<Rect>,
     /// Whether this result places a fresh popover or refreshes the open frame in place.
     placement: PlacementMode,
+    /// Selection-ready page text for the rendered destination page(s).
+    texts: Vec<(usize, Arc<SelectPageText>)>,
+}
+
+/// One uploaded slice displayed inside an open popover.
+struct PopoverSlice<I> {
+    image: I,
+    width: f32,
+    height: f32,
+    page: usize,
+    region: PageRect,
+    revision: u64,
+}
+
+impl<I> PopoverSlice<I> {
+    fn metrics(&self) -> SliceMetrics {
+        SliceMetrics {
+            width: self.width,
+            height: self.height,
+            page: self.page,
+            region: self.region,
+        }
+    }
 }
 
 /// A popover on screen.
 pub(super) struct Popover<I> {
-    slices: Vec<(I, f32, f32)>,
+    slices: Vec<PopoverSlice<I>>,
     /// Its frame, in view pixels.
     frame: Rect,
     target: (usize, PagePoint),
@@ -271,6 +375,8 @@ pub(super) struct Popover<I> {
     page: usize,
     /// Currently displayed primary PDF region, in page points.
     region: PageRect,
+    /// Optional continuation slice on `page` (two-column wrap), preserved on in-place re-renders.
+    continuation: Option<PageRect>,
     /// Base zoom (device pixels per PDF point) when opened.
     base_zoom: f32,
     /// User zoom multiplier adjusted by Ctrl+wheel inside the popover.
@@ -279,6 +385,13 @@ pub(super) struct Popover<I> {
     page_screen_rect: Option<Rect>,
     /// Whether the user has manually resized this popover with the mouse after it opened.
     user_resized: bool,
+    /// Cached selection-ready text layouts for the destination page(s) shown in this popover.
+    texts: HashMap<usize, Arc<SelectPageText>>,
+    /// Active text selection inside the popover, in destination-page text coordinates.
+    selection: Option<Selection>,
+    /// Keeps the popover pinned open after interactive selection/highlighting until dismissed by
+    /// clicking outside, pressing Escape, or scrolling/zooming the main document.
+    pinned: bool,
 }
 
 /// The canvas's hover state.
@@ -296,8 +409,12 @@ pub(super) struct RefHover<I> {
     shown: Option<Popover<I>>,
     /// Active edge/corner resize drag, if any.
     resizing: Option<ResizeDrag>,
+    /// Pending interior click or active text-selection drag inside the popover, if any.
+    selecting: Option<PopoverSelectDrag>,
     /// Last hit-test result over the open popover, used by [`PageCanvas::cursor`].
     hovered_hit: PopoverHit,
+    /// Whether the last hovered interior point was over selectable text.
+    hovered_over_text: bool,
 }
 
 impl<I> Default for RefHover<I> {
@@ -312,7 +429,9 @@ impl<I> Default for RefHover<I> {
             ready: None,
             shown: None,
             resizing: None,
+            selecting: None,
             hovered_hit: PopoverHit::Outside,
+            hovered_over_text: false,
         }
     }
 }
@@ -325,7 +444,9 @@ impl<I> RefHover<I> {
         self.ready = None;
         self.shown = None;
         self.resizing = None;
+        self.selecting = None;
         self.hovered_hit = PopoverHit::Outside;
+        self.hovered_over_text = false;
     }
 }
 
@@ -334,8 +455,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn set_hover_delay(&mut self, delay: Option<Duration>) {
         self.refhover.delay = delay;
         if delay.is_none() && self.refhover.shown.is_some() {
-            self.refhover.forget();
-            self.invalidate();
+            self.dismiss_popover();
         }
     }
 
@@ -382,20 +502,21 @@ impl<H: Host> PageCanvas<H> {
             self.bounds.get(popover.page).copied().map(|bounds| {
                 let region = resolve::resized_region(popover.region, zoom, content, bounds);
                 popover.region = region;
+                popover.continuation = None;
                 (popover.page, region, popover.base_zoom, popover.user_zoom)
             })
         } else {
             None
         };
         if let Some((page, region, base_zoom, user_zoom)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom);
+            self.request_popover_rerender(page, region, None, base_zoom, user_zoom);
             self.invalidate();
         }
     }
 
     /// Whether client pixel (`x`, `y`) is over the popover or its edge/corner resize grab band.
     pub(super) fn over_popover(&self, x: i32, y: i32) -> bool {
-        if self.refhover.resizing.is_some() {
+        if self.refhover.resizing.is_some() || self.refhover.selecting.is_some() {
             return true;
         }
         self.refhover.shown.as_ref().is_some_and(|p| {
@@ -403,15 +524,22 @@ impl<H: Host> PageCanvas<H> {
         })
     }
 
-    /// Pointer cursor override while hovering or resizing the open popover.
+    /// Pointer cursor override while hovering, selecting text in, or resizing the open popover.
     pub(super) fn popover_cursor(&self) -> Option<Cursor> {
         if let Some(drag) = self.refhover.resizing {
             return Some(drag.edge.cursor());
         }
+        if self.refhover.selecting.is_some() {
+            return Some(Cursor::Text);
+        }
         self.refhover.shown.as_ref()?;
         match self.refhover.hovered_hit {
             PopoverHit::Edge(edge) => Some(edge.cursor()),
-            PopoverHit::Interior => Some(Cursor::Hand),
+            PopoverHit::Interior => Some(if self.refhover.hovered_over_text {
+                Cursor::Text
+            } else {
+                Cursor::Hand
+            }),
             PopoverHit::Outside => None,
         }
     }
@@ -421,17 +549,275 @@ impl<H: Host> PageCanvas<H> {
         if let Some(drag) = self.refhover.resizing {
             return Some(drag.edge.cursor());
         }
+        if self.refhover.selecting.is_some() {
+            return Some(Cursor::Text);
+        }
         let popover = self.refhover.shown.as_ref()?;
         match hit_test_popover(&popover.frame, x as f32, y as f32, self.dpi_scale()) {
             PopoverHit::Edge(edge) => Some(edge.cursor()),
-            PopoverHit::Interior => Some(Cursor::Hand),
+            PopoverHit::Interior => Some(if self.popover_is_over_text(x as f32, y as f32) {
+                Cursor::Text
+            } else {
+                Cursor::Hand
+            }),
             PopoverHit::Outside => None,
         }
     }
 
-    /// Tracks pointer hover over the popover and drives an active edge/corner resize drag.
+    /// Returns cached selection-ready text for destination `page` shown in the popover, falling
+    /// back to the main canvas's nearby text cache when available.
+    pub(super) fn popover_text(&self, page: usize) -> Option<&SelectPageText> {
+        self.refhover
+            .shown
+            .as_ref()
+            .and_then(|p| p.texts.get(&page).map(Arc::as_ref))
+            .or_else(|| self.texts.get(page))
+    }
+
+    /// Computes screen-pixel slice layouts for `popover` at the current DPI scale.
+    fn popover_slice_layouts(&self, popover: &Popover<H::Image>) -> Vec<SliceLayout> {
+        let chrome = PopoverChrome::at_scale(self.dpi_scale());
+        let metrics: Vec<SliceMetrics> = popover.slices.iter().map(PopoverSlice::metrics).collect();
+        layout_popover_slices(popover.frame, chrome, &metrics)
+    }
+
+    /// Whether client pixel (`x`, `y`) lies over selectable text inside the open popover.
+    fn popover_is_over_text(&self, x: f32, y: f32) -> bool {
+        let Some(popover) = &self.refhover.shown else {
+            return false;
+        };
+        let layouts = self.popover_slice_layouts(popover);
+        let Some((page, point)) = screen_to_page_strict(&layouts, x, y) else {
+            return false;
+        };
+        self.popover_text(page)
+            .is_some_and(|text| text.is_over_text(point))
+    }
+
+    /// Maps client pixel (`x`, `y`) to a [`TextPos`] inside the open popover (strictly within
+    /// a visible slice when `clamped` is `false`, or clamped to the nearest slice during drags).
+    fn popover_text_pos(
+        &self,
+        x: f32,
+        y: f32,
+        granularity: Granularity,
+        clamped: bool,
+    ) -> Option<TextPos> {
+        let popover = self.refhover.shown.as_ref()?;
+        let layouts = self.popover_slice_layouts(popover);
+        let (page, point) = if clamped {
+            screen_to_page_clamped(&layouts, x, y)?
+        } else {
+            screen_to_page_strict(&layouts, x, y)?
+        };
+        let text = self.popover_text(page)?;
+        let index = match granularity {
+            Granularity::Char => text.caret(point)?,
+            _ => text.nearest_char(point)?,
+        };
+        Some(TextPos { page, index })
+    }
+
+    /// Active finalized (non-collapsed) text selection inside the open popover, if any.
+    pub(super) fn popover_selection(&self) -> Option<Selection> {
+        if self.refhover.selecting.is_some() {
+            return None;
+        }
+        let selection = self.refhover.shown.as_ref()?.selection?;
+        (!selection.is_collapsed()).then_some(selection)
+    }
+
+    /// Whether the open popover currently has a non-collapsed text selection.
+    pub(super) fn has_popover_selection(&self) -> bool {
+        self.refhover
+            .shown
+            .as_ref()
+            .and_then(|p| p.selection)
+            .is_some_and(|s| !s.is_collapsed())
+    }
+
+    /// Whether the open popover is actively pinned (an active text selection or post-highlight
+    /// pin prevents `LINGER` hover-leave dismissal).
+    fn is_popover_pinned(&self) -> bool {
+        self.refhover
+            .shown
+            .as_ref()
+            .is_some_and(|p| p.pinned || p.selection.is_some_and(|s| !s.is_collapsed()))
+    }
+
+    /// Returns the active UTF-8 text selected inside the open popover, if any.
+    pub(super) fn popover_selected_text(&self) -> Option<String> {
+        let selection = self.refhover.shown.as_ref()?.selection?;
+        if selection.is_collapsed() {
+            return None;
+        }
+        let text = selection.text(|page| self.popover_text(page));
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Screen-pixel quads of the active text selection inside the open popover, clipped strictly
+    /// to each slice's content rectangle.
+    pub(super) fn popover_selection_quads(&self) -> Vec<ScreenQuad> {
+        let Some(popover) = &self.refhover.shown else {
+            return Vec::new();
+        };
+        let Some(selection) = popover.selection.filter(|s| !s.is_collapsed()) else {
+            return Vec::new();
+        };
+        let layouts = self.popover_slice_layouts(popover);
+        let mut out = Vec::new();
+        for layout in &layouts {
+            let Some(text) = self.popover_text(layout.page) else {
+                continue;
+            };
+            let Some(range) = selection.range_on(layout.page, text) else {
+                continue;
+            };
+            for quad in text.highlight(range) {
+                if let Some(clipped) = clip_quad_to_slice(layout, &quad) {
+                    out.push(clipped);
+                }
+            }
+        }
+        out
+    }
+
+    /// Screen-pixel anchor `(center_x, top_y, bottom_y)` for the floating selection popup when the
+    /// open popover has a finalized non-empty text selection.
+    pub(super) fn popover_selection_screen_bounds(&self) -> Option<(f32, f32, f32)> {
+        self.popover_selection()?;
+        let quads = self.popover_selection_quads();
+        let (Some(first), Some(last)) = (quads.first(), quads.last()) else {
+            return None;
+        };
+        let center_x = first.iter().map(|p| p.0).sum::<f32>() / 4.0;
+        let top_y = first.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        let bottom_y = last.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+        Some((center_x, top_y, bottom_y))
+    }
+
+    /// Destination `(page, top_left, selected_text)` when the open popover has an active text
+    /// selection, so Bookmark actions target the referenced passage directly.
+    pub(super) fn popover_reader_place(&self) -> Option<(usize, PagePoint, Option<String>)> {
+        let selection = self.popover_selection()?;
+        let (page, top) = selection.pages().find_map(|page| {
+            let text = self.popover_text(page)?;
+            let range = selection.range_on(page, text)?;
+            Some((page, text.highlight(range).first()?.ul))
+        })?;
+        let text = selection.text(|page| self.popover_text(page));
+        Some((page, top, (!text.is_empty()).then_some(text)))
+    }
+
+    /// Clears the popover's text selection after applying a markup/annotation and keeps the
+    /// popover pinned so the live re-rendered highlight stays visible in place.
+    pub(super) fn finish_popover_markup(&mut self) {
+        self.refhover.selecting = None;
+        if let Some(popover) = &mut self.refhover.shown {
+            popover.selection = None;
+            popover.pinned = true;
+        }
+        self.refhover.generation += 1;
+        self.refhover.asked = Asked::Popover;
+    }
+
+    /// Dismisses any open popover and clears its selection and external popup cleanly.
+    pub(super) fn dismiss_popover(&mut self) -> bool {
+        let had = self.refhover.shown.is_some()
+            || self.refhover.resizing.is_some()
+            || self.refhover.selecting.is_some();
+        if !had {
+            return false;
+        }
+        let had_selection = self.has_popover_selection();
+        self.refhover.forget();
+        if had_selection {
+            self.clear_external_popup();
+            self.host.selection_changed();
+        }
+        self.invalidate();
+        true
+    }
+
+    /// Re-renders the open popover in place using the document's latest display list and page
+    /// colours while preserving its frame, zoom, scroll position, and pinned state.
+    pub(super) fn rerender_open_popover(&mut self) {
+        let Some((page, region, continuation, base_zoom, user_zoom)) = self
+            .refhover
+            .shown
+            .as_ref()
+            .map(|p| (p.page, p.region, p.continuation, p.base_zoom, p.user_zoom))
+        else {
+            return;
+        };
+        self.request_popover_rerender(page, region, continuation, base_zoom, user_zoom);
+    }
+
+    /// Re-renders an open popover in place when an annotation edit, undo, or redo modified any of
+    /// the page(s) it currently displays.
+    pub(super) fn refresh_popover_after_edit(&mut self, document: &Document) {
+        let stale = self.refhover.shown.as_ref().is_some_and(|popover| {
+            popover.slices.is_empty()
+                || popover
+                    .slices
+                    .iter()
+                    .any(|slice| slice.revision != document.revision(slice.page))
+        });
+        if stale {
+            self.rerender_open_popover();
+        }
+    }
+
+    /// Snapshots an open popover's geometry before `take_reloaded` resets per-page caches.
+    pub(super) fn take_popover_for_reload(&mut self) -> Option<ReloadedPopover> {
+        let popover = self.refhover.shown.as_ref()?;
+        Some(ReloadedPopover {
+            frame: popover.frame,
+            target: popover.target,
+            page: popover.page,
+            region: popover.region,
+            continuation: popover.continuation,
+            base_zoom: popover.base_zoom,
+            user_zoom: popover.user_zoom,
+            page_screen_rect: popover.page_screen_rect,
+            user_resized: popover.user_resized,
+            pinned: popover.pinned,
+        })
+    }
+
+    /// Restores a previously open popover after an in-place document reload and immediately
+    /// schedules a live re-render against the updated document.
+    pub(super) fn restore_popover_after_reload(&mut self, saved: Option<ReloadedPopover>) {
+        let Some(saved) = saved else {
+            return;
+        };
+        if saved.page >= self.bounds.len() {
+            return;
+        }
+        self.refhover.shown = Some(Popover {
+            slices: Vec::new(),
+            frame: saved.frame,
+            target: saved.target,
+            visible: self.viewport.visible(),
+            page: saved.page,
+            region: saved.region,
+            continuation: saved.continuation,
+            base_zoom: saved.base_zoom,
+            user_zoom: saved.user_zoom,
+            page_screen_rect: saved.page_screen_rect,
+            user_resized: saved.user_resized,
+            texts: HashMap::new(),
+            selection: None,
+            pinned: saved.pinned,
+        });
+        self.refhover.asked = Asked::Popover;
+        self.rerender_open_popover();
+    }
+
+    /// Tracks pointer hover over the popover and drives an active edge/corner resize drag or
+    /// interior text-selection drag.
     ///
-    /// Returns `true` while an active resize drag consumes the move event.
+    /// Returns `true` while an active resize or text-selection drag consumes the move event.
     pub(super) fn popover_moved(&mut self, at: Option<(i32, i32)>) -> bool {
         if let Some(mut drag) = self.refhover.resizing {
             if let Some((x, y)) = at {
@@ -463,6 +849,7 @@ impl<H: Host> PageCanvas<H> {
                         if !is_empty_page_rect(new_region) && new_region != popover.region {
                             drag.last_render = Some(Instant::now());
                             popover.region = new_region;
+                            popover.continuation = None;
                             popover.target = (
                                 popover.page,
                                 PagePoint {
@@ -487,30 +874,154 @@ impl<H: Host> PageCanvas<H> {
                 };
                 self.refhover.resizing = Some(drag);
                 if let Some((page, region, base_zoom, user_zoom)) = rerender {
-                    self.request_popover_rerender(page, region, base_zoom, user_zoom);
+                    self.request_popover_rerender(page, region, None, base_zoom, user_zoom);
                 }
                 self.invalidate();
             }
             return true;
         }
-        self.refhover.hovered_hit = match (at, self.refhover.shown.as_ref()) {
-            (Some((x, y)), Some(popover)) => {
-                hit_test_popover(&popover.frame, x as f32, y as f32, self.dpi_scale())
+        if let Some(mut drag) = self.refhover.selecting {
+            if let Some((x, y)) = at {
+                let threshold = SELECT_DRAG_THRESHOLD * self.dpi_scale();
+                let dist = (x as f32 - drag.start_point.0).hypot(y as f32 - drag.start_point.1);
+                if !drag.moved && dist >= threshold {
+                    drag.moved = true;
+                    if drag.anchor.is_none() {
+                        drag.anchor = self.popover_text_pos(
+                            drag.start_point.0,
+                            drag.start_point.1,
+                            drag.granularity,
+                            true,
+                        );
+                    }
+                }
+                if drag.moved {
+                    let focus = self.popover_text_pos(x as f32, y as f32, drag.granularity, true);
+                    if let (Some(anchor), Some(focus)) = (drag.anchor, focus)
+                        && let Some(popover) = &mut self.refhover.shown
+                    {
+                        let next = Selection {
+                            anchor,
+                            focus,
+                            granularity: drag.granularity,
+                        };
+                        if popover.selection != Some(next) {
+                            popover.selection = Some(next);
+                            self.invalidate();
+                        }
+                    }
+                }
             }
-            _ => PopoverHit::Outside,
-        };
+            self.refhover.selecting = Some(drag);
+            return true;
+        }
+        match (at, self.refhover.shown.as_ref()) {
+            (Some((x, y)), Some(popover)) => {
+                let hit = hit_test_popover(&popover.frame, x as f32, y as f32, self.dpi_scale());
+                self.refhover.hovered_hit = hit;
+                self.refhover.hovered_over_text =
+                    hit == PopoverHit::Interior && self.popover_is_over_text(x as f32, y as f32);
+            }
+            _ => {
+                self.refhover.hovered_hit = PopoverHit::Outside;
+                self.refhover.hovered_over_text = false;
+            }
+        }
         false
     }
 
-    /// Finishes an active resize drag on mouse-up, ensuring a crisp final render at the settled
-    /// size while keeping the popover open. Returns whether a resize drag ended.
-    pub(super) fn popover_up(&mut self) -> bool {
-        self.finish_popover_resize()
+    /// Finishes an active resize drag or interior text-selection drag / click-to-jump on mouse-up.
+    /// Returns whether the popover handled the release.
+    pub(super) fn popover_up(&mut self, x: i32, y: i32) -> bool {
+        if self.finish_popover_resize() {
+            return true;
+        }
+        let Some(mut drag) = self.refhover.selecting.take() else {
+            return false;
+        };
+        let threshold = SELECT_DRAG_THRESHOLD * self.dpi_scale();
+        drag.moved |=
+            (x as f32 - drag.start_point.0).hypot(y as f32 - drag.start_point.1) >= threshold;
+        if drag.moved {
+            if drag.anchor.is_none() {
+                drag.anchor = self.popover_text_pos(
+                    drag.start_point.0,
+                    drag.start_point.1,
+                    drag.granularity,
+                    true,
+                );
+            }
+            let focus = self.popover_text_pos(x as f32, y as f32, drag.granularity, true);
+            if let (Some(anchor), Some(focus)) = (drag.anchor, focus)
+                && let Some(popover) = &mut self.refhover.shown
+            {
+                popover.selection = Some(Selection {
+                    anchor,
+                    focus,
+                    granularity: drag.granularity,
+                });
+            }
+            let has_text = self
+                .popover_selected_text()
+                .is_some_and(|t| !t.trim().is_empty());
+            if has_text {
+                self.refhover.generation += 1;
+                self.refhover.asked = Asked::Popover;
+                if let Some(tool) = self.sticky_markup
+                    && self.can_mark()
+                {
+                    self.use_tool(tool);
+                    self.host.selection_changed();
+                    return true;
+                }
+                if self.external_markbar_enabled() {
+                    self.update_external_popup();
+                }
+                self.host.selection_changed();
+                self.invalidate();
+            } else {
+                if let Some(popover) = &mut self.refhover.shown {
+                    popover.selection = None;
+                }
+                if self.external_markbar_enabled() {
+                    self.update_external_popup();
+                }
+                self.invalidate();
+            }
+            return true;
+        }
+        // Plain click without dragging: if a selection was active, clear it without jumping;
+        // otherwise navigate directly to the previewed target as before.
+        if drag.had_selection {
+            if let Some(popover) = &mut self.refhover.shown {
+                popover.selection = None;
+                popover.pinned = false;
+            }
+            if self.external_markbar_enabled() {
+                self.update_external_popup();
+            }
+            self.host.selection_changed();
+            self.invalidate();
+            return true;
+        }
+        if let Some(target) = self.refhover.shown.as_ref().map(|p| p.target) {
+            self.refhover.forget();
+            self.go_to_point(target.0, target.1, None);
+        }
+        true
     }
 
-    /// Finishes an active resize drag cleanly when capture is lost.
+    /// Finishes an active resize or text-selection drag cleanly when capture is lost.
     pub(super) fn popover_cancel(&mut self) {
         let _ = self.finish_popover_resize();
+        if self.refhover.selecting.take().is_some() {
+            if let Some(popover) = &mut self.refhover.shown
+                && popover.selection.is_some_and(|s| s.is_collapsed())
+            {
+                popover.selection = None;
+            }
+            self.invalidate();
+        }
     }
 
     /// Ends a resize drag and schedules one settled high-res re-render if needed.
@@ -534,6 +1045,7 @@ impl<H: Host> PageCanvas<H> {
                     return None;
                 }
                 popover.region = settled;
+                popover.continuation = None;
                 popover.target = (
                     popover.page,
                     PagePoint {
@@ -547,7 +1059,7 @@ impl<H: Host> PageCanvas<H> {
             None
         };
         if let Some((page, region, base_zoom, user_zoom)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom);
+            self.request_popover_rerender(page, region, None, base_zoom, user_zoom);
         }
         self.invalidate();
         true
@@ -606,6 +1118,7 @@ impl<H: Host> PageCanvas<H> {
                 }
                 popover.user_zoom = next_user;
                 popover.region = next_region;
+                popover.continuation = None;
                 popover.target = (
                     popover.page,
                     PagePoint {
@@ -690,8 +1203,12 @@ impl<H: Host> PageCanvas<H> {
                 if page == popover.page && next_region == popover.region {
                     return true;
                 }
+                if page != popover.page {
+                    popover.selection = None;
+                }
                 popover.page = page;
                 popover.region = next_region;
+                popover.continuation = None;
                 popover.target = (
                     page,
                     PagePoint {
@@ -704,15 +1221,19 @@ impl<H: Host> PageCanvas<H> {
         };
 
         if let Some((page, region, base_zoom, user_zoom)) = rerender {
-            self.request_popover_rerender(page, region, base_zoom, user_zoom);
+            self.request_popover_rerender(page, region, None, base_zoom, user_zoom);
         }
         true
     }
 
     /// The pointer moved to client pixel `at` (`None`: off the canvas), over `link` if any: asks the hover thread
-    /// about what is under it when that changed. Over the popover or its resize border, it stays.
+    /// about what is under it when that changed. Over the popover or its resize border, or while a popover text
+    /// selection / highlight is pinned, it stays open.
     pub(super) fn hover_moved(&mut self, at: Option<(i32, i32)>, link: Option<&Link>) {
-        if self.refhover.resizing.is_some() {
+        if self.refhover.resizing.is_some()
+            || self.refhover.selecting.is_some()
+            || self.is_popover_pinned()
+        {
             return;
         }
         let Some(delay) = self.refhover.delay else {
@@ -753,6 +1274,7 @@ impl<H: Host> PageCanvas<H> {
         &mut self,
         page: usize,
         region: PageRect,
+        continuation: Option<PageRect>,
         base_zoom: f32,
         user_zoom: f32,
     ) {
@@ -761,6 +1283,7 @@ impl<H: Host> PageCanvas<H> {
         let kind = AskKind::Rerender {
             page,
             region,
+            continuation,
             base_zoom,
             user_zoom,
         };
@@ -880,8 +1403,12 @@ impl<H: Host> PageCanvas<H> {
                 Some(rendered) => self.refhover.ready = Some(rendered),
                 None => {
                     self.refhover.ready = None;
-                    if self.refhover.resizing.is_none() {
+                    if self.refhover.resizing.is_none()
+                        && self.refhover.selecting.is_none()
+                        && !self.is_popover_pinned()
+                    {
                         self.refhover.hovered_hit = PopoverHit::Outside;
+                        self.refhover.hovered_over_text = false;
                         changed |= self.refhover.shown.take().is_some();
                     }
                 }
@@ -892,7 +1419,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Uploads a rendered popover's slices and either places a fresh popover (clamped to the
     /// configured max width percentage of the page and within the viewport) or swaps slices into
-    /// the open frame in place during resize / wheel updates.
+    /// the open frame in place during resize, wheel, or post-edit updates.
     fn upload_popover(&mut self) -> bool {
         if self.refhover.ready.is_none() || !self.host.can_upload() {
             return false;
@@ -901,11 +1428,18 @@ impl<H: Host> PageCanvas<H> {
             return false;
         };
         let mut slices = Vec::with_capacity(rendered.slices.len());
-        for pixmap in &rendered.slices {
-            let Some((image, _)) = self.host.upload(pixmap) else {
+        for slice in &rendered.slices {
+            let Some((image, _)) = self.host.upload(&slice.pixmap) else {
                 return false;
             };
-            slices.push((image, pixmap.width() as f32, pixmap.height() as f32));
+            slices.push(PopoverSlice {
+                image,
+                width: slice.pixmap.width() as f32,
+                height: slice.pixmap.height() as f32,
+                page: slice.page,
+                region: slice.region,
+                revision: slice.revision,
+            });
         }
 
         if rendered.placement == PlacementMode::KeepFrame {
@@ -915,9 +1449,11 @@ impl<H: Host> PageCanvas<H> {
             popover.slices = slices;
             popover.page = rendered.page;
             popover.region = rendered.region;
+            popover.continuation = rendered.continuation;
             popover.target = rendered.target;
             popover.base_zoom = rendered.base_zoom;
             popover.user_zoom = rendered.user_zoom;
+            popover.texts.extend(rendered.texts);
             return true;
         }
 
@@ -925,8 +1461,8 @@ impl<H: Host> PageCanvas<H> {
         let chrome = PopoverChrome::at_scale(scale);
         let inset = chrome.content_inset;
         let (view_w, view_h) = self.viewport_size();
-        let raw_w = slices.iter().map(|s| s.1).fold(0.0, f32::max) + 2.0 * inset;
-        let raw_h = slices.iter().map(|s| s.2).sum::<f32>() + 2.0 * inset;
+        let raw_w = slices.iter().map(|s| s.width).fold(0.0, f32::max) + 2.0 * inset;
+        let raw_h = slices.iter().map(|s| s.height).sum::<f32>() + 2.0 * inset;
         let page_screen_rect = rendered
             .src_page
             .and_then(|page| self.layout.page(page))
@@ -948,37 +1484,55 @@ impl<H: Host> PageCanvas<H> {
             visible: self.viewport.visible(),
             page: rendered.page,
             region: rendered.region,
+            continuation: rendered.continuation,
             base_zoom: rendered.base_zoom,
             user_zoom: rendered.user_zoom,
             page_screen_rect,
             user_resized: false,
+            texts: rendered.texts.into_iter().collect(),
+            selection: None,
+            pinned: false,
         });
         self.refhover.resizing = None;
+        self.refhover.selecting = None;
         true
     }
 
     /// Draws the popover over everything: a soft drop shadow, opaque rounded paper surface, the
-    /// rendered slices inset cleanly inside the corners, and a crisp `0.7 pt` vivid red rounded
-    /// bounding box on top. Scrolling or zooming the main document takes it down instead.
+    /// rendered slices inset cleanly inside the corners, any active text selection clipped strictly
+    /// to the content area, and a crisp `0.7 pt` vivid red rounded bounding box on top. Scrolling
+    /// or zooming the main document takes it down instead.
     pub(super) fn draw_popover(&mut self) -> Result<(), H::Error> {
         if self.refhover.resizing.is_none()
+            && self.refhover.selecting.is_none()
             && self
                 .refhover
                 .shown
                 .as_ref()
                 .is_some_and(|p| p.visible != self.viewport.visible())
         {
+            let had_selection = self.has_popover_selection();
             self.refhover.forget();
+            if had_selection {
+                self.clear_external_popup();
+                self.host.selection_changed();
+            }
         }
-        let Some(popover) = &self.refhover.shown else {
+        let Some(f) = self.refhover.shown.as_ref().map(|p| p.frame) else {
             return Ok(());
         };
         let scale = self.dpi_scale();
         let chrome = PopoverChrome::at_scale(scale);
-        let f = popover.frame;
         let dark = luminance(self.background) < 0.5;
         let shadow = if dark { 0x00_0000 } else { 0x1a_1d23 };
         let paper = self.paper();
+        let wash = self.wash();
+        let selection_quads = self.popover_selection_quads();
+        let Some(popover) = &self.refhover.shown else {
+            return Ok(());
+        };
+        let metrics: Vec<SliceMetrics> = popover.slices.iter().map(PopoverSlice::metrics).collect();
+        let layouts = layout_popover_slices(f, chrome, &metrics);
         let host = &mut self.host;
 
         // 1. Soft rounded drop shadow behind the popup.
@@ -1002,23 +1556,13 @@ impl<H: Host> PageCanvas<H> {
         host.fill_rounded_rect(&inner, chrome.inner_radius, paper)?;
 
         // 3. Rendered PDF slices inset cleanly inside the rounded paper rect.
-        let inset = chrome.content_inset;
-        let content_x = f.x0 + inset;
-        let content_w = (f.width() - 2.0 * inset).max(0.0);
-        let content_bottom = f.y1 - inset;
-        let mut y = f.y0 + inset;
-        if content_w > 0.0 {
-            for (image, w, h) in &popover.slices {
-                if y >= content_bottom {
-                    break;
-                }
-                let draw_w = (*w).min(content_w);
-                let draw_h = (*h).min(content_bottom - y);
-                if draw_w > 0.0 && draw_h > 0.0 {
-                    host.image(image, &Rect::new(content_x, y, draw_w, draw_h));
-                }
-                y += *h;
-            }
+        for (slice, layout) in popover.slices.iter().zip(&layouts) {
+            host.image(&slice.image, &layout.dest);
+        }
+
+        // 3b. Active text selection highlight clipped strictly inside each slice's content rect.
+        if !selection_quads.is_empty() {
+            host.highlight(&selection_quads, SELECTION, wash)?;
         }
 
         // 4. Crisp 0.7 pt vivid red (#FF3030) rounded bounding box on top.
@@ -1026,21 +1570,27 @@ impl<H: Host> PageCanvas<H> {
         Ok(())
     }
 
-    /// The left button went down at client pixel (`x`, `y`): grabbing an edge/corner begins an
-    /// interactive resize drag; clicking strictly inside jumps to the target and dismisses the
-    /// popover.
-    pub(super) fn popover_down(&mut self, x: i32, y: i32) -> PopoverPress {
+    /// The left button went down at client pixel (`x`, `y`): clicking outside dismisses any open
+    /// popover; grabbing an edge/corner begins an interactive resize drag; pressing strictly inside
+    /// starts a pending text-selection drag (or double/triple-click word/line selection) that
+    /// disambiguates click-to-jump vs text selection on release.
+    pub(super) fn popover_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        time: u32,
+        limits: ClickLimits,
+    ) -> PopoverPress {
         let scale = self.dpi_scale();
-        let Some((frame, region, target)) = self
-            .refhover
-            .shown
-            .as_ref()
-            .map(|p| (p.frame, p.region, p.target))
+        let Some((frame, region)) = self.refhover.shown.as_ref().map(|p| (p.frame, p.region))
         else {
             return PopoverPress::Ignored;
         };
         match hit_test_popover(&frame, x as f32, y as f32, scale) {
-            PopoverHit::Outside => PopoverPress::Ignored,
+            PopoverHit::Outside => {
+                self.dismiss_popover();
+                PopoverPress::Ignored
+            }
             PopoverHit::Edge(edge) => {
                 self.refhover.generation += 1;
                 self.refhover.asked = Asked::Popover;
@@ -1055,12 +1605,148 @@ impl<H: Host> PageCanvas<H> {
                 PopoverPress::StartedResize
             }
             PopoverHit::Interior => {
-                self.refhover.forget();
-                self.go_to_point(target.0, target.1, None);
-                PopoverPress::Navigated
+                let clicks = self.clicks.press(time, x, y, limits);
+                let granularity = Granularity::from_clicks(clicks);
+                let had_selection = self.has_popover_selection();
+                self.refhover.generation += 1;
+                self.refhover.asked = Asked::Popover;
+                self.refhover.hovered_hit = PopoverHit::Interior;
+
+                let mut moved = false;
+                let anchor = if clicks > 1 {
+                    let over = self.popover_is_over_text(x as f32, y as f32);
+                    let pos = over
+                        .then(|| self.popover_text_pos(x as f32, y as f32, granularity, false))
+                        .flatten();
+                    if let Some(pos) = pos {
+                        moved = true;
+                        if let Some(popover) = &mut self.refhover.shown {
+                            popover.selection = Some(Selection::new(pos, granularity));
+                        }
+                    }
+                    pos
+                } else {
+                    if had_selection {
+                        if let Some(popover) = &mut self.refhover.shown {
+                            popover.selection = None;
+                        }
+                        self.clear_external_popup();
+                        self.host.selection_changed();
+                    }
+                    self.popover_text_pos(x as f32, y as f32, Granularity::Char, true)
+                };
+
+                self.refhover.selecting = Some(PopoverSelectDrag {
+                    start_point: (x as f32, y as f32),
+                    anchor,
+                    granularity,
+                    moved,
+                    had_selection,
+                });
+                if had_selection || moved {
+                    self.invalidate();
+                }
+                PopoverPress::StartedSelect
             }
         }
     }
+}
+
+/// Computes each visible slice's destination screen rectangle inside `frame` (respecting
+/// `chrome.content_inset`) paired with its destination PDF page and exact rasterized page region.
+fn layout_popover_slices(
+    frame: Rect,
+    chrome: PopoverChrome,
+    slices: &[SliceMetrics],
+) -> Vec<SliceLayout> {
+    let inset = chrome.content_inset;
+    let content_x = frame.x0 + inset;
+    let content_w = (frame.width() - 2.0 * inset).max(0.0);
+    let content_bottom = frame.y1 - inset;
+    let mut y = frame.y0 + inset;
+    let mut out = Vec::with_capacity(slices.len());
+    if content_w <= 0.0 {
+        return out;
+    }
+    for slice in slices {
+        if y >= content_bottom {
+            break;
+        }
+        let draw_w = slice.width.min(content_w);
+        let draw_h = slice.height.min(content_bottom - y);
+        if draw_w > 0.0 && draw_h > 0.0 && slice.region.width() > 0.0 && slice.region.height() > 0.0
+        {
+            out.push(SliceLayout {
+                dest: Rect::new(content_x, y, draw_w, draw_h),
+                page: slice.page,
+                region: slice.region,
+            });
+        }
+        y += slice.height;
+    }
+    out
+}
+
+/// Maps client pixel `(sx, sy)` strictly inside one of `layouts` to `(pdf_page, PagePoint)`.
+fn screen_to_page_strict(layouts: &[SliceLayout], sx: f32, sy: f32) -> Option<(usize, PagePoint)> {
+    let layout = layouts
+        .iter()
+        .find(|l| sx >= l.dest.x0 && sx <= l.dest.x1 && sy >= l.dest.y0 && sy <= l.dest.y1)?;
+    Some((layout.page, layout.screen_to_page(sx, sy)))
+}
+
+/// Maps client pixel `(sx, sy)` to `(pdf_page, PagePoint)`, clamping to the nearest slice edge
+/// while a text-selection drag moves near or beyond the popover content bounds.
+fn screen_to_page_clamped(layouts: &[SliceLayout], sx: f32, sy: f32) -> Option<(usize, PagePoint)> {
+    let layout = layouts
+        .iter()
+        .find(|l| sy >= l.dest.y0 && sy <= l.dest.y1)
+        .or_else(|| {
+            let first = layouts.first()?;
+            if sy < first.dest.y0 {
+                Some(first)
+            } else {
+                layouts.last()
+            }
+        })?;
+    let cx = sx.clamp(layout.dest.x0, layout.dest.x1);
+    let cy = sy.clamp(layout.dest.y0, layout.dest.y1);
+    Some((layout.page, layout.screen_to_page(cx, cy)))
+}
+
+/// Projects a PDF highlight `quad` into screen pixels for `layout` and clips it strictly inside
+/// `layout.dest`; returns `None` when the quad does not intersect `layout.region`.
+fn clip_quad_to_slice(layout: &SliceLayout, quad: &ecclesia_mupdf::Quad) -> Option<ScreenQuad> {
+    let pts = [quad.ul, quad.ur, quad.lr, quad.ll];
+    let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    if max_x <= layout.region.x0
+        || min_x >= layout.region.x1
+        || max_y <= layout.region.y0
+        || min_y >= layout.region.y1
+    {
+        return None;
+    }
+    let clipped = pts.map(|p| {
+        let (sx, sy) = layout.page_to_screen(p);
+        (
+            sx.clamp(layout.dest.x0, layout.dest.x1),
+            sy.clamp(layout.dest.y0, layout.dest.y1),
+        )
+    });
+    let s_min_x = clipped.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let s_max_x = clipped
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let s_min_y = clipped.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let s_max_y = clipped
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    ((s_max_x - s_min_x) > 0.0 && (s_max_y - s_min_y) > 0.0).then_some(clipped)
 }
 
 /// Hit-tests client pixel (`x`, `y`) against the popover's `frame` at `dpi_scale`, classifying
@@ -1451,6 +2137,9 @@ struct Server {
     document: usize,
     lookups: Lookups,
     texts: HashMap<usize, PageText>,
+    /// Selection-ready page text cached alongside `texts` so dragging inside an open popover is
+    /// instant and never locks MuPDF on the UI thread.
+    select_texts: HashMap<usize, Arc<SelectPageText>>,
 }
 
 impl Server {
@@ -1469,19 +2158,21 @@ impl Server {
             AskKind::Rerender {
                 page,
                 region,
+                continuation,
                 base_zoom,
                 user_zoom,
             } => {
                 let shown = Shown {
                     page,
                     region: page_rect_to_rectf(region),
-                    continuation: None,
+                    continuation: continuation.map(page_rect_to_rectf),
                 };
                 let zoom = base_zoom * user_zoom;
                 if !zoom.is_finite() || zoom <= 0.0 || shown.region.is_empty() {
                     return None;
                 }
                 let slices = render(ask, &shown, zoom)?;
+                let texts = self.collect_slice_texts(ask, &slices);
                 Some(Rendered {
                     slices,
                     at: ask.at,
@@ -1494,11 +2185,13 @@ impl Server {
                     ),
                     page,
                     region,
+                    continuation,
                     base_zoom,
                     user_zoom,
                     src_page: None,
                     page_screen_rect: None,
                     placement: PlacementMode::KeepFrame,
+                    texts,
                 })
             }
             AskKind::Resolve(source) => self.resolve_and_render(ask, source),
@@ -1507,15 +2200,17 @@ impl Server {
 
     /// Resolves `source` and renders its initial popover slices.
     fn resolve_and_render(&mut self, ask: &Ask, source: Source) -> Option<Rendered> {
-        if self.texts.len() > TEXT_CACHE {
+        if self.texts.len() > TEXT_CACHE || self.select_texts.len() > TEXT_CACHE {
             // shortcut: dropped wholesale, and kept through edits (which rarely change the text); key by revision if
             // a stale preview shows.
             self.texts.clear();
+            self.select_texts.clear();
         }
         let mut pages = DocPages {
             mupdf: &ask.mupdf,
             bounds: &ask.bounds,
             texts: &mut self.texts,
+            select_texts: &mut self.select_texts,
         };
         let (src_page, src_rect, target) = match source {
             Source::Link { page, rect, target } => {
@@ -1547,7 +2242,9 @@ impl Server {
         let shown = resolve::shown(&mut pages, src_page, src_rect, target)?;
         let zoom = resolve::zoom(&shown, ask.page_zoom, ask.room);
         let slices = render(ask, &shown, zoom)?;
+        let texts = self.collect_slice_texts(ask, &slices);
         let region = rectf_to_page_rect(shown.region);
+        let continuation = shown.continuation.map(rectf_to_page_rect);
         let target = (
             shown.page,
             PagePoint {
@@ -1561,18 +2258,76 @@ impl Server {
             target,
             page: shown.page,
             region,
+            continuation,
             base_zoom: zoom,
             user_zoom: 1.0,
             src_page: Some(src_page),
             page_screen_rect: screen_page_rect(ask.room.page),
             placement: PlacementMode::Auto,
+            texts,
         })
+    }
+
+    /// Collects selection-ready [`SelectPageText`] for every unique destination page present in
+    /// `slices`, reusing cached worker text whenever possible.
+    fn collect_slice_texts(
+        &mut self,
+        ask: &Ask,
+        slices: &[RenderedSlice],
+    ) -> Vec<(usize, Arc<SelectPageText>)> {
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for slice in slices {
+            if seen.contains(&slice.page) {
+                continue;
+            }
+            seen.push(slice.page);
+            if let Some(text) = self.select_text(ask, slice.page) {
+                out.push((slice.page, text));
+            }
+        }
+        out
+    }
+
+    /// Returns cached selection-ready text for `page`, reading it on this worker thread if needed.
+    fn select_text(&mut self, ask: &Ask, page: usize) -> Option<Arc<SelectPageText>> {
+        if page >= ask.bounds.len() {
+            return None;
+        }
+        if let Some(text) = self.select_texts.get(&page) {
+            return Some(Arc::clone(text));
+        }
+        if self.texts.len() > TEXT_CACHE || self.select_texts.len() > TEXT_CACHE {
+            self.texts.clear();
+            self.select_texts.clear();
+        }
+        let layout = {
+            let document = ask.mupdf.lock().expect("document lock poisoned");
+            document
+                .load_page(page)
+                .and_then(|p| p.text(None))
+                .map(|t| t.layout())
+        };
+        match layout {
+            Ok(layout) => {
+                let hover_text = PageText::from_layout(&layout);
+                let select_text = Arc::new(SelectPageText::new(layout));
+                self.texts.insert(page, hover_text);
+                self.select_texts.insert(page, Arc::clone(&select_text));
+                Some(select_text)
+            }
+            Err(err) => {
+                log::debug!("cannot read page {page}'s text for popover selection: {err}");
+                None
+            }
+        }
     }
 }
 
 /// Renders `shown`'s slices at `zoom`, upright, in the reader's page colours.
-fn render(ask: &Ask, shown: &Shown, zoom: f32) -> Option<Vec<Pixmap>> {
+fn render(ask: &Ask, shown: &Shown, zoom: f32) -> Option<Vec<RenderedSlice>> {
     let bounds = ask.bounds.get(shown.page)?;
+    let revision = ask.document.revision(shown.page);
     let list = display_list(ask, shown.page)?;
     let ctm = Transform {
         zoom,
@@ -1593,7 +2348,20 @@ fn render(ask: &Ask, shown: &Shown, zoom: f32) -> Option<Vec<Pixmap>> {
         });
         let job = pool().render_tile(&list, ctm, area, Priority::Visible, recolor);
         match job.wait() {
-            Ok(pixmap) => slices.push(pixmap),
+            Ok(pixmap) => {
+                let exact_region = PageRect {
+                    x0: bounds.x0 + area.x0 as f32 / zoom,
+                    y0: bounds.y0 + area.y0 as f32 / zoom,
+                    x1: bounds.x0 + (area.x0 + pixmap.width() as i32) as f32 / zoom,
+                    y1: bounds.y0 + (area.y0 + pixmap.height() as i32) as f32 / zoom,
+                };
+                slices.push(RenderedSlice {
+                    pixmap,
+                    page: shown.page,
+                    region: exact_region,
+                    revision,
+                });
+            }
             Err(err) => {
                 log::warn!("cannot render a hover preview: {err}");
                 return None;
@@ -1603,18 +2371,25 @@ fn render(ask: &Ask, shown: &Shown, zoom: f32) -> Option<Vec<Pixmap>> {
     Some(slices)
 }
 
-/// Page `page`'s display list: the one a view already recorded, or a new one.
+/// Page `page`'s display list: the one a view already recorded at the current revision, or a new one.
 fn display_list(ask: &Ask, page: usize) -> Option<Arc<DisplayList>> {
     if let Some(list) = ask.document.display_list(page) {
         return Some(list);
     }
-    let document = ask.mupdf.lock().expect("document lock poisoned");
-    document
-        .load_page(page)
-        .and_then(|page| page.display_list(None))
-        .inspect_err(|err| log::warn!("cannot record page {page} for a hover preview: {err}"))
-        .ok()
-        .map(Arc::new)
+    let hidden = ask.document.hidden_annotations();
+    let revision = ask.document.revision(page);
+    let list = {
+        let document = ask.mupdf.lock().expect("document lock poisoned");
+        document
+            .load_page(page)
+            .and_then(|page| page.display_list_without(&hidden, None))
+            .inspect_err(|err| log::warn!("cannot record page {page} for a hover preview: {err}"))
+            .ok()
+            .map(Arc::new)?
+    };
+    ask.document
+        .keep_display_list(page, revision, Arc::clone(&list));
+    Some(list)
 }
 
 /// The document's pages for the resolver: text read from MuPDF on this thread, boxes as the canvas lays them out.
@@ -1622,6 +2397,7 @@ struct DocPages<'a> {
     mupdf: &'a SharedMupdf,
     bounds: &'a [PageRect],
     texts: &'a mut HashMap<usize, PageText>,
+    select_texts: &'a mut HashMap<usize, Arc<SelectPageText>>,
 }
 
 impl Pages for DocPages<'_> {
@@ -1646,7 +2422,9 @@ impl Pages for DocPages<'_> {
         match layout {
             Ok(layout) => {
                 let text = PageText::from_layout(&layout);
+                let select_text = Arc::new(SelectPageText::new(layout));
                 self.texts.insert(page, text.clone());
+                self.select_texts.insert(page, select_text);
                 Some(text)
             }
             Err(err) => {
@@ -1964,5 +2742,760 @@ mod tests {
         assert_eq!(reopened.width(), 720.0);
         assert_eq!(reopened.x0, 240.0);
         assert_eq!(reopened.x1, 960.0);
+    }
+
+    /// Minimal test host recording emitted events and drawn highlight quads for popover tests.
+    struct PopoverTestHost {
+        size: (f32, f32),
+        wake_tx: mpsc::Sender<()>,
+        events: std::cell::RefCell<Vec<(String, nsh_core::JsonValue)>>,
+        highlights: Vec<(Vec<ScreenQuad>, u32, Wash)>,
+    }
+
+    impl PopoverTestHost {
+        fn new(width: f32, height: f32) -> (Self, mpsc::Receiver<()>) {
+            let (wake_tx, wake_rx) = mpsc::channel();
+            (
+                Self {
+                    size: (width, height),
+                    wake_tx,
+                    events: std::cell::RefCell::new(Vec::new()),
+                    highlights: Vec::new(),
+                },
+                wake_rx,
+            )
+        }
+
+        fn take_events(&self) -> Vec<(String, nsh_core::JsonValue)> {
+            std::mem::take(&mut *self.events.borrow_mut())
+        }
+    }
+
+    impl Host for PopoverTestHost {
+        type Image = ();
+        type Error = &'static str;
+
+        fn size(&self) -> (f32, f32) {
+            self.size
+        }
+
+        fn invalidate(&self) {}
+
+        fn emit(&self, name: &str, data: nsh_core::JsonValue) {
+            self.events.borrow_mut().push((name.to_owned(), data));
+        }
+
+        fn waker(&self) -> crate::page::host::Wake {
+            let tx = self.wake_tx.clone();
+            Box::new(move || {
+                let _ = tx.send(());
+            })
+        }
+
+        fn upload(&mut self, pixmap: &Pixmap) -> Option<(Self::Image, usize)> {
+            Some(((), (pixmap.width() * pixmap.height() * 4) as usize))
+        }
+
+        fn begin(&mut self, _width: f32, _height: f32) -> Result<(), Self::Error> {
+            self.highlights.clear();
+            Ok(())
+        }
+
+        fn end(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn clear(&mut self, _rgb: u32) {}
+
+        fn fill(&mut self, _rect: &Rect, _rgb: u32) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn image(&mut self, _image: &Self::Image, _dest: &Rect) {}
+
+        fn faint_image(&mut self, _image: &Self::Image, _dest: &Rect, _opacity: f32) {}
+
+        fn highlight(
+            &mut self,
+            quads: &[ScreenQuad],
+            rgb: u32,
+            wash: Wash,
+        ) -> Result<(), Self::Error> {
+            self.highlights.push((quads.to_vec(), rgb, wash));
+            Ok(())
+        }
+
+        fn band(
+            &mut self,
+            _rect: &Rect,
+            _radius: f32,
+            _rgb: u32,
+            _wash: Wash,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn dim_outside(
+            &mut self,
+            _screen: &Rect,
+            _hole: &Rect,
+            _radius: f32,
+            _rgb: u32,
+            _alpha: f32,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn polyline(
+            &mut self,
+            _points: &[crate::page::host::InkPixel],
+            _rgb: u32,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// Builds a synthetic horizontal `SelectPageText` with fixed-width 10 pt glyphs starting at
+    /// `(origin_x, origin_y)` with 12 pt line height and 18 pt line spacing.
+    fn synthetic_page_text(lines: &[&str], origin_x: f32, origin_y: f32) -> SelectPageText {
+        use ecclesia_mupdf::{Quad as PageQuad, TextBlock, TextChar, TextLayout, TextLine};
+
+        let mut chars = Vec::new();
+        let mut text_lines = Vec::new();
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for (line_idx, text) in lines.iter().enumerate() {
+            let start = chars.len();
+            let y0 = origin_y + line_idx as f32 * 18.0;
+            let y1 = y0 + 12.0;
+            for (col, ch) in text.chars().enumerate() {
+                let x0 = origin_x + col as f32 * 10.0;
+                let x1 = x0 + 10.0;
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                chars.push(TextChar {
+                    c: ch,
+                    quad: PageQuad {
+                        ul: PagePoint { x: x0, y: y0 },
+                        ur: PagePoint { x: x1, y: y0 },
+                        ll: PagePoint { x: x0, y: y1 },
+                        lr: PagePoint { x: x1, y: y1 },
+                    },
+                    size: 12.0,
+                });
+            }
+            let end = chars.len();
+            let line_x1 = origin_x + text.chars().count() as f32 * 10.0;
+            text_lines.push(TextLine {
+                bbox: PageRect {
+                    x0: origin_x,
+                    y0,
+                    x1: line_x1,
+                    y1,
+                },
+                dir: PagePoint { x: 1.0, y: 0.0 },
+                vertical: false,
+                joined: false,
+                block: 0,
+                chars: start..end,
+            });
+        }
+        let block = TextBlock {
+            bbox: PageRect {
+                x0: min_x,
+                y0: min_y,
+                x1: max_x,
+                y1: max_y,
+            },
+            lines: 0..text_lines.len(),
+        };
+        SelectPageText::new(TextLayout {
+            blocks: vec![block],
+            lines: text_lines,
+            chars,
+        })
+    }
+
+    fn test_canvas(
+        width: f32,
+        height: f32,
+        dpi_scale: f32,
+        pages: usize,
+    ) -> (PageCanvas<PopoverTestHost>, mpsc::Receiver<()>) {
+        use crate::layout::{Layout, PageSize, Spec};
+
+        let (host, wake_rx) = PopoverTestHost::new(width, height);
+        let ppp = (96.0 * dpi_scale) / 72.0;
+        let mut canvas = PageCanvas::new(host, ppp);
+        let page_rect = PageRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 600.0,
+            y1: 800.0,
+        };
+        canvas.bounds = vec![page_rect; pages];
+        canvas.layout = Layout::new(
+            &vec![
+                PageSize {
+                    width: 600.0,
+                    height: 800.0,
+                };
+                pages
+            ],
+            Spec::default(),
+        );
+        canvas.viewport.resize(width, height, &canvas.layout);
+        canvas.viewport.set_zoom(1.0, &canvas.layout);
+        (canvas, wake_rx)
+    }
+
+    fn install_test_popover(
+        canvas: &mut PageCanvas<PopoverTestHost>,
+        page: usize,
+        region: PageRect,
+        frame: Rect,
+        base_zoom: f32,
+        user_zoom: f32,
+        text: SelectPageText,
+    ) {
+        let zoom = base_zoom * user_zoom;
+        let slice_w = region.width() * zoom;
+        let slice_h = region.height() * zoom;
+        let mut texts = HashMap::new();
+        texts.insert(page, Arc::new(text));
+        canvas.refhover.shown = Some(Popover {
+            slices: vec![PopoverSlice {
+                image: (),
+                width: slice_w,
+                height: slice_h,
+                page,
+                region,
+                revision: 0,
+            }],
+            frame,
+            target: (
+                page,
+                PagePoint {
+                    x: region.x0,
+                    y: region.y0,
+                },
+            ),
+            visible: canvas.viewport.visible(),
+            page,
+            region,
+            continuation: None,
+            base_zoom,
+            user_zoom,
+            page_screen_rect: None,
+            user_resized: false,
+            texts,
+            selection: None,
+            pinned: false,
+        });
+    }
+
+    #[test]
+    fn screen_to_page_round_trip_single_and_two_slice_across_dpi_and_zoom() {
+        for dpi_scale in [1.0_f32, 1.5, 2.0] {
+            let chrome = PopoverChrome::at_scale(dpi_scale);
+            for user_zoom in [0.75_f32, 1.0, 1.5, 2.0] {
+                let base_zoom = 1.25 * dpi_scale;
+                let zoom = base_zoom * user_zoom;
+
+                // Single-slice popover.
+                let r0 = PageRect {
+                    x0: 50.0,
+                    y0: 120.0,
+                    x1: 300.0,
+                    y1: 220.0,
+                };
+                let slice0 = SliceMetrics {
+                    width: r0.width() * zoom,
+                    height: r0.height() * zoom,
+                    page: 4,
+                    region: r0,
+                };
+                let frame1 = Rect::new(
+                    100.0,
+                    80.0,
+                    slice0.width + 2.0 * chrome.content_inset,
+                    slice0.height + 2.0 * chrome.content_inset,
+                );
+                let layouts1 = layout_popover_slices(frame1, chrome, &[slice0]);
+                assert_eq!(layouts1.len(), 1);
+                let probe = PagePoint {
+                    x: 173.5,
+                    y: 164.25,
+                };
+                let (sx, sy) = layouts1[0].page_to_screen(probe);
+                let (got_page, got_pt) =
+                    screen_to_page_strict(&layouts1, sx, sy).expect("point inside slice 0");
+                assert_eq!(got_page, 4);
+                assert!((got_pt.x - probe.x).abs() < 1e-3);
+                assert!((got_pt.y - probe.y).abs() < 1e-3);
+
+                // Two-slice popover (e.g. rolled over onto page + 1 or continuation column).
+                let r1 = PageRect {
+                    x0: 320.0,
+                    y0: 40.0,
+                    x1: 560.0,
+                    y1: 110.0,
+                };
+                let slice1 = SliceMetrics {
+                    width: r1.width() * zoom,
+                    height: r1.height() * zoom,
+                    page: 5,
+                    region: r1,
+                };
+                let frame2 = Rect::new(
+                    60.0,
+                    50.0,
+                    slice0.width.max(slice1.width) + 2.0 * chrome.content_inset,
+                    slice0.height + slice1.height + 2.0 * chrome.content_inset,
+                );
+                let layouts2 = layout_popover_slices(frame2, chrome, &[slice0, slice1]);
+                assert_eq!(layouts2.len(), 2);
+                assert!((layouts2[1].dest.y0 - (layouts2[0].dest.y0 + slice0.height)).abs() < 1e-3);
+
+                let probe_second = PagePoint { x: 412.0, y: 78.5 };
+                let (sx2, sy2) = layouts2[1].page_to_screen(probe_second);
+                let (got_page2, got_pt2) =
+                    screen_to_page_strict(&layouts2, sx2, sy2).expect("point inside slice 1");
+                assert_eq!(got_page2, 5);
+                assert!((got_pt2.x - probe_second.x).abs() < 1e-3);
+                assert!((got_pt2.y - probe_second.y).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn click_vs_drag_disambiguates_navigation_selection_and_pinning() {
+        let (mut canvas, _wake_rx) = test_canvas(1200.0, 900.0, 1.0, 6);
+        canvas.set_external_markbar(true);
+        let chrome = PopoverChrome::at_scale(1.0);
+        let region = PageRect {
+            x0: 40.0,
+            y0: 100.0,
+            x1: 340.0,
+            y1: 200.0,
+        };
+        let frame = Rect::new(
+            100.0,
+            100.0,
+            region.width() + 2.0 * chrome.content_inset,
+            region.height() + 2.0 * chrome.content_inset,
+        );
+        let limits = ClickLimits {
+            time: 500,
+            width: 4,
+            height: 4,
+        };
+
+        // 1. Plain short click (< 4px) with no active selection jumps to target page 3.
+        install_test_popover(
+            &mut canvas,
+            3,
+            region,
+            frame,
+            1.0,
+            1.0,
+            synthetic_page_text(&["Alpha Beta Gamma"], 60.0, 120.0),
+        );
+        assert_eq!(canvas.viewport.current_page(&canvas.layout), Some(0));
+        let start_x = (frame.x0 + chrome.content_inset + 25.0) as i32;
+        let start_y = (frame.y0 + chrome.content_inset + 26.0) as i32;
+        // Over text -> I-beam cursor (`Cursor::Text`); over empty margin -> `Cursor::Hand`.
+        assert_eq!(
+            canvas.popover_cursor_at(start_x, start_y),
+            Some(Cursor::Text)
+        );
+        assert_eq!(
+            canvas.popover_cursor_at(
+                (frame.x0 + chrome.content_inset + 260.0) as i32,
+                (frame.y0 + chrome.content_inset + 80.0) as i32,
+            ),
+            Some(Cursor::Hand)
+        );
+        assert!(canvas.mouse_down(start_x, start_y, 100, limits));
+        canvas.mouse_moved(Some((start_x + 2, start_y + 1)));
+        assert!(canvas.mouse_up(start_x + 2, start_y + 1));
+        assert!(
+            canvas.refhover.shown.is_none(),
+            "short click dismisses popover"
+        );
+        assert_eq!(
+            canvas.viewport.current_page(&canvas.layout),
+            Some(3),
+            "short click navigates to preview target page"
+        );
+
+        // 2. Dragging >= 4px across text selects text, pins popover, does NOT navigate, and emits selectionPopup.
+        canvas.go_to_page(0);
+        let _ = canvas.host().take_events();
+        install_test_popover(
+            &mut canvas,
+            3,
+            region,
+            frame,
+            1.0,
+            1.0,
+            synthetic_page_text(&["Alpha Beta Gamma"], 60.0, 120.0),
+        );
+        let drag_x0 = (frame.x0 + chrome.content_inset + 20.0) as i32; // x=60 ('A')
+        let drag_y = (frame.y0 + chrome.content_inset + 26.0) as i32; // y=126 (line 0)
+        let drag_x1 = (frame.x0 + chrome.content_inset + 120.0) as i32; // x=160 (after "Alpha Beta")
+        assert!(canvas.mouse_down(drag_x0, drag_y, 1000, limits));
+        canvas.mouse_moved(Some((drag_x1, drag_y)));
+        assert!(canvas.mouse_up(drag_x1, drag_y));
+        assert!(canvas.refhover.shown.is_some(), "drag keeps popover open");
+        assert!(
+            canvas.is_popover_pinned(),
+            "selection pins popover against linger dismiss"
+        );
+        assert_eq!(
+            canvas.viewport.current_page(&canvas.layout),
+            Some(0),
+            "drag must NOT navigate main viewport away"
+        );
+        assert_eq!(
+            canvas.popover_selected_text().as_deref(),
+            Some("Alpha Beta")
+        );
+        let events = canvas.host().take_events();
+        assert!(
+            events.iter().any(|(name, data)| name == "selectionPopup"
+                && data.get("visible").and_then(|v| v.as_bool()) == Some(true)),
+            "finalizing popover text selection must open the floating selection popup"
+        );
+
+        // Moving pointer off the popover while selection is active does NOT trigger dismiss.
+        let gen_before = canvas.refhover.generation;
+        canvas.hover_moved(None, None);
+        assert_eq!(canvas.refhover.generation, gen_before);
+        assert!(canvas.refhover.shown.is_some());
+
+        // 3. Plain single click inside popover while selection is active clears selection WITHOUT jumping.
+        assert!(canvas.mouse_down(drag_x0 + 10, drag_y, 2000, limits));
+        assert!(canvas.mouse_up(drag_x0 + 10, drag_y));
+        assert!(
+            canvas.refhover.shown.is_some(),
+            "clearing selection keeps popover open"
+        );
+        assert!(!canvas.has_popover_selection());
+        assert_eq!(canvas.viewport.current_page(&canvas.layout), Some(0));
+
+        // 4. Re-select by drag, then double-click a word ("Beta") using a full down->up->down->up sequence.
+        assert!(canvas.mouse_down(drag_x0, drag_y, 3000, limits));
+        canvas.mouse_moved(Some((drag_x1, drag_y)));
+        assert!(canvas.mouse_up(drag_x1, drag_y));
+        assert!(canvas.has_popover_selection());
+        let word_x = (frame.x0 + chrome.content_inset + 95.0) as i32; // x=135 ('e' in "Beta")
+        assert!(canvas.mouse_down(word_x, drag_y, 4000, limits));
+        assert!(canvas.mouse_up(word_x, drag_y));
+        assert!(canvas.refhover.shown.is_some());
+        assert!(canvas.mouse_down(word_x, drag_y, 4150, limits));
+        assert!(canvas.mouse_up(word_x, drag_y));
+        assert_eq!(canvas.popover_selected_text().as_deref(), Some("Beta"));
+        assert!(canvas.refhover.shown.is_some());
+
+        // 5. Escape (`leave_modes`) cleanly clears selection and dismisses popover.
+        canvas.leave_modes();
+        assert!(canvas.refhover.shown.is_none());
+        assert!(!canvas.has_popover_selection());
+    }
+
+    #[test]
+    fn popover_selection_clamps_quads_and_copy_takes_priority_over_background_selection() {
+        let (mut canvas, _wake_rx) = test_canvas(1200.0, 900.0, 1.0, 5);
+        let chrome = PopoverChrome::at_scale(1.0);
+        // Crop region narrower than line 0 (x=50..350) and ending at y=130 so line 1 (y=133..145) is off-slice.
+        let region = PageRect {
+            x0: 80.0,
+            y0: 100.0,
+            x1: 200.0,
+            y1: 130.0,
+        };
+        let frame = Rect::new(
+            120.0,
+            120.0,
+            region.width() + 2.0 * chrome.content_inset,
+            region.height() + 2.0 * chrome.content_inset,
+        );
+        // Line 0 spans x=50..350 at y=115..127; line 1 lies below region at y=133..145.
+        let text = synthetic_page_text(
+            &["Reference citation entry text!", "Off-slice second line"],
+            50.0,
+            115.0,
+        );
+        let slice_text_len = text.len();
+        install_test_popover(&mut canvas, 4, region, frame, 1.0, 1.0, text);
+
+        // Select the entire text in the popover (including parts extending outside the cropped slice).
+        canvas.refhover.shown.as_mut().expect("popover").selection = Some(Selection {
+            anchor: TextPos { page: 4, index: 0 },
+            focus: TextPos {
+                page: 4,
+                index: slice_text_len,
+            },
+            granularity: Granularity::Char,
+        });
+
+        let quads = canvas.popover_selection_quads();
+        assert_eq!(
+            quads.len(),
+            1,
+            "only line 0 intersects the slice; off-slice line 1 must be excluded"
+        );
+        let content_x0 = frame.x0 + chrome.content_inset;
+        let content_x1 = frame.x1 - chrome.content_inset;
+        let content_y0 = frame.y0 + chrome.content_inset;
+        let content_y1 = frame.y1 - chrome.content_inset;
+        for quad in &quads {
+            for &(qx, qy) in quad {
+                assert!(qx >= content_x0 - 1e-4 && qx <= content_x1 + 1e-4);
+                assert!(qy >= content_y0 - 1e-4 && qy <= content_y1 + 1e-4);
+            }
+        }
+
+        // Background page has a stale selection on page 0; Ctrl+C (`copy`) MUST prioritize the popover.
+        canvas.selection = Some(Selection {
+            anchor: TextPos { page: 0, index: 0 },
+            focus: TextPos { page: 0, index: 5 },
+            granularity: Granularity::Char,
+        });
+        let expected = canvas.popover_selected_text().expect("popover text");
+        assert!(expected.contains("Reference citation entry text!"));
+        assert_eq!(canvas.selected_text().as_deref(), Some(expected.as_str()));
+        let _ = canvas.host().take_events();
+        canvas.copy();
+        let events = canvas.host().take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "copy");
+        assert_eq!(
+            events[0].1.get("text").and_then(|v| v.as_str()),
+            Some(expected.as_str())
+        );
+        // Copying keeps the popover open and usable.
+        assert!(canvas.refhover.shown.is_some());
+        assert!(canvas.has_popover_selection());
+    }
+
+    #[test]
+    fn popover_quad_clamping_excludes_off_slice_lines_and_keeps_two_slices_separate() {
+        let chrome = PopoverChrome::at_scale(1.0);
+        let s0 = SliceMetrics {
+            width: 150.0,
+            height: 40.0,
+            page: 2,
+            region: PageRect {
+                x0: 50.0,
+                y0: 100.0,
+                x1: 200.0,
+                y1: 140.0,
+            },
+        };
+        let s1 = SliceMetrics {
+            width: 150.0,
+            height: 40.0,
+            page: 2,
+            region: PageRect {
+                x0: 300.0,
+                y0: 60.0,
+                x1: 450.0,
+                y1: 100.0,
+            },
+        };
+        let frame = Rect::new(
+            100.0,
+            100.0,
+            150.0 + 2.0 * chrome.content_inset,
+            80.0 + 2.0 * chrome.content_inset,
+        );
+        let layouts = layout_popover_slices(frame, chrome, &[s0, s1]);
+        assert_eq!(layouts.len(), 2);
+
+        // Quad in column 1 overhanging left & right margins clips cleanly to slice 0 and misses slice 1.
+        let col1_quad = ecclesia_mupdf::Quad {
+            ul: PagePoint { x: 20.0, y: 110.0 },
+            ur: PagePoint { x: 240.0, y: 110.0 },
+            ll: PagePoint { x: 20.0, y: 122.0 },
+            lr: PagePoint { x: 240.0, y: 122.0 },
+        };
+        let clipped0 = clip_quad_to_slice(&layouts[0], &col1_quad).expect("clips into slice 0");
+        assert!((clipped0[0].0 - layouts[0].dest.x0).abs() < 1e-4);
+        assert!((clipped0[1].0 - layouts[0].dest.x1).abs() < 1e-4);
+        assert!(clip_quad_to_slice(&layouts[1], &col1_quad).is_none());
+
+        // Quad in column 2 clips cleanly to slice 1 and misses slice 0.
+        let col2_quad = ecclesia_mupdf::Quad {
+            ul: PagePoint { x: 320.0, y: 70.0 },
+            ur: PagePoint { x: 420.0, y: 70.0 },
+            ll: PagePoint { x: 320.0, y: 82.0 },
+            lr: PagePoint { x: 420.0, y: 82.0 },
+        };
+        assert!(clip_quad_to_slice(&layouts[0], &col2_quad).is_none());
+        let clipped1 = clip_quad_to_slice(&layouts[1], &col2_quad).expect("clips into slice 1");
+        for &(qx, qy) in &clipped1 {
+            assert!(qx >= layouts[1].dest.x0 && qx <= layouts[1].dest.x1);
+            assert!(qy >= layouts[1].dest.y0 && qy <= layouts[1].dest.y1);
+        }
+    }
+
+    #[test]
+    fn popover_highlight_and_annotation_mutation_rerender_in_place_preserving_frame() {
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use ecclesia_core::annot::{Annotation, Markup, Shape, Style};
+        use ecclesia_core::edit::{Change, Operation};
+
+        let corpus =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("ecclesia-refhover-hl-{nonce}"));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let pdf_path = temp_dir.join("sample.pdf");
+        std::fs::copy(&corpus, &pdf_path).expect("copy corpus pdf");
+
+        let document = Arc::new(Document::open(&pdf_path).expect("open copied pdf"));
+        let page_count = {
+            let shared = document.mupdf().expect("mupdf");
+            let guard = shared.lock().expect("mupdf lock");
+            guard.page_count().expect("page count")
+        };
+        let (mut canvas, wake_rx) = test_canvas(1200.0, 900.0, 1.0, page_count.max(2));
+        canvas.document = Some(Arc::clone(&document));
+        canvas.set_external_markbar(true);
+
+        let chrome = PopoverChrome::at_scale(1.0);
+        let preview_page = usize::from(page_count > 1);
+        let region = PageRect {
+            x0: 50.0,
+            y0: 80.0,
+            x1: 350.0,
+            y1: 200.0,
+        };
+        let original_frame = Rect::new(
+            180.0,
+            160.0,
+            region.width() + 2.0 * chrome.content_inset,
+            region.height() + 2.0 * chrome.content_inset,
+        );
+        install_test_popover(
+            &mut canvas,
+            preview_page,
+            region,
+            original_frame,
+            1.0,
+            1.0,
+            synthetic_page_text(&["Highlighted reference"], 60.0, 100.0),
+        );
+        canvas.refhover.shown.as_mut().expect("popover").selection = Some(Selection {
+            anchor: TextPos {
+                page: preview_page,
+                index: 0,
+            },
+            focus: TextPos {
+                page: preview_page,
+                index: 11,
+            },
+            granularity: Granularity::Char,
+        });
+
+        // 1. Triggering `markWithColor` emits `markup` targeting `preview_page` (page 1), NOT page 0,
+        //    keeps the main viewport on page 0, and pins the open popover.
+        let _ = canvas.host().take_events();
+        canvas.command(
+            "markWithColor",
+            &serde_json::json!({
+                "kind": "highlight",
+                "color": "#fde047",
+                "note": false
+            }),
+        );
+        assert_eq!(canvas.viewport.current_page(&canvas.layout), Some(0));
+        assert!(canvas.refhover.shown.is_some());
+        assert!(canvas.is_popover_pinned());
+        let events = canvas.host().take_events();
+        let markup_ev = events
+            .iter()
+            .find(|(name, _)| name == "markup")
+            .expect("markup event emitted");
+        assert_eq!(
+            markup_ev.1["pages"][0]["page"].as_u64(),
+            Some(preview_page as u64)
+        );
+        assert_eq!(
+            markup_ev.1["pages"][0]["quote"]["exact"].as_str(),
+            Some("Highlighted")
+        );
+
+        // 2. Applying the highlight to the Document bumps page 1's revision; `notice_edits` triggers
+        //    an in-place re-render that preserves the exact frame geometry and updates slice revision.
+        let hl_quad = ecclesia_mupdf::Quad {
+            ul: PagePoint { x: 60.0, y: 100.0 },
+            ur: PagePoint { x: 170.0, y: 100.0 },
+            ll: PagePoint { x: 60.0, y: 112.0 },
+            lr: PagePoint { x: 170.0, y: 112.0 },
+        };
+        let annot = Annotation::new(
+            preview_page,
+            Shape::Markup(Markup::Highlight, vec![hl_quad]),
+            Style {
+                color: Some([0.99, 0.88, 0.28]),
+                opacity: 0.5,
+                ..Style::default()
+            },
+            "tester",
+        );
+        document
+            .apply(&Operation::new(
+                "Highlight".to_owned(),
+                vec![Change::CreateAnnotation(annot)],
+            ))
+            .expect("apply highlight");
+        let new_rev = document.revision(preview_page);
+        assert!(new_rev > 0);
+
+        canvas.notice_edits();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            if canvas.take_hover() {
+                break;
+            }
+        }
+        let popover = canvas.refhover.shown.as_ref().expect("popover stays open");
+        assert_eq!(
+            popover.frame, original_frame,
+            "in-place re-render must preserve frame geometry"
+        );
+        assert_eq!(popover.page, preview_page);
+        assert_eq!(
+            popover.slices[0].revision, new_rev,
+            "popover slice must re-render at the updated page revision"
+        );
+
+        // 3. Reload preservation snapshots & restores the open popover frame without closing it.
+        let saved = canvas.take_popover_for_reload();
+        assert!(saved.is_some());
+        canvas.refhover.forget();
+        assert!(canvas.refhover.shown.is_none());
+        canvas.restore_popover_after_reload(saved);
+        let restored = canvas.refhover.shown.as_ref().expect("popover restored");
+        assert_eq!(restored.frame, original_frame);
+        assert_eq!(restored.page, preview_page);
+
+        drop(canvas);
+        drop(document);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

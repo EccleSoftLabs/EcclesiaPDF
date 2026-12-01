@@ -1977,3 +1977,33 @@ fz_unwrap_display_list_image(fz_context *ctx, fz_image *image_, fz_matrix *ctm)
 	}
 	return found;
 }
+
+int
+fz_run_display_list_image(fz_context *ctx, fz_device *dev, fz_image *image_, fz_matrix ctm, float alpha)
+{
+	fz_display_list_image *image = (fz_display_list_image *)image_;
+	fz_matrix list_ctm;
+
+	if (!image_ || image_->get_pixmap != display_list_image_get_pixmap || !image->list)
+		return 0;
+
+	/* image->transform maps [0,w]x[0,h] -> [0,1]x[0,1]; ctm maps [0,1]x[0,1] -> target rect. */
+	list_ctm = fz_concat(image->transform, ctm);
+
+	if (alpha < 1.0f)
+	{
+		fz_rect bbox = fz_transform_rect(fz_unit_rect, ctm);
+		fz_begin_group(ctx, dev, bbox, NULL, 0, 0, FZ_BLEND_NORMAL, alpha);
+	}
+	fz_try(ctx)
+		fz_run_display_list(ctx, image->list, dev, list_ctm, fz_infinite_rect, NULL);
+	fz_always(ctx)
+	{
+		if (alpha < 1.0f)
+			fz_end_group(ctx, dev);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+
+	return 1;
+}

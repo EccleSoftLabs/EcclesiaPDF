@@ -269,7 +269,9 @@ fn workspace_dropdown(
                             .auto_focus(true)
                             .on_change(move |text: &str| query.set(text.to_owned()))
                             .text_size(px(13.5))
-                            .text_color(move || theme().popover_foreground),
+                            .text_color(move || theme().popover_foreground)
+                            .placeholder_color(move || color(theme().muted_foreground))
+                            .caret_color(move || color(theme().popover_foreground)),
                     )
                     .child(crate::shell::app_menu::close_x_button(
                         t!("workspace.search_close"),
@@ -715,6 +717,11 @@ fn workspace_command_list(
         .on_cancel(close)
         .search_bar_class("flex-row items-center h-10 px-3 border-b border-border")
         .search_class("flex-1 text-sm")
+        .search_style(|s| {
+            s.text_color(move || theme().popover_foreground)
+                .placeholder_color(move || theme().muted_foreground)
+                .caret_color(move || theme().popover_foreground)
+        })
         .list_class("max-h-96 py-1.5")
         .group_class("px-3 pt-2.5 pb-1 text-xs text-muted-foreground")
         .item_class(
@@ -801,8 +808,11 @@ fn edit_dialog(workspaces: Workspaces, id: WorkspaceId) -> impl IntoElement {
         .border_1()
         .border_color(move || theme().input)
         .focus(|s| s.border_color(move || theme().ring))
+        .bg(move || theme().background)
         .text_size(px(14.0))
-        .text_color(move || theme().popover_foreground);
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || color(theme().muted_foreground))
+        .caret_color(move || color(theme().foreground));
     let icons = ICONS
         .into_iter()
         .fold(view().flex_row().gap_1(), |row, icon| {

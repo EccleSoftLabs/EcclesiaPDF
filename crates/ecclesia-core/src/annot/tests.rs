@@ -270,6 +270,7 @@ fn annotation() -> impl Strategy<Value = Annotation> {
                     widths: Vec::new(),
                     tape: locked && closed,
                     block_highlight: None,
+                    icon_pos: None,
                 }
             },
         )
@@ -1733,4 +1734,174 @@ fn block_highlight_multiplies_over_text_and_converts_shapes_in_place() {
             .apply(&mut doc)
             .unwrap_or_else(|e| panic!("markup conversion to {kind:?} failed: {e}"));
     }
+}
+
+#[test]
+fn highlight_callout_icon_persists_and_replaces_through_save_and_reopen() {
+    let mut doc = Document::open_pdf(corpus()).expect("open");
+    let quad = Quad {
+        ul: PagePoint { x: 40.0, y: 100.0 },
+        ur: PagePoint { x: 160.0, y: 100.0 },
+        ll: PagePoint { x: 40.0, y: 114.0 },
+        lr: PagePoint { x: 160.0, y: 114.0 },
+    };
+    let mut highlight = Annotation::new(
+        0,
+        Shape::Markup(Markup::Highlight, vec![quad]),
+        Style {
+            color: Some([1.0, 0.85, 0.0]),
+            opacity: 1.0,
+            width: 0.0,
+        },
+        "Ada",
+    );
+    highlight.icon = "CalloutWarning".into();
+    Operation::new(
+        "Create callout highlight",
+        vec![Change::CreateAnnotation(highlight.clone())],
+    )
+    .apply(&mut doc)
+    .expect("create");
+
+    let created = page_annotations(&doc, 0)
+        .expect("read after create")
+        .into_iter()
+        .find(|a| a.id == highlight.id)
+        .expect("created highlight");
+    assert_eq!(created.icon, "CalloutWarning");
+
+    let new_color = [0.875, 0.25, 0.25];
+    highlight.icon = "CalloutImportant".into();
+    highlight.style.color = Some(new_color);
+    Operation::new(
+        "Replace callout icon",
+        vec![Change::UpdateAnnotation(highlight.clone())],
+    )
+    .apply(&mut doc)
+    .expect("update");
+
+    let updated = page_annotations(&doc, 0)
+        .expect("read after update")
+        .into_iter()
+        .find(|a| a.id == highlight.id)
+        .expect("updated highlight");
+    assert_eq!(updated.icon, "CalloutImportant");
+    let color = updated.style.color.expect("highlight color");
+    for (actual, expected) in color.into_iter().zip(new_color) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "color mismatch: {color:?}"
+        );
+    }
+
+    let scratch = Scratch::new();
+    doc.save_pdf(&scratch.0).expect("save");
+    let reopened = Document::open_pdf(&scratch.0).expect("reopen");
+    let reloaded = page_annotations(&reopened, 0)
+        .expect("read after reopen")
+        .into_iter()
+        .find(|a| a.id == highlight.id)
+        .expect("reloaded highlight");
+    assert_eq!(reloaded.icon, "CalloutImportant");
+    let color = reloaded.style.color.expect("reloaded highlight color");
+    for (actual, expected) in color.into_iter().zip(new_color) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "reloaded color mismatch: {color:?}"
+        );
+    }
+}
+
+#[test]
+fn annotation_icon_pos_roundtrips_through_pdf_save_and_oplog_json() {
+    let mut doc = Document::open_pdf(corpus()).expect("open");
+    let quad = Quad {
+        ul: PagePoint { x: 40.0, y: 120.0 },
+        ur: PagePoint { x: 180.0, y: 120.0 },
+        ll: PagePoint { x: 40.0, y: 134.0 },
+        lr: PagePoint { x: 180.0, y: 134.0 },
+    };
+    let pos = PagePoint {
+        x: 245.5,
+        y: 312.25,
+    };
+    let mut highlight = Annotation::new(
+        0,
+        Shape::Markup(Markup::Highlight, vec![quad]),
+        Style::default(),
+        "Ada",
+    );
+    highlight.icon = "CalloutTip".into();
+    highlight.icon_pos = Some(pos);
+
+    // Oplog JSON round-trip with icon_pos present and backwards compatibility when absent.
+    let encoded = highlight.to_json();
+    let decoded = Annotation::from_json(&encoded).expect("json roundtrip");
+    assert_eq!(decoded, highlight);
+    assert_eq!(decoded.icon_pos, Some(pos));
+
+    let mut legacy = encoded;
+    legacy
+        .as_object_mut()
+        .expect("json object")
+        .remove("icon_pos");
+    let legacy_decoded = Annotation::from_json(&legacy).expect("legacy json");
+    assert_eq!(legacy_decoded.icon_pos, None);
+
+    // PDF save & reload round-trip.
+    Operation::new(
+        "Create positioned callout",
+        vec![Change::CreateAnnotation(highlight.clone())],
+    )
+    .apply(&mut doc)
+    .expect("create");
+
+    let scratch = Scratch::new();
+    doc.save_pdf(&scratch.0).expect("save");
+    let reopened = Document::open_pdf(&scratch.0).expect("reopen");
+    let reloaded = page_annotations(&reopened, 0)
+        .expect("read after reopen")
+        .into_iter()
+        .find(|a| a.id == highlight.id)
+        .expect("reloaded highlight");
+    let got_pos = reloaded.icon_pos.expect("icon_pos persisted");
+    assert!(
+        (got_pos.x - pos.x).abs() < 1e-3 && (got_pos.y - pos.y).abs() < 1e-3,
+        "expected {pos:?}, got {got_pos:?}"
+    );
+    assert_eq!(reloaded.icon, "CalloutTip");
+
+    // Resetting icon_pos to None persists through update, save, and reopen.
+    highlight.icon_pos = None;
+    Operation::new(
+        "Reset icon_pos",
+        vec![Change::UpdateAnnotation(highlight.clone())],
+    )
+    .apply(&mut doc)
+    .expect("reset");
+
+    let scratch_reset = Scratch::new();
+    doc.save_pdf(&scratch_reset.0).expect("save after reset");
+    let reopened_reset = Document::open_pdf(&scratch_reset.0).expect("reopen after reset");
+    let reloaded_reset = page_annotations(&reopened_reset, 0)
+        .expect("read after reset")
+        .into_iter()
+        .find(|a| a.id == highlight.id)
+        .expect("reloaded highlight after reset");
+    assert_eq!(reloaded_reset.icon_pos, None);
+    assert_eq!(reloaded_reset.icon, "CalloutTip");
+
+    let encoded_none = highlight.to_json();
+    assert!(
+        encoded_none
+            .as_object()
+            .expect("json object")
+            .get("icon_pos")
+            .is_none(),
+        "None icon_pos is omitted from JSON"
+    );
+    assert_eq!(
+        Annotation::from_json(&encoded_none).expect("roundtrip none"),
+        highlight
+    );
 }

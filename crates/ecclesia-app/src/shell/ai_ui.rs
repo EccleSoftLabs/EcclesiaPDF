@@ -894,18 +894,15 @@ fn chat_tab_view(
             .items_center()
             .gap_2()
             .child(
-                input()
-                    .value(move || state.question_draft.get())
-                    .on_change(move |text: &str| state.question_draft.set(text.to_owned()))
-                    .on_submit(move |_: &str| ask_submit())
-                    .placeholder(t!("ai.chat.placeholder"))
-                    .label(t!("ai.chat.prompt_label"))
-                    .flex_1()
-                    .h(px(34.0))
-                    .px_3()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(move || theme().input),
+                field(
+                    input()
+                        .value(move || state.question_draft.get())
+                        .on_change(move |text: &str| state.question_draft.set(text.to_owned()))
+                        .on_submit(move |_: &str| ask_submit())
+                        .placeholder(t!("ai.chat.placeholder"))
+                        .label(t!("ai.chat.prompt_label")),
+                )
+                .flex_1(),
             )
             .child(pill_button(t!("ai.chat.ask"), true, ask_submit)),
     )
@@ -1238,7 +1235,11 @@ fn study_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement 
                         .border_1()
                         .border_color(move || theme().border)
                         .gap_1()
-                        .child(text(format!("[{status}] {}", fc.front)).text_size(px(12.0)))
+                        .child(
+                            text(format!("[{status}] {}", fc.front))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        )
                         .child(status_caption(move || back_txt.clone()))
                         .child(
                             view()
@@ -1274,7 +1275,11 @@ fn study_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement 
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(text(format!("{}: {}", gl.term, gl.definition)).text_size(px(12.0)))
+                        .child(
+                            text(format!("{}: {}", gl.term, gl.definition))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        )
                         .child(pill_button(t!("ai.draft.accept"), false, move || {
                             state.study_batch.with(|opt| {
                                 if let Some(b) = opt {
@@ -1427,7 +1432,8 @@ fn research_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoEleme
                                 g.rationale,
                                 g.category.key()
                             ))
-                            .text_size(px(12.0)),
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
                         )
                         .child(status_caption(move || quote_line.clone()))
                         .child(view().flex_row().gap_2().child(pill_button(
@@ -1583,7 +1589,8 @@ fn quiz_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement {
                         .gap_1()
                         .child(
                             text(format!("Q{} [{}]: {}", idx + 1, status, q.prompt))
-                                .text_size(px(12.0)),
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
                         )
                         .child(status_caption(move || kind_desc.clone()))
                         .child(
@@ -1683,7 +1690,8 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
                 .p_2()
                 .rounded(px(6.0))
                 .bg(move || theme().muted)
-                .text_size(px(13.0)),
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
             )
             .child(
                 view()

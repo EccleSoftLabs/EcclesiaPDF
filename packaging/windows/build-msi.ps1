@@ -759,14 +759,42 @@ try {
     Add-Row Registry @('CapAppName', -1, 'Software\EcclesiaPDF\Capabilities', 'ApplicationName', 'Ecclesia PDF', 'FileAssoc')
     Add-Row Registry @('CapAppDesc', -1, 'Software\EcclesiaPDF\Capabilities', 'ApplicationDescription', 'Fast PDF, e-book, and annotation reader', 'FileAssoc')
     Add-Row Registry @('RegAppCap', -1, 'Software\RegisteredApplications', 'Ecclesia PDF', 'Software\EcclesiaPDF\Capabilities', 'FileAssoc')
-    $fileExtensions = @('.pdf', '.xps', '.oxps', '.epub', '.cbz', '.cbr', '.mobi', '.prc', '.fb2', '.djvu', '.expdf', '.md', '.html', '.htm', '.xhtml', '.svg')
-    foreach ($ext in $fileExtensions) {
+    # Per-filetype ProgIDs with distinct T3 Tango-style icons embedded in ecclesiapdf.exe
+    # (RT_GROUP_ICON 2..16 = T3 default, 17..31 = G2 GNOME selectable in Settings).
+    # Must match FILETYPE_ICONS in crates/ecclesia-app/build.rs and crates/ecclesia-platform/src/associations.rs.
+    $fileTypeSpecs = @(
+        @{ Ext = '.pdf';      ProgId = 'EcclesiaPDF.pdf';      Desc = 'Ecclesia PDF — PDF Document';            IconId = 2  }
+        @{ Ext = '.md';       ProgId = 'EcclesiaPDF.md';       Desc = 'Ecclesia PDF — Markdown Document';       IconId = 3  }
+        @{ Ext = '.markdown'; ProgId = 'EcclesiaPDF.markdown'; Desc = 'Ecclesia PDF — Markdown Document';       IconId = 3  }
+        @{ Ext = '.epub';     ProgId = 'EcclesiaPDF.epub';     Desc = 'Ecclesia PDF — EPUB E-Book';             IconId = 4  }
+        @{ Ext = '.djvu';     ProgId = 'EcclesiaPDF.djvu';     Desc = 'Ecclesia PDF — DjVu Document';           IconId = 5  }
+        @{ Ext = '.xps';      ProgId = 'EcclesiaPDF.xps';      Desc = 'Ecclesia PDF — XPS Document';            IconId = 6  }
+        @{ Ext = '.oxps';     ProgId = 'EcclesiaPDF.oxps';     Desc = 'Ecclesia PDF — OpenXPS Document';        IconId = 7  }
+        @{ Ext = '.cbz';      ProgId = 'EcclesiaPDF.cbz';      Desc = 'Ecclesia PDF — CBZ Comic Book';          IconId = 8  }
+        @{ Ext = '.cbr';      ProgId = 'EcclesiaPDF.cbr';      Desc = 'Ecclesia PDF — CBR Comic Book';          IconId = 9  }
+        @{ Ext = '.mobi';     ProgId = 'EcclesiaPDF.mobi';     Desc = 'Ecclesia PDF — Mobipocket E-Book';       IconId = 10 }
+        @{ Ext = '.prc';      ProgId = 'EcclesiaPDF.prc';      Desc = 'Ecclesia PDF — PRC E-Book';              IconId = 11 }
+        @{ Ext = '.fb2';      ProgId = 'EcclesiaPDF.fb2';      Desc = 'Ecclesia PDF — FictionBook E-Book';      IconId = 12 }
+        @{ Ext = '.svg';      ProgId = 'EcclesiaPDF.svg';      Desc = 'Ecclesia PDF — SVG Vector Graphic';      IconId = 13 }
+        @{ Ext = '.html';     ProgId = 'EcclesiaPDF.html';     Desc = 'Ecclesia PDF — HTML Document';           IconId = 14 }
+        @{ Ext = '.htm';      ProgId = 'EcclesiaPDF.htm';      Desc = 'Ecclesia PDF — HTML Document';           IconId = 14 }
+        @{ Ext = '.xhtml';    ProgId = 'EcclesiaPDF.xhtml';    Desc = 'Ecclesia PDF — XHTML Document';          IconId = 14 }
+        @{ Ext = '.expdf';    ProgId = 'EcclesiaPDF.expdf';    Desc = 'Ecclesia PDF — Annotated Package';       IconId = 15 }
+    )
+    foreach ($ft in $fileTypeSpecs) {
+        $ext = $ft.Ext
         $extTag = $ext.TrimStart('.')
-        Add-Row Registry @("OpenWith_$extTag", -1, "Software\Classes\$ext\OpenWithProgids", 'EcclesiaPDF.Document', '', 'FileAssoc')
+        $progId = $ft.ProgId
+        $iconRef = "[INSTALLDIR]ecclesiapdf.exe,-$($ft.IconId)"
+        Add-Row Registry @("ProgDesc_$extTag", -1, "Software\Classes\$progId", $null, $ft.Desc, 'FileAssoc')
+        Add-Row Registry @("ProgAumid_$extTag", -1, "Software\Classes\$progId", 'AppUserModelID', 'com.ecclesiapdf.app', 'FileAssoc')
+        Add-Row Registry @("ProgIcon_$extTag", -1, "Software\Classes\$progId\DefaultIcon", $null, $iconRef, 'FileAssoc')
+        Add-Row Registry @("ProgCmd_$extTag", -1, "Software\Classes\$progId\shell\open\command", $null, '"[INSTALLDIR]ecclesiapdf.exe" "%1"', 'FileAssoc')
+        Add-Row Registry @("OpenWith_$extTag", -1, "Software\Classes\$ext\OpenWithProgids", $progId, '', 'FileAssoc')
         Add-Row Registry @("Supported_$extTag", -1, 'Software\Classes\Applications\ecclesiapdf.exe\SupportedTypes', $ext, '', 'FileAssoc')
-        Add-Row Registry @("CapExt_$extTag", -1, 'Software\EcclesiaPDF\Capabilities\FileAssociations', $ext, 'EcclesiaPDF.Document', 'FileAssoc')
+        Add-Row Registry @("CapExt_$extTag", -1, 'Software\EcclesiaPDF\Capabilities\FileAssociations', $ext, $progId, 'FileAssoc')
         Add-Row Registry @("CtxVerb_$extTag", -1, "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open", $null, 'Open in Ecclesia PDF', 'FileAssoc')
-        Add-Row Registry @("CtxIcon_$extTag", -1, "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open", 'Icon', '[INSTALLDIR]ecclesiapdf.exe,0', 'FileAssoc')
+        Add-Row Registry @("CtxIcon_$extTag", -1, "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open", 'Icon', $iconRef, 'FileAssoc')
         Add-Row Registry @("CtxCmd_$extTag", -1, "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open\command", $null, '"[INSTALLDIR]ecclesiapdf.exe" "%1"', 'FileAssoc')
     }
 

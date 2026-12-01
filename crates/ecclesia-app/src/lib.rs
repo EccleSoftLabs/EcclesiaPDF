@@ -4,6 +4,7 @@
 //! [`root`], which adds the app's translations.
 
 mod annotate;
+mod app_icon;
 mod attachments;
 mod autoreload;
 mod bookmarks;
@@ -12,6 +13,7 @@ mod commands;
 mod editing;
 mod expdf;
 mod find;
+mod forms_overlay;
 mod full_screen;
 mod goto;
 mod home;
@@ -135,6 +137,7 @@ pub fn components(components: &nsh_platform_macos::Components) {
 pub fn root() -> Root {
     let choice = theme::saved();
     theme::follow_system(&settings::shared());
+    app_icon::sync_saved();
     Root::of::<App>()
         .translations(l10n::translations())
         .tokens(theme::tokens(choice))

@@ -41,8 +41,29 @@ pub fn html_to_pdf(html: &str, css: &str, width: f32) -> Result<Vec<u8>> {
 ///
 /// The HTML or CSS contains an interior NUL, or MuPDF fails to lay out or write the PDF.
 pub fn html_to_a4_pdf(html: &str, css: &str, font_size: f32) -> Result<Vec<u8>> {
+    html_to_a4_pdf_with_orientation(html, css, font_size, false)
+}
+
+/// Lays `html`, styled by `css`, out across standard A4 PDF pages in portrait (`595.28 × 841.89 pt`)
+/// or landscape (`841.89 × 595.28 pt`) orientation at `font_size` points with generous document
+/// margins and centered `1/n` page numbers at the bottom of every page.
+///
+/// # Errors
+///
+/// The HTML or CSS contains an interior NUL, or MuPDF fails to lay out or write the PDF.
+pub fn html_to_a4_pdf_with_orientation(
+    html: &str,
+    css: &str,
+    font_size: f32,
+    landscape: bool,
+) -> Result<Vec<u8>> {
     let html = CString::new(html).map_err(|_| MuError::argument("the HTML contains a NUL"))?;
     let css = CString::new(css).map_err(|_| MuError::argument("the CSS contains a NUL"))?;
+    let (page_w, page_h) = if landscape {
+        (A4_HEIGHT_PT, A4_WIDTH_PT)
+    } else {
+        (A4_WIDTH_PT, A4_HEIGHT_PT)
+    };
     with_context(|ctx| {
         let mut buf = ptr::null_mut();
         // SAFETY: both strings are NUL-terminated and outlive the call; `buf` receives a new buffer.
@@ -51,8 +72,8 @@ pub fn html_to_a4_pdf(html: &str, css: &str, font_size: f32) -> Result<Vec<u8>> 
                 ctx,
                 html.as_ptr(),
                 css.as_ptr(),
-                A4_WIDTH_PT,
-                A4_HEIGHT_PT,
+                page_w,
+                page_h,
                 54.0,
                 54.0,
                 60.0,

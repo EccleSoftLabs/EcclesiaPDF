@@ -1153,6 +1153,9 @@ static void gen2_text(fz_context *ctx, struct genstate *g, fz_html_box *root_box
 			// Make sure not to recursively multiply font sizes
 			style.font_size.value = 1;
 			style.font_size.unit = N_SCALE;
+			// CSS vertical-align is non-inherited; block/table-cell vertical-align (e.g. td { vertical-align: top })
+			// aligns the cell contents as a whole and must not shift anonymous inline text runs off the baseline.
+			style.vertical_align = VA_BASELINE;
 
 			root_box = find_inline_context(ctx, g, root_box);
 			anon_box = new_box(ctx, g, NULL, BOX_INLINE, &style);

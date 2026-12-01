@@ -1,7 +1,9 @@
-//! Thumbnails (plan R.5), the view: the sidebar's list of pages, each drawn small with its label under it, the
-//! reader's page ringed; a press goes there. Only the rows near the list's viewport exist and are rendered, on the
-//! shared render workers below the tiles on screen; each rendered page is kept on disk, named by the file, page and
-//! revision, so reopening the file shows them at once.
+//! Thumbnails (plan R.5), the view: the sidebar's grid of pages, each drawn small with its label under it, the
+//! reader's active page highlighted in a bold crimson frame and badge; a press goes there. Supports expanding
+//! up to 4 columns and resizing page thumbnails interactively with `Ctrl+Scroll` (or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
+//! Only the rows near the list's viewport exist and are rendered, on the shared render workers below the tiles on
+//! screen; each rendered page is kept on disk, named by the file, page and revision, so reopening the file shows
+//! them at once.
 //!
 //! shortcut: the cache folder is never trimmed; the library's housekeeping (K.20) bounds it.
 
@@ -23,32 +25,90 @@ use crate::tabs::TabState;
 
 /// Reference Letter-sheet aspect ratio (`width`, `height`) and width clamps for page thumbnails.
 const LETTER_RATIO: f32 = 176.0 / 136.0;
-const MIN_TILE_WIDTH: f32 = 96.0;
-const MAX_TILE_WIDTH: f32 = 260.0;
-/// Drawer width thresholds at which the Pages sidebar switches from 1 → 2 → 3 thumbnails per row.
-const TWO_COL_MIN_WIDTH: f32 = 310.0;
-const THREE_COL_MIN_WIDTH: f32 = 470.0;
+const MIN_TILE_WIDTH: f32 = 84.0;
+const MAX_TILE_WIDTH: f32 = 420.0;
+/// Base per-column width step at 100% thumbnail scale (1→2 at 310, 2→3 at 470, 3→4 at 630).
+const BASE_COLUMN_STRIDE: f32 = 155.0;
+/// Maximum number of thumbnail columns shown side by side in the expanded Pages sidebar.
+const MAX_COLUMNS: usize = 4;
+/// Minimum, default, maximum, and step for `Ctrl+Zoom` thumbnail scaling in the Pages sidebar.
+pub(crate) const THUMB_SCALE_MIN: f32 = 0.60;
+pub(crate) const THUMB_SCALE_DEFAULT: f32 = 1.0;
+pub(crate) const THUMB_SCALE_MAX: f32 = 2.20;
+pub(crate) const THUMB_SCALE_STEP: f32 = 0.15;
 
-/// How many page thumbnails fit per row for a left drawer of `drawer_width` points (`1`, `2`, or `3`).
-pub(crate) fn columns_for_width(drawer_width: f32) -> usize {
-    if drawer_width >= THREE_COL_MIN_WIDTH {
+/// Bold crimson active-page highlight border color (high contrast in both Light and Dark themes).
+fn active_page_red() -> Hsla {
+    Hsla::parse_hex("#dc2626").expect("valid hex color")
+}
+
+/// Soft warm crimson highlight tint behind the active page tile card.
+fn active_page_tint() -> Hsla {
+    let mut c = active_page_red();
+    c.a = 0.12;
+    c
+}
+
+/// How many page thumbnails fit per row for a left drawer of `drawer_width` points at `scale` (`1..=4`).
+pub(crate) fn columns_for_width_and_scale(drawer_width: f32, scale: f32) -> usize {
+    let s = scale.clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX);
+    // At scale == 1.0: 2 cols at >= 310, 3 cols at >= 470, 4 cols at >= 630.
+    let two = (BASE_COLUMN_STRIDE * 2.0 * s).max(200.0);
+    let three = ((BASE_COLUMN_STRIDE * 3.0 + 5.0) * s).max(300.0);
+    let four = ((BASE_COLUMN_STRIDE * 4.0 + 10.0) * s).max(400.0);
+    if drawer_width >= four {
+        MAX_COLUMNS
+    } else if drawer_width >= three {
         3
-    } else if drawer_width >= TWO_COL_MIN_WIDTH {
+    } else if drawer_width >= two {
         2
     } else {
         1
     }
 }
 
-/// Thumbnail frame box `(width, height)` for `cols` columns inside `drawer_width`, filling each column
-/// with tight side margins while keeping the Letter aspect ratio and never overflowing horizontally.
-fn cell_box(drawer_width: f32, cols: usize) -> (f32, f32) {
+/// How many page thumbnails fit per row for a left drawer of `drawer_width` points at default scale (`1..=4`).
+#[cfg(test)]
+pub(crate) fn columns_for_width(drawer_width: f32) -> usize {
+    columns_for_width_and_scale(drawer_width, THUMB_SCALE_DEFAULT)
+}
+
+/// Steps `scale_sig` by `steps * THUMB_SCALE_STEP` (clamped to `[THUMB_SCALE_MIN, THUMB_SCALE_MAX]`).
+/// When zooming in on a single-column drawer that is narrower than the newly scaled thumbnail target,
+/// smoothly widens `drawer_width` (up to `max_drawer_width`) so `Ctrl+Zoom` visibly enlarges pages immediately.
+pub(crate) fn step_thumbnail_scale(
+    scale_sig: Signal<f32>,
+    drawer_width: Option<Signal<f32>>,
+    max_drawer_width: f32,
+    steps: f32,
+) {
+    let cur = scale_sig.get_untracked();
+    let next = (cur + steps * THUMB_SCALE_STEP).clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX);
+    scale_sig.set(next);
+    if steps > 0.0
+        && let Some(width_sig) = drawer_width
+    {
+        let max_w = max_drawer_width.max(180.0);
+        let cur_w = width_sig.get_untracked().clamp(180.0, max_w);
+        let desired_single_drawer = (226.0 * next + 34.0).clamp(cur_w, max_w);
+        if desired_single_drawer > cur_w + 1.0 && columns_for_width_and_scale(cur_w, next) == 1 {
+            width_sig.set(desired_single_drawer.round().min(max_w));
+        }
+    }
+}
+
+/// Thumbnail frame box `(width, height)` for `cols` columns inside `drawer_width` at `scale`,
+/// filling each column cleanly while keeping the Letter aspect ratio and never overflowing horizontally.
+fn cell_box_scaled(drawer_width: f32, cols: usize, scale: f32) -> (f32, f32) {
     let cols_f = cols.max(1) as f32;
     let gaps = 6.0 * cols.saturating_sub(1) as f32;
     // Account for 5 px resize edge, 12 px outer horizontal padding (6 px each side), ~8 px scrollbar gutter,
-    // and 8 px ring/frame border per tile.
-    let avail = ((drawer_width - 26.0 - gaps) / cols_f) - 8.0;
-    let w = avail.clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH).floor();
+    // and 12 px active-ring/frame padding per tile.
+    let avail = ((drawer_width - 26.0 - gaps) / cols_f) - 12.0;
+    let target_cap = (240.0 * scale.clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX))
+        .clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH);
+    let max_fit = avail.min(target_cap).max(MIN_TILE_WIDTH);
+    let w = max_fit.min(avail.max(MIN_TILE_WIDTH)).floor();
     let h = (w * LETTER_RATIO).round();
     (w, h)
 }
@@ -245,10 +305,7 @@ impl Thumbnails {
     }
 }
 
-/// The document the canvas opened (`path`, the shown tab's), from the shared registry: already parsed, so this reads
-/// Prepares `path`'s MuPDF handle and its thumbnail folder; it reads nothing until a thumbnail is rendered, so
-/// missing a single-file check never fails on an unopened document and avoids holding the document open for
-/// only its identity.
+/// Prepares `path`'s MuPDF handle and its thumbnail folder; it reads nothing until a thumbnail is rendered.
 fn open_source(path: Option<PathBuf>, folder: PathBuf) -> Option<Source> {
     let path = path?;
     let resolved = crate::expdf::resolve_open_path(&path);
@@ -270,50 +327,103 @@ fn open_source(path: Option<PathBuf>, folder: PathBuf) -> Option<Source> {
     })
 }
 
-/// The sidebar's grid of pages: 1, 2, or 3 pages per row depending on `drawer_width`. `go` gets the index of a page
-/// pressed.
+/// The sidebar's grid of pages: 1 to 4 pages per row depending on `drawer_width` and `thumb_scale`,
+/// supporting `Ctrl+Scroll` and `Ctrl+=`/`Ctrl+-`/`Ctrl+0` resizing and a bold red active-page frame.
 pub(crate) fn thumbnail_list(
     thumbs: Thumbnails,
     pages: PageState,
     drawer_width: Option<Signal<f32>>,
+    thumb_scale: Option<Signal<f32>>,
+    max_drawer_width: impl Fn() -> f32 + Copy + 'static,
     go: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
-    let initial_cols = columns_for_width(drawer_width.map_or(260.0, |w| w.get_untracked()));
+    let scale_sig = thumb_scale.unwrap_or_else(|| signal(THUMB_SCALE_DEFAULT));
+    let effective_width = move || {
+        let max_w = max_drawer_width().max(180.0);
+        drawer_width.map_or(260.0, |w| w.get().clamp(180.0, max_w))
+    };
+    let initial_cols =
+        columns_for_width_and_scale(untracked(effective_width), scale_sig.get_untracked());
     let cols_sig = signal(initial_cols);
-    if let Some(width_sig) = drawer_width {
-        effect(move || {
-            let next = columns_for_width(width_sig.get());
-            if cols_sig.get_untracked() != next {
-                cols_sig.set(next);
-            }
+    effect(move || {
+        let w = effective_width();
+        let s = scale_sig.get();
+        let next = columns_for_width_and_scale(w, s);
+        if cols_sig.get_untracked() != next {
+            cols_sig.set(next);
+        }
+    });
+
+    let focused = signal(false);
+    let holder = element_ref();
+    holder.on_focus_in(move || focused.set(true));
+    holder.on_focus_out(move || focused.set(false));
+    cleanup(move || focused.set(false));
+    effect(move || {
+        if !focused.get() {
+            return;
+        }
+        on_key("ctrl+=", move |_: &str| {
+            step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), 1.0);
         });
-    }
-    dynamic(move || {
-        let cols = cols_sig.get();
-        untracked(move || {
-            virtual_list(
-                move || pages.count().div_ceil(cols),
-                move |at: Position| grid_row(at, cols, drawer_width, thumbs, pages, go),
-            )
-            .on_viewable_items_change(move |items: &ViewableItems| {
-                let count = pages.count();
-                if let Some(shown_pages) = page_range_for_rows(items.indices(), cols, count) {
-                    thumbs.request(shown_pages, count);
-                }
-            })
-            .label(t!("thumbnails.title"))
-            .py_2()
-            .flex_1()
-            .into_element()
+        on_key("ctrl++", move |_: &str| {
+            step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), 1.0);
+        });
+        on_key("ctrl+-", move |_: &str| {
+            step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), -1.0);
+        });
+        on_key("ctrl+0", move |_: &str| {
+            scale_sig.set(THUMB_SCALE_DEFAULT);
+        });
+    });
+
+    view()
+        .element_ref(&holder)
+        .flex_1()
+        .min_h(px(0.0))
+        .on_wheel(move |event: &WheelEvent| {
+            if !(event.modifiers.ctrl || event.modifiers.cmd) {
+                return;
+            }
+            let dy = match event.delta {
+                WheelDelta::Points(pt) => pt.y.0,
+                WheelDelta::Lines(pt) => pt.y,
+            };
+            if dy < -0.01 {
+                step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), 1.0);
+            } else if dy > 0.01 {
+                step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), -1.0);
+            }
         })
-    })
+        .child(dynamic(move || {
+            let cols = cols_sig.get();
+            untracked(move || {
+                virtual_list(
+                    move || pages.count().div_ceil(cols),
+                    move |at: Position| {
+                        grid_row(at, cols, effective_width, scale_sig, thumbs, pages, go)
+                    },
+                )
+                .on_viewable_items_change(move |items: &ViewableItems| {
+                    let count = pages.count();
+                    if let Some(shown_pages) = page_range_for_rows(items.indices(), cols, count) {
+                        thumbs.request(shown_pages, count);
+                    }
+                })
+                .label(t!("thumbnails.title"))
+                .py_2()
+                .flex_1()
+                .into_element()
+            })
+        }))
 }
 
 /// One virtual row containing `cols` page tiles (or trailing spacers on an incomplete last row).
 fn grid_row(
     at: Position,
     cols: usize,
-    drawer_width: Option<Signal<f32>>,
+    effective_width: impl Fn() -> f32 + Copy + 'static,
+    scale_sig: Signal<f32>,
     thumbs: Thumbnails,
     pages: PageState,
     go: impl Fn(usize) + Copy + 'static,
@@ -328,26 +438,34 @@ fn grid_row(
         let page_index = move || at.index().saturating_mul(cols).saturating_add(col);
         row = row.child(view().flex_1().min_w(px(0.0)).child(when(
             move || page_index() < pages.count(),
-            move || page_tile(page_index, cols, drawer_width, thumbs, pages, go),
+            move || {
+                page_tile(
+                    page_index,
+                    cols,
+                    effective_width,
+                    scale_sig,
+                    thumbs,
+                    pages,
+                    go,
+                )
+            },
         )));
     }
     row
 }
 
-/// One page tile: its frame (white until rendered), then its label.
+/// One page tile: its frame (white until rendered), bold crimson active-page highlight box & badge, then its label.
 fn page_tile(
     index: impl Fn() -> usize + Copy + 'static,
     cols: usize,
-    drawer_width: Option<Signal<f32>>,
+    effective_width: impl Fn() -> f32 + Copy + 'static,
+    scale_sig: Signal<f32>,
     thumbs: Thumbnails,
     pages: PageState,
     go: impl Fn(usize) + Copy + 'static,
 ) -> impl IntoElement {
     let current = move || pages.current() == index();
-    let box_dims = move || {
-        let width = drawer_width.map_or(260.0, |w| w.get());
-        cell_box(width, cols)
-    };
+    let box_dims = move || cell_box_scaled(effective_width(), cols, scale_sig.get());
     let size = move || {
         let (width, height) = pages.size(index());
         let (max_w, max_h) = box_dims();
@@ -368,7 +486,13 @@ fn page_tile(
         // Paper: what the rendered page is drawn on, so nothing flashes when it arrives.
         .bg(white())
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(move || {
+            if current() {
+                white().into()
+            } else {
+                theme().border
+            }
+        })
         .shadow_sm()
         .overflow_hidden()
         .child(when(
@@ -379,46 +503,78 @@ fn page_tile(
                     .size_full()
             },
         ));
-    // The ring sits outside the frame and is always there, clear when the page isn't the reader's: nothing moves.
+    // Bold crimson highlight box around the active page (3px solid crimson frame with subtle white inner cushion).
     let ring = view()
-        .p(px(2.0))
-        .rounded(px(4.0))
-        .border_2()
-        .border_color(move || {
+        .p(px(3.0))
+        .rounded(px(5.0))
+        .bg(move || {
             if current() {
-                theme().ring
+                active_page_red()
             } else {
-                transparent_black().into()
+                transparent_black()
             }
         })
-        .child(picture);
+        .child(
+            view()
+                .p(px(1.0))
+                .rounded(px(2.0))
+                .bg(move || {
+                    if current() {
+                        white()
+                    } else {
+                        transparent_black()
+                    }
+                })
+                .child(picture),
+        );
     let frame_box = view()
-        .w(move || px(box_dims().0 + 8.0))
-        .h(move || px(box_dims().1 + 8.0))
+        .w(move || px(box_dims().0 + 10.0))
+        .h(move || px(box_dims().1 + 10.0))
         .items_center()
         .justify_center()
         .child(ring);
-    let caption = text(move || pages.label(index()))
-        .text_size(px(12.0))
-        .tabular_nums()
-        .truncate()
-        .max_w(move || px(box_dims().0))
-        .style_when(current, |s| s.font_weight(FontWeight::SEMIBOLD))
-        .text_color(move || {
+    let caption = view()
+        .px(px(8.0))
+        .py(px(1.5))
+        .rounded(px(10.0))
+        .bg(move || {
             if current() {
-                theme().sidebar_foreground
+                active_page_red()
             } else {
-                theme().muted_foreground
+                transparent_black()
             }
-        });
+        })
+        .child(
+            text(move || pages.label(index()))
+                .text_size(px(12.0))
+                .tabular_nums()
+                .truncate()
+                .max_w(move || px(box_dims().0))
+                .style_when(current, |s| s.font_weight(FontWeight::BOLD))
+                .text_color(move || {
+                    if current() {
+                        white().into()
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        );
     button()
         .accessibility_label(label)
         .on_press(move || go(index()))
+        .cursor(Cursor::Pointer)
         .w_full()
         .py_2()
         .gap_1()
         .rounded(px(8.0))
         .items_center()
+        .bg(move || {
+            if current() {
+                active_page_tint()
+            } else {
+                transparent_black()
+            }
+        })
         .hover(|s| s.bg(move || theme().sidebar_accent))
         .active(|s| s.opacity(0.8))
         .focus_visible(|s| s.border_2().border_color(move || theme().ring))
@@ -431,20 +587,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn columns_scale_from_one_to_three_with_drawer_width() {
+    fn columns_scale_from_one_to_four_with_drawer_width_and_zoom() {
         assert_eq!(columns_for_width(180.0), 1);
         assert_eq!(columns_for_width(260.0), 1);
         assert_eq!(columns_for_width(309.0), 1);
         assert_eq!(columns_for_width(310.0), 2);
         assert_eq!(columns_for_width(469.0), 2);
         assert_eq!(columns_for_width(470.0), 3);
-        assert_eq!(columns_for_width(640.0), 3);
+        assert_eq!(columns_for_width(629.0), 3);
+        assert_eq!(columns_for_width(630.0), 4);
+        assert_eq!(columns_for_width(980.0), 4);
+        // Zooming out packs more columns (up to 4) into a narrower drawer.
+        assert_eq!(columns_for_width_and_scale(480.0, 0.70), 4);
+        // Zooming in reduces column count so each thumbnail grows larger.
+        assert_eq!(columns_for_width_and_scale(630.0, 1.50), 2);
+        // 30% sidebar widths at 1280px (384), 1920px (576), and 2560px (768) support 2-4 columns across zoom scales.
+        assert_eq!(columns_for_width_and_scale(384.0, 1.0), 2);
+        assert_eq!(columns_for_width_and_scale(384.0, 0.70), 3);
+        assert_eq!(columns_for_width_and_scale(576.0, 0.85), 4);
+        assert_eq!(columns_for_width_and_scale(576.0, 1.0), 3);
+        assert_eq!(columns_for_width_and_scale(576.0, 1.30), 2);
+        assert_eq!(columns_for_width_and_scale(768.0, 1.0), 4);
+        assert_eq!(columns_for_width_and_scale(768.0, 1.30), 3);
+        assert_eq!(columns_for_width_and_scale(768.0, 1.90), 2);
     }
 
     #[test]
     fn cell_box_fits_columns_within_drawer_width() {
-        for (width, cols) in [(260.0, 1), (310.0, 2), (420.0, 2), (470.0, 3), (640.0, 3)] {
-            let (bw, bh) = cell_box(width, cols);
+        for (width, cols) in [
+            (260.0, 1),
+            (310.0, 2),
+            (384.0, 2),
+            (470.0, 3),
+            (576.0, 3),
+            (630.0, 4),
+            (768.0, 4),
+        ] {
+            let (bw, bh) = cell_box_scaled(width, cols, THUMB_SCALE_DEFAULT);
             assert!(
                 (MIN_TILE_WIDTH..=MAX_TILE_WIDTH).contains(&bw),
                 "bw={bw} for ({width}, {cols})"
@@ -455,16 +634,22 @@ mod tests {
             );
             assert!(bh > bw, "portrait aspect preserved: {bw}x{bh}");
         }
-        let (bw_default, _) = cell_box(260.0, 1);
+        let (bw_default, _) = cell_box_scaled(260.0, 1, THUMB_SCALE_DEFAULT);
         assert!(
             bw_default >= 210.0,
             "expected wide 1-col thumbnail, got {bw_default}"
+        );
+        // Zooming in on a wider drawer grows thumbnail width well beyond 240px.
+        let (bw_zoomed, _) = cell_box_scaled(420.0, 1, 1.6);
+        assert!(
+            bw_zoomed > 340.0,
+            "expected zoomed thumbnail > 340, got {bw_zoomed}"
         );
     }
 
     #[test]
     fn row_range_maps_to_exact_clamped_page_range() {
-        assert_eq!(page_range_for_rows(0..=1, 3, 10), Some(0..=5));
+        assert_eq!(page_range_for_rows(0..=1, 4, 10), Some(0..=7));
         assert_eq!(page_range_for_rows(2..=3, 3, 10), Some(6..=9));
         assert_eq!(page_range_for_rows(0..=0, 2, 1), Some(0..=0));
         assert_eq!(page_range_for_rows(0..=0, 2, 0), None);

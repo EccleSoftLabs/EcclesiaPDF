@@ -52,8 +52,11 @@ fn form(state: TabState, id: GroupId, close: impl Fn() + Copy + 'static) -> View
         .border_1()
         .border_color(move || theme().input)
         .focus(|s| s.border_color(move || theme().ring))
+        .bg(move || theme().background)
         .text_size(px(14.0))
-        .text_color(move || theme().popover_foreground);
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || nsh_core::element::color(theme().muted_foreground))
+        .caret_color(move || nsh_core::element::color(theme().foreground));
     let swatches = GroupColor::ALL
         .into_iter()
         .fold(view().flex_row().gap_2(), |row, swatch| {

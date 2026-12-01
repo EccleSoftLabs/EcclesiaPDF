@@ -274,6 +274,24 @@ pub fn set_icon_and_color(annotation: &Annotation, icon: &str, color: [f32; 3]) 
     super::edit::change(annotation, after)
 }
 
+/// The change that updates an annotation's user-dragged margin/callout icon position in PDF page
+/// coordinates (`None` resets to automatic nearest-margin placement); `None` when `annotation` is
+/// locked, `pos` contains non-finite coordinates, or the position is unchanged.
+#[must_use]
+pub fn set_icon_pos(annotation: &Annotation, pos: Option<PagePoint>) -> Option<Change> {
+    if annotation.locked {
+        return None;
+    }
+    if let Some(point) = pos
+        && (!point.x.is_finite() || !point.y.is_finite())
+    {
+        return None;
+    }
+    let mut after = annotation.clone();
+    after.icon_pos = pos;
+    super::edit::change(annotation, after)
+}
+
 /// The change that recolours a text markup's colour or a block highlight's background fill;
 /// `None` when `annotation` is locked, not a highlight target, or already uses `color`.
 #[must_use]
@@ -820,5 +838,52 @@ mod tests {
         };
         assert_eq!(switched.icon, "CalloutTip");
         assert_eq!(switched.style.color, Some(GREEN));
+    }
+
+    #[test]
+    fn set_icon_and_color_and_set_icon_pos_update_callout_fields() {
+        let updated = |change: Option<Change>| match change {
+            Some(Change::UpdateAnnotation(annotation)) => annotation,
+            other => panic!("expected an update, got {other:?}"),
+        };
+
+        let highlight = made(&mark(
+            marking(YELLOW),
+            0,
+            vec![run(10.0, 80.0, 0)],
+            None,
+            &[],
+        ));
+        let styled = updated(set_icon_and_color(&highlight, "CalloutImportant", GREEN));
+        assert_eq!(styled.icon, "CalloutImportant");
+        assert_eq!(styled.style.color, Some(GREEN));
+        assert!(set_icon_and_color(&styled, "CalloutImportant", GREEN).is_none());
+
+        let pos = PagePoint {
+            x: 142.5,
+            y: 208.25,
+        };
+        let moved = updated(set_icon_pos(&styled, Some(pos)));
+        assert_eq!(moved.icon_pos, Some(pos));
+        assert!(set_icon_pos(&moved, Some(pos)).is_none());
+        assert!(
+            set_icon_pos(
+                &moved,
+                Some(PagePoint {
+                    x: f32::NAN,
+                    y: 10.0,
+                })
+            )
+            .is_none()
+        );
+
+        let reset = updated(set_icon_pos(&moved, None));
+        assert_eq!(reset.icon_pos, None);
+        assert!(set_icon_pos(&reset, None).is_none());
+
+        let mut locked = moved;
+        locked.locked = true;
+        assert!(set_icon_and_color(&locked, "CalloutWarning", YELLOW).is_none());
+        assert!(set_icon_pos(&locked, None).is_none());
     }
 }

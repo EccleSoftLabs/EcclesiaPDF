@@ -16,16 +16,41 @@ pub const DEFAULT_DISPLAY_MAX_WIDTH_PT: f32 = 475.0;
 /// `font_size_pt` points.
 #[must_use]
 pub fn render_inline_math_svg(latex: &str, font_size_pt: f32) -> String {
+    render_inline_math_svg_with_font(latex, font_size_pt, None)
+}
+
+/// Parses `latex` and renders it as an inline, baseline-aligned vector `<svg>` element at
+/// `font_size_pt` points, optionally preferring the installed system font `math_font_family`
+/// (`None` falls back to the default built-in `serif` math typography).
+#[must_use]
+pub fn render_inline_math_svg_with_font(
+    latex: &str,
+    font_size_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let ast = parser::parse_latex(latex);
-    layout::render_inline_svg(&ast, font_size_pt)
+    layout::render_inline_svg(&ast, font_size_pt, math_font_family)
 }
 
 /// Parses `latex` and renders it as a centered block `<div class="math-block"><svg>...</svg></div>`
 /// at `font_size_pt` points, smoothly scaling down if its natural width exceeds `max_width_pt`.
 #[must_use]
 pub fn render_display_math_svg(latex: &str, font_size_pt: f32, max_width_pt: f32) -> String {
+    render_display_math_svg_with_font(latex, font_size_pt, max_width_pt, None)
+}
+
+/// Parses `latex` and renders it as a centered block `<div class="math-block"><svg>...</svg></div>`
+/// at `font_size_pt` points, scaling to `max_width_pt` and optionally preferring the installed
+/// system font `math_font_family` (`None` falls back to the default built-in `serif` math font).
+#[must_use]
+pub fn render_display_math_svg_with_font(
+    latex: &str,
+    font_size_pt: f32,
+    max_width_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let ast = parser::parse_latex(latex);
-    layout::render_display_svg(&ast, font_size_pt, max_width_pt)
+    layout::render_display_svg(&ast, font_size_pt, max_width_pt, math_font_family)
 }
 
 #[cfg(test)]
