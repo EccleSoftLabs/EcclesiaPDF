@@ -31,9 +31,10 @@ use nsh_base::dock::{DockAreaLayout, DockLayout};
 use nsh_base::{CommandEntry, button, command, theme};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
-    OpenChange, current_window, on_last_window_closed, open_window, quit, set_quit_mode,
+    OpenChange, WindowRef, current_window, on_last_window_closed, open_window, quit, set_quit_mode,
 };
 use nsh_core::element::{create_root, next_frame};
+use nsh_core::platform::Appearance;
 
 use nsh_core::JsonValue;
 use nsh_core::prelude::*;
@@ -44,6 +45,7 @@ use crate::annotate::guides::GuideKind;
 use crate::annotate::{Kind, Placing};
 use crate::bookmarks::{self, BookmarkAction};
 use crate::commands::{self, CommandId};
+use crate::find::FindAction;
 use crate::full_screen::FullScreen;
 use crate::goto::{self, PageState};
 use crate::links;
@@ -70,17 +72,29 @@ use ecclesia_features::annotate::shapes::Kind as ShapeKind;
 use ecclesia_features::modes::Mode;
 use ecclesia_features::present::{ActivePointerTool, ScreenBlank, WhiteboardBackground};
 
+/// Settings key for the optional left viewer sidebar width in pixels (`None` = default 260 px).
+pub(crate) const SIDEBAR_WIDTH_PX: &str = "sidebar_width_px";
+
+/// Settings key for the optional left viewer sidebar height in pixels (`None` = full height).
+pub(crate) const SIDEBAR_HEIGHT_PX: &str = "sidebar_height_px";
+
 /// Width of the Vivaldi-style thin vertical left icon rail.
 const LEFT_RAIL_WIDTH: f32 = 38.0;
 
 /// Default width of the expandable left sidebar drawer.
-const LEFT_DRAWER_DEFAULT_WIDTH: f32 = 260.0;
+pub(crate) const LEFT_DRAWER_DEFAULT_WIDTH: f32 = 260.0;
 
 /// Minimum user-resized width of the expandable left sidebar drawer.
-const LEFT_DRAWER_MIN_WIDTH: f32 = 180.0;
+pub(crate) const LEFT_DRAWER_MIN_WIDTH: f32 = 180.0;
 
-/// Maximum user-resized width of the expandable left sidebar drawer (fits up to 3 page thumbnails per row).
-const LEFT_DRAWER_MAX_WIDTH: f32 = 640.0;
+/// Minimum user-configured height of the left viewer sidebar in pixels.
+pub(crate) const SIDEBAR_MIN_HEIGHT_PX: f32 = 200.0;
+
+/// Maximum user-configured height of the left viewer sidebar in pixels.
+pub(crate) const SIDEBAR_MAX_HEIGHT_PX: f32 = 2400.0;
+
+/// Maximum share of the total app window width that the expandable left sidebar drawer may occupy.
+const LEFT_DRAWER_MAX_FRACTION: f32 = 0.30;
 
 /// Width of the docked right vertical sidebar.
 const RIGHT_SIDEBAR_WIDTH: f32 = 290.0;
@@ -90,6 +104,53 @@ const WINDOW_SIZE: (f32, f32) = (1100.0, 800.0);
 
 /// The main window's size the first time it opens, in points; after that it opens where it was left.
 const MAIN_WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
+
+/// Optional user-configured left viewer sidebar width from `settings`, clamped to
+/// `LEFT_DRAWER_MIN_WIDTH..=2000.0` (the live drawer further caps width to 30% of window width).
+pub(crate) fn configured_sidebar_width(settings: &settings::Settings) -> Option<f32> {
+    let value = settings.number(SIDEBAR_WIDTH_PX)?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some((value as f32).clamp(LEFT_DRAWER_MIN_WIDTH, 2000.0))
+}
+
+/// Optional user-configured left viewer sidebar height from `settings`, clamped to
+/// `SIDEBAR_MIN_HEIGHT_PX..=SIDEBAR_MAX_HEIGHT_PX`.
+pub(crate) fn configured_sidebar_height(settings: &settings::Settings) -> Option<f32> {
+    let value = settings.number(SIDEBAR_HEIGHT_PX)?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    Some((value as f32).clamp(SIDEBAR_MIN_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX))
+}
+
+/// Maximum user-resized width of the expandable left sidebar drawer for a window of `window_width` points
+/// (up to 30% of the total app width, never narrower than [`LEFT_DRAWER_DEFAULT_WIDTH`]).
+pub(crate) fn left_drawer_max_width(window_width: f32) -> f32 {
+    let width = if window_width.is_finite() && window_width > 1.0 {
+        window_width
+    } else {
+        MAIN_WINDOW_SIZE.0
+    };
+    (width * LEFT_DRAWER_MAX_FRACTION).max(LEFT_DRAWER_DEFAULT_WIDTH)
+}
+
+/// Live width of `window` in points (subscribes reactively via [`WindowRef::state`]), falling back to
+/// [`MAIN_WINDOW_SIZE`] until the platform reports window bounds.
+fn current_window_width(window: &WindowRef) -> f32 {
+    window
+        .state()
+        .map(|s| {
+            if s.content_bounds.size.width.0 > 1.0 {
+                s.content_bounds.size.width.0
+            } else {
+                s.bounds.size.width.0
+            }
+        })
+        .filter(|w| w.is_finite() && *w > 1.0)
+        .unwrap_or(MAIN_WINDOW_SIZE.0)
+}
 
 /// Minimum right-side title-bar padding reserved on Windows for the native caption buttons (`−`, `□`, `×`).
 const WINDOWS_CAPTION_MIN_RIGHT_PX: f32 = 142.0;
@@ -177,6 +238,8 @@ struct SidebarState {
     left_expanded: Signal<Option<Panel>>,
     /// Current width of the expanded left drawer in points.
     left_drawer_width: Signal<f32>,
+    /// Thumbnail zoom multiplier in the Pages sidebar (`Ctrl+Scroll` / `Ctrl+=` / `Ctrl+-`).
+    left_thumb_scale: Signal<f32>,
     /// Active drag state `(start_page_x, start_width)` while resizing the left drawer.
     left_drag_start: Signal<Option<(f32, f32)>>,
     /// Whether the right vertical sidebar is open.
@@ -209,10 +272,10 @@ pub(crate) struct App {
 pub(crate) struct CanvasTools {
     /// Active sticky text-markup mode (`"highlight" | "underline" | "squiggly" | "strikeout" | "replace" | "insert" | "note"`).
     pub(crate) sticky_markup: Signal<Option<&'static str>>,
-    /// Currently armed Annotate click-to-place tool (`StickyNote`, `TextBox`, `Typewriter`, `Callout`, `Stamp`).
-    pub(crate) armed_placing: Signal<Option<CommandId>>,
     /// Pro PDF UI controller for reactive `presentCad`, `measureMode`, and `measurePoints` forwarding.
     pub(crate) pro_pdf: pro_pdf_ui::ProPdfUiState,
+    /// Forms & Digital Signatures controller shared with the on-page interactive forms overlay.
+    pub(crate) forms_sign: forms_sign_ui::FormsSignUiState,
     /// Live settings handle for `pro_pdf.is_cad_active(live)`.
     pub(crate) live: settings::Live,
 }
@@ -228,25 +291,6 @@ fn sticky_markup_key(name: &str) -> Option<&'static str> {
         "insertText" => Some("insert"),
         "noteSelection" => Some("note"),
         _ => None,
-    }
-}
-
-/// Whether an Annotate shape drawing command is currently armed on `annotate`.
-fn shape_command_is_on(annotate: crate::annotate::AnnotateState, id: CommandId) -> bool {
-    let Some(kind) = annotate.drawing_prop().as_str().and_then(ShapeKind::parse) else {
-        return false;
-    };
-    match id {
-        CommandId::Line => kind == ShapeKind::Line,
-        CommandId::Arrow => kind == ShapeKind::Arrow,
-        CommandId::Rectangle => kind == ShapeKind::Rectangle && !annotate.is_on(CommandId::Tape),
-        CommandId::Ellipse => kind == ShapeKind::Ellipse,
-        CommandId::Polygon => kind == ShapeKind::Polygon,
-        CommandId::PolyLine => kind == ShapeKind::PolyLine,
-        CommandId::Cloud => kind == ShapeKind::Cloud,
-        CommandId::RegularPolygon => matches!(kind, ShapeKind::Regular(_)),
-        CommandId::Star => matches!(kind, ShapeKind::Star(_)),
-        _ => false,
     }
 }
 
@@ -287,6 +331,8 @@ pub(crate) fn shell() -> impl IntoElement {
     });
     // The reader's language (U.7), from the settings file as it changes.
     effect(move || live.read(crate::l10n::apply));
+    // Live Main App Icon (S1 default + App T1 / T1 Inscribed / G1 / G1 Inscribed) without restart.
+    effect(move || crate::app_icon::apply_current_window_icon(live));
     // The system's high contrast, turned on or off while the app runs (U.4).
     // shortcut: a look every two seconds; listen for WM_SETTINGCHANGE if NSH's host ever passes it on.
     set_interval(SYSTEM_CONTRAST_POLL, move || {
@@ -405,16 +451,39 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         ..
     } = app;
     let layout = signal(DockAreaLayout::new(DockLayout::tabs().panel("document")));
+    let initial_sidebar_width = untracked(|| live.read(configured_sidebar_width));
     let sidebars = SidebarState {
         left_rail_visible: signal(true),
         left_expanded: signal(None),
-        left_drawer_width: signal(LEFT_DRAWER_DEFAULT_WIDTH),
+        left_drawer_width: signal(initial_sidebar_width.unwrap_or(LEFT_DRAWER_DEFAULT_WIDTH)),
+        left_thumb_scale: signal(thumbnails::THUMB_SCALE_DEFAULT),
         left_drag_start: signal(None),
         right_open: signal(false),
         right_panel: signal(Panel::Inspector),
         left_drawer_focused: signal(false),
         right_sidebar_focused: signal(false),
     };
+    // Keep the left drawer width in sync whenever `sidebar_width_px` changes or is cleared in
+    // Settings, without overwriting manual drag-resize widths on unrelated settings changes.
+    let last_configured_sidebar_width = stored(initial_sidebar_width);
+    effect(move || {
+        let configured = live.read(configured_sidebar_width);
+        let changed = last_configured_sidebar_width
+            .try_with(|prev| {
+                if *prev == configured {
+                    false
+                } else {
+                    *prev = configured;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if changed {
+            sidebars
+                .left_drawer_width
+                .set(configured.unwrap_or(LEFT_DRAWER_DEFAULT_WIDTH));
+        }
+    });
     let palette_open = signal(false);
     let theme_open = signal(false);
     let appearance_open = signal(false);
@@ -462,13 +531,14 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     let modes = Modes::new(live);
     provide_context(modes);
     let sticky_markup = signal(None::<&'static str>);
-    let armed_placing = signal(None::<CommandId>);
     let reading_ruler_on = signal(false);
     let auto_scroll_on = signal(false);
+    let continuous_on = signal(true);
+    let focus_on = signal(false);
     provide_context(CanvasTools {
         sticky_markup,
-        armed_placing,
         pro_pdf: pro_pdf_ui,
+        forms_sign: forms_sign_ui,
         live,
     });
     effect(move || {
@@ -539,8 +609,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     effect(move || {
         let pane = panes.slots()[panes.active_cell()];
         let shown = pane.tabs.shown_path().is_some() && !pane.home_open.get();
-        let blocked =
-            dialog_open() || reading_theme_open.get() || pane.find.is_open() || zoom_editing.get();
+        let blocked = dialog_open()
+            || reading_theme_open.get()
+            || pane.find.is_open()
+            || zoom_editing.get()
+            || forms_sign_ui.is_inline_editing();
         if shown && !blocked && !untracked(sidebar_focused) {
             let focus = pane.focus;
             drop(set_timeout(std::time::Duration::ZERO, move || {
@@ -549,6 +622,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
                     && !untracked(|| zoom_editing.get())
+                    && !untracked(|| forms_sign_ui.is_inline_editing())
                 {
                     focus.focus();
                 }
@@ -558,7 +632,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     // Reactive page-shortcut mode: mounts page bindings only while a document is shown outside
     // dialogs, popovers, inline toolbar inputs, and focused sidebar lists (or Escape-only while full screen on Home).
     let page_key_state = computed(move || {
-        if dialog_open() || reading_theme_open.get() || zoom_editing.get() {
+        if dialog_open()
+            || reading_theme_open.get()
+            || zoom_editing.get()
+            || forms_sign_ui.is_inline_editing()
+        {
             return commands::PageKeyState::Inactive;
         }
         let pane = panes.slots()[panes.active_cell()];
@@ -574,6 +652,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     let dispatch = move |id: CommandId| {
         let pane = panes.active();
         let to_canvas = move |name: &str| pane.canvas.command(name, JsonValue::Null);
+        let clear_all_canvas_tools = move || {
+            pane.annotate.clear_pointer_tools();
+            pane.snapshot.set_off();
+            sticky_markup.set(None);
+            pro_pdf_ui.clear_measure();
+        };
         match id {
             CommandId::OpenPalette => palette_open.set(true),
             CommandId::OpenSettings => {}
@@ -581,10 +665,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Mode(mode) => {
                 let prev = untracked(|| modes.current());
                 if mode != prev {
-                    sticky_markup.set(None);
-                    armed_placing.set(None);
+                    clear_all_canvas_tools();
                 }
                 modes.set(mode);
+                if mode != prev && mode == Mode::Write {
+                    pane.annotate.arm_pen();
+                }
                 if mode == Mode::Present && prev != Mode::Present {
                     pane.present.start(pane.pages.count(), pane.pages.current());
                 } else if prev == Mode::Present && mode != Mode::Present {
@@ -596,8 +682,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 modes.step(back);
                 let next = untracked(|| modes.current());
                 if next != prev {
-                    sticky_markup.set(None);
-                    armed_placing.set(None);
+                    clear_all_canvas_tools();
+                    if next == Mode::Write {
+                        pane.annotate.arm_pen();
+                    }
                 }
                 if next == Mode::Present && prev != Mode::Present {
                     pane.present.start(pane.pages.count(), pane.pages.current());
@@ -647,7 +735,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::ToggleFullScreen => full_screen.toggle(),
             CommandId::ToggleRulerInvert => reading.toggle_invert(),
             CommandId::ToggleDocumentColors => reading.toggle_document_colors(),
-            CommandId::ChooseReadingTheme => reading_theme_open.set(true),
+            CommandId::ChooseReadingTheme => reading_theme_open.update(|open| *open = !*open),
             CommandId::OpenFile => tabs::pick_documents(move |paths| {
                 workspaces.open_paths(paths);
                 onboarding.make_way();
@@ -693,7 +781,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }
             CommandId::NewWindow => workspaces.new_empty_window(),
             CommandId::TabList => tab_list_open.set(true),
-            CommandId::SetDefaultViewer => crate::open::set_as_default_viewer(),
+            CommandId::SetDefaultViewer => crate::open::set_as_default_viewer(live),
             CommandId::Tab(action) => pane.tabs.run(action),
             // V.11: the window's pages need the shared state, which the shell holds.
             CommandId::Pane(PaneAction::PopOut) => crate::windows::pop_out(panes, shared),
@@ -701,15 +789,15 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Workspace(action) => workspaces.run(action),
             CommandId::LeaveModes => {
                 if untracked(|| pane.find.is_open()) {
-                    pane.find.run(crate::find::FindAction::Close);
+                    pane.find.run(FindAction::Close);
                     return;
                 }
-                sticky_markup.set(None);
-                armed_placing.set(None);
+                clear_all_canvas_tools();
                 reading_ruler_on.set(false);
                 auto_scroll_on.set(false);
+                focus_on.set(false);
                 pane.annotate.clear_selection();
-                pane.annotate.clear_block_select();
+                pane.annotate.dismiss_selection_popup();
                 to_canvas("leaveModes");
                 if untracked(|| modes.current()) == Mode::Present {
                     modes.set(Mode::Read);
@@ -752,8 +840,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             (untracked(|| sticky_markup.get()) != Some(kind)).then_some(kind);
                         sticky_markup.set(next);
                         if next.is_some() {
-                            armed_placing.set(None);
-                            pane.annotate.clear_block_select();
+                            pane.annotate.clear_pointer_tools();
+                            pane.snapshot.set_off();
+                            pro_pdf_ui.clear_measure();
                         }
                     }
                     return;
@@ -762,8 +851,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     reading_ruler_on.update(|on| *on = !*on);
                 } else if name == "toggleAutoScroll" {
                     auto_scroll_on.update(|on| *on = !*on);
+                } else if name == "toggleContinuous" {
+                    continuous_on.update(|on| *on = !*on);
+                } else if name == "toggleFocus" {
+                    focus_on.update(|on| *on = !*on);
                 }
-                if !pane.annotate.selection_command(name) {
+                let has_text_selection = untracked(|| {
+                    pane.annotate
+                        .selection_popup_anchor()
+                        .is_some_and(|anchor| anchor.annotation.is_none())
+                });
+                if (name == "copy" && has_text_selection) || !pane.annotate.selection_command(name)
+                {
                     to_canvas(name);
                 }
             }
@@ -795,6 +894,13 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }
             CommandId::Outline(action) => pane.outline.run(action, pane.canvas),
             CommandId::Bookmark(action) => pane.bookmarks.run(action, pane.canvas),
+            CommandId::Find(FindAction::Open) => {
+                if untracked(|| pane.find.is_open()) {
+                    pane.find.run(FindAction::Close);
+                } else {
+                    pane.find.run(FindAction::Open);
+                }
+            }
             CommandId::Find(action) => pane.find.run(action),
             CommandId::StickyNote
             | CommandId::TextBox
@@ -809,12 +915,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     _ => Placing::Stamp,
                 };
                 sticky_markup.set(None);
-                if pane.editing.document().is_some() {
-                    let next = (untracked(|| armed_placing.get()) != Some(id)).then_some(id);
-                    armed_placing.set(next);
-                } else {
-                    armed_placing.set(None);
-                }
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.place(what);
             }
             CommandId::Line
@@ -827,7 +929,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             | CommandId::RegularPolygon
             | CommandId::Star => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 let shape = match id {
                     CommandId::Line => ShapeKind::Line,
                     CommandId::Arrow => ShapeKind::Arrow,
@@ -843,27 +946,32 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }
             CommandId::Pen(kind) => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.choose_pen(kind);
             }
             CommandId::Eraser(eraser) => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.choose_eraser(eraser);
             }
             CommandId::Lasso => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.toggle_lasso();
             }
             CommandId::BlockSelect => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.toggle_block_select();
             }
             CommandId::Tape => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.place(Placing::Tape);
             }
             CommandId::ZoomPad => pane.annotate.toggle_zoom_pad(),
@@ -876,8 +984,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Thicker => pane.annotate.scale_selection_width(lasso::THICKER),
             CommandId::DuplicateSelection => pane.annotate.duplicate_selection(),
             CommandId::Snapshot => {
-                sticky_markup.set(None);
-                armed_placing.set(None);
+                if !untracked(|| pane.snapshot.is_on()) {
+                    clear_all_canvas_tools();
+                }
                 pane.snapshot.toggle();
             }
             CommandId::Attachments => pane.attachments.show(),
@@ -891,8 +1000,20 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::ExportAnnotations => pane.annotate.export_annotations(),
             CommandId::ImportAnnotations => pane.annotate.import_annotations(),
             CommandId::ExportFlattened => pane.annotate.export_flattened(),
+            CommandId::AnnotationList => {
+                let already_open = untracked(|| {
+                    sidebars.left_rail_visible.get()
+                        && sidebars.left_expanded.get() == Some(Panel::Annotations)
+                });
+                if already_open {
+                    sidebars.left_expanded.set(None);
+                } else {
+                    sidebars.left_rail_visible.set(true);
+                    sidebars.left_expanded.set(Some(Panel::Annotations));
+                }
+            }
             // The layers sit at the top of the annotation list (A.22).
-            CommandId::AnnotationList | CommandId::Layers => {
+            CommandId::Layers => {
                 sidebars.left_rail_visible.set(true);
                 sidebars.left_expanded.set(Some(Panel::Annotations));
             }
@@ -917,7 +1038,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::InkFill => pane.annotate.open_fill(),
             CommandId::Eyedropper => {
                 sticky_markup.set(None);
-                armed_placing.set(None);
+                pane.snapshot.set_off();
+                pro_pdf_ui.clear_measure();
                 pane.annotate.toggle_eyedropper();
             }
             CommandId::ColorPalettes => pane.annotate.open_palettes(),
@@ -1051,8 +1173,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::OutlineAction, panes);
             }
             CommandId::MeasureTool => {
-                sticky_markup.set(None);
-                armed_placing.set(None);
+                if !untracked(|| pro_pdf_ui.is_measure_active()) {
+                    pane.annotate.clear_pointer_tools();
+                    sticky_markup.set(None);
+                    pane.snapshot.set_off();
+                }
                 pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::Measure, panes);
             }
             CommandId::ComparePdfs | CommandId::ExtractTablesFigures => {
@@ -1297,15 +1422,6 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     move |id| {
                         let pane = panes.slots()[panes.active_cell()];
                         pane.annotate.is_on(id)
-                            || shape_command_is_on(pane.annotate, id)
-                            || (matches!(
-                                id,
-                                CommandId::StickyNote
-                                    | CommandId::TextBox
-                                    | CommandId::Typewriter
-                                    | CommandId::Callout
-                                    | CommandId::Stamp
-                            ) && armed_placing.get() == Some(id))
                             || (id == CommandId::MarginNotes && pane.annotate.margin_shown())
                             || matches!(
                                 id,
@@ -1315,6 +1431,13 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             )
                             || (id == CommandId::Canvas("toggleRuler") && reading_ruler_on.get())
                             || (id == CommandId::Canvas("toggleAutoScroll") && auto_scroll_on.get())
+                            || (id == CommandId::Canvas("toggleContinuous") && continuous_on.get())
+                            || (id == CommandId::Canvas("toggleFocus") && focus_on.get())
+                            || (id == CommandId::ChooseReadingTheme && reading_theme_open.get())
+                            || (id == CommandId::AnnotationList
+                                && sidebars.left_rail_visible.get()
+                                && sidebars.left_expanded.get() == Some(Panel::Annotations))
+                            || (id == CommandId::Find(FindAction::Open) && pane.find.is_open())
                             || pane.present.is_on(id)
                             || pane.study.is_on(id)
                             || (id == CommandId::ReflowMode && pane.reading_extra.is_reflow_open())
@@ -1326,6 +1449,36 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             || (id == CommandId::Snapshot && pane.snapshot.is_on())
                     },
                     run,
+                    move || {
+                        let next_appearance = if untracked(dark) {
+                            Appearance::Light
+                        } else {
+                            Appearance::Dark
+                        };
+                        let mut next = theme_choice.get_untracked();
+                        next.appearance = next_appearance;
+                        theme_choice.set(next);
+                        themes::apply(next);
+                        live.change(|s| next.store(s));
+                        let pane = panes.active();
+                        if untracked(|| pane.tabs.has_shown() && !pane.home_open.get())
+                            && !untracked(dialog_open)
+                            && !untracked(|| reading_theme_open.get())
+                            && !untracked(sidebar_focused)
+                            && !untracked(|| pane.find.is_open())
+                        {
+                            let focus = pane.focus;
+                            drop(set_timeout(std::time::Duration::ZERO, move || {
+                                if !untracked(dialog_open)
+                                    && !untracked(|| reading_theme_open.get())
+                                    && !untracked(sidebar_focused)
+                                    && !untracked(|| pane.find.is_open())
+                                {
+                                    focus.focus();
+                                }
+                            }));
+                        }
+                    },
                     // H.7: the favourite pens lead the Write mode's toolbar.
                     move || {
                         crate::annotate::favorites::favorites_bar(
@@ -2002,9 +2155,12 @@ fn window_bar(
             view()
                 .window_drag(false)
                 .flex_shrink(0.0)
-                .child(app_menu::app_menu_button(app_menu_open, run, move || {
-                    panes.active().tabs.has_shown()
-                })),
+                .child(app_menu::app_menu_button(
+                    app_menu_open,
+                    live,
+                    run,
+                    move || panes.active().tabs.has_shown(),
+                )),
         )
         .child(workspaces::switcher_button(workspaces, run))
         // The reading-theme bar needs the room while it is open.
@@ -2055,10 +2211,10 @@ fn window_bar(
             crate::annotate::guides::reading_line(pane.annotate)
         }))
         .child(view().flex_shrink(0.0).child(of_active(panes, move |pane| {
-            goto::page_button(pane.pages, move || run(CommandId::GoToPage))
+            goto::page_button(pane.pages, live, move || run(CommandId::GoToPage))
         })))
-        // Compact draggable grip area to the left of the top-right tab-list dropdown.
-        .child(view().w(px(12.0)).flex_shrink(1.0).h_full())
+        // ~1 cm draggable grip area to the left of the top-right tab-list dropdown (shrinks gracefully on narrow windows).
+        .child(view().w(px(38.0)).min_w(px(16.0)).flex_shrink(1.0).h_full())
         .child(tab_list_button(run))
 }
 
@@ -2142,6 +2298,7 @@ fn workspace_body(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let full_screen = shared.full_screen;
+    let window = current_window();
     view()
         .flex_1()
         .w_full()
@@ -2157,8 +2314,9 @@ fn workspace_body(
                 state.left_drag_start.set(None);
                 return;
             }
-            let next = (start_w + (event.page_position.x.0 - start_x))
-                .clamp(LEFT_DRAWER_MIN_WIDTH, LEFT_DRAWER_MAX_WIDTH);
+            let max_w = left_drawer_max_width(current_window_width(&window));
+            let next =
+                (start_w + (event.page_position.x.0 - start_x)).clamp(LEFT_DRAWER_MIN_WIDTH, max_w);
             state.left_drawer_width.set(next);
         })
         .on_mouse_up(move |_: &MouseEvent| {
@@ -2204,6 +2362,7 @@ fn left_icon_rail(
     live: settings::Live,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
+    let custom_h = move || live.read(configured_sidebar_height);
     dynamic(move || {
         let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
         let btn_side = (icon_px + 10.0).max(30.0);
@@ -2213,13 +2372,21 @@ fn left_icon_rail(
         untracked(move || {
             let mut rail = view()
                 .w(px(rail_w))
+                .self_start()
+                .h(move || custom_h().map_or(Length::from(relative(1.0)), |h| Length::from(px(h))))
+                .max_h(relative(1.0))
                 .flex_shrink(0.0)
+                .overflow_hidden()
                 .py_1p5()
                 .gap_1()
                 .items_center()
                 .bg(move || theme().sidebar)
                 .border_r_1()
-                .border_r_color(move || theme().border);
+                .border_r_color(move || theme().border)
+                .style_when(
+                    move || custom_h().is_some(),
+                    |s| s.border_b_1().border_b_color(move || theme().border),
+                );
 
             for panel in Panel::LEFT_RAIL {
                 let active = move || expanded.get() == Some(panel);
@@ -2329,12 +2496,110 @@ fn left_drawer(
     panes: Panes,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
+    let window = current_window();
+    let max_drawer_w = computed(move || left_drawer_max_width(current_window_width(&window)));
+    let max_w = move || {
+        max_drawer_w
+            .try_get()
+            .unwrap_or_else(|| left_drawer_max_width(MAIN_WINDOW_SIZE.0))
+    };
+    let effective_drawer_w = move || {
+        state
+            .left_drawer_width
+            .get()
+            .clamp(LEFT_DRAWER_MIN_WIDTH, max_w())
+    };
+    let is_pages = move || state.left_expanded.get() == Some(Panel::Pages);
+    let is_wide = move || {
+        let max = max_w();
+        effective_drawer_w()
+            >= (LEFT_DRAWER_DEFAULT_WIDTH + (max - LEFT_DRAWER_DEFAULT_WIDTH) * 0.55)
+                .max(LEFT_DRAWER_DEFAULT_WIDTH + 24.0)
+    };
+    let header_btn = |glyph: &'static str, tip_key: &'static str, press: Box<dyn Fn()>| {
+        crate::toolbar_icons::with_tooltip(
+            t!(tip_key),
+            button()
+                .accessibility_label(t!(tip_key))
+                .on_press(press)
+                .cursor(Cursor::Pointer)
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(move || theme().sidebar_accent))
+                .active(|s| s.opacity(0.7))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    text(glyph)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().sidebar_foreground),
+                ),
+        )
+    };
+    let pages_controls = when(is_pages, move || {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .child(header_btn(
+                "−",
+                "thumbnails.zoom_out",
+                Box::new(move || {
+                    thumbnails::step_thumbnail_scale(
+                        state.left_thumb_scale,
+                        Some(state.left_drawer_width),
+                        untracked(max_w),
+                        -1.0,
+                    );
+                }),
+            ))
+            .child(header_btn(
+                "+",
+                "thumbnails.zoom_in",
+                Box::new(move || {
+                    thumbnails::step_thumbnail_scale(
+                        state.left_thumb_scale,
+                        Some(state.left_drawer_width),
+                        untracked(max_w),
+                        1.0,
+                    );
+                }),
+            ))
+            .child(dynamic(move || {
+                let wide = is_wide();
+                let tip_key = if wide {
+                    "thumbnails.collapse_narrow"
+                } else {
+                    "thumbnails.expand_wide"
+                };
+                let glyph = if wide { "⇤" } else { "⇥" };
+                untracked(move || {
+                    header_btn(
+                        glyph,
+                        tip_key,
+                        Box::new(move || {
+                            if wide {
+                                state.left_drawer_width.set(LEFT_DRAWER_DEFAULT_WIDTH);
+                            } else {
+                                state.left_drawer_width.set(untracked(max_w));
+                            }
+                        }),
+                    )
+                    .into_element()
+                })
+            }))
+    });
+
     let header = view()
         .h(px(36.0))
         .px_3()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_1()
         .border_b_1()
         .border_b_color(move || theme().border)
         .child(
@@ -2351,6 +2616,7 @@ fn left_drawer(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().sidebar_foreground),
         )
+        .child(pages_controls)
         .child(drawer_close_button(live, move || {
             state.left_expanded.set(None)
         }));
@@ -2361,7 +2627,15 @@ fn left_drawer(
         };
         untracked(move || {
             of_active(panes, move |pane| {
-                side_panel(panel, pane, panes, Some(state.left_drawer_width), run)
+                side_panel(
+                    panel,
+                    pane,
+                    panes,
+                    Some(state.left_drawer_width),
+                    Some(state.left_thumb_scale),
+                    max_w,
+                    run,
+                )
             })
         })
     }));
@@ -2381,11 +2655,12 @@ fn left_drawer(
         .on_press_down(move |event: &PressEvent| {
             state.left_drag_start.set(Some((
                 event.page_position.x.0,
-                state.left_drawer_width.get_untracked(),
+                untracked(effective_drawer_w),
             )));
         })
         .on_press_up(move |_: &PressEvent| state.left_drag_start.set(None));
 
+    let custom_h = move || live.read(configured_sidebar_height);
     let drawer_ref = element_ref();
     drawer_ref.on_focus_in(move || state.left_drawer_focused.set(true));
     drawer_ref.on_focus_out(move || state.left_drawer_focused.set(false));
@@ -2393,11 +2668,26 @@ fn left_drawer(
 
     view()
         .element_ref(&drawer_ref)
-        .w(move || px(state.left_drawer_width.get()))
+        .w(move || px(effective_drawer_w()))
+        .self_start()
+        .h(move || custom_h().map_or(Length::from(relative(1.0)), |h| Length::from(px(h))))
+        .max_h(relative(1.0))
         .flex_shrink(0.0)
         .flex_row()
+        .overflow_hidden()
         .bg(move || theme().sidebar)
-        .child(view().flex_1().min_w(px(0.0)).child(header).child(body))
+        .style_when(
+            move || custom_h().is_some(),
+            |s| s.border_b_1().border_b_color(move || theme().border),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(header)
+                .child(body),
+        )
         .child(resize_edge)
 }
 
@@ -2459,7 +2749,19 @@ fn right_sidebar(
 
     let body = view().flex_1().min_h(px(0.0)).child(dynamic(move || {
         let panel = right_panel.get();
-        untracked(move || of_active(panes, move |pane| side_panel(panel, pane, panes, None, run)))
+        untracked(move || {
+            of_active(panes, move |pane| {
+                side_panel(
+                    panel,
+                    pane,
+                    panes,
+                    None,
+                    None,
+                    move || RIGHT_SIDEBAR_WIDTH,
+                    run,
+                )
+            })
+        })
     }));
 
     view()
@@ -2518,15 +2820,23 @@ fn side_panel(
     pane: Pane,
     panes: Panes,
     drawer_width: Option<Signal<f32>>,
+    thumb_scale: Option<Signal<f32>>,
+    max_drawer_width: impl Fn() -> f32 + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let shown = move || pane.tabs.has_shown();
     let go = move |index: usize| pane.go_to(index);
     let elsewhere = move |place: Place| panes.open_elsewhere(pane.cell, place);
     when(shown, move || match panel {
-        Panel::Pages => {
-            thumbnails::thumbnail_list(pane.thumbs, pane.pages, drawer_width, go).into_element()
-        }
+        Panel::Pages => thumbnails::thumbnail_list(
+            pane.thumbs,
+            pane.pages,
+            drawer_width,
+            thumb_scale,
+            max_drawer_width,
+            go,
+        )
+        .into_element(),
         Panel::Outline => {
             outline::outline_panel(pane.outline, go, run, elsewhere, pane.focus).into_element()
         }
@@ -2613,6 +2923,78 @@ fn palette(
                                 .text_color(move || theme().muted_foreground),
                         )
                 }),
-        ),
+        )
+        .search_style(|s| {
+            s.text_color(move || theme().popover_foreground)
+                .placeholder_color(move || theme().muted_foreground)
+                .caret_color(move || theme().popover_foreground)
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn left_drawer_max_width_scales_to_thirty_percent_with_safe_floor_and_fallback() {
+        assert!((left_drawer_max_width(1280.0) - 384.0).abs() < 1e-3);
+        assert!((left_drawer_max_width(1920.0) - 576.0).abs() < 1e-3);
+        assert!((left_drawer_max_width(2560.0) - 768.0).abs() < 1e-3);
+        // Narrow windows floor to the default drawer width (260 pt).
+        assert!((left_drawer_max_width(600.0) - LEFT_DRAWER_DEFAULT_WIDTH).abs() < 1e-3);
+        // Non-finite, zero, or negative widths fall back to MAIN_WINDOW_SIZE (1280 * 0.30 = 384 pt).
+        let fallback = MAIN_WINDOW_SIZE.0 * LEFT_DRAWER_MAX_FRACTION;
+        assert!((left_drawer_max_width(0.0) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(-400.0) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(f32::NAN) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(f32::INFINITY) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(f32::NEG_INFINITY) - fallback).abs() < 1e-3);
+    }
+
+    #[test]
+    fn configured_sidebar_width_handles_unset_valid_clamped_and_invalid() {
+        let mut s = settings::Settings::default();
+        assert_eq!(configured_sidebar_width(&s), None);
+
+        s.set_number(SIDEBAR_WIDTH_PX, Some(320.0));
+        assert_eq!(configured_sidebar_width(&s), Some(320.0));
+
+        s.set_number(SIDEBAR_WIDTH_PX, Some(40.0));
+        assert_eq!(configured_sidebar_width(&s), Some(LEFT_DRAWER_MIN_WIDTH));
+
+        s.set_number(SIDEBAR_WIDTH_PX, Some(5000.0));
+        assert_eq!(configured_sidebar_width(&s), Some(2000.0));
+
+        for invalid in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            s.set_number(SIDEBAR_WIDTH_PX, Some(invalid));
+            assert_eq!(configured_sidebar_width(&s), None);
+        }
+
+        s.set_number(SIDEBAR_WIDTH_PX, None);
+        assert_eq!(configured_sidebar_width(&s), None);
+    }
+
+    #[test]
+    fn configured_sidebar_height_handles_unset_valid_clamped_and_invalid() {
+        let mut s = settings::Settings::default();
+        assert_eq!(configured_sidebar_height(&s), None);
+
+        s.set_number(SIDEBAR_HEIGHT_PX, Some(520.0));
+        assert_eq!(configured_sidebar_height(&s), Some(520.0));
+
+        s.set_number(SIDEBAR_HEIGHT_PX, Some(90.0));
+        assert_eq!(configured_sidebar_height(&s), Some(SIDEBAR_MIN_HEIGHT_PX));
+
+        s.set_number(SIDEBAR_HEIGHT_PX, Some(9000.0));
+        assert_eq!(configured_sidebar_height(&s), Some(SIDEBAR_MAX_HEIGHT_PX));
+
+        for invalid in [0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            s.set_number(SIDEBAR_HEIGHT_PX, Some(invalid));
+            assert_eq!(configured_sidebar_height(&s), None);
+        }
+
+        s.set_number(SIDEBAR_HEIGHT_PX, None);
+        assert_eq!(configured_sidebar_height(&s), None);
+    }
 }

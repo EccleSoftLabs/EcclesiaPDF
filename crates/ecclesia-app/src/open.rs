@@ -288,12 +288,87 @@ impl Future for Next {
     }
 }
 
-/// Offers the app for its document types and opens the system's default-apps settings, where the user makes it the
-/// default viewer (Windows lets no app do that itself). Runs on a thread of its own.
-pub(crate) fn set_as_default_viewer() {
+/// Settings key for the Windows Explorer per-filetype icon pack (`"t3"` default Tango, `"t1"` Tango Pill, `"g2"` GNOME).
+pub(crate) const FILE_TYPE_ICON_STYLE: &str = "file_type_icon_style";
+
+/// Extra document extensions registered with Windows Explorer alongside [`formats::EXTENSIONS`].
+const EXTRA_ASSOCIATION_EXTENSIONS: &[&str] = &["djvu", "cbr", "expdf"];
+
+/// Full list of supported extensions registered with Windows Explorer per-filetype ProgIDs & icons.
+pub(crate) fn association_extensions() -> Vec<&'static str> {
+    let mut exts: Vec<&'static str> = formats::EXTENSIONS.to_vec();
+    for &extra in EXTRA_ASSOCIATION_EXTENSIONS {
+        if !exts.contains(&extra) {
+            exts.push(extra);
+        }
+    }
+    exts
+}
+
+/// Reads the persisted Windows Explorer per-filetype icon pack (`TangoT3` by default).
+pub(crate) fn file_type_icon_style(
+    live: crate::settings::Live,
+) -> ecclesia_platform::associations::FileTypeIconStyle {
+    live.read(|s| {
+        s.text(FILE_TYPE_ICON_STYLE)
+            .and_then(ecclesia_platform::associations::FileTypeIconStyle::from_id)
+    })
+    .unwrap_or_default()
+}
+
+/// Persists `style` in `settings.toml` and refreshes Windows Explorer's per-filetype `DefaultIcon`
+/// registry entries + shell icon cache (`SHChangeNotify`) on a background thread.
+pub(crate) fn set_file_type_icon_style(
+    live: crate::settings::Live,
+    style: ecclesia_platform::associations::FileTypeIconStyle,
+) {
+    use ecclesia_platform::associations::FileTypeIconStyle;
+    live.change(|s| {
+        s.set_text(
+            FILE_TYPE_ICON_STYLE,
+            (style != FileTypeIconStyle::TangoT3).then_some(style.id()),
+        );
+    });
+    sync_file_associations(style);
+}
+
+/// Updates Windows per-filetype ProgIDs & `DefaultIcon`s for `style` without opening Default Apps.
+pub(crate) fn sync_file_associations(style: ecclesia_platform::associations::FileTypeIconStyle) {
     #[cfg(windows)]
     {
         let description = nsh_core::t!("associations.description");
+        let extensions = association_extensions();
+        let spawned = std::thread::Builder::new()
+            .name("associations-icons".to_owned())
+            .spawn(move || {
+                use ecclesia_platform::associations;
+                let exe = match std::env::current_exe() {
+                    Ok(exe) => exe,
+                    Err(err) => return log::warn!("associations: where is the app? {err}"),
+                };
+                if let Err(err) =
+                    associations::register_with_style(&exe, &extensions, &description, style)
+                {
+                    log::warn!("associations: {err}");
+                }
+            });
+        if let Err(err) = spawned {
+            log::warn!("associations: {err}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = style;
+}
+
+/// Offers the app for its document types with the active per-filetype icon pack (`T3`, `T1`, or `G2`) and
+/// opens the system's default-apps settings, where the user makes it the default viewer (Windows
+/// lets no app do that itself). Runs on a thread of its own.
+pub(crate) fn set_as_default_viewer(live: crate::settings::Live) {
+    let style = nsh_core::prelude::untracked(|| file_type_icon_style(live));
+    #[cfg(windows)]
+    {
+        let description = nsh_core::t!("associations.description");
+        let extensions = association_extensions();
         let spawned = std::thread::Builder::new()
             .name("associations".to_owned())
             .spawn(move || {
@@ -302,7 +377,9 @@ pub(crate) fn set_as_default_viewer() {
                     Ok(exe) => exe,
                     Err(err) => return log::warn!("associations: where is the app? {err}"),
                 };
-                if let Err(err) = associations::register(&exe, formats::EXTENSIONS, &description) {
+                if let Err(err) =
+                    associations::register_with_style(&exe, &extensions, &description, style)
+                {
                     log::warn!("associations: {err}");
                 }
                 if let Err(err) = associations::open_default_apps() {
@@ -315,7 +392,10 @@ pub(crate) fn set_as_default_viewer() {
     }
     // shortcut: macOS and Linux register file types in the app bundle and the .desktop file (Phase 2).
     #[cfg(not(windows))]
-    log::info!("associations: set by the package on this system");
+    {
+        let _ = style;
+        log::info!("associations: set by the package on this system");
+    }
 }
 
 #[cfg(test)]

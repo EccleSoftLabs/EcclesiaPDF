@@ -9,6 +9,11 @@ use nsh_core::prelude::*;
 pub(crate) fn style(list: CommandElement) -> CommandElement {
     list.search_bar_class("flex-row items-center h-12 px-4 border-b border-border")
         .search_class("flex-1 text-base")
+        .search_style(|s| {
+            s.text_color(move || theme().popover_foreground)
+                .placeholder_color(move || theme().muted_foreground)
+                .caret_color(move || theme().popover_foreground)
+        })
         .list_class("max-h-96 py-2")
         .group_class("px-4 pt-3 pb-1 text-xs text-muted-foreground")
         .item_class(

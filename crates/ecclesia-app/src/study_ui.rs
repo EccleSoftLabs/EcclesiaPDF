@@ -1506,6 +1506,7 @@ pub(crate) fn statistics_dialog(state: StudyState) -> impl IntoElement {
                     })
                     .flex_1()
                     .text_size(px(13.0))
+                    .text_color(move || theme().popover_foreground)
                     .tabular_nums(),
                 )
                 .child(action_button("study.focus.start", Tone::Plain, move || {

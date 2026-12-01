@@ -600,9 +600,7 @@ impl AcroForm {
         for (page_idx, &(page_obj_id, _)) in pages.iter().enumerate() {
             let pval = index.read_value(page_obj_id)?;
             if let Some(pdict) = pval.as_dict() {
-                let media_box =
-                    read_pdf_rect(pdict.get("CropBox").or_else(|| pdict.get("MediaBox")))
-                        .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let media_box = resolve_page_box(&index, pdict).unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 let tabs = pdict
                     .get("Tabs")
                     .and_then(PdfVal::as_name)
@@ -726,6 +724,13 @@ impl AcroForm {
 
         // Update each known field/widget dictionary and rebuild normal appearance `/AP << /N ... >>`.
         for field in &self.fields {
+            // Never overwrite cryptographic signature fields or stateless pushbuttons when saving form fills.
+            if matches!(
+                field.kind,
+                FieldKind::Signature { .. } | FieldKind::Pushbutton { .. }
+            ) {
+                continue;
+            }
             let pdf_v = field_value_to_pdf(field);
             if let Some((fid, fgen)) = field.field_obj_id {
                 let is_merged_widget = field
@@ -746,7 +751,6 @@ impl AcroForm {
                 }
 
                 if is_merged_widget && let Some(widget) = field.widgets.first() {
-                    let ap_id = write_widget_appearance_stream(&mut writer, field, widget, helv_id);
                     let mut ap_dict = BTreeMap::new();
                     if let FieldKind::Checkbox { export_value } = &field.kind {
                         let mut n_dict = BTreeMap::new();
@@ -770,6 +774,8 @@ impl AcroForm {
                         };
                         fdict.insert("AS".to_owned(), PdfVal::Name(as_state.to_owned()));
                     } else {
+                        let ap_id =
+                            write_widget_appearance_stream(&mut writer, field, widget, helv_id);
                         ap_dict.insert("N".to_owned(), PdfVal::Ref(ap_id, 0));
                     }
                     fdict.insert("AP".to_owned(), PdfVal::Dict(ap_dict));
@@ -817,6 +823,22 @@ impl AcroForm {
                                 "Off"
                             };
                             wdict.insert("AS".to_owned(), PdfVal::Name(as_val.to_owned()));
+                            let on_ap_id = write_checkbox_state_stream(
+                                &mut writer,
+                                widget,
+                                CheckboxState::Checked,
+                            );
+                            let off_ap_id = write_checkbox_state_stream(
+                                &mut writer,
+                                widget,
+                                CheckboxState::Unchecked,
+                            );
+                            let mut n_dict = BTreeMap::new();
+                            n_dict.insert(export_value.clone(), PdfVal::Ref(on_ap_id, 0));
+                            n_dict.insert("Off".to_owned(), PdfVal::Ref(off_ap_id, 0));
+                            let mut ap_dict = BTreeMap::new();
+                            ap_dict.insert("N".to_owned(), PdfVal::Dict(n_dict));
+                            wdict.insert("AP".to_owned(), PdfVal::Dict(ap_dict));
                         }
                         _ => {
                             let ap_id =
@@ -1781,14 +1803,14 @@ fn collect_field_node(
     let mut widgets = Vec::new();
     if (dict.get("Subtype").and_then(PdfVal::as_name) == Some("Widget")
         || dict.contains_key("Rect"))
-        && let Some(w) = parse_widget_dict(obj_ref, dict, &next_inherited, page_ctx)
+        && let Some(w) = parse_widget_dict(index, obj_ref, dict, &next_inherited, page_ctx)
     {
         widgets.push(w);
     }
     for kid in kids_refs {
         if let Ok(kval) = index.read_value(kid.0)
             && let Some(kdict) = kval.as_dict()
-            && let Some(w) = parse_widget_dict(kid, kdict, &next_inherited, page_ctx)
+            && let Some(w) = parse_widget_dict(index, kid, kdict, &next_inherited, page_ctx)
         {
             widgets.push(w);
         }
@@ -1842,13 +1864,49 @@ fn collect_field_node(
     Ok(())
 }
 
+fn resolve_page_box(
+    index: &PdfIndex<'_>,
+    page_dict: &BTreeMap<String, PdfVal>,
+) -> Option<[f32; 4]> {
+    let mut cur_owned: Option<BTreeMap<String, PdfVal>> = None;
+    for _ in 0..16 {
+        let current = cur_owned.as_ref().unwrap_or(page_dict);
+        for key in ["CropBox", "MediaBox"] {
+            if let Some(val) = current.get(key) {
+                let mut resolved_box = None;
+                if let Ok(r) = index.resolve(val, &mut resolved_box)
+                    && let Some(rect) = read_pdf_rect(Some(r))
+                {
+                    return Some(rect);
+                }
+            }
+        }
+        let Some((parent_id, _)) = current.get("Parent").and_then(PdfVal::as_ref) else {
+            break;
+        };
+        let Ok(pval) = index.read_value(parent_id) else {
+            break;
+        };
+        let Some(pdict) = pval.as_dict().cloned() else {
+            break;
+        };
+        cur_owned = Some(pdict);
+    }
+    None
+}
+
 fn parse_widget_dict(
+    index: &PdfIndex<'_>,
     widget_ref: (u32, u16),
     dict: &BTreeMap<String, PdfVal>,
     inherited: &InheritedAttrs,
     page_ctx: &PageLookupContext<'_>,
 ) -> Option<WidgetAppearance> {
-    let pdf_rect = read_pdf_rect(dict.get("Rect")).unwrap_or([0.0, 0.0, 120.0, 24.0]);
+    let mut owned_rect = None;
+    let resolved_rect = dict
+        .get("Rect")
+        .and_then(|v| index.resolve(v, &mut owned_rect).ok());
+    let pdf_rect = read_pdf_rect(resolved_rect).unwrap_or([0.0, 0.0, 120.0, 24.0]);
     let page_idx = dict
         .get("P")
         .and_then(PdfVal::as_ref)
@@ -1883,14 +1941,22 @@ fn parse_widget_dict(
         _ => Align::Left,
     };
 
-    let mk = dict.get("MK").and_then(PdfVal::as_dict);
+    let mut owned_mk = None;
+    let mk = dict
+        .get("MK")
+        .and_then(|v| index.resolve(v, &mut owned_mk).ok())
+        .and_then(PdfVal::as_dict);
     let border_color = mk.and_then(|d| parse_rgb_array(d.get("BC")));
     let fill_color = mk.and_then(|d| parse_rgb_array(d.get("BG")));
 
+    let mut owned_ap = None;
+    let mut owned_n = None;
     let on_state = dict
         .get("AP")
+        .and_then(|v| index.resolve(v, &mut owned_ap).ok())
         .and_then(PdfVal::as_dict)
         .and_then(|ap| ap.get("N"))
+        .and_then(|v| index.resolve(v, &mut owned_n).ok())
         .and_then(PdfVal::as_dict)
         .and_then(|n| n.keys().find(|k| k.as_str() != "Off").cloned());
 
@@ -1994,6 +2060,7 @@ fn build_field_kind_and_values(
                 let checked = inherited
                     .v
                     .as_ref()
+                    .or_else(|| dict.get("AS"))
                     .and_then(|v| v.as_name().map(str::to_owned).or_else(|| v.as_text()))
                     .is_some_and(|s| s != "Off" && !s.is_empty());
                 let default_checked = inherited
@@ -2253,10 +2320,36 @@ fn write_widget_appearance_stream(
         FieldKind::Text { password: true, .. } => {
             "*".repeat(field.value.as_display_string().chars().count())
         }
+        FieldKind::Choice { options, .. } => match &field.value {
+            FieldValue::Choice(items) => items
+                .iter()
+                .map(|item| {
+                    options
+                        .iter()
+                        .find(|o| o.export_value == *item || o.display_label == *item)
+                        .map_or_else(|| item.clone(), |o| o.display_label.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => field.value.as_display_string(),
+        },
         _ => field.value.as_display_string(),
     };
+    let is_multiline = matches!(
+        field.kind,
+        FieldKind::Text {
+            multiline: true,
+            ..
+        }
+    );
     let font_size = if widget.font_size > 0.0 {
-        widget.font_size
+        if is_multiline {
+            widget.font_size.min(h * 0.8)
+        } else {
+            widget.font_size.min((h * 0.78).max(6.0))
+        }
+    } else if is_multiline {
+        11.0f32.min((h * 0.5).max(6.0))
     } else {
         (h * 0.65).clamp(8.0, 14.0)
     };
@@ -2276,11 +2369,33 @@ fn write_widget_appearance_stream(
     }
     if !display.is_empty() {
         let font_res = encode_pdf_name(&widget.font_name);
-        let escaped = encode_pdf_literal(&display);
-        let _ = writeln!(
-            ops,
-            "/Tx BMC\nq\nBT\n{font_res} {font_size:.2} Tf\n{r:.3} {g:.3} {b:.3} rg\n2 {baseline_y:.2} Td\n{escaped} Tj\nET\nQ\nEMC"
-        );
+        if is_multiline {
+            let leading = (font_size * 1.25).max(8.0);
+            let mut y = (h - font_size - 3.0).max(2.0);
+            let _ = writeln!(
+                ops,
+                "/Tx BMC\nq\nBT\n{font_res} {font_size:.2} Tf\n{r:.3} {g:.3} {b:.3} rg"
+            );
+            for (idx, line) in display.lines().enumerate() {
+                if y < 1.0 {
+                    break;
+                }
+                let escaped = encode_pdf_literal(line);
+                if idx == 0 {
+                    let _ = writeln!(ops, "2 {y:.2} Td\n{escaped} Tj");
+                } else {
+                    let _ = writeln!(ops, "0 -{leading:.2} Td\n{escaped} Tj");
+                }
+                y -= leading;
+            }
+            ops.push_str("ET\nQ\nEMC\n");
+        } else {
+            let escaped = encode_pdf_literal(&display);
+            let _ = writeln!(
+                ops,
+                "/Tx BMC\nq\nBT\n{font_res} {font_size:.2} Tf\n{r:.3} {g:.3} {b:.3} rg\n2 {baseline_y:.2} Td\n{escaped} Tj\nET\nQ\nEMC"
+            );
+        }
     }
     let font_res = encode_pdf_name(&widget.font_name);
     let dict_entries = format!(
@@ -2652,6 +2767,69 @@ mod tests {
             before_pix.samples(),
             after_pix.samples(),
             "flattened page pixels must match filled form pixels"
+        );
+    }
+
+    #[test]
+    fn inherited_pages_mediabox_and_signature_field_preservation() {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut push_obj = |id: u32, body: &str| {
+            offsets.push((id, out.len()));
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>");
+        // MediaBox defined on /Pages (A4: 595 x 842), inherited by /Page 3.
+        push_obj(
+            2,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] >>",
+        );
+        push_obj(3, "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>");
+        push_obj(
+            4,
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (fullname) /Rect [50 742 250 766] /DA (/Helv 12 Tf 0 g) /P 3 0 R >>",
+        );
+        push_obj(
+            5,
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (ApplicantSig) /Rect [50 100 250 160] /P 3 0 R /V 7 0 R >>",
+        );
+        push_obj(6, "<< /Fields [4 0 R 5 0 R] >>");
+        push_obj(
+            7,
+            "<< /Type /Sig /Filter /Adobe.PPKLite /Name (Ada Lovelace) /ByteRange [0 10 20 30] /Contents <00> >>",
+        );
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for (_, off) in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let mut form = AcroForm::from_pdf_bytes(&out).expect("parse form");
+        let name_widget = &form.field("fullname").expect("fullname").widgets[0];
+        // A4 height 842 - pdf_y1 (766) = 76.0 top-down y0.
+        assert!((name_widget.rect.y0 - 76.0).abs() < 0.01);
+        assert!((name_widget.rect.y1 - 100.0).abs() < 0.01);
+
+        form.set_value("fullname", FieldValue::Text("Grace Hopper".into()))
+            .expect("set fullname");
+        let updated = form.to_pdf_bytes(&out).expect("save form");
+        let reloaded = AcroForm::from_pdf_bytes(&updated).expect("reparse");
+        assert_eq!(
+            reloaded.field("fullname").expect("fullname").value,
+            FieldValue::Text("Grace Hopper".into())
+        );
+        let sig = reloaded.field("ApplicantSig").expect("sig preserved");
+        assert_eq!(
+            sig.kind,
+            FieldKind::Signature {
+                signed: true,
+                signer_name: Some("Ada Lovelace".to_owned()),
+            }
         );
     }
 }

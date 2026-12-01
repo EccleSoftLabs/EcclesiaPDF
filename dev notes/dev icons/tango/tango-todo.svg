@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="tt-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#000000" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tt-board" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0" stop-color="#e9b96e"/>
+      <stop offset="52%" stop-color="#c17d11"/>
+      <stop offset="100%" stop-color="#8f5902"/>
+    </linearGradient>
+    <linearGradient id="tt-paper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e9ebe7"/>
+    </linearGradient>
+    <linearGradient id="tt-clip" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#eeeeec"/>
+      <stop offset="55%" stop-color="#babdb6"/>
+      <stop offset="100%" stop-color="#888a85"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="24" cy="44.0" rx="16.5" ry="3.2" fill="url(#tt-shadow)"/>
+  <!-- Tango Chocolate wooden clipboard -->
+  <rect x="8.2" y="7.4" width="31.6" height="36.2" rx="3.2" fill="url(#tt-board)" stroke="#5c3500" stroke-width="1.45"/>
+  <rect x="9.6" y="8.8" width="28.8" height="33.4" rx="2.1" fill="none" stroke="#f5d79b" stroke-width="1.0" opacity="0.65"/>
+  <!-- Crisp paper sheet -->
+  <rect x="11.6" y="11.2" width="24.8" height="29.0" rx="1.2" fill="url(#tt-paper)" stroke="#888a85" stroke-width="1.05"/>
+  <!-- Metallic Tango Aluminium top clip -->
+  <path d="M18.2 7.4 C18.2 4.3 20.5 2.8 24.0 2.8 C27.5 2.8 29.8 4.3 29.8 7.4 H32.2 C33.1 7.4 33.8 8.1 33.8 9.0 V12.4 C33.8 13.3 33.1 14.0 32.2 14.0 H15.8 C14.9 14.0 14.2 13.3 14.2 12.4 V9.0 C14.2 8.1 14.9 7.4 15.8 7.4 Z"
+        fill="url(#tt-clip)" stroke="#555753" stroke-width="1.25" stroke-linejoin="round"/>
+  <circle cx="24.0" cy="6.6" r="1.5" fill="#555753"/>
+  <line x1="16.2" y1="9.2" x2="31.8" y2="9.2" stroke="#ffffff" stroke-width="1.0" opacity="0.82"/>
+  <!-- Checklist rows with Tango Chameleon Green checks -->
+  <rect x="14.8" y="17.2" width="5.0" height="5.0" rx="0.9" fill="#eef9e6" stroke="#4e9a06" stroke-width="1.15"/>
+  <path d="M15.8 19.7 L17.1 21.1 L20.6 17.2" fill="none" stroke="#4e9a06" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="22.4" y1="19.7" x2="33.0" y2="19.7" stroke="#555753" stroke-width="1.9" stroke-linecap="round"/>
+
+  <rect x="14.8" y="24.8" width="5.0" height="5.0" rx="0.9" fill="#eef9e6" stroke="#4e9a06" stroke-width="1.15"/>
+  <path d="M15.8 27.3 L17.1 28.7 L20.6 24.8" fill="none" stroke="#4e9a06" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="22.4" y1="27.3" x2="31.4" y2="27.3" stroke="#555753" stroke-width="1.9" stroke-linecap="round"/>
+
+  <rect x="14.8" y="32.4" width="5.0" height="5.0" rx="0.9" fill="#ffffff" stroke="#888a85" stroke-width="1.15"/>
+  <line x1="22.4" y1="34.9" x2="29.4" y2="34.9" stroke="#888a85" stroke-width="1.9" stroke-linecap="round"/>
+</svg>

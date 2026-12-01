@@ -602,4 +602,92 @@ mod tests {
             verify_pdf_signatures(&p384_pdf, &TrustStore::new()).expect("verify unknown p384");
         assert_eq!(unknown_384[0].trust_status, TrustStatus::UnknownIssuer);
     }
+
+    #[test]
+    fn signing_existing_unsigned_signature_form_field_updates_in_place() {
+        let (ca_cert, _, signer_cert, signer_key, _, _) = test_pki();
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut push_obj = |id: u32, body: &str| {
+            offsets.push((id, out.len()));
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R] >>",
+        );
+        push_obj(4, "<< /Fields [5 0 R] >>");
+        push_obj(
+            5,
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (ApplicantSignature) /Rect [72 100 272 160] /P 3 0 R >>",
+        );
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for (_, off) in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let before = AcroForm::from_pdf_bytes(&out).expect("parse before");
+        assert_eq!(before.fields().len(), 1);
+        assert_eq!(
+            before.field("ApplicantSignature").expect("sig").kind,
+            crate::forms::FieldKind::Signature {
+                signed: false,
+                signer_name: None,
+            }
+        );
+
+        let rect = before.field("ApplicantSignature").expect("sig").widgets[0].rect;
+        let signed = sign_pdf_bytes(
+            &out,
+            &SignDocumentRequest {
+                signer_cert: &signer_cert,
+                chain_certs: std::slice::from_ref(&ca_cert),
+                signing_key: &signer_key,
+                field_name: "ApplicantSignature".to_owned(),
+                reason: Some("Agreed".to_owned()),
+                location: None,
+                signing_time: 1_760_000_000,
+                appearance: SignatureAppearance::Visible(VisibleAppearance {
+                    page: 0,
+                    rect,
+                    content: VisibleSignatureContent::Typed {
+                        text: "Ada Lovelace".to_owned(),
+                        font_name: "Helv".to_owned(),
+                    },
+                    caption: Some("Agreed".to_owned()),
+                }),
+                certification: None,
+                timestamp_token_der: None,
+            },
+        )
+        .expect("sign existing field");
+
+        let after = AcroForm::from_pdf_bytes(&signed).expect("parse after");
+        assert_eq!(
+            after.fields().len(),
+            1,
+            "signing an existing signature field must not duplicate fields"
+        );
+        assert_eq!(
+            after.field("ApplicantSignature").expect("sig").kind,
+            crate::forms::FieldKind::Signature {
+                signed: true,
+                signer_name: Some("Ada Lovelace".to_owned()),
+            }
+        );
+
+        let store = TrustStore::with_anchors([ca_cert]);
+        let verified = verify_pdf_signatures(&signed, &store).expect("verify");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].field_name, "ApplicantSignature");
+        assert_eq!(verified[0].trust_status, TrustStatus::Trusted);
+    }
 }

@@ -436,8 +436,26 @@ static float measure_line(fz_html_flow *node, fz_html_flow *end, float *baseline
 	{
 		if (node->type == FLOW_IMAGE)
 		{
-			if (node->h > max_a)
+			const fz_css_style *st = node->box->style;
+			if (st->vertical_align == VA_LENGTH || st->vertical_align == VA_PERCENT)
+			{
+				float va = fz_from_css_number(
+					st->vertical_align_number,
+					node->box->s.layout.em,
+					fz_from_css_number_scale(st->line_height, node->box->s.layout.em),
+					0
+				);
+				/* Negative va shifts the image bottom below the baseline by -va,
+				 * so above-baseline extent is (node->h + va) and below-baseline is (-va). */
+				float a = node->h + va;
+				float d = -va;
+				if (a > max_a) max_a = a;
+				if (d > max_d) max_d = d;
+			}
+			else if (node->h > max_a)
+			{
 				max_a = node->h;
+			}
 		}
 		else if (node->type != FLOW_SBREAK && node->type != FLOW_BREAK && node->type != FLOW_ANCHOR)
 		{
@@ -453,6 +471,8 @@ static float measure_line(fz_html_flow *node, fz_html_flow *end, float *baseline
 			h = node->h;
 		node = node->next;
 	}
+	if (max_a + max_d > h)
+		h = max_a + max_d;
 	*baseline = max_a + (h - max_a - max_d) / 2;
 	return h;
 }
@@ -616,7 +636,13 @@ static void layout_line(fz_context *ctx, float indent, float page_w, float line_
 		}
 		else
 		{
-			switch (node->box->style->vertical_align)
+			/* CSS vertical-align on table cells / blocks aligns cell content vertically
+			 * within the cell (handled in table layout), not individual anonymous text
+			 * runs relative to sibling inline elements like <code> or inline math. */
+			int va_mode = (node->box->type == BOX_TABLE_CELL || node->box->type == BOX_BLOCK)
+				? VA_BASELINE
+				: node->box->style->vertical_align;
+			switch (va_mode)
 			{
 			default:
 			case VA_BASELINE:
@@ -3802,7 +3828,8 @@ static int draw_flow_box(fz_context *ctx, fz_html_box *box, float page_top, floa
 					float alpha = style->color.a / 255.0f;
 					fz_matrix itm = fz_pre_translate(ctm, node->x, node->y - page_top);
 					itm = fz_pre_scale(itm, node->w, node->h);
-					fz_fill_image(ctx, dev, node->content.image, itm, alpha, fz_default_color_params);
+					if (!fz_run_display_list_image(ctx, dev, node->content.image, itm, alpha))
+						fz_fill_image(ctx, dev, node->content.image, itm, alpha, fz_default_color_params);
 				}
 			}
 		}
@@ -4791,8 +4818,10 @@ static int draw_block_box(fz_context *ctx, fz_html_box *box, float page_top, flo
 
 		/* We draw the background rectangle regardless if we are skipping or not, because
 		 * we might find the end-of-skip point inside this box. If there is no content
-		 * then the box height will be 0, so nothing will be drawn. */
-		if (y1 > y0)
+		 * then the box height will be 0, so nothing will be drawn.
+		 * Guard against squished/skipped padded boxes (e.g. table <th> headers from
+		 * earlier pages) where box->s.layout.b == box->s.layout.y yet padding makes y1 > y0. */
+		if (y1 > y0 && (!skipping || box->s.layout.b > box->s.layout.y))
 		{
 			draw_rect(ctx, dev, ctm, page_top, box->style->background_color, x0, y0 - cell_padding_top, x1, y1 + cell_padding_bot);
 			if (box->background_image)

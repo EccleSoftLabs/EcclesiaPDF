@@ -12,7 +12,7 @@ use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
-use super::callout::{self, CALLOUT_MUTED_INK, CommentKind};
+use super::callout::{self, CALLOUT_MUTED_INK, CALLOUT_TEXT_INK, CommentKind};
 use super::note::Noting;
 use crate::bookmarks::field;
 use crate::tabs::{Tone, action_button};
@@ -248,13 +248,32 @@ fn card_view(
     let inner_width = WIDTH - 2.0 * GAP - 2.0 * PAD;
     let body = dynamic(move || {
         if open() {
-            let editor = field(input().value(move || state.draft.get()))
-                .multiline(true)
-                .h(px(EDITOR - 8.0))
-                .py_2()
-                .on_change(move |text: &str| state.draft.set(text.to_owned()))
-                .label(t!("note.label"))
-                .auto_focus(true);
+            let editor = if let Some(kind) = callout_kind {
+                input()
+                    .value(move || state.draft.get())
+                    .multiline(true)
+                    .h(px(EDITOR - 8.0))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(kind.card_border())))
+                    .focus(|s| s.border_color(move || theme().ring))
+                    .bg(Hsla::from(rgb(0xFF_FFFF)))
+                    .text_size(px(13.0))
+                    .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
+                    .on_change(move |text: &str| state.draft.set(text.to_owned()))
+                    .label(t!("note.label"))
+                    .auto_focus(true)
+            } else {
+                field(input().value(move || state.draft.get()))
+                    .multiline(true)
+                    .h(px(EDITOR - 8.0))
+                    .py_2()
+                    .on_change(move |text: &str| state.draft.set(text.to_owned()))
+                    .label(t!("note.label"))
+                    .auto_focus(true)
+            };
             view()
                 .gap_2()
                 .child(card_heading(color, heading.clone(), callout_kind.is_some()))
@@ -280,11 +299,15 @@ fn card_view(
                 .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                 .child(card_heading(color, heading.clone(), callout_kind.is_some()));
             if let Some(kind) = callout_kind {
+                let dropcap_wrap = state.dropcap_wrap_enabled();
+                let pack = state.comment_icon_pack();
                 btn = btn.child(callout::callout_text_body(
                     kind,
                     &card.text,
                     28.0,
                     inner_width,
+                    dropcap_wrap,
+                    pack,
                 ));
             } else {
                 btn = btn.child(

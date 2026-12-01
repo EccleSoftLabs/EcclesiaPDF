@@ -7,7 +7,7 @@
 //! (or visiting Settings → Annotations & ink) lets the reader add or remove any optional action.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ecclesia_core::annot::{Annotation, BlockHighlightShape, Markup, Shape};
@@ -21,12 +21,11 @@ use nsh_core::prelude::*;
 
 use super::callout::{self, CALLOUT_MUTED_INK, CALLOUT_TEXT_INK, CommentKind};
 use super::{AnnotateState, TargetColorSlot, colors};
-use crate::bookmarks::{BookmarkAction, BookmarkState, field};
+use crate::bookmarks::{BookmarkAction, BookmarkState};
 use crate::settings::{Live, Settings};
 use crate::settings_window::on_off;
 use crate::shell::app_menu::{ChromeIcon, chrome_icon};
 use crate::study_ui::StudyState;
-use crate::tabs::{Tone, action_button as dialog_action_button};
 
 /// Settings key persisting the ordered list of action items enabled in the text-selection popup.
 pub(crate) const SELECTION_POPUP_ITEMS: &str = "selection_popup_items";
@@ -136,6 +135,14 @@ const STACK_GAP: f32 = 6.0;
 const COMMENT_CARD_WIDTH: f32 = 344.0;
 /// Estimated height of the inline styled Callout Card for viewport clamping in logical DIPs.
 const COMMENT_CARD_HEIGHT: f32 = 176.0;
+/// Maximum interval between two clicks on a Callout Card to open Edit Mode.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+/// Subtle shortcut hint shown beside Cancel/Save inside the Callout Card editor.
+const FORMAT_SHORTCUT_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘B bold · ⌘I italic"
+} else {
+    "Ctrl+B bold · Ctrl+I italic"
+};
 /// Vertical clearance between the selected text and the floating pill in logical DIPs.
 const GAP: f32 = 10.0;
 /// Minimum edge inset inside the canvas viewport in logical DIPs.
@@ -666,6 +673,7 @@ pub(crate) fn selection_popup_overlay(
     let comment_picker_open = signal(false);
     let last_target = stored(None::<Target>);
     let last_text_anchor = stored(None::<(i32, i32, i32, bool)>);
+    let comment_draft_cache = stored(None::<(Target, String)>);
     view()
         .absolute()
         .inset_0()
@@ -674,6 +682,7 @@ pub(crate) fn selection_popup_overlay(
             let Some(anchor) = annotate.selection_popup_anchor() else {
                 last_target.with(|slot| *slot = None);
                 last_text_anchor.with(|slot| *slot = None);
+                comment_draft_cache.with(|slot| *slot = None);
                 if untracked(|| comment_picker_open.get()) {
                     comment_picker_open.set(false);
                 }
@@ -693,16 +702,25 @@ pub(crate) fn selection_popup_overlay(
                 });
                 if target_changed {
                     color_slot.set(BlockColorSlot::Fill);
+                    comment_draft_cache.with(|slot| *slot = None);
+                }
+                if !untracked(|| annotate.popup_comment_open()) {
+                    comment_draft_cache.with(|slot| *slot = None);
                 }
                 let _revision = annotate.edit_revision();
                 if target.id == lasso_model::GROUP || anchor.annotation_count > 1 {
-                    return lasso_selection_popup(annotate, &anchor, None);
+                    return lasso_selection_popup(annotate, &anchor, None, comment_draft_cache);
                 }
                 let Some(annotation) = annotate.annotation_by_target(&target) else {
                     return view().into_element();
                 };
                 if !annotation.is_highlight_popup_target() {
-                    return lasso_selection_popup(annotate, &anchor, Some((target, &annotation)));
+                    return lasso_selection_popup(
+                        annotate,
+                        &anchor,
+                        Some((target, &annotation)),
+                        comment_draft_cache,
+                    );
                 }
                 let ctx = ClickedHighlightCtx {
                     annotate,
@@ -713,10 +731,12 @@ pub(crate) fn selection_popup_overlay(
                     target,
                     annotation: &annotation,
                     color_slot,
+                    comment_draft_cache,
                 };
                 return clicked_highlight_popup(ctx);
             }
             last_target.with(|slot| *slot = None);
+            comment_draft_cache.with(|slot| *slot = None);
             let anchor_key = (
                 anchor.x.round() as i32,
                 anchor.top_y.round() as i32,
@@ -796,6 +816,7 @@ fn build_callout_picker_pill(
     canvas: ElementRef,
     comment_picker_open: Signal<bool>,
 ) -> View {
+    let pack = annotate.comment_icon_pack();
     CommentKind::ALL.into_iter().fold(
         view()
             .flex_row()
@@ -840,7 +861,7 @@ fn build_callout_picker_pill(
                 })
                 .active(|s| s.opacity(0.80))
                 .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                .child(kind.icon_view(24.0));
+                .child(kind.icon_view_for(pack, 24.0));
             row.child(crate::toolbar_icons::with_tooltip(label, btn))
         },
     )
@@ -853,6 +874,7 @@ fn lasso_selection_popup(
     annotate: AnnotateState,
     anchor: &SelectionPopupAnchor,
     single_target: Option<(Target, &Annotation)>,
+    comment_draft_cache: Stored<Option<(Target, String)>>,
 ) -> AnyElement {
     let live = annotate.live_settings();
     let picker_icon = live.read(selected_picker_icon);
@@ -862,6 +884,34 @@ fn lasso_selection_popup(
     }
     let can_edit = anchor.editable;
     let comment_open = single_target.is_some() && annotate.popup_comment_open();
+    if comment_open && let Some((ref target, annotation)) = single_target {
+        let editable_annot = can_edit && !annotation.locked;
+        let start_editing = (annotate.popup_comment_editing()
+            || annotation.contents.trim().is_empty())
+            && editable_annot;
+        if !start_editing {
+            let (left, top) =
+                popup_position_for_height(anchor, COMMENT_CARD_WIDTH, COMMENT_CARD_HEIGHT);
+            return view()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .items_center()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    view()
+                        .pointer_events(PointerEvents::Auto)
+                        .child(build_inline_comment_card(
+                            annotate,
+                            target.clone(),
+                            annotation,
+                            editable_annot,
+                            comment_draft_cache,
+                        )),
+                )
+                .into_element();
+        }
+    }
 
     let mut action_count = 1usize; // Copy is always available.
     if can_edit {
@@ -1059,7 +1109,13 @@ fn lasso_selection_popup(
 
     if comment_open && let Some((target, annotation)) = single_target {
         stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
-            build_inline_comment_card(annotate, target, annotation, can_edit && !annotation.locked),
+            build_inline_comment_card(
+                annotate,
+                target,
+                annotation,
+                can_edit && !annotation.locked,
+                comment_draft_cache,
+            ),
         ));
     }
 
@@ -1192,6 +1248,7 @@ struct ClickedHighlightCtx<'a> {
     target: Target,
     annotation: &'a Annotation,
     color_slot: Signal<BlockColorSlot>,
+    comment_draft_cache: Stored<Option<(Target, String)>>,
 }
 
 /// Derived state for one render of a clicked-highlight floating pill.
@@ -1215,6 +1272,30 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
     let is_block = block_shape.is_some();
     let can_edit = ctx.anchor.editable && !ctx.annotation.locked;
     let comment_open = ctx.annotate.popup_comment_open();
+    let comment_editing = ctx.annotate.popup_comment_editing();
+    let start_editing = (comment_editing || ctx.annotation.contents.trim().is_empty()) && can_edit;
+    if comment_open && !start_editing {
+        let (left, top) =
+            popup_position_for_height(ctx.anchor, COMMENT_CARD_WIDTH, COMMENT_CARD_HEIGHT);
+        return view()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                view()
+                    .pointer_events(PointerEvents::Auto)
+                    .child(build_inline_comment_card(
+                        ctx.annotate,
+                        ctx.target,
+                        ctx.annotation,
+                        can_edit,
+                        ctx.comment_draft_cache,
+                    )),
+            )
+            .into_element();
+    }
     let slot = if is_block {
         ctx.color_slot.get()
     } else {
@@ -1289,7 +1370,13 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
 
     if comment_open {
         stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
-            build_inline_comment_card(ctx.annotate, ctx.target, ctx.annotation, can_edit),
+            build_inline_comment_card(
+                ctx.annotate,
+                ctx.target,
+                ctx.annotation,
+                can_edit,
+                ctx.comment_draft_cache,
+            ),
         ));
     }
 
@@ -1412,7 +1499,8 @@ fn build_clicked_highlight_pill(
     let has_comment = !annotation.contents.trim().is_empty();
     let callout_kind = CommentKind::from_pdf_name(&annotation.icon);
     let comment_glyph: AnyElement = if let Some(kind) = callout_kind {
-        kind.icon_view(24.0).into_element()
+        kind.icon_view_for(annotate.comment_icon_pack(), 24.0)
+            .into_element()
     } else {
         image(comment_icon_src())
             .w(px(POPUP_SVG_ICON_SIZE))
@@ -1455,7 +1543,11 @@ fn build_clicked_highlight_pill(
             "annotate.popup.item.comment",
             comment_open,
             false,
-            move || annotate.set_popup_comment_open(!untracked(|| annotate.popup_comment_open())),
+            move || {
+                let next = !untracked(|| annotate.popup_comment_open());
+                annotate.set_popup_comment_open(next);
+                annotate.set_popup_comment_editing(next && can_edit);
+            },
             comment_icon,
         ))
         .child(highlight_pill_action(
@@ -1761,116 +1853,300 @@ fn block_shape_glyph(shape: BlockHighlightShape) -> AnyElement {
     }
 }
 
-/// Inline styled Callout Card docked directly below the clicked-highlight pill (or margin icon).
-/// Displays a 9-type colorful callout switcher in its header, crisp pastel callout surface + border,
-/// and the exact top-left icon + float-wrapped text Callout Card body (with instant toggle into
-/// clean multiline editing).
+/// Converts a UTF-16 code-unit offset into a safe UTF-8 byte boundary inside `text`.
+fn utf16_to_byte(text: &str, utf16_offset: u32) -> usize {
+    let mut units = 0u32;
+    for (byte_idx, ch) in text.char_indices() {
+        if units >= utf16_offset {
+            return byte_idx;
+        }
+        units = units.saturating_add(ch.len_utf16() as u32);
+    }
+    text.len()
+}
+
+/// Counts the number of UTF-16 code units in `slice`.
+fn utf16_len(slice: &str) -> u32 {
+    slice.encode_utf16().count() as u32
+}
+
+/// Toggles inline Markdown formatting (`**` for bold, `*` for italic) around the UTF-16 selection
+/// range `sel_utf16` in `text`, returning the updated text and new UTF-16 selection range.
+///
+/// - When `sel_utf16` selects a non-empty range, removes `marker` if the selection is already
+///   wrapped (either immediately outside or at both ends inside the selection), otherwise wraps it
+///   and keeps the inner text selected.
+/// - When `sel_utf16` is a collapsed caret, inserts a placeholder (`**bold**` / `*italic*`) and
+///   selects the placeholder word so typing replaces it immediately.
+pub(crate) fn toggle_markdown_wrap(
+    text: &str,
+    sel_utf16: (u32, u32),
+    marker: &str,
+) -> (String, (u32, u32)) {
+    let (lo_u16, hi_u16) = if sel_utf16.0 <= sel_utf16.1 {
+        sel_utf16
+    } else {
+        (sel_utf16.1, sel_utf16.0)
+    };
+    let start = utf16_to_byte(text, lo_u16);
+    let end = utf16_to_byte(text, hi_u16);
+    let before = &text[..start];
+    let selected = &text[start..end];
+    let after = &text[end..];
+    let m_len = marker.len();
+    let m_u16 = utf16_len(marker);
+
+    if start == end {
+        let placeholder = match marker {
+            "**" => "bold",
+            "*" => "italic",
+            _ => "text",
+        };
+        let out = format!("{before}{marker}{placeholder}{marker}{after}");
+        let new_start = utf16_len(before).saturating_add(m_u16);
+        let new_end = new_start.saturating_add(utf16_len(placeholder));
+        return (out, (new_start, new_end));
+    }
+
+    let outer_wrapped = match marker {
+        "*" => {
+            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
+            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
+            before_stars % 2 == 1 && after_stars % 2 == 1
+        }
+        "**" => {
+            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
+            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
+            before_stars >= 2 && after_stars >= 2
+        }
+        _ => m_len > 0 && before.ends_with(marker) && after.starts_with(marker),
+    };
+    if outer_wrapped {
+        let new_before = &before[..before.len() - m_len];
+        let new_after = &after[m_len..];
+        let out = format!("{new_before}{selected}{new_after}");
+        let new_start = utf16_len(new_before);
+        let new_end = new_start.saturating_add(utf16_len(selected));
+        return (out, (new_start, new_end));
+    }
+
+    let inner_wrapped = m_len > 0
+        && selected.len() > m_len * 2
+        && match marker {
+            "*" => {
+                let lead_stars = selected.bytes().take_while(|&b| b == b'*').count();
+                let trail_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
+                lead_stars % 2 == 1 && trail_stars % 2 == 1
+            }
+            "**" => selected.starts_with("**") && selected.ends_with("**"),
+            _ => selected.starts_with(marker) && selected.ends_with(marker),
+        };
+    if inner_wrapped {
+        let inner = &selected[m_len..selected.len() - m_len];
+        let out = format!("{before}{inner}{after}");
+        let new_start = utf16_len(before);
+        let new_end = new_start.saturating_add(utf16_len(inner));
+        return (out, (new_start, new_end));
+    }
+
+    let out = format!("{before}{marker}{selected}{marker}{after}");
+    let new_start = utf16_len(before).saturating_add(m_u16);
+    let new_end = new_start.saturating_add(utf16_len(selected));
+    (out, (new_start, new_end))
+}
+
+/// Inline styled Callout Card docked directly over the page canvas or below a clicked highlight.
+/// Single-clicking a margin icon opens a pure clean reading Callout Card (icon + wrapped body,
+/// zero top switcher icons or chrome); double-clicking the card or margin icon opens Edit Mode
+/// with the 9-type colorful callout switcher, high-contrast dark-on-white multiline editor, and
+/// `Ctrl+B` / `Ctrl+I` inline Markdown shortcuts.
 fn build_inline_comment_card(
     annotate: AnnotateState,
     target: Target,
     annotation: &Annotation,
     can_edit: bool,
+    draft_cache: Stored<Option<(Target, String)>>,
 ) -> View {
+    let initial_kind = CommentKind::from_pdf_name(&annotation.icon).unwrap_or(CommentKind::Comment);
+    let initial_saved = annotation.contents.clone();
+    let cached_draft = draft_cache.with(|slot| {
+        slot.as_ref()
+            .and_then(|(cached_target, text)| (cached_target == &target).then(|| text.clone()))
+    });
+    let initial_draft = cached_draft.unwrap_or_else(|| initial_saved.clone());
+    let start_editing =
+        (annotate.popup_comment_editing() || initial_saved.trim().is_empty()) && can_edit;
+
+    let active_kind = signal(initial_kind);
+    let editing = signal(start_editing);
+    let draft = signal(initial_draft.clone());
+    let saved_text = signal(initial_saved);
+    let last_card_click = signal(None::<Instant>);
+    let initial_u16_end = utf16_len(&initial_draft);
+    let selection = stored((initial_u16_end, initial_u16_end));
+    let forced_selection = signal((initial_u16_end, initial_u16_end));
+
+    effect(move || {
+        if annotate.popup_comment_editing() && can_edit && !untracked(|| editing.get()) {
+            editing.set(true);
+        }
+    });
+
     let in_fields = KeyOptions {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
     };
     on_key_with("escape", in_fields, move |_| {
-        annotate.set_popup_comment_open(false);
+        let was_editing = untracked(|| editing.get());
+        draft_cache.with(|slot| *slot = None);
+        annotate.set_popup_comment_editing(false);
+        if was_editing {
+            annotate.set_popup_comment_open(false);
+        } else {
+            annotate.dismiss_selection_popup();
+        }
     });
 
-    let kind = CommentKind::from_pdf_name(&annotation.icon).unwrap_or(CommentKind::Comment);
-    let initial_text = annotation.contents.clone();
-    let editing = signal(initial_text.trim().is_empty() && can_edit);
-    let draft = signal(initial_text.clone());
-    let saved_text = signal(initial_text);
-
-    let bg = kind.card_bg();
-    let border = kind.card_border();
-
-    // Header: compact 9-icon quick callout type switcher + Open in Sidebar button.
-    let switcher = CommentKind::ALL.into_iter().fold(
-        view().flex_row().items_center().gap(px(2.0)),
-        |row, choice| {
-            let active = choice == kind;
-            let label = t!(choice.label_key());
-            let target_kind = target.clone();
-            let mut btn = button()
-                .accessibility_label(label.clone())
-                .disabled(!can_edit)
-                .on_press(move || annotate.set_target_comment_kind(&target_kind, choice))
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(6.0))
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
-                .active(|s| s.opacity(0.8))
-                .disabled_style(|s| s.opacity(0.6))
-                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                .child(choice.icon_view(19.0));
-            if active {
-                btn = btn
-                    .bg(Hsla::from(rgba(0xFFFF_FFEE)))
-                    .border_1()
-                    .border_color(Hsla::from(rgb(border)))
-                    .shadow_xs();
-            }
-            row.child(crate::toolbar_icons::with_tooltip(label, btn))
-        },
-    );
-
-    let target_sidebar = target.clone();
-    let sidebar_label = t!("annotate.popup.action.open_sidebar");
-    let sidebar_btn = crate::toolbar_icons::with_tooltip(
-        sidebar_label.clone(),
-        button()
-            .accessibility_label(sidebar_label)
-            .on_press(move || annotate.open_in_sidebar(&target_sidebar))
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded(px(6.0))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
-            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-            .child(chrome_icon(ChromeIcon::SidebarRight, 18.0, move || {
-                AdaptiveColor::from(Hsla::from(rgb(CALLOUT_MUTED_INK)))
-            })),
-    );
-
-    let header = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(switcher)
-        .child(sidebar_btn);
-
-    let target_save = target.clone();
-    let target_submit = target;
     let body = dynamic(move || {
+        let pack = annotate.comment_icon_pack();
         if editing.get() && can_edit {
-            let target_submit = target_submit.clone();
-            let target_save = target_save.clone();
-            let text_field = field(input().value(move || draft.get()))
+            let apply_format = move |marker: &'static str, target_fmt: &Target| {
+                let current = untracked(|| draft.get());
+                let sel = selection.with(|s| *s);
+                let (updated, next_sel) = toggle_markdown_wrap(&current, sel, marker);
+                batch(|| {
+                    draft.set(updated.clone());
+                    selection.with(|s| *s = next_sel);
+                    forced_selection.set(next_sel);
+                });
+                draft_cache.with(|slot| *slot = Some((target_fmt.clone(), updated)));
+            };
+            let target_bold = target.clone();
+            on_key_with("mod+b", in_fields, move |_| {
+                apply_format("**", &target_bold);
+            });
+            let target_italic = target.clone();
+            on_key_with("mod+i", in_fields, move |_| {
+                apply_format("*", &target_italic);
+            });
+
+            let switcher = CommentKind::ALL.into_iter().fold(
+                view().flex_row().items_center().gap(px(2.0)),
+                |row, choice| {
+                    let label = t!(choice.label_key());
+                    let target_kind = target.clone();
+                    let btn = button()
+                        .accessibility_label(label.clone())
+                        .disabled(!can_edit)
+                        .on_press(move || {
+                            active_kind.set(choice);
+                            annotate.set_popup_comment_editing(true);
+                            let cur_draft = untracked(|| draft.get());
+                            draft_cache.with(|slot| *slot = Some((target_kind.clone(), cur_draft)));
+                            annotate.set_target_comment_kind(&target_kind, choice);
+                        })
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .bg(move || {
+                            if active_kind.get() == choice {
+                                Hsla::from(rgba(0xFFFF_FFEE))
+                            } else {
+                                transparent_black()
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if active_kind.get() == choice {
+                                Hsla::from(rgb(choice.card_border()))
+                            } else {
+                                transparent_black()
+                            }
+                        })
+                        .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
+                        .active(|s| s.opacity(0.8))
+                        .disabled_style(|s| s.opacity(0.6))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(choice.icon_view_for(pack, 19.0));
+                    row.child(crate::toolbar_icons::with_tooltip(label, btn))
+                },
+            );
+
+            let target_sidebar = target.clone();
+            let sidebar_label = t!("annotate.popup.action.open_sidebar");
+            let sidebar_btn = crate::toolbar_icons::with_tooltip(
+                sidebar_label.clone(),
+                button()
+                    .accessibility_label(sidebar_label)
+                    .on_press(move || {
+                        draft_cache.with(|slot| *slot = None);
+                        annotate.set_popup_comment_editing(false);
+                        annotate.open_in_sidebar(&target_sidebar);
+                    })
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(chrome_icon(ChromeIcon::SidebarRight, 18.0, move || {
+                        AdaptiveColor::from(Hsla::from(rgb(CALLOUT_MUTED_INK)))
+                    })),
+            );
+
+            let header = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(switcher)
+                .child(sidebar_btn);
+
+            let finish_save = move |target_for_save: &Target| {
+                let value = untracked(|| draft.get());
+                draft_cache.with(|slot| *slot = None);
+                annotate.save_annotation_comment(target_for_save, &value);
+                saved_text.set(value.clone());
+                annotate.set_popup_comment_editing(false);
+                if value.trim().is_empty() {
+                    annotate.set_popup_comment_open(false);
+                } else {
+                    editing.set(false);
+                }
+            };
+
+            let target_change = target.clone();
+            let target_submit = target.clone();
+            let target_save = target.clone();
+            let text_field = input()
+                .value(move || draft.get())
                 .multiline(true)
                 .min_h(px(68.0))
+                .px_3()
                 .py_2()
-                .bg(Hsla::from(rgba(0xFFFF_FFE8)))
+                .rounded(px(8.0))
+                .bg(Hsla::from(rgb(0xFF_FFFF)))
+                .border_1()
+                .border_color(move || Hsla::from(rgb(active_kind.get().card_border())))
+                .focus(|s| s.border_color(move || theme().ring))
+                .text_size(px(13.5))
                 .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
-                .on_change(move |value: &str| draft.set(value.to_owned()))
-                .on_submit(move |_: &str| {
-                    let value = untracked(|| draft.get());
-                    annotate.save_annotation_comment(&target_submit, &value);
-                    saved_text.set(value.clone());
-                    if value.trim().is_empty() {
-                        annotate.set_popup_comment_open(false);
-                    } else {
-                        editing.set(false);
-                    }
+                .placeholder_color(Hsla::from(rgb(CALLOUT_MUTED_INK)))
+                .caret_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
+                .on_change(move |value: &str| {
+                    let owned = value.to_owned();
+                    draft.set(owned.clone());
+                    draft_cache.with(|slot| *slot = Some((target_change.clone(), owned)));
                 })
+                .on_selection_change(move |sel: &Selection| {
+                    selection.with(|slot| *slot = (sel.start, sel.end));
+                })
+                .selected_range(move || forced_selection.get())
+                .on_submit(move |_: &str| finish_save(&target_submit))
                 .placeholder(t!("annotate.popup.comment_placeholder"))
                 .label(t!("annotate.popup.comment_title"))
                 .auto_focus(true);
@@ -1880,138 +2156,137 @@ fn build_inline_comment_card(
                 .flex_row()
                 .items_start()
                 .gap(px(10.0))
-                .child(kind.icon_view(32.0))
+                .child(dynamic(move || {
+                    active_kind.get().icon_view_for(pack, 32.0).into_element()
+                }))
                 .child(view().flex_1().child(text_field));
 
-            view()
-                .w_full()
-                .gap_2()
-                .child(editor_row)
+            let cancel_btn = button()
+                .accessibility_label(t!("annotate.popup.comment_cancel"))
+                .on_press(move || {
+                    draft_cache.with(|slot| *slot = None);
+                    let prev = untracked(|| saved_text.get());
+                    draft.set(prev.clone());
+                    annotate.set_popup_comment_editing(false);
+                    if prev.trim().is_empty() {
+                        annotate.set_popup_comment_open(false);
+                    } else {
+                        editing.set(false);
+                    }
+                })
+                .h(px(30.0))
+                .px_3()
+                .rounded(px(8.0))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(Hsla::from(rgba(0x0000_0012))))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(dialog_action_button(
-                            "annotate.popup.comment_cancel",
-                            Tone::Plain,
-                            move || {
-                                let prev = untracked(|| saved_text.get());
-                                draft.set(prev.clone());
-                                if prev.trim().is_empty() {
-                                    annotate.set_popup_comment_open(false);
-                                } else {
-                                    editing.set(false);
-                                }
-                            },
-                        ))
-                        .child(crate::shell::primary_button(
-                            "annotate.popup.comment_save",
-                            move || {
-                                let value = untracked(|| draft.get());
-                                annotate.save_annotation_comment(&target_save, &value);
-                                saved_text.set(value.clone());
-                                if value.trim().is_empty() {
-                                    annotate.set_popup_comment_open(false);
-                                } else {
-                                    editing.set(false);
-                                }
-                            },
-                        )),
-                )
-                .into_element()
-        } else {
-            let current = saved_text.get();
-            let inner_width = COMMENT_CARD_WIDTH - 24.0;
-            let content = if current.trim().is_empty() {
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(kind.icon_view(32.0))
-                    .child(
-                        text(move || t!("annotate.callout.empty_hint"))
-                            .flex_1()
-                            .text_size(px(13.0))
-                            .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
-                    )
-            } else {
-                callout::callout_text_body(kind, &current, 36.0, inner_width)
-            };
+                    text(move || t!("annotate.popup.comment_cancel"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK))),
+                );
 
-            let preview_trigger = button()
-                .accessibility_label(t!("annotate.callout.edit"))
-                .disabled(!can_edit)
-                .on_press(move || editing.set(true))
-                .w_full()
-                .items_start()
-                .p(px(2.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FF66))))
-                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                .child(content);
-
-            let mut footer = view()
+            let footer = view()
                 .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
-                    text(move || t!(kind.label_key()))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                    text(FORMAT_SHORTCUT_HINT)
+                        .text_size(px(11.0))
                         .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(cancel_btn)
+                        .child(crate::shell::primary_button(
+                            "annotate.popup.comment_save",
+                            move || finish_save(&target_save),
+                        )),
                 );
-            if can_edit {
-                footer = footer.child(
-                    button()
-                        .accessibility_label(t!("annotate.callout.edit"))
-                        .on_press(move || editing.set(true))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(Hsla::from(rgba(0xFFFF_FFBB)))
-                        .border_1()
-                        .border_color(Hsla::from(rgb(border)))
-                        .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFFF))))
-                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                        .child(
-                            text(move || t!("annotate.callout.edit"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK))),
-                        ),
-                );
-            }
 
             view()
                 .w_full()
-                .gap(px(8.0))
-                .child(preview_trigger)
+                .p_3()
+                .gap_2()
+                .child(header)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(move || Hsla::from(rgb(active_kind.get().card_border())).alpha(0.45)),
+                )
+                .child(editor_row)
                 .child(footer)
                 .into_element()
+        } else {
+            let cur_kind = active_kind.get();
+            let current = saved_text.get();
+            let dropcap_wrap = annotate.dropcap_wrap_enabled();
+            let inner_width = COMMENT_CARD_WIDTH - 24.0;
+            let content: AnyElement = if current.trim().is_empty() {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(cur_kind.icon_view_for(pack, 32.0))
+                    .child(
+                        text(move || t!("annotate.callout.empty_hint"))
+                            .flex_1()
+                            .text_size(px(13.0))
+                            .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
+                    )
+                    .into_element()
+            } else {
+                callout::callout_text_body(
+                    cur_kind,
+                    &current,
+                    36.0,
+                    inner_width,
+                    dropcap_wrap,
+                    pack,
+                )
+                .into_element()
+            };
+
+            let card_body = view().w_full().px_3().py_3().child(content);
+            if can_edit {
+                card_body
+                    .label(t!("annotate.callout.edit"))
+                    .on_press(move || {
+                        let now = Instant::now();
+                        let is_double_click = untracked(|| last_card_click.get())
+                            .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_CLICK_WINDOW);
+                        if is_double_click {
+                            last_card_click.set(None);
+                            editing.set(true);
+                            annotate.set_popup_comment_editing(true);
+                        } else {
+                            last_card_click.set(Some(now));
+                        }
+                    })
+                    .into_element()
+            } else {
+                card_body.into_element()
+            }
         }
     });
 
     view()
         .w(px(COMMENT_CARD_WIDTH))
-        .p_3()
-        .gap_2()
         .rounded(px(10.0))
-        .bg(Hsla::from(rgb(bg)))
+        .bg(move || Hsla::from(rgb(active_kind.get().card_bg())))
         .border_1()
-        .border_color(Hsla::from(rgb(border)))
+        .border_color(move || Hsla::from(rgb(active_kind.get().card_border())))
         .shadow_lg()
-        .child(header)
-        .child(
-            view()
-                .w_full()
-                .h(px(1.0))
-                .bg(Hsla::from(rgb(border)).alpha(0.45)),
-        )
         .child(body)
 }
 
@@ -2972,5 +3247,80 @@ mod tests {
                 assert_eq!(settings.text(COLOR_PICKER_ICON), Some(icon.id()));
             }
         }
+    }
+
+    #[test]
+    fn toggle_markdown_wrap_wraps_and_unwraps_bold_and_italic() {
+        // Wrap selected substring with bold (`**`) and keep inner text selected.
+        let (bolded, sel) = toggle_markdown_wrap("Hello world!", (6, 11), "**");
+        assert_eq!(bolded, "Hello **world**!");
+        assert_eq!(sel, (8, 13));
+
+        // Toggling bold again unwraps the immediately surrounding `**` markers.
+        let (unbolded, sel) = toggle_markdown_wrap(&bolded, sel, "**");
+        assert_eq!(unbolded, "Hello world!");
+        assert_eq!(sel, (6, 11));
+
+        // Selecting markers inclusively also unwraps cleanly.
+        let (unwrapped_inner, sel) = toggle_markdown_wrap("Hello **world**!", (6, 15), "**");
+        assert_eq!(unwrapped_inner, "Hello world!");
+        assert_eq!(sel, (6, 11));
+
+        // Wrap and unwrap italic (`*`).
+        let (italicized, sel) = toggle_markdown_wrap("Hello world!", (6, 11), "*");
+        assert_eq!(italicized, "Hello *world*!");
+        assert_eq!(sel, (7, 12));
+        let (plain, sel) = toggle_markdown_wrap(&italicized, sel, "*");
+        assert_eq!(plain, "Hello world!");
+        assert_eq!(sel, (6, 11));
+
+        // Italicizing an already-bolded span adds `*` to form `***world***` rather than stripping
+        // bold, and toggling italic off restores `**world**`.
+        let (both, sel) = toggle_markdown_wrap("Hello **world**!", (8, 13), "*");
+        assert_eq!(both, "Hello ***world***!");
+        assert_eq!(sel, (9, 14));
+        let (back_to_bold, sel) = toggle_markdown_wrap(&both, sel, "*");
+        assert_eq!(back_to_bold, "Hello **world**!");
+        assert_eq!(sel, (8, 13));
+    }
+
+    #[test]
+    fn toggle_markdown_wrap_inserts_placeholder_on_empty_selection() {
+        let (out, sel) = toggle_markdown_wrap("Note: ", (6, 6), "**");
+        assert_eq!(out, "Note: **bold**");
+        assert_eq!(sel, (8, 12));
+
+        let (out, sel) = toggle_markdown_wrap("Note: ", (6, 6), "*");
+        assert_eq!(out, "Note: *italic*");
+        assert_eq!(sel, (7, 13));
+
+        let (out, sel) = toggle_markdown_wrap("Start end", (6, 6), "**");
+        assert_eq!(out, "Start **bold**end");
+        assert_eq!(sel, (8, 12));
+    }
+
+    #[test]
+    fn toggle_markdown_wrap_handles_multibyte_utf8_and_emoji_utf16_offsets() {
+        // "Hi " = 3 UTF-16 units, "😊" = 2 UTF-16 units (surrogate pair), " " = 1 -> "world" is (6, 11).
+        let (wrapped, sel) = toggle_markdown_wrap("Hi 😊 world", (6, 11), "**");
+        assert_eq!(wrapped, "Hi 😊 **world**");
+        assert_eq!(sel, (8, 13));
+
+        let (unwrapped, sel) = toggle_markdown_wrap(&wrapped, sel, "**");
+        assert_eq!(unwrapped, "Hi 😊 world");
+        assert_eq!(sel, (6, 11));
+
+        // Wrapping the emoji itself preserves exact UTF-16 surrogate-pair boundaries.
+        let (wrapped_emoji, sel) = toggle_markdown_wrap("Hi 😊!", (3, 5), "*");
+        assert_eq!(wrapped_emoji, "Hi *😊*!");
+        assert_eq!(sel, (4, 6));
+        let (unwrapped_emoji, sel) = toggle_markdown_wrap(&wrapped_emoji, sel, "*");
+        assert_eq!(unwrapped_emoji, "Hi 😊!");
+        assert_eq!(sel, (3, 5));
+
+        // Reversed and out-of-bounds UTF-16 offsets clamp safely without panicking.
+        let (clamped, sel) = toggle_markdown_wrap("Café ☕", (99, 0), "**");
+        assert_eq!(clamped, "**Café ☕**");
+        assert_eq!(sel, (2, 8));
     }
 }

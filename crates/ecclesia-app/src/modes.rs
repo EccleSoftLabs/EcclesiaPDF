@@ -15,6 +15,7 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::commands::{self, COMMANDS, CommandId};
+use crate::find::FindAction;
 use crate::links::{Tone, dialog_button};
 use crate::list_dialog::{card, list_dialog};
 use crate::settings::{self, Live};
@@ -514,6 +515,7 @@ pub(crate) fn mode_bar<F, G>(
     zoom: ZoomControl<F, G>,
     on: impl Fn(CommandId) -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
+    toggle_day_night: impl Fn() + Copy + 'static,
     pens: impl Fn() -> AnyElement + Copy + 'static,
 ) -> impl IntoElement
 where
@@ -587,6 +589,7 @@ where
                         .child(shown_tools),
                 ),
         )
+        .child(day_night_button(modes, toggle_day_night))
         .child(customize_bar_button(modes, run))
         .child(sidebar_toggle_button(
             modes,
@@ -596,6 +599,48 @@ where
             move || right_open.get(),
             run,
         ))
+}
+
+/// Single-click Day / Night appearance toggle button immediately left of the Customize toolbar button.
+fn day_night_button(
+    modes: Modes,
+    toggle_day_night: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let is_dark = dark();
+        let icon_px = modes.icon_size();
+        let btn_h = (icon_px + 10.0).max(28.0);
+        let btn_w = (icon_px + 10.0).max(30.0);
+        let icon = if is_dark {
+            ChromeIcon::ThemeSun
+        } else {
+            ChromeIcon::ThemeMoon
+        };
+        let label = if is_dark {
+            t!("toolbar.switch_to_day")
+        } else {
+            t!("toolbar.switch_to_night")
+        };
+        untracked(move || {
+            with_tooltip(
+                label.clone(),
+                button()
+                    .accessibility_label(label)
+                    .on_press(toggle_day_night)
+                    .w(px(btn_w))
+                    .h(px(btn_h))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(move || theme().accent))
+                    .active(|s| s.opacity(0.7))
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(chrome_icon(icon, icon_px, move || theme().muted_foreground)),
+            )
+            .into_element()
+        })
+    })
 }
 
 /// Top-left / top-right Vivaldi-style sidebar toggle icon button on the mode bar.
@@ -871,8 +916,12 @@ where
                         | CommandId::BlockSelect
                         | CommandId::Canvas(
                             "highlight" | "underline" | "squiggly" | "strikeOut" | "replaceText"
-                            | "insertText" | "noteSelection" | "toggleRuler" | "toggleAutoScroll",
+                            | "insertText" | "noteSelection" | "toggleRuler" | "toggleAutoScroll"
+                            | "toggleContinuous" | "toggleFocus",
                         )
+                        | CommandId::ChooseReadingTheme
+                        | CommandId::AnnotationList
+                        | CommandId::Find(FindAction::Open)
                         | CommandId::StickyNote
                         | CommandId::TextBox
                         | CommandId::Typewriter
@@ -941,8 +990,15 @@ where
     G: Fn(f32) + Copy + 'static,
 {
     let btn_h = (icon_px + 10.0).max(28.0);
-    let box_w = (icon_px * 2.7).clamp(58.0, 74.0);
     let font_px = (icon_px * 0.54).clamp(11.5, 14.0);
+    // Match left/right padding to the visual top/bottom breathing room inside the pill.
+    let pad_x = ((btn_h - font_px * 1.25) * 0.5).clamp(4.5, 7.0);
+    let edit_w = (font_px * 3.8 + pad_x * 2.0).clamp(48.0, 62.0);
+    // Tinted duotone-style fill matching the adjacent zoom-out/zoom-in lens fill in both
+    // light and dark themes so the percentage pill stands out clearly against the toolbar.
+    let pill_bg = move || AdaptiveColor::from(color(theme().foreground).alpha(0.16));
+    let pill_bg_hover = move || AdaptiveColor::from(color(theme().foreground).alpha(0.24));
+    let pill_border = move || AdaptiveColor::from(color(theme().foreground).alpha(0.28));
     let draft = signal(String::new());
     let last_pct = signal(untracked(zoom.percent));
     let input_ref = element_ref();
@@ -977,7 +1033,6 @@ where
 
     let disabled = move || !has_document();
     view()
-        .w(px(box_w))
         .h(px(btn_h))
         .flex_shrink_0()
         .items_center()
@@ -1001,15 +1056,15 @@ where
                                 input_ref.focus();
                             }));
                         })
-                        .w(px(box_w))
                         .h(px(btn_h))
+                        .px(px(pad_x))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().background)
+                        .border_color(pill_border)
+                        .bg(pill_bg)
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(move || theme().accent))
+                        .hover(move |s| s.bg(pill_bg_hover))
                         .active(|s| s.opacity(0.8))
                         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                         .child(
@@ -1032,13 +1087,13 @@ where
             move || editing.get(),
             move || {
                 view()
-                    .w(px(box_w))
+                    .w(px(edit_w))
                     .h(px(btn_h))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(move || theme().ring)
-                    .bg(move || theme().background)
-                    .px_1()
+                    .bg(pill_bg)
+                    .px(px(pad_x))
                     .items_center()
                     .justify_center()
                     .on_key_down(move |ev: &KeyEvent| {
@@ -1059,7 +1114,9 @@ where
                             .auto_focus(true)
                             .w_full()
                             .text_size(px(font_px))
-                            .text_color(move || theme().foreground),
+                            .text_color(move || theme().foreground)
+                            .placeholder_color(move || color(theme().muted_foreground))
+                            .caret_color(move || color(theme().foreground)),
                     )
             },
         ))
@@ -1938,9 +1995,13 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
                 .px_2()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(move || theme().border)
+                .border_color(move || theme().input)
+                .focus(|s| s.border_color(move || theme().ring))
+                .bg(move || theme().background)
                 .text_size(px(13.0))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || theme().foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().foreground)),
         )
         .child(scroll().max_h(px(160.0)).child(rows))
 }

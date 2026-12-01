@@ -823,7 +823,9 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
         .border_color(move || theme().ring)
         .bg(move || theme().background)
         .text_size(px(13.0))
-        .text_color(move || theme().foreground);
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || color(theme().muted_foreground))
+        .caret_color(move || color(theme().foreground));
     let cancel = button()
         .accessibility_label(t!("bookmark.cancel"))
         .on_press(move || cancel_btn(false))

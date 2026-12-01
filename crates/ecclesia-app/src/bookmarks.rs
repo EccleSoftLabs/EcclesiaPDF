@@ -389,7 +389,9 @@ fn search_field(state: BookmarkState) -> impl IntoElement {
             .focus(|s| s.border_color(move || theme().ring))
             .bg(move || theme().background)
             .text_size(px(13.0))
-            .text_color(move || theme().foreground),
+            .text_color(move || theme().foreground)
+            .placeholder_color(move || color(theme().muted_foreground))
+            .caret_color(move || color(theme().foreground)),
     )
 }
 
@@ -674,8 +676,11 @@ pub(crate) fn field(input: Input) -> Input {
         .border_1()
         .border_color(move || theme().input)
         .focus(|s| s.border_color(move || theme().ring))
+        .bg(move || theme().background)
         .text_size(px(14.0))
-        .text_color(move || theme().popover_foreground)
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || color(theme().muted_foreground))
+        .caret_color(move || color(theme().foreground))
 }
 
 /// A small label over a group of controls.

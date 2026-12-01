@@ -738,7 +738,7 @@ pub(crate) fn home_page(
             .w_full()
             .items_center()
             .gap(px(14.0))
-            .child(hero_brand())
+            .child(hero_brand(live))
             .child(search_bar_row(query, palette, run, open_first_match))
             .child(action_rows(
                 recent,
@@ -870,7 +870,7 @@ pub(crate) fn home_page(
         .child(tip_footer())
 }
 
-fn hero_brand() -> impl IntoElement {
+fn hero_brand(live: Live) -> impl IntoElement {
     view()
         .w_full()
         .items_center()
@@ -882,7 +882,7 @@ fn hero_brand() -> impl IntoElement {
                 .justify_center()
                 .gap(px(12.0))
                 .child(
-                    image(crate::shell::app_menu::app_icon_src())
+                    image(move || crate::app_icon::current_data_uri(live))
                         .w(px(48.0))
                         .h(px(48.0))
                         .rounded(px(10.0))
@@ -994,7 +994,9 @@ fn search_bar_row(
                         .label(t!("home.search_placeholder"))
                         .flex_1()
                         .text_size(px(16.0))
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().foreground)),
                 ),
         )
         .child(circle_btn(
@@ -1406,6 +1408,19 @@ fn library_toolbar(props: HomeStyleProps) -> impl IntoElement {
                                 },
                             ))
                             .child(when(zoom_editing, move || {
+                                let save_thumb_size = move |v: f64| {
+                                    let clamped = v.round().clamp(
+                                        f64::from(MIN_HOME_THUMB_SIZE),
+                                        f64::from(MAX_HOME_THUMB_SIZE),
+                                    );
+                                    live.change(|s| {
+                                        s.set_number(
+                                            HOME_THUMBNAIL_SIZE,
+                                            (clamped as u32 != DEFAULT_HOME_THUMB_SIZE)
+                                                .then_some(clamped),
+                                        );
+                                    });
+                                };
                                 number_input()
                                     .value(move || Some(f64::from(thumb_size())))
                                     .min(Some(f64::from(MIN_HOME_THUMB_SIZE)))
@@ -1414,19 +1429,31 @@ fn library_toolbar(props: HomeStyleProps) -> impl IntoElement {
                                     .accessibility_label(t!("home.zoom_edit"))
                                     .on_change(move |value: &Option<f64>| {
                                         if let Some(v) = value {
-                                            let clamped = v.round().clamp(
-                                                f64::from(MIN_HOME_THUMB_SIZE),
-                                                f64::from(MAX_HOME_THUMB_SIZE),
-                                            );
-                                            live.change(|s| {
-                                                s.set_number(
-                                                    HOME_THUMBNAIL_SIZE,
-                                                    (clamped as u32 != DEFAULT_HOME_THUMB_SIZE)
-                                                        .then_some(clamped),
-                                                );
-                                            });
+                                            let rounded = v.round();
+                                            if rounded >= f64::from(MIN_HOME_THUMB_SIZE)
+                                                && rounded <= f64::from(MAX_HOME_THUMB_SIZE)
+                                            {
+                                                save_thumb_size(rounded);
+                                            }
                                         }
                                     })
+                                    .on_submit(move |value: &Option<f64>| {
+                                        if let Some(v) = value {
+                                            save_thumb_size(*v);
+                                        }
+                                        zoom_editing.set(false);
+                                    })
+                                    .input_style(|s| {
+                                        s.flex_1()
+                                            .px(px(6.0))
+                                            .text_size(px(12.5))
+                                            .tabular_nums()
+                                            .text_color(move || theme().foreground)
+                                            .placeholder_color(move || theme().muted_foreground)
+                                            .caret_color(move || theme().foreground)
+                                    })
+                                    .flex_row()
+                                    .items_center()
                                     .w(px(78.0))
                                     .h(px(28.0))
                                     .rounded(px(7.0))

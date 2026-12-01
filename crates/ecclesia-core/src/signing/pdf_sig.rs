@@ -201,18 +201,39 @@ pub fn sign_pdf_bytes(
         .as_dict()
         .cloned()
         .ok_or_else(|| SigningError::PdfStructure("target page has no dict".to_owned()))?;
-    let page_height = page_dict
-        .get("CropBox")
-        .or_else(|| page_dict.get("MediaBox"))
-        .and_then(PdfVal::as_array)
-        .and_then(|arr| arr.get(3).and_then(PdfVal::as_f64))
-        .unwrap_or(792.0) as f32;
+    let page_box = resolve_sig_page_box(&index, &page_dict).unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let page_origin_x = page_box[0];
+    let page_height = page_box[3];
+
+    let (acro_ref, mut acro_dict) = if let Some(acro_val) = catalog.get("AcroForm").cloned() {
+        let aref = acro_val.as_ref();
+        let mut owned = None;
+        let dict = index
+            .resolve(&acro_val, &mut owned)?
+            .as_dict()
+            .cloned()
+            .unwrap_or_default();
+        (aref, dict)
+    } else {
+        (None, BTreeMap::new())
+    };
+    let mut fields = if let Some(fval) = acro_dict.get("Fields") {
+        let mut owned = None;
+        index
+            .resolve(fval, &mut owned)?
+            .as_array()
+            .map(<[PdfVal]>::to_vec)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let existing_sig_field =
+        find_existing_sig_field(&index, &fields, "", None, &request.field_name);
 
     let mut writer = IncrementalPdfWriter::from_index(&index)?;
 
     // Allocate signature value object first so we know its byte range in the finished buffer.
     let sig_id = writer.alloc_id();
-    let widget_id = writer.alloc_id();
 
     let mut sig_dict = format!(
         "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /ByteRange {BYTE_RANGE_PLACEHOLDER} /Contents <{}>",
@@ -246,8 +267,8 @@ pub fn sign_pdf_bytes(
     let (pdf_rect, ap_ref_entry) = match &request.appearance {
         SignatureAppearance::Invisible => ([0.0f32, 0.0, 0.0, 0.0], None),
         SignatureAppearance::Visible(vis) => {
-            let llx = vis.rect.x0.min(vis.rect.x1);
-            let urx = vis.rect.x0.max(vis.rect.x1);
+            let llx = page_origin_x + vis.rect.x0.min(vis.rect.x1);
+            let urx = page_origin_x + vis.rect.x0.max(vis.rect.x1);
             let lly = (page_height - vis.rect.y1.max(vis.rect.y0)).max(0.0);
             let ury = (page_height - vis.rect.y0.min(vis.rect.y1)).max(lly + 10.0);
             let ap_id = write_visual_sig_appearance(
@@ -261,66 +282,79 @@ pub fn sign_pdf_bytes(
         }
     };
 
-    let mut widget_body = format!(
-        "<< /Type /Annot /Subtype /Widget /FT /Sig /T {} /Rect [{:.2} {:.2} {:.2} {:.2}] /F 132 /P {} {} R /V {} 0 R",
-        encode_pdf_literal(&request.field_name),
-        pdf_rect[0],
-        pdf_rect[1],
-        pdf_rect[2],
-        pdf_rect[3],
-        page_obj_id,
-        page_gen,
-        sig_id
-    );
-    if let Some(ap_id) = ap_ref_entry {
-        let _ = write!(widget_body, " /AP << /N {ap_id} 0 R >>");
-    }
-    widget_body.push_str(" >>");
-    writer.write_object(widget_id, 0, &widget_body);
-
-    // Attach widget to page /Annots.
-    let mut annots = if let Some(ann_val) = page_dict.get("Annots") {
-        let mut owned = None;
-        index
-            .resolve(ann_val, &mut owned)?
-            .as_array()
-            .map(<[PdfVal]>::to_vec)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    annots.push(PdfVal::Ref(widget_id, 0));
-    page_dict.insert("Annots".to_owned(), PdfVal::Array(annots));
-    writer.write_object(
-        page_obj_id,
-        page_gen,
-        &format_pdf_val(&PdfVal::Dict(page_dict)),
-    );
-
-    // Attach widget to /AcroForm /Fields and set /SigFlags 3 (SignaturesExist | AppendOnly).
-    let (acro_ref, mut acro_dict) = if let Some(acro_val) = catalog.get("AcroForm").cloned() {
-        let aref = acro_val.as_ref();
-        let mut owned = None;
-        let dict = index
-            .resolve(&acro_val, &mut owned)?
+    if let Some(((fid, fgen), child_widget)) = existing_sig_field {
+        // Sign the pre-existing `/FT /Sig` AcroForm field in place without duplicating widgets.
+        let mut fdict = index
+            .read_value(fid)?
             .as_dict()
             .cloned()
             .unwrap_or_default();
-        (aref, dict)
+        fdict.insert("V".to_owned(), PdfVal::Ref(sig_id, 0));
+        if let Some((wid, wgen)) = child_widget {
+            writer.write_object(fid, fgen, &format_pdf_val(&PdfVal::Dict(fdict)));
+            let mut wdict = index
+                .read_value(wid)?
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            wdict.insert("F".to_owned(), PdfVal::Int(132));
+            if let Some(ap_id) = ap_ref_entry {
+                let mut ap_dict = BTreeMap::new();
+                ap_dict.insert("N".to_owned(), PdfVal::Ref(ap_id, 0));
+                wdict.insert("AP".to_owned(), PdfVal::Dict(ap_dict));
+            }
+            writer.write_object(wid, wgen, &format_pdf_val(&PdfVal::Dict(wdict)));
+        } else {
+            fdict.insert("F".to_owned(), PdfVal::Int(132));
+            if let Some(ap_id) = ap_ref_entry {
+                let mut ap_dict = BTreeMap::new();
+                ap_dict.insert("N".to_owned(), PdfVal::Ref(ap_id, 0));
+                fdict.insert("AP".to_owned(), PdfVal::Dict(ap_dict));
+            }
+            writer.write_object(fid, fgen, &format_pdf_val(&PdfVal::Dict(fdict)));
+        }
     } else {
-        (None, BTreeMap::new())
-    };
-    let mut fields = if let Some(fval) = acro_dict.get("Fields") {
-        let mut owned = None;
-        index
-            .resolve(fval, &mut owned)?
-            .as_array()
-            .map(<[PdfVal]>::to_vec)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    fields.push(PdfVal::Ref(widget_id, 0));
+        let widget_id = writer.alloc_id();
+        let mut widget_body = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T {} /Rect [{:.2} {:.2} {:.2} {:.2}] /F 132 /P {} {} R /V {} 0 R",
+            encode_pdf_literal(&request.field_name),
+            pdf_rect[0],
+            pdf_rect[1],
+            pdf_rect[2],
+            pdf_rect[3],
+            page_obj_id,
+            page_gen,
+            sig_id
+        );
+        if let Some(ap_id) = ap_ref_entry {
+            let _ = write!(widget_body, " /AP << /N {ap_id} 0 R >>");
+        }
+        widget_body.push_str(" >>");
+        writer.write_object(widget_id, 0, &widget_body);
+
+        // Attach widget to page /Annots.
+        let mut annots = if let Some(ann_val) = page_dict.get("Annots") {
+            let mut owned = None;
+            index
+                .resolve(ann_val, &mut owned)?
+                .as_array()
+                .map(<[PdfVal]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        annots.push(PdfVal::Ref(widget_id, 0));
+        page_dict.insert("Annots".to_owned(), PdfVal::Array(annots));
+        writer.write_object(
+            page_obj_id,
+            page_gen,
+            &format_pdf_val(&PdfVal::Dict(page_dict)),
+        );
+
+        fields.push(PdfVal::Ref(widget_id, 0));
+    }
+
+    // Ensure `/AcroForm /Fields` and `/SigFlags 3` (SignaturesExist | AppendOnly) are updated.
     acro_dict.insert("Fields".to_owned(), PdfVal::Array(fields));
     acro_dict.insert("SigFlags".to_owned(), PdfVal::Int(3));
     if let Some((aid, agen)) = acro_ref {
@@ -822,11 +856,17 @@ fn write_visual_sig_appearance(
             } else {
                 text.as_str()
             };
+            let font_sz = (h * 0.36).clamp(8.0, 14.0);
+            let baseline = if vis.caption.is_some() {
+                let lo = font_sz + 2.0;
+                let hi = (h - font_sz * 0.8).max(lo);
+                (h * 0.48).clamp(lo, hi)
+            } else {
+                ((h - font_sz) * 0.5 + 2.0).max(3.0)
+            };
             let _ = writeln!(
                 ops,
-                "BT /{} 13 Tf 0.08 0.12 0.2 rg 8 {:.2} Td {} Tj ET",
-                font_name,
-                (h * 0.55).max(10.0),
+                "BT /{font_name} {font_sz:.2} Tf 0.08 0.12 0.2 rg 8 {baseline:.2} Td {} Tj ET",
                 encode_pdf_literal(label)
             );
         }
@@ -880,6 +920,119 @@ fn write_visual_sig_appearance(
     let ap_id = writer.alloc_id();
     writer.write_stream_object(ap_id, 0, &dict, ops.as_bytes());
     ap_id
+}
+
+fn resolve_sig_page_box(
+    index: &PdfIndex<'_>,
+    page_dict: &BTreeMap<String, PdfVal>,
+) -> Option<[f32; 4]> {
+    let mut owned: Option<BTreeMap<String, PdfVal>> = None;
+    for _ in 0..16 {
+        let cur = owned.as_ref().unwrap_or(page_dict);
+        for key in ["CropBox", "MediaBox"] {
+            if let Some(val) = cur.get(key) {
+                let mut res = None;
+                if let Ok(r) = index.resolve(val, &mut res)
+                    && let Some(arr) = r.as_array()
+                    && arr.len() >= 4
+                    && let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                        arr[0].as_f64(),
+                        arr[1].as_f64(),
+                        arr[2].as_f64(),
+                        arr[3].as_f64(),
+                    )
+                {
+                    return Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32]);
+                }
+            }
+        }
+        let Some((pid, _)) = cur.get("Parent").and_then(PdfVal::as_ref) else {
+            break;
+        };
+        let Ok(pval) = index.read_value(pid) else {
+            break;
+        };
+        let Some(pdict) = pval.as_dict().cloned() else {
+            break;
+        };
+        owned = Some(pdict);
+    }
+    None
+}
+
+type ExistingSigField = ((u32, u16), Option<(u32, u16)>);
+
+fn find_existing_sig_field(
+    index: &PdfIndex<'_>,
+    arr: &[PdfVal],
+    prefix: &str,
+    inherited_ft: Option<&str>,
+    target_name: &str,
+) -> Option<ExistingSigField> {
+    for item in arr {
+        let Some((fid, fgen)) = item.as_ref() else {
+            continue;
+        };
+        let Ok(val) = index.read_value(fid) else {
+            continue;
+        };
+        let Some(dict) = val.as_dict() else {
+            continue;
+        };
+        let part = dict.get("T").and_then(PdfVal::as_text).unwrap_or_default();
+        let full = if prefix.is_empty() {
+            part
+        } else if part.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}.{part}")
+        };
+        let ft = dict.get("FT").and_then(PdfVal::as_name).or(inherited_ft);
+
+        let kids_refs: Vec<(u32, u16)> = if let Some(kids_val) = dict.get("Kids") {
+            let mut owned = None;
+            index
+                .resolve(kids_val, &mut owned)
+                .ok()
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(PdfVal::as_ref).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_subfields = kids_refs.iter().any(|&(kid, _)| {
+            index
+                .read_value(kid)
+                .ok()
+                .and_then(|v| v.as_dict().map(|d| d.contains_key("T")))
+                .unwrap_or(false)
+        });
+        if has_subfields {
+            if let Some(kids_val) = dict.get("Kids") {
+                let mut owned = None;
+                if let Ok(resolved) = index.resolve(kids_val, &mut owned)
+                    && let Some(kids) = resolved.as_array()
+                    && let Some(found) =
+                        find_existing_sig_field(index, kids, &full, ft, target_name)
+                {
+                    return Some(found);
+                }
+            }
+            continue;
+        }
+
+        if ft == Some("Sig") && full == target_name {
+            let child_widget = if dict.contains_key("Rect")
+                || dict.get("Subtype").and_then(PdfVal::as_name) == Some("Widget")
+            {
+                None
+            } else {
+                kids_refs.first().copied()
+            };
+            return Some(((fid, fgen), child_widget));
+        }
+    }
+    None
 }
 
 fn format_pdf_date(unix_secs: i64) -> String {

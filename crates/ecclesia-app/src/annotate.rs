@@ -54,6 +54,7 @@ use ecclesia_features::annotate::sticky::{self, Icon};
 use ecclesia_features::annotate::tape;
 use ecclesia_features::ink::eyedropper::{SampleArea, SampledColor};
 use ecclesia_ink::erase::Eraser;
+use ecclesia_mupdf::PagePoint;
 
 use nsh_base::{input, theme};
 use nsh_core::JsonValue;
@@ -94,6 +95,21 @@ pub(crate) enum Placing {
     Stamp,
     /// A strip of tape dragged out over what it hides (H.4).
     Tape,
+}
+
+/// Whether `a` and `b` represent the same placing tool identity (ignoring side/point counts on
+/// `shapes::Kind::Regular` and `shapes::Kind::Star` so a second click toggles them off even if settings changed).
+fn same_placing_tool(a: Placing, b: Placing) -> bool {
+    match (a, b) {
+        (Placing::Sticky, Placing::Sticky)
+        | (Placing::Stamp, Placing::Stamp)
+        | (Placing::Tape, Placing::Tape) => true,
+        (Placing::Text(k1), Placing::Text(k2)) => k1 == k2,
+        (Placing::Shape(s1), Placing::Shape(s2)) => {
+            std::mem::discriminant(&s1) == std::mem::discriminant(&s2)
+        }
+        _ => false,
+    }
 }
 
 /// Which color channel of a clicked highlight, block highlight, or lasso selection the custom color dialog edits.
@@ -148,7 +164,9 @@ pub(crate) struct AnnotateState {
     stamps: Signal<Vec<ecclesia_features::annotate::stamps::Item>>,
     /// The saved pen open in the edit dialog (H.7), by its place on the bar.
     editing_pen: Signal<Option<usize>>,
-    /// The eraser the pen uses instead of drawing (H.5); `None`: the pen draws.
+    /// Whether the pen in hand is armed for writing (can be toggled off on a second click).
+    pen_armed: Signal<bool>,
+    /// The eraser the pen uses instead of drawing (H.5); `None`: no eraser is active.
     eraser: Signal<Option<Eraser>>,
     /// The lasso is on (H.6): a drag on the pages draws a loop.
     lasso: Signal<bool>,
@@ -196,6 +214,8 @@ pub(crate) struct AnnotateState {
     active_markup_tool: Signal<selection_popup::ActiveMarkupTool>,
     /// Whether the inline quick-comment card below the clicked-highlight popup is open.
     popup_comment_open: Signal<bool>,
+    /// Whether the inline quick-comment card below the clicked-highlight popup is in edit mode.
+    popup_comment_editing: Signal<bool>,
 }
 
 impl AnnotateState {
@@ -220,6 +240,7 @@ impl AnnotateState {
             stamp: signal(stamps::Choice::default()),
             stamps: signal(Vec::new()),
             editing_pen: signal(None),
+            pen_armed: signal(true),
             eraser: signal(None),
             lasso: signal(false),
             block_select: signal(false),
@@ -245,6 +266,7 @@ impl AnnotateState {
             selection_popup: signal(None),
             active_markup_tool: signal(selection_popup::ActiveMarkupTool::default()),
             popup_comment_open: signal(false),
+            popup_comment_editing: signal(false),
         }
     }
 
@@ -257,6 +279,7 @@ impl AnnotateState {
     pub(crate) fn dismiss_selection_popup(self) {
         self.pending_open_callout.set(None);
         self.popup_comment_open.set(false);
+        self.popup_comment_editing.set(false);
         self.selection_popup.set(None);
     }
 
@@ -307,14 +330,26 @@ impl AnnotateState {
         })
     }
 
-    /// Selects `target` and opens its styled inline Callout Card directly over the page canvas.
-    pub(crate) fn open_callout_card(self, target: &Target) {
+    fn open_callout_card_inner(
+        self,
+        target: &Target,
+        force_edit: bool,
+        override_anchor: Option<selection_popup::SelectionPopupAnchor>,
+    ) {
         let Some(annotation) = self.annotation(target) else {
             return;
         };
+        let edit_mode = force_edit || annotation.contents.trim().is_empty();
         let (view_w, view_h) = untracked(|| self.last_viewport.get());
-        let anchor = self
-            .anchor_for_annotation(&annotation, view_w, view_h)
+        let anchor = override_anchor
+            .map(|mut custom| {
+                custom.annotation = Some(target.clone());
+                custom.annotation_count = 1;
+                custom.editable = self.editing.can_edit();
+                custom.block = annotation.block_highlight.is_some();
+                custom
+            })
+            .or_else(|| self.anchor_for_annotation(&annotation, view_w, view_h))
             .or_else(|| {
                 untracked(|| self.selection_popup.get()).map(|mut prev| {
                     prev.annotation = Some(target.clone());
@@ -337,7 +372,20 @@ impl AnnotateState {
         if let Some(anchor) = anchor {
             self.selection_popup.set(Some(anchor));
         }
+        self.popup_comment_editing.set(edit_mode);
         self.popup_comment_open.set(true);
+    }
+
+    /// Selects `target` and opens its styled inline Callout Card directly over the page canvas
+    /// (clean reading mode when non-empty, or edit mode when empty).
+    pub(crate) fn open_callout_card(self, target: &Target) {
+        self.open_callout_card_inner(target, false, None);
+    }
+
+    /// Selects `target` and opens its styled inline Callout Card directly in edit mode (used when
+    /// double-clicking a margin comment icon or choosing Edit from its context menu).
+    pub(crate) fn open_callout_card_editing(self, target: &Target) {
+        self.open_callout_card_inner(target, true, None);
     }
 
     /// Whether the inline quick-comment card below the clicked-highlight popup is open (tracked).
@@ -347,7 +395,35 @@ impl AnnotateState {
 
     /// Opens or closes the inline quick-comment card below the clicked-highlight popup.
     pub(crate) fn set_popup_comment_open(self, open: bool) {
+        if !open {
+            self.popup_comment_editing.set(false);
+        }
         self.popup_comment_open.set(open);
+    }
+
+    /// Whether the inline quick-comment card below the clicked-highlight popup is in edit mode (tracked).
+    pub(crate) fn popup_comment_editing(self) -> bool {
+        self.popup_comment_editing.get()
+    }
+
+    /// Switches the inline quick-comment card between clean reading mode (`false`) and edit mode (`true`).
+    pub(crate) fn set_popup_comment_editing(self, editing: bool) {
+        self.popup_comment_editing.set(editing);
+    }
+
+    /// Configured margin comment icon size in logical DIPs (tracked).
+    pub(crate) fn margin_icon_size(self) -> f32 {
+        callout::margin_icon_size(self.live)
+    }
+
+    /// Configured comment icon pack (tracked; defaults to [`callout::CommentIconPack::Tango`]).
+    pub(crate) fn comment_icon_pack(self) -> callout::CommentIconPack {
+        callout::comment_icon_pack(self.live)
+    }
+
+    /// Whether long callout body text wraps flush-left underneath the top-left icon (tracked).
+    pub(crate) fn dropcap_wrap_enabled(self) -> bool {
+        callout::dropcap_wrap_enabled(self.live)
     }
 
     /// Active markup mode used when clicking a swatch dot on the floating selection popup (tracked).
@@ -365,15 +441,40 @@ impl AnnotateState {
         self.live
     }
 
-    /// Toggles rectangular block selection mode on or off, disabling incompatible tools when enabled.
+    /// Disarms all mutually exclusive pointer tools on this pane without affecting orthogonal overlays
+    /// (`zoom_pad`, `guide`, or `margin_notes`).
+    pub(crate) fn clear_pointer_tools(self) {
+        self.eraser.set(None);
+        self.lasso.set(false);
+        self.placing.set(None);
+        self.eyedropper_active.set(false);
+        self.block_select.set(false);
+        self.pen_armed.set(false);
+    }
+
+    /// Arms the pen currently in hand, clearing any conflicting pointer tools.
+    pub(crate) fn arm_pen(self) {
+        self.clear_pointer_tools();
+        self.pen_armed.set(true);
+    }
+
+    /// Whether a pen is currently armed and no conflicting pointer tool is active.
+    pub(crate) fn is_pen_armed(self) -> bool {
+        self.pen_armed.get()
+            && self.eraser.get().is_none()
+            && !self.lasso.get()
+            && self.placing.get().is_none()
+            && !self.eyedropper_active.get()
+            && !self.block_select.get()
+    }
+
+    /// Toggles rectangular block selection mode on or off, disabling incompatible pointer tools when enabled.
     pub(crate) fn toggle_block_select(self) {
-        let on = !untracked(|| self.block_select.get());
-        self.block_select.set(on);
-        if on {
-            self.placing.set(None);
-            self.lasso.set(false);
-            self.eraser.set(None);
-            self.eyedropper_active.set(false);
+        if untracked(|| self.block_select.get()) {
+            self.block_select.set(false);
+        } else {
+            self.clear_pointer_tools();
+            self.block_select.set(true);
         }
     }
 
@@ -459,16 +560,17 @@ impl AnnotateState {
         if !self.editing.can_edit() {
             return;
         }
-        let placing = (untracked(|| self.placing.get()) != Some(what)).then_some(what);
-        if placing.is_some() {
-            self.block_select.set(false);
-            self.close_note();
-            self.reveals.update(|count| *count += 1);
+        if untracked(|| self.placing.get()).is_some_and(|cur| same_placing_tool(cur, what)) {
+            self.placing.set(None);
+            return;
         }
-        if placing == Some(Placing::Stamp) {
+        self.clear_pointer_tools();
+        self.close_note();
+        self.reveals.update(|count| *count += 1);
+        if matches!(what, Placing::Stamp) {
             self.load_stamps();
         }
-        self.placing.set(placing);
+        self.placing.set(Some(what));
     }
 
     /// Puts `what` where the click `data` (`pagePress`) landed, as one step of undo, and opens its note or text.
@@ -576,34 +678,76 @@ impl AnnotateState {
         }
     }
 
-    /// Erases with `eraser` from now on (H.5): the pen erases until a pen is chosen again.
+    /// Toggles `eraser` on or off (H.5): clicking the active eraser disarms it without re-arming a pen.
     pub(crate) fn choose_eraser(self, eraser: Eraser) {
-        self.eraser.set(Some(eraser));
-        self.lasso.set(false);
-        self.block_select.set(false);
+        if untracked(|| self.eraser.get()) == Some(eraser) {
+            self.eraser.set(None);
+            self.pen_armed.set(false);
+        } else {
+            self.clear_pointer_tools();
+            self.eraser.set(Some(eraser));
+        }
     }
 
-    /// The canvas's `eraser` prop: the chosen eraser's name, or `null` while the pen draws (H.5).
+    /// The canvas's `eraser` prop: the chosen eraser's name, or `null` while no eraser is active (H.5).
     pub(crate) fn eraser_prop(self) -> JsonValue {
         self.eraser
             .get()
             .map_or(JsonValue::Null, |eraser| JsonValue::from(eraser.name()))
     }
 
-    /// Whether `id` is the tool now chosen, so its toolbar button shows pressed: the pen (H.2) while no eraser is
-    /// chosen, or the eraser (H.5).
+    /// Whether `id` is the tool now chosen, so its toolbar button shows pressed.
     pub(crate) fn is_on(self, id: CommandId) -> bool {
         match id {
-            CommandId::Pen(kind) => {
-                self.eraser.get().is_none()
-                    && !self.lasso.get()
-                    && !self.block_select.get()
-                    && kind == self.kind_in_hand()
-            }
+            CommandId::Pen(kind) => self.is_pen_armed() && kind == self.kind_in_hand(),
             CommandId::Eraser(eraser) => self.eraser.get() == Some(eraser),
             CommandId::Lasso => self.lasso.get(),
             CommandId::BlockSelect => self.block_select.get(),
             CommandId::Tape => self.placing.get() == Some(Placing::Tape),
+            CommandId::StickyNote => self.placing.get() == Some(Placing::Sticky),
+            CommandId::TextBox => self.placing.get() == Some(Placing::Text(freetext::Kind::Box)),
+            CommandId::Typewriter => {
+                self.placing.get() == Some(Placing::Text(freetext::Kind::Typewriter))
+            }
+            CommandId::Callout => {
+                self.placing.get() == Some(Placing::Text(freetext::Kind::Callout))
+            }
+            CommandId::Stamp => self.placing.get() == Some(Placing::Stamp),
+            CommandId::Line => {
+                matches!(self.placing.get(), Some(Placing::Shape(shapes::Kind::Line)))
+            }
+            CommandId::Arrow => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Arrow))
+            ),
+            CommandId::Rectangle => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Rectangle))
+            ),
+            CommandId::Ellipse => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Ellipse))
+            ),
+            CommandId::Polygon => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Polygon))
+            ),
+            CommandId::PolyLine => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::PolyLine))
+            ),
+            CommandId::Cloud => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Cloud))
+            ),
+            CommandId::RegularPolygon => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Regular(_)))
+            ),
+            CommandId::Star => matches!(
+                self.placing.get(),
+                Some(Placing::Shape(shapes::Kind::Star(_)))
+            ),
             CommandId::ZoomPad => self.zoom_pad.get(),
             CommandId::Ruler => self.guide_on(guides::GuideKind::Ruler),
             CommandId::Protractor => self.guide_on(guides::GuideKind::Protractor),
@@ -926,6 +1070,18 @@ impl AnnotateState {
         });
     }
 
+    /// Sets or resets `target`'s custom page-point margin comment icon position as one undoable edit.
+    pub(crate) fn set_target_icon_pos(self, target: &Target, pos: Option<PagePoint>) {
+        let name = if pos.is_some() {
+            t!("annotate.callout.move_icon_edit")
+        } else {
+            t!("annotate.callout.reset_icon_pos_edit")
+        };
+        self.change_target(target, name, |annotation| {
+            markup::set_icon_pos(annotation, pos)
+        });
+    }
+
     /// Converts `target`'s text markup style (highlight, underline, squiggly, or strikeout) as one undoable edit.
     pub(crate) fn set_target_markup_kind(self, target: &Target, kind: Markup) {
         self.change_target(
@@ -1055,6 +1211,7 @@ impl AnnotateState {
                     self.popup_comment_open.set(true);
                 } else if prev_target != next_target {
                     self.popup_comment_open.set(false);
+                    self.popup_comment_editing.set(false);
                 }
                 self.selection_popup.set(next);
             }
@@ -1108,13 +1265,14 @@ impl AnnotateState {
             icon: icon_owned.as_deref(),
         };
         let noted = data.get("note").and_then(JsonValue::as_bool) == Some(true);
+        let popover_anchor = parse_popover_anchor(data.get("popoverAnchor"));
         // Drop the MuPDF mutex before calling `place_changes`, which locks it again to read layers.
         let raw_changes = collect_markup_changes(&shared, marking, request);
         let changes = self.place_changes(raw_changes);
         let target = notes::marked(&changes);
         let made = self.editing.apply(&Operation::new(name(kind), changes));
         if let (true, true, Some(target)) = (made, noted || has_icon, target) {
-            self.open_callout_card(&target);
+            self.open_callout_card_inner(&target, false, popover_anchor);
         }
     }
 
@@ -1344,6 +1502,31 @@ impl AnnotateState {
         let mupdf = shared.lock().expect("document lock poisoned");
         ecclesia_core::annot::page_annotations(&mupdf, page).unwrap_or_default()
     }
+}
+
+/// Parses an optional `popoverAnchor` object emitted by `PageCanvas` when a callout comment is
+/// created from text selected inside a Reference Hover Popup.
+fn parse_popover_anchor(
+    value: Option<&JsonValue>,
+) -> Option<selection_popup::SelectionPopupAnchor> {
+    let obj = value?;
+    let num = |key: &str| {
+        obj.get(key)
+            .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32)
+    };
+    Some(selection_popup::SelectionPopupAnchor {
+        x: num("x")?,
+        top_y: num("topY")?,
+        bottom_y: num("bottomY")?,
+        view_w: num("viewW")?,
+        view_h: num("viewH")?,
+        editable: true,
+        block: false,
+        annotation: None,
+        annotation_count: 0,
+    })
 }
 
 /// Computes raw markup [`Change`]s for `request`, releasing the MuPDF document lock before returning

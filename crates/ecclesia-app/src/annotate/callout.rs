@@ -1,5 +1,5 @@
-//! Colorful callout comment types, float-wrapped Callout Card layout, and left/right page margin
-//! comment icons overlay.
+//! Colorful callout comment types, drop-cap float-wrapped Callout Card layout with inline Markdown
+//! formatting, and customizable draggable page margin comment icons overlay.
 //!
 //! Supports 9 rich callout types (`Warning`, `Tip`, `Note`, `Comment`, `Info`, `Todo`, `Question`,
 //! `Important`, `Verified`), rendered using full-color embedded SVGs (never tinted) with pastel
@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ecclesia_core::annot::Annotation;
@@ -14,7 +15,7 @@ use ecclesia_features::annotate::edit;
 use ecclesia_features::annotate::margin::ToScreen;
 use ecclesia_features::annotate::notes::{self, Target};
 use ecclesia_mupdf::PagePoint;
-use nsh_base::{button, theme};
+use nsh_base::{context_menu, menu_item, menu_separator, theme};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -29,20 +30,48 @@ pub(crate) const CALLOUT_MUTED_INK: u32 = 0x4B_5563;
 /// Line height of body copy inside Callout Cards in logical DIPs.
 pub(crate) const CALLOUT_LINE_HEIGHT: f32 = 18.0;
 
+/// Settings key for the margin comment icon size in logical pixels.
+pub(crate) const COMMENT_MARGIN_ICON_SIZE: &str = "comment_margin_icon_size";
+
+/// Default margin comment icon size in logical pixels.
+pub(crate) const DEFAULT_MARGIN_ICON_SIZE: f32 = 56.0;
+
+/// Minimum customizable margin comment icon size in logical pixels.
+pub(crate) const MIN_MARGIN_ICON_SIZE: f32 = 24.0;
+
+/// Maximum customizable margin comment icon size in logical pixels.
+pub(crate) const MAX_MARGIN_ICON_SIZE: f32 = 96.0;
+
+/// Settings key toggling drop-cap wrapping of long callout text underneath the top-left icon.
+pub(crate) const CALLOUT_DROPCAP_WRAP: &str = "callout_dropcap_wrap";
+
+/// Settings key selecting the comment callout icon pack (`"tango"`, `"tango_scroll"`, `"classic"`).
+pub(crate) const COMMENT_ICON_PACK: &str = "comment_icon_pack";
+
 /// Approximate average character advance for 13 px proportional UI text in logical DIPs.
 const AVG_CHAR_WIDTH_PX: f32 = 7.2;
 
 /// Horizontal gap between the top-left callout icon and the text sitting beside it.
 const ICON_TEXT_GAP_PX: f32 = 10.0;
 
-/// Interactive button dimension for margin comment icons on the page edge.
-const MARGIN_BTN_SIZE: f32 = 26.0;
+/// Extra padding added around the margin comment icon SVG to form its interactive badge size.
+const MARGIN_BTN_PADDING: f32 = 6.0;
 
-/// Full-color SVG icon size rendered inside each margin comment button.
-const MARGIN_ICON_SIZE: f32 = 22.0;
+/// Extra vertical clearance between stacked auto-positioned margin comment icons.
+const MARGIN_SLOT_GAP: f32 = 4.0;
 
-/// Minimum vertical spacing between adjacent margin comment icons on the same `(page, side)`.
-const MARGIN_MIN_SPACING: f32 = 28.0;
+/// Minimum clearance between an auto-placed margin comment icon and the left or right edge of the
+/// page: `5 mm` in both physical screen pixels (`5 / 25.4 * 96 ≈ 18.90 px`) and PDF page space
+/// (`5 / 25.4 * 72 ≈ 14.17 pt`).
+const MARGIN_EDGE_CLEARANCE_MM: f32 = 5.0;
+const MARGIN_EDGE_MIN_SCREEN_PX: f32 = MARGIN_EDGE_CLEARANCE_MM * 96.0 / 25.4;
+const MARGIN_EDGE_PAGE_PT: f32 = MARGIN_EDGE_CLEARANCE_MM * 72.0 / 25.4;
+
+/// Pointer movement distance (logical DIPs) before a press on a margin icon becomes a drag.
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+
+/// Maximum interval between two clicks on the same margin icon to open directly in edit mode.
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 /// Maximum preview characters shown in a margin icon's hover tooltip.
 const TOOLTIP_PREVIEW_CHARS: usize = 80;
@@ -56,6 +85,166 @@ const ICON_TODO_SVG: &[u8] = include_bytes!("../../assets/icons/comment-todo.svg
 const ICON_QUESTION_SVG: &[u8] = include_bytes!("../../assets/icons/comment-question.svg");
 const ICON_IMPORTANT_SVG: &[u8] = include_bytes!("../../assets/icons/comment-important.svg");
 const ICON_CHECK_SVG: &[u8] = include_bytes!("../../assets/icons/comment-check.svg");
+
+const TANGO_WARNING_SVG: &[u8] = include_bytes!("../../assets/icons/tango/tango-warning.svg");
+const TANGO_LIGHTBULB_ON_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-lightbulb-on.svg");
+const TANGO_TEXT_EDITOR_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-text-editor.svg");
+const TANGO_COMMENT_YELLOW_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-comment-yellow.svg");
+const TANGO_INFO_SVG: &[u8] = include_bytes!("../../assets/icons/tango/tango-info.svg");
+const TANGO_TODO_SVG: &[u8] = include_bytes!("../../assets/icons/tango/tango-todo.svg");
+const TANGO_QUESTION_CIRCLE_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-question-circle.svg");
+const TANGO_STOP_HAND_SVG: &[u8] = include_bytes!("../../assets/icons/tango/tango-stop-hand.svg");
+const TANGO_HANDSHAKE_GO_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-handshake-go.svg");
+const TANGO_HISTORY_SVG: &[u8] = include_bytes!("../../assets/icons/tango/tango-history.svg");
+const TANGO_IMPORTANT_FLAG_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-important-flag.svg");
+const TANGO_THUMBS_UP_RIBBON_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-thumbs-up-ribbon.svg");
+
+/// Selectable full-color icon packs for callout comments across popups, Callout Cards, margin
+/// cards, and the draggable page margin icon overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CommentIconPack {
+    /// Default glossy Tango icon pack (text-editor Note, warning triangle, stop-hand Important,
+    /// handshake Verified).
+    #[default]
+    Tango,
+    /// Alternate Tango Scroll icon pack (history scroll Note, stop-hand Warning, red flag
+    /// Important, thumbs-up ribbon Verified).
+    TangoScroll,
+    /// Original EcclesiaPDF flat vector callout icon pack.
+    Classic,
+}
+
+impl CommentIconPack {
+    /// All selectable comment icon packs in settings display order.
+    pub(crate) const ALL: [Self; 3] = [Self::Tango, Self::TangoScroll, Self::Classic];
+
+    /// Stable identifier stored in `settings.toml` under [`COMMENT_ICON_PACK`].
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Tango => "tango",
+            Self::TangoScroll => "tango_scroll",
+            Self::Classic => "classic",
+        }
+    }
+
+    /// Parses a stored settings identifier back into a [`CommentIconPack`], defaulting unknown or
+    /// empty values to [`Self::Tango`].
+    pub(crate) fn from_id(id: &str) -> Self {
+        match id.trim() {
+            "tango" => Self::Tango,
+            "tango_scroll" => Self::TangoScroll,
+            "classic" => Self::Classic,
+            _ => Self::Tango,
+        }
+    }
+
+    /// Localization key for this icon pack's human-readable name.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Tango => "settings.comment_icon_pack.tango",
+            Self::TangoScroll => "settings.comment_icon_pack.tango_scroll",
+            Self::Classic => "settings.comment_icon_pack.classic",
+        }
+    }
+}
+
+/// Reads the configured comment icon pack from settings (default [`CommentIconPack::Tango`]).
+pub(crate) fn comment_icon_pack(live: crate::settings::Live) -> CommentIconPack {
+    live.read(|s| s.text(COMMENT_ICON_PACK).map(CommentIconPack::from_id))
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum IconAsset {
+    ClassicWarning = 0,
+    ClassicTip = 1,
+    ClassicNote = 2,
+    ClassicComment = 3,
+    ClassicInfo = 4,
+    ClassicTodo = 5,
+    ClassicQuestion = 6,
+    ClassicImportant = 7,
+    ClassicCheck = 8,
+    TangoWarning = 9,
+    TangoLightbulbOn = 10,
+    TangoTextEditor = 11,
+    TangoCommentYellow = 12,
+    TangoInfo = 13,
+    TangoTodo = 14,
+    TangoQuestionCircle = 15,
+    TangoStopHand = 16,
+    TangoHandshakeGo = 17,
+    TangoHistory = 18,
+    TangoImportantFlag = 19,
+    TangoThumbsUpRibbon = 20,
+}
+
+impl IconAsset {
+    const COUNT: usize = 21;
+
+    const fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::ClassicWarning => ICON_WARNING_SVG,
+            Self::ClassicTip => ICON_TIP_SVG,
+            Self::ClassicNote => ICON_NOTE_SVG,
+            Self::ClassicComment => ICON_COMMENT_SVG,
+            Self::ClassicInfo => ICON_INFO_SVG,
+            Self::ClassicTodo => ICON_TODO_SVG,
+            Self::ClassicQuestion => ICON_QUESTION_SVG,
+            Self::ClassicImportant => ICON_IMPORTANT_SVG,
+            Self::ClassicCheck => ICON_CHECK_SVG,
+            Self::TangoWarning => TANGO_WARNING_SVG,
+            Self::TangoLightbulbOn => TANGO_LIGHTBULB_ON_SVG,
+            Self::TangoTextEditor => TANGO_TEXT_EDITOR_SVG,
+            Self::TangoCommentYellow => TANGO_COMMENT_YELLOW_SVG,
+            Self::TangoInfo => TANGO_INFO_SVG,
+            Self::TangoTodo => TANGO_TODO_SVG,
+            Self::TangoQuestionCircle => TANGO_QUESTION_CIRCLE_SVG,
+            Self::TangoStopHand => TANGO_STOP_HAND_SVG,
+            Self::TangoHandshakeGo => TANGO_HANDSHAKE_GO_SVG,
+            Self::TangoHistory => TANGO_HISTORY_SVG,
+            Self::TangoImportantFlag => TANGO_IMPORTANT_FLAG_SVG,
+            Self::TangoThumbsUpRibbon => TANGO_THUMBS_UP_RIBBON_SVG,
+        }
+    }
+
+    fn data_uri(self) -> &'static str {
+        static CACHE: [OnceLock<String>; IconAsset::COUNT] =
+            [const { OnceLock::new() }; IconAsset::COUNT];
+        CACHE[self as usize]
+            .get_or_init(|| {
+                format!(
+                    "data:image/svg+xml;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(self.bytes())
+                )
+            })
+            .as_str()
+    }
+}
+
+/// Reads the configured margin comment icon size in logical pixels, clamped to
+/// [`MIN_MARGIN_ICON_SIZE`]..=[`MAX_MARGIN_ICON_SIZE`] (default [`DEFAULT_MARGIN_ICON_SIZE`]).
+pub(crate) fn margin_icon_size(live: crate::settings::Live) -> f32 {
+    live.read(|s| s.number(COMMENT_MARGIN_ICON_SIZE))
+        .filter(|n| n.is_finite())
+        .map_or(DEFAULT_MARGIN_ICON_SIZE, |n| {
+            (n as f32).clamp(MIN_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE)
+        })
+}
+
+/// Reads whether long callout card text should wrap flush-left underneath the top-left icon
+/// (default `true`).
+pub(crate) fn dropcap_wrap_enabled(live: crate::settings::Live) -> bool {
+    live.read(|s| s.flag(CALLOUT_DROPCAP_WRAP)).unwrap_or(true)
+}
 
 /// Nine colorful callout comment types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,118 +374,384 @@ impl CommentKind {
         }
     }
 
-    /// Cached `data:image/svg+xml;base64,...` URI for this callout's full-color SVG asset.
-    pub(crate) fn icon_uri(self) -> String {
-        static CACHE: [OnceLock<String>; 9] = [
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-        ];
-        let (slot, bytes): (usize, &[u8]) = match self {
-            Self::Warning => (0, ICON_WARNING_SVG),
-            Self::Tip => (1, ICON_TIP_SVG),
-            Self::Note => (2, ICON_NOTE_SVG),
-            Self::Comment => (3, ICON_COMMENT_SVG),
-            Self::Info => (4, ICON_INFO_SVG),
-            Self::Todo => (5, ICON_TODO_SVG),
-            Self::Question => (6, ICON_QUESTION_SVG),
-            Self::Important => (7, ICON_IMPORTANT_SVG),
-            Self::Verified => (8, ICON_CHECK_SVG),
-        };
-        CACHE[slot]
-            .get_or_init(|| {
-                format!(
-                    "data:image/svg+xml;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                )
-            })
-            .clone()
+    const fn asset_for(self, pack: CommentIconPack) -> IconAsset {
+        match (pack, self) {
+            (CommentIconPack::Tango, Self::Warning) => IconAsset::TangoWarning,
+            (CommentIconPack::Tango, Self::Tip) => IconAsset::TangoLightbulbOn,
+            (CommentIconPack::Tango, Self::Note) => IconAsset::TangoTextEditor,
+            (CommentIconPack::Tango, Self::Comment) => IconAsset::TangoCommentYellow,
+            (CommentIconPack::Tango, Self::Info) => IconAsset::TangoInfo,
+            (CommentIconPack::Tango, Self::Todo) => IconAsset::TangoTodo,
+            (CommentIconPack::Tango, Self::Question) => IconAsset::TangoQuestionCircle,
+            (CommentIconPack::Tango, Self::Important) => IconAsset::TangoStopHand,
+            (CommentIconPack::Tango, Self::Verified) => IconAsset::TangoHandshakeGo,
+
+            (CommentIconPack::TangoScroll, Self::Warning) => IconAsset::TangoStopHand,
+            (CommentIconPack::TangoScroll, Self::Tip) => IconAsset::TangoLightbulbOn,
+            (CommentIconPack::TangoScroll, Self::Note) => IconAsset::TangoHistory,
+            (CommentIconPack::TangoScroll, Self::Comment) => IconAsset::TangoCommentYellow,
+            (CommentIconPack::TangoScroll, Self::Info) => IconAsset::TangoInfo,
+            (CommentIconPack::TangoScroll, Self::Todo) => IconAsset::TangoTodo,
+            (CommentIconPack::TangoScroll, Self::Question) => IconAsset::TangoQuestionCircle,
+            (CommentIconPack::TangoScroll, Self::Important) => IconAsset::TangoImportantFlag,
+            (CommentIconPack::TangoScroll, Self::Verified) => IconAsset::TangoThumbsUpRibbon,
+
+            (CommentIconPack::Classic, Self::Warning) => IconAsset::ClassicWarning,
+            (CommentIconPack::Classic, Self::Tip) => IconAsset::ClassicTip,
+            (CommentIconPack::Classic, Self::Note) => IconAsset::ClassicNote,
+            (CommentIconPack::Classic, Self::Comment) => IconAsset::ClassicComment,
+            (CommentIconPack::Classic, Self::Info) => IconAsset::ClassicInfo,
+            (CommentIconPack::Classic, Self::Todo) => IconAsset::ClassicTodo,
+            (CommentIconPack::Classic, Self::Question) => IconAsset::ClassicQuestion,
+            (CommentIconPack::Classic, Self::Important) => IconAsset::ClassicImportant,
+            (CommentIconPack::Classic, Self::Verified) => IconAsset::ClassicCheck,
+        }
     }
 
-    /// Renders this callout's full-color SVG at `size` logical DIPs WITHOUT any tint so all
-    /// original gradients and highlights stay vibrant.
-    pub(crate) fn icon_view(self, size: f32) -> impl IntoElement {
-        image(self.icon_uri())
+    /// Cached `data:image/svg+xml;base64,...` URI for this callout's full-color SVG asset in `pack`.
+    pub(crate) fn icon_uri_for(self, pack: CommentIconPack) -> &'static str {
+        self.asset_for(pack).data_uri()
+    }
+
+    /// Renders this callout's full-color SVG from `pack` at `size` logical DIPs WITHOUT any tint
+    /// so all original gradients and highlights stay vibrant.
+    pub(crate) fn icon_view_for(self, pack: CommentIconPack, size: f32) -> impl IntoElement {
+        image(self.icon_uri_for(pack))
             .w(px(size))
             .h(px(size))
             .flex_shrink(0.0)
             .object_fit(ResizeMode::Contain)
             .accessibility_elements_hidden(true)
     }
-}
 
-/// Splits `text` into `(beside, below)` so the first lines sit beside a top-left icon of size
-/// `icon_px` inside a card of inner width `card_inner_width`, and all remaining text wraps
-/// cleanly underneath the icon at full width.
-pub(crate) fn split_wrap_around_icon(
-    text: &str,
-    icon_px: f32,
-    card_inner_width: f32,
-) -> (String, String) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new());
+    /// Cached `data:image/svg+xml;base64,...` URI for this callout's default (`Tango`) full-color
+    /// SVG asset.
+    #[allow(dead_code)]
+    pub(crate) fn icon_uri(self) -> &'static str {
+        self.icon_uri_for(CommentIconPack::Tango)
     }
 
-    let beside_line_cap = ((icon_px + 2.0) / CALLOUT_LINE_HEIGHT)
-        .ceil()
-        .clamp(2.0, 3.0) as usize;
+    /// Renders this callout's default (`Tango`) full-color SVG at `size` logical DIPs WITHOUT any
+    /// tint so all original gradients and highlights stay vibrant.
+    #[allow(dead_code)]
+    pub(crate) fn icon_view(self, size: f32) -> impl IntoElement {
+        self.icon_view_for(CommentIconPack::Tango, size)
+    }
+}
+
+/// One styled inline text span parsed from simple Markdown (`***bold italic***`, `**bold**`,
+/// `*italic*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextRun {
+    text: String,
+    bold: bool,
+    italic: bool,
+}
+
+fn push_run(out: &mut Vec<TextRun>, slice: &str, bold: bool, italic: bool) {
+    if slice.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.bold == bold
+        && last.italic == italic
+    {
+        last.text.push_str(slice);
+        return;
+    }
+    out.push(TextRun {
+        text: slice.to_owned(),
+        bold,
+        italic,
+    });
+}
+
+/// Finds the byte offset of a closing `delim` (`"***"` or `"**"`) on the same line, ensuring
+/// non-empty content whose last character is not whitespace.
+fn find_closing_multi(line: &str, delim: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find(delim) {
+        let end = search_from + rel;
+        if end > 0
+            && line[..end]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            return Some(end);
+        }
+        search_from = end + 1;
+    }
+    None
+}
+
+/// Finds the byte offset of a standalone closing single `'*'` (not part of `**`) on the same line,
+/// ensuring non-empty content whose last character is not whitespace.
+fn find_closing_single_star(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'*'
+            && bytes[i - 1] != b'*'
+            && (i + 1 == bytes.len() || bytes[i + 1] != b'*')
+            && line[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_inline_runs(input: &str, bold: bool, italic: bool, out: &mut Vec<TextRun>) {
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let rest = &input[pos..];
+        let Some(star) = rest.find('*') else {
+            push_run(out, rest, bold, italic);
+            break;
+        };
+        if star > 0 {
+            push_run(out, &rest[..star], bold, italic);
+            pos += star;
+        }
+
+        let rem = &input[pos..];
+        let line_end = rem.find('\n').unwrap_or(rem.len());
+        let line = &rem[..line_end];
+
+        if !bold && !italic && line.starts_with("***") {
+            let after = &line[3..];
+            if after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && let Some(end) = find_closing_multi(after, "***")
+            {
+                push_run(out, &after[..end], true, true);
+                pos += 3 + end + 3;
+                continue;
+            }
+        }
+
+        if !bold && line.starts_with("**") {
+            let after = &line[2..];
+            if after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && let Some(end) = find_closing_multi(after, "**")
+            {
+                parse_inline_runs(&after[..end], true, italic, out);
+                pos += 2 + end + 2;
+                continue;
+            }
+        }
+
+        if !italic && line.starts_with('*') && !line.starts_with("**") {
+            let after = &line[1..];
+            if after.chars().next().is_some_and(|c| !c.is_whitespace())
+                && let Some(end) = find_closing_single_star(after)
+            {
+                parse_inline_runs(&after[..end], bold, true, out);
+                pos += 1 + end + 1;
+                continue;
+            }
+        }
+
+        // Unmatched or non-delimiting `*`: preserve literally without swallowing text.
+        push_run(out, "*", bold, italic);
+        pos += 1;
+    }
+}
+
+/// Parses simple inline Markdown (`***bold italic***`, `**bold**`, `*italic*`) into styled text
+/// runs without swallowing unmatched `*` characters or bullet/math asterisks.
+fn parse_inline_markdown(input: &str) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    parse_inline_runs(input, false, false, &mut out);
+    out
+}
+
+/// Renders a slice of parsed [`TextRun`]s into an NSH [`Text`] element with bold and italic spans.
+fn render_runs(runs: &[TextRun], text_color: Hsla) -> Text {
+    if runs.is_empty() {
+        return text("")
+            .text_size(px(13.0))
+            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_color(text_color);
+    }
+    if runs.len() == 1 && !runs[0].bold && !runs[0].italic {
+        return text(runs[0].text.clone())
+            .text_size(px(13.0))
+            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_color(text_color);
+    }
+
+    let mut root = text("")
+        .text_size(px(13.0))
+        .line_height(px(CALLOUT_LINE_HEIGHT))
+        .text_color(text_color);
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let mut span = text(run.text.clone())
+            .text_size(px(13.0))
+            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_color(text_color);
+        if run.bold {
+            span = span.font_weight(FontWeight::BOLD);
+        }
+        if run.italic {
+            span = span.italic();
+        }
+        root = root.child(span);
+    }
+    root
+}
+
+/// One non-whitespace word preserving mixed inline styles across its character slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyledWord {
+    parts: Vec<TextRun>,
+    char_len: usize,
+}
+
+fn runs_to_paragraphs(runs: &[TextRun]) -> Vec<Vec<StyledWord>> {
+    let mut paragraphs: Vec<Vec<StyledWord>> = vec![Vec::new()];
+    let mut current_word: Vec<TextRun> = Vec::new();
+    let mut current_word_len = 0usize;
+
+    let flush_word =
+        |paragraphs: &mut Vec<Vec<StyledWord>>, word: &mut Vec<TextRun>, word_len: &mut usize| {
+            if *word_len > 0 {
+                paragraphs
+                    .last_mut()
+                    .expect("at least one paragraph")
+                    .push(StyledWord {
+                        parts: std::mem::take(word),
+                        char_len: std::mem::take(word_len),
+                    });
+            }
+        };
+
+    for run in runs {
+        let mut seg_start: Option<usize> = None;
+        for (idx, ch) in run.text.char_indices() {
+            if ch == '\n' {
+                if let Some(start) = seg_start.take() {
+                    let piece = &run.text[start..idx];
+                    push_run(&mut current_word, piece, run.bold, run.italic);
+                    current_word_len += piece.chars().count();
+                }
+                flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+                paragraphs.push(Vec::new());
+            } else if ch.is_whitespace() {
+                if let Some(start) = seg_start.take() {
+                    let piece = &run.text[start..idx];
+                    push_run(&mut current_word, piece, run.bold, run.italic);
+                    current_word_len += piece.chars().count();
+                }
+                flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+            } else if seg_start.is_none() {
+                seg_start = Some(idx);
+            }
+        }
+        if let Some(start) = seg_start {
+            let piece = &run.text[start..];
+            push_run(&mut current_word, piece, run.bold, run.italic);
+            current_word_len += piece.chars().count();
+        }
+    }
+    flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+    paragraphs
+}
+
+fn flatten_lines_to_runs(lines: Vec<Vec<StyledWord>>) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    for (line_idx, words) in lines.into_iter().enumerate() {
+        if line_idx > 0 {
+            push_run(&mut out, "\n", false, false);
+        }
+        for (word_idx, word) in words.into_iter().enumerate() {
+            if word_idx > 0 {
+                let (space_bold, space_italic) = match (out.last(), word.parts.first()) {
+                    (Some(prev), Some(next))
+                        if prev.bold == next.bold && prev.italic == next.italic =>
+                    {
+                        (prev.bold, prev.italic)
+                    }
+                    _ => (false, false),
+                };
+                push_run(&mut out, " ", space_bold, space_italic);
+            }
+            for part in word.parts {
+                push_run(&mut out, &part.text, part.bold, part.italic);
+            }
+        }
+    }
+    out
+}
+
+/// Splits parsed `runs` into `(beside_runs, below_runs)` at word boundaries so the first
+/// `(icon_px / CALLOUT_LINE_HEIGHT).floor().clamp(1, 3)` lines sit beside the top-left icon and
+/// all subsequent text flows flush-left directly beneath the icon while preserving bold/italic
+/// styling across the split.
+fn split_runs_around_icon(
+    runs: &[TextRun],
+    icon_px: f32,
+    card_inner_width: f32,
+) -> (Vec<TextRun>, Vec<TextRun>) {
+    if runs.iter().all(|r| r.text.trim().is_empty()) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let beside_line_cap = (icon_px / CALLOUT_LINE_HEIGHT).floor().clamp(1.0, 3.0) as usize;
     let beside_width = (card_inner_width - icon_px - ICON_TEXT_GAP_PX).max(48.0);
     let max_chars = (beside_width / AVG_CHAR_WIDTH_PX).floor().max(8.0) as usize;
 
-    let mut beside_lines: Vec<String> = Vec::with_capacity(beside_line_cap);
-    let mut below_paragraphs: Vec<String> = Vec::new();
+    let paragraphs = runs_to_paragraphs(runs);
+    let mut beside_lines: Vec<Vec<StyledWord>> = Vec::with_capacity(beside_line_cap);
+    let mut below_paragraphs: Vec<Vec<StyledWord>> = Vec::new();
     let mut overflowed = false;
 
-    for raw_para in trimmed.split('\n') {
-        let para = raw_para.trim();
+    for para in paragraphs {
         if overflowed {
-            below_paragraphs.push(para.to_owned());
+            below_paragraphs.push(para);
             continue;
         }
         if para.is_empty() {
             if beside_lines.len() < beside_line_cap {
-                beside_lines.push(String::new());
+                beside_lines.push(Vec::new());
             } else {
                 overflowed = true;
-                below_paragraphs.push(String::new());
+                below_paragraphs.push(Vec::new());
             }
             continue;
         }
 
-        let mut current = String::new();
+        let mut current: Vec<StyledWord> = Vec::new();
         let mut current_len = 0usize;
-        let mut remainder: Vec<&str> = Vec::new();
+        let mut remainder: Vec<StyledWord> = Vec::new();
 
-        for word in para.split_whitespace() {
+        for word in para {
             if overflowed {
                 remainder.push(word);
                 continue;
             }
-            let wlen = word.chars().count();
+            let wlen = word.char_len;
             if current_len == 0 {
                 if beside_lines.len() < beside_line_cap {
-                    current.push_str(word);
+                    current.push(word);
                     current_len = wlen;
                 } else {
                     overflowed = true;
                     remainder.push(word);
                 }
             } else if current_len + 1 + wlen <= max_chars {
-                current.push(' ');
-                current.push_str(word);
+                current.push(word);
                 current_len += 1 + wlen;
             } else {
                 beside_lines.push(std::mem::take(&mut current));
                 current_len = 0;
                 if beside_lines.len() < beside_line_cap {
-                    current.push_str(word);
+                    current.push(word);
                     current_len = wlen;
                 } else {
                     overflowed = true;
@@ -309,58 +764,90 @@ pub(crate) fn split_wrap_around_icon(
             beside_lines.push(current);
         }
         if !remainder.is_empty() {
-            below_paragraphs.push(remainder.join(" "));
+            below_paragraphs.push(remainder);
         }
     }
 
-    let beside = beside_lines.join("\n");
-    let below = below_paragraphs.join("\n").trim_end().to_owned();
-    (beside, below)
+    while below_paragraphs.last().is_some_and(Vec::is_empty) {
+        below_paragraphs.pop();
+    }
+
+    (
+        flatten_lines_to_runs(beside_lines),
+        flatten_lines_to_runs(below_paragraphs),
+    )
 }
 
-/// Renders the exact Callout Card text body: top-left colorful icon with text starting immediately
-/// in front of the icon and wrapping cleanly underneath the icon at full width on line 2/3+.
+/// Renders the styled Callout Card body with inline Markdown (`***bold italic***`, `**bold**`,
+/// `*italic*`). When `dropcap_wrap` is `true`, the first lines sit beside the top-left icon and
+/// subsequent lines wrap flush-left underneath it; when `false`, all body text stays in a clean
+/// side column beside the icon.
 pub(crate) fn callout_text_body(
     kind: CommentKind,
-    body: &str,
+    body_text: &str,
     icon_px: f32,
     card_inner_width: f32,
+    dropcap_wrap: bool,
+    pack: CommentIconPack,
 ) -> View {
-    let (beside, below) = split_wrap_around_icon(body, icon_px, card_inner_width);
+    let ink = Hsla::from(rgb(CALLOUT_TEXT_INK));
+    let all_runs = parse_inline_markdown(body_text.trim());
+
+    if !dropcap_wrap {
+        return view()
+            .w_full()
+            .flex_row()
+            .items_start()
+            .gap(px(ICON_TEXT_GAP_PX))
+            .child(kind.icon_view_for(pack, icon_px))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(render_runs(&all_runs, ink)),
+            );
+    }
+
+    let (beside_runs, below_runs) = split_runs_around_icon(&all_runs, icon_px, card_inner_width);
     let top_row = view()
         .w_full()
         .flex_row()
         .items_start()
         .gap(px(ICON_TEXT_GAP_PX))
-        .child(kind.icon_view(icon_px))
-        .child(
-            text(beside)
-                .flex_1()
-                .text_size(px(13.0))
-                .line_height(px(CALLOUT_LINE_HEIGHT))
-                .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK))),
-        );
+        .child(kind.icon_view_for(pack, icon_px))
+        .child(render_runs(&beside_runs, ink).flex_1().min_w(px(0.0)));
 
     let mut container = view().w_full().gap(px(2.0)).child(top_row);
-    if !below.is_empty() {
-        container = container.child(
-            text(below)
-                .w_full()
-                .text_size(px(13.0))
-                .line_height(px(CALLOUT_LINE_HEIGHT))
-                .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK))),
-        );
+    if !below_runs.is_empty() {
+        container = container.child(render_runs(&below_runs, ink).w_full());
     }
     container
+}
+
+/// Exact affine inverse of [`ToScreen::apply`]: maps screen coordinates `(sx, sy)` back into PDF
+/// page points, returning `None` for singular or non-finite transforms.
+fn invert_to_screen(to_screen: ToScreen, sx: f32, sy: f32) -> Option<PagePoint> {
+    let [a, b, c, d, e, f] = to_screen.m;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+    let dx = sx - e;
+    let dy = sy - f;
+    let x = (d * dx - c * dy) / det;
+    let y = (-b * dx + a * dy) / det;
+    (x.is_finite() && y.is_finite()).then_some(PagePoint { x, y })
 }
 
 /// One positioned margin comment icon computed for the visible page overlay.
 #[derive(Debug, Clone, PartialEq)]
 struct MarginIconSlot {
     target: Target,
+    page: usize,
     kind: CommentKind,
     preview: String,
     is_left: bool,
+    custom_positioned: bool,
     x: f32,
     y: f32,
 }
@@ -399,18 +886,27 @@ fn page_screen_rect(page: usize, to_screen: ToScreen, page_w: f32, page_h: f32) 
 }
 
 /// Pure placement + per-`(page, side)` collision-avoidance solver for margin comment icons.
+///
+/// Annotations with an explicit `annotation.icon_pos` are projected directly to their chosen
+/// page location and bypass the automatic margin collision solver.
 fn compute_margin_icon_slots(
     maps: &[(usize, ToScreen, f32, f32)],
     annotations_by_page: &[(usize, Vec<Annotation>)],
+    icon_size: f32,
 ) -> Vec<MarginIconSlot> {
+    let icon_size = icon_size.clamp(MIN_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE);
+    let btn_size = icon_size + MARGIN_BTN_PADDING;
+    let min_spacing = btn_size + MARGIN_SLOT_GAP;
+
     let rects: Vec<PageScreenRect> = maps
         .iter()
         .map(|&(page, to_screen, w, h)| page_screen_rect(page, to_screen, w, h))
         .collect();
 
     let mut grouped: BTreeMap<(usize, bool), Vec<MarginIconSlot>> = BTreeMap::new();
+    let mut custom_slots: Vec<MarginIconSlot> = Vec::new();
 
-    for &(page, to_screen, _, _) in maps {
+    for &(page, to_screen, page_w, _) in maps {
         let Some(page_rect) = rects.iter().find(|r| r.page == page).copied() else {
             continue;
         };
@@ -418,30 +914,34 @@ fn compute_margin_icon_slots(
             continue;
         };
 
+        let page_scale = ((page_rect.right - page_rect.left) / page_w.max(1.0)).max(0.0);
+        let edge_gap = (MARGIN_EDGE_PAGE_PT * page_scale).max(MARGIN_EDGE_MIN_SCREEN_PX);
+
+        let neighbor_pad = (btn_size + edge_gap + 14.0).max(56.0);
         let has_left_neighbor = rects.iter().any(|other| {
             other.page != page
                 && other.bottom > page_rect.top
                 && other.top < page_rect.bottom
-                && other.right <= page_rect.left + 44.0
-                && other.right >= page_rect.left - 44.0
+                && other.right <= page_rect.left + neighbor_pad
+                && other.right >= page_rect.left - neighbor_pad
         });
         let has_right_neighbor = rects.iter().any(|other| {
             other.page != page
                 && other.bottom > page_rect.top
                 && other.top < page_rect.bottom
-                && other.left >= page_rect.right - 44.0
-                && other.left <= page_rect.right + 44.0
+                && other.left >= page_rect.right - neighbor_pad
+                && other.left <= page_rect.right + neighbor_pad
         });
 
-        let left_x = if !has_left_neighbor && page_rect.left >= MARGIN_BTN_SIZE + 8.0 {
-            (page_rect.left - MARGIN_BTN_SIZE - 4.0).max(4.0)
+        let left_x = if !has_left_neighbor && page_rect.left >= btn_size + edge_gap + 4.0 {
+            page_rect.left - btn_size - edge_gap
         } else {
-            (page_rect.left + 6.0).max(4.0)
+            (page_rect.left + edge_gap).max(4.0)
         };
-        let right_x = if !has_right_neighbor && page_rect.left >= MARGIN_BTN_SIZE + 8.0 {
-            page_rect.right + 4.0
+        let right_x = if !has_right_neighbor && page_rect.left >= btn_size + edge_gap + 4.0 {
+            page_rect.right + edge_gap
         } else {
-            (page_rect.right - MARGIN_BTN_SIZE - 4.0).max(4.0)
+            (page_rect.right - btn_size - edge_gap).max(4.0)
         };
         let page_mid_x = (page_rect.left + page_rect.right) * 0.5;
 
@@ -449,6 +949,31 @@ fn compute_margin_icon_slots(
             let Some(kind) = CommentKind::for_annotation(annotation) else {
                 continue;
             };
+            let normalized = notes::normalize(&annotation.contents);
+            let preview = notes::first_line(&normalized, TOOLTIP_PREVIEW_CHARS);
+            let target = Target {
+                page: annotation.page,
+                id: annotation.id.clone(),
+            };
+
+            if let Some(custom_pt) = annotation.icon_pos {
+                let (sx, sy) = to_screen.apply(custom_pt);
+                if sy < -btn_size {
+                    continue;
+                }
+                custom_slots.push(MarginIconSlot {
+                    target,
+                    page,
+                    kind,
+                    preview,
+                    is_left: sx <= page_mid_x,
+                    custom_positioned: true,
+                    x: (sx - btn_size * 0.5).max(2.0),
+                    y: (sy - btn_size * 0.5).max(2.0),
+                });
+                continue;
+            }
+
             let Some(bounds) = edit::bounds(annotation) else {
                 continue;
             };
@@ -456,25 +981,22 @@ fn compute_margin_icon_slots(
             let cy = (bounds.y0 + bounds.y1) * 0.5;
             let (sx, sy) = to_screen.apply(PagePoint { x: cx, y: cy });
             let is_left = sx <= page_mid_x;
-            if sy < -MARGIN_BTN_SIZE {
+            if sy < -btn_size {
                 continue;
             }
             let x = if is_left { left_x } else { right_x };
-            let y = (sy - MARGIN_BTN_SIZE * 0.5).max(4.0);
-            let normalized = notes::normalize(&annotation.contents);
-            let preview = notes::first_line(&normalized, TOOLTIP_PREVIEW_CHARS);
+            let y = (sy - btn_size * 0.5).max(4.0);
 
             grouped
                 .entry((page, is_left))
                 .or_default()
                 .push(MarginIconSlot {
-                    target: Target {
-                        page: annotation.page,
-                        id: annotation.id.clone(),
-                    },
+                    target,
+                    page,
                     kind,
                     preview,
                     is_left,
+                    custom_positioned: false,
                     x,
                     y,
                 });
@@ -489,91 +1011,332 @@ fn compute_margin_icon_slots(
             if slot.y < next_min_y {
                 slot.y = next_min_y;
             }
-            next_min_y = slot.y + MARGIN_MIN_SPACING;
+            next_min_y = slot.y + min_spacing;
         }
         out.extend(slots);
     }
+    out.extend(custom_slots);
     out
 }
 
+/// Active drag session for freely repositioning a margin comment icon anywhere on its page.
+#[derive(Debug, Clone, PartialEq)]
+struct DragIcon {
+    target: Target,
+    page: usize,
+    kind: CommentKind,
+    origin_x: f32,
+    origin_y: f32,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    moved: bool,
+}
+
+fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
+    let mut color = Hsla::from(rgb(hex));
+    color.a = alpha;
+    color
+}
+
+fn margin_icon_badge(
+    kind: CommentKind,
+    pack: CommentIconPack,
+    icon_size: f32,
+    btn_size: f32,
+) -> View {
+    let radius = (btn_size * 0.22).clamp(8.0, 14.0);
+    view()
+        .w(px(btn_size))
+        .h(px(btn_size))
+        .rounded(px(radius))
+        .items_center()
+        .justify_center()
+        .bg(hsla_alpha(kind.card_bg(), 0.88))
+        .border_1()
+        .border_color(hsla_alpha(kind.card_border(), 0.72))
+        .shadow_sm()
+        .child(kind.icon_view_for(pack, icon_size))
+}
+
+fn margin_icon_menu_row(
+    label_key: &'static str,
+    destructive: bool,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    menu_item()
+        .accessibility_label(t!(label_key))
+        .on_select(on_select)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(30.0))
+        .px_2p5()
+        .rounded(px(6.0))
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .child(
+            text(move || t!(label_key))
+                .flex_1()
+                .text_size(px(13.0))
+                .text_color(move || {
+                    if destructive {
+                        theme().destructive
+                    } else {
+                        theme().popover_foreground
+                    }
+                }),
+        )
+}
+
 /// Absolute pass-through overlay mounted inside `canvas_host` displaying colorful comment callout
-/// icons along the left or right margin of each visible page (whichever edge is closer to the
-/// annotation). Clicking any icon selects the annotation and opens its styled Callout Card.
+/// icons along the left or right margin of each visible page (or at any user-dragged position on
+/// the page).
+///
+/// - Single click opens the styled Callout Card in clean reading mode (or edit mode if empty).
+/// - Double click opens directly in edit mode.
+/// - Dragging repositions the icon anywhere on the page and persists its page coordinate.
+/// - Right click exposes Edit, Reset position to margin, Open in sidebar, and Delete.
 pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl IntoElement {
+    let drag: Signal<Option<DragIcon>> = signal(None);
+    let last_click: Signal<Option<(Target, Instant)>> = signal(None);
+
+    let finish_drag = move || {
+        let Some(active) = untracked(|| drag.get()) else {
+            return;
+        };
+        drag.set(None);
+        if active.moved {
+            let maps = untracked(|| annotate.page_maps_snapshot());
+            if let Some((_, to_screen, ..)) = maps.into_iter().find(|(p, ..)| *p == active.page) {
+                let btn_size = untracked(|| annotate.margin_icon_size()) + MARGIN_BTN_PADDING;
+                let center_x = active.cur_x + btn_size * 0.5;
+                let center_y = active.cur_y + btn_size * 0.5;
+                if let Some(pt) = invert_to_screen(to_screen, center_x, center_y) {
+                    annotate.set_target_icon_pos(&active.target, Some(pt));
+                }
+            }
+            return;
+        }
+
+        let now = Instant::now();
+        let is_double = untracked(|| {
+            last_click.with(|prev| {
+                prev.as_ref().is_some_and(|(prev_target, at)| {
+                    *prev_target == active.target && now.duration_since(*at) <= DOUBLE_CLICK_WINDOW
+                })
+            })
+        });
+        if is_double {
+            last_click.set(None);
+            annotate.open_callout_card_editing(&active.target);
+        } else {
+            last_click.set(Some((active.target.clone(), now)));
+            annotate.open_callout_card(&active.target);
+        }
+    };
+
+    let base_layer = dynamic(move || {
+        let maps = annotate.page_maps_snapshot();
+        let _rev = annotate.edit_revision();
+        let icon_size = annotate.margin_icon_size();
+        let pack = annotate.comment_icon_pack();
+        if maps.is_empty() {
+            return view().into_element();
+        }
+        let annotations_by_page: Vec<(usize, Vec<Annotation>)> = maps
+            .iter()
+            .map(|&(page, ..)| (page, untracked(|| annotate.page(page))))
+            .collect();
+        let slots = compute_margin_icon_slots(&maps, &annotations_by_page, icon_size);
+        if slots.is_empty() {
+            return view().into_element();
+        }
+
+        let btn_size = icon_size + MARGIN_BTN_PADDING;
+        let mut layer = view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::BoxNone);
+
+        for slot in slots {
+            let kind_name = t!(slot.kind.label_key());
+            let tooltip_label = if slot.preview.is_empty() {
+                kind_name
+            } else {
+                t!(
+                    "annotate.callout.margin_tooltip_with_text",
+                    kind = kind_name,
+                    text = slot.preview
+                )
+            };
+            let placement = if slot.is_left {
+                Placement::Right
+            } else {
+                Placement::Left
+            };
+
+            let target = slot.target;
+            let target_drag = target.clone();
+            let target_vis = target.clone();
+            let target_edit = target.clone();
+            let target_reset = target.clone();
+            let target_sidebar = target.clone();
+            let target_delete = target;
+            let slot_page = slot.page;
+            let slot_kind = slot.kind;
+            let slot_x = slot.x;
+            let slot_y = slot.y;
+            let custom_positioned = slot.custom_positioned;
+
+            let badge = margin_icon_badge(slot_kind, pack, icon_size, btn_size)
+                .role(AccessibilityRole::Button)
+                .label(tooltip_label.clone())
+                .cursor(Cursor::Grab)
+                .hover(|s| s.border_2().border_color(move || theme().ring))
+                .opacity(move || {
+                    let hidden_for_drag = drag.with(|d| {
+                        d.as_ref()
+                            .is_some_and(|active| active.moved && active.target == target_vis)
+                    });
+                    if hidden_for_drag { 0.0_f32 } else { 1.0 }
+                })
+                .on_press_down(move |ev: &PressEvent| {
+                    drag.set(Some(DragIcon {
+                        target: target_drag.clone(),
+                        page: slot_page,
+                        kind: slot_kind,
+                        origin_x: slot_x,
+                        origin_y: slot_y,
+                        start_x: ev.page_position.x.0,
+                        start_y: ev.page_position.y.0,
+                        cur_x: slot_x,
+                        cur_y: slot_y,
+                        moved: false,
+                    }));
+                })
+                .on_press_up(move |_: &PressEvent| finish_drag())
+                .on_mouse_up(move |_: &MouseEvent| finish_drag());
+
+            let mut menu = context_menu()
+                .trigger(badge)
+                .popup_class("w-56 p-1 rounded-lg border border-border bg-popover shadow-lg")
+                .child(margin_icon_menu_row(
+                    "annotate.callout.edit_comment",
+                    false,
+                    move || annotate.open_callout_card_editing(&target_edit),
+                ));
+            if custom_positioned {
+                menu = menu.child(margin_icon_menu_row(
+                    "annotate.callout.reset_position",
+                    false,
+                    move || annotate.set_target_icon_pos(&target_reset, None),
+                ));
+            }
+            menu = menu
+                .child(margin_icon_menu_row(
+                    "annotate.popup.action.open_sidebar",
+                    false,
+                    move || annotate.open_in_sidebar(&target_sidebar),
+                ))
+                .child(
+                    menu_separator()
+                        .h(px(1.0))
+                        .my(px(4.0))
+                        .bg(move || theme().border),
+                )
+                .child(margin_icon_menu_row(
+                    "annotate.callout.delete",
+                    true,
+                    move || annotate.delete_target(&target_delete),
+                ));
+
+            layer = layer.child(
+                view()
+                    .absolute()
+                    .left(px(slot_x))
+                    .top(px(slot_y))
+                    .pointer_events(PointerEvents::Auto)
+                    .tooltip(crate::toolbar_icons::placed_tooltip(
+                        tooltip_label,
+                        placement,
+                    ))
+                    .child(menu),
+            );
+        }
+        layer.into_element()
+    });
+
+    let drag_overlay = when(
+        move || drag.with(Option::is_some),
+        move || {
+            let capture = view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::Auto)
+                .cursor(Cursor::Grabbing)
+                .on_mouse_move(move |ev: &MouseEvent| {
+                    let Some(mut active) = untracked(|| drag.get()) else {
+                        return;
+                    };
+                    if ev.pressed_button.is_none() {
+                        finish_drag();
+                        return;
+                    }
+                    let dx = ev.page_position.x.0 - active.start_x;
+                    let dy = ev.page_position.y.0 - active.start_y;
+                    active.cur_x = (active.origin_x + dx).max(2.0);
+                    active.cur_y = (active.origin_y + dy).max(2.0);
+                    if dx.hypot(dy) > DRAG_THRESHOLD_PX {
+                        active.moved = true;
+                    }
+                    drag.set(Some(active));
+                })
+                .on_mouse_up(move |_: &MouseEvent| finish_drag())
+                .on_press_up(move |_: &PressEvent| finish_drag());
+
+            let floating = when(
+                move || drag.with(|d| d.as_ref().is_some_and(|active| active.moved)),
+                move || {
+                    let kind = untracked(|| {
+                        drag.with(|d| d.as_ref().map_or(CommentKind::Comment, |a| a.kind))
+                    });
+                    let icon_size = untracked(|| annotate.margin_icon_size());
+                    let pack = untracked(|| annotate.comment_icon_pack());
+                    let btn_size = icon_size + MARGIN_BTN_PADDING;
+                    view()
+                        .absolute()
+                        .left(move || {
+                            Length::from(px(drag.with(|d| d.as_ref().map_or(0.0, |a| a.cur_x))))
+                        })
+                        .top(move || {
+                            Length::from(px(drag.with(|d| d.as_ref().map_or(0.0, |a| a.cur_y))))
+                        })
+                        .pointer_events(PointerEvents::None)
+                        .child(
+                            margin_icon_badge(kind, pack, icon_size, btn_size)
+                                .shadow_md()
+                                .opacity(0.92),
+                        )
+                },
+            );
+
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::BoxNone)
+                .child(capture)
+                .child(floating)
+        },
+    );
+
     view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
-        .child(dynamic(move || {
-            let maps = annotate.page_maps_snapshot();
-            let _rev = annotate.edit_revision();
-            if maps.is_empty() {
-                return view().into_element();
-            }
-            let annotations_by_page: Vec<(usize, Vec<Annotation>)> = maps
-                .iter()
-                .map(|&(page, ..)| (page, untracked(|| annotate.page(page))))
-                .collect();
-            let slots = compute_margin_icon_slots(&maps, &annotations_by_page);
-            if slots.is_empty() {
-                return view().into_element();
-            }
-
-            let mut layer = view()
-                .absolute()
-                .inset_0()
-                .pointer_events(PointerEvents::BoxNone);
-            for slot in slots {
-                let kind_name = t!(slot.kind.label_key());
-                let tooltip_label = if slot.preview.is_empty() {
-                    kind_name
-                } else {
-                    t!(
-                        "annotate.callout.margin_tooltip_with_text",
-                        kind = kind_name,
-                        text = slot.preview
-                    )
-                };
-                let placement = if slot.is_left {
-                    Placement::Right
-                } else {
-                    Placement::Left
-                };
-                let target = slot.target;
-                let bg = slot.kind.card_bg();
-                let border = slot.kind.card_border();
-                let btn = button()
-                    .accessibility_label(tooltip_label.clone())
-                    .on_press(move || annotate.open_callout_card(&target))
-                    .w(px(MARGIN_BTN_SIZE))
-                    .h(px(MARGIN_BTN_SIZE))
-                    .rounded(px(7.0))
-                    .items_center()
-                    .justify_center()
-                    .bg(Hsla::from(rgb(bg)))
-                    .border_1()
-                    .border_color(Hsla::from(rgb(border)))
-                    .shadow_sm()
-                    .hover(|s| s.border_2().border_color(move || theme().ring))
-                    .active(|s| s.opacity(0.82))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(slot.kind.icon_view(MARGIN_ICON_SIZE));
-
-                layer = layer.child(
-                    view()
-                        .absolute()
-                        .left(px(slot.x))
-                        .top(px(slot.y))
-                        .pointer_events(PointerEvents::Auto)
-                        .tooltip(crate::toolbar_icons::placed_tooltip(
-                            tooltip_label,
-                            placement,
-                        ))
-                        .child(btn),
-                );
-            }
-            layer.into_element()
-        }))
+        .child(base_layer)
+        .child(drag_overlay)
 }
 
 #[cfg(test)]
@@ -592,14 +1355,61 @@ mod tests {
         }
     }
 
+    fn plain_text(runs: &[TextRun]) -> String {
+        let mut s = String::new();
+        for run in runs {
+            s.push_str(&run.text);
+        }
+        s
+    }
+
     #[test]
     fn all_nine_comment_kinds_round_trip_pdf_names_and_embed_svg_data_uris() {
+        assert_eq!(CommentIconPack::default(), CommentIconPack::Tango);
+        assert_eq!(
+            CommentIconPack::ALL,
+            [
+                CommentIconPack::Tango,
+                CommentIconPack::TangoScroll,
+                CommentIconPack::Classic,
+            ]
+        );
+        assert_eq!(CommentIconPack::from_id(""), CommentIconPack::Tango);
+        assert_eq!(CommentIconPack::from_id("unknown"), CommentIconPack::Tango);
+        assert_eq!(
+            CommentIconPack::Tango.label_key(),
+            "settings.comment_icon_pack.tango"
+        );
+        assert_eq!(
+            CommentIconPack::TangoScroll.label_key(),
+            "settings.comment_icon_pack.tango_scroll"
+        );
+        assert_eq!(
+            CommentIconPack::Classic.label_key(),
+            "settings.comment_icon_pack.classic"
+        );
+
         assert_eq!(CommentKind::ALL.len(), 9);
+        for pack in CommentIconPack::ALL {
+            assert_eq!(CommentIconPack::from_id(pack.id()), pack);
+            for kind in CommentKind::ALL {
+                let uri = kind.icon_uri_for(pack);
+                assert!(
+                    uri.starts_with("data:image/svg+xml;base64,"),
+                    "{pack:?} {kind:?} icon URI must be base64 SVG"
+                );
+                assert!(
+                    uri.len() > "data:image/svg+xml;base64,".len(),
+                    "{pack:?} {kind:?} icon URI must carry embedded SVG bytes"
+                );
+            }
+        }
         for kind in CommentKind::ALL {
             assert_eq!(CommentKind::from_pdf_name(kind.pdf_name()), Some(kind));
-            assert!(
-                kind.icon_uri().starts_with("data:image/svg+xml;base64,"),
-                "{kind:?} icon URI must be base64 SVG"
+            assert_eq!(
+                kind.icon_uri(),
+                kind.icon_uri_for(CommentIconPack::Tango),
+                "default icon_uri must delegate to Tango pack"
             );
             let key = format!("\"{}\":", kind.label_key());
             assert!(
@@ -607,6 +1417,32 @@ mod tests {
                 "{key} missing from app/locales/en.json"
             );
         }
+        // Pack-distinct icons differ across packs while shared Tango icons match.
+        assert_ne!(
+            CommentKind::Note.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Note.icon_uri_for(CommentIconPack::TangoScroll)
+        );
+        assert_ne!(
+            CommentKind::Note.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Note.icon_uri_for(CommentIconPack::Classic)
+        );
+        assert_ne!(
+            CommentKind::Warning.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Warning.icon_uri_for(CommentIconPack::TangoScroll)
+        );
+        assert_ne!(
+            CommentKind::Important.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Important.icon_uri_for(CommentIconPack::TangoScroll)
+        );
+        assert_ne!(
+            CommentKind::Verified.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Verified.icon_uri_for(CommentIconPack::TangoScroll)
+        );
+        assert_eq!(
+            CommentKind::Important.icon_uri_for(CommentIconPack::Tango),
+            CommentKind::Warning.icon_uri_for(CommentIconPack::TangoScroll)
+        );
+
         assert_eq!(CommentKind::Info.highlight_hex(), 0xA5_F3FC);
         assert_eq!(CommentKind::Info.card_bg(), 0xEC_FEFF);
         assert_eq!(CommentKind::Info.card_border(), 0x67_E8F9);
@@ -617,55 +1453,158 @@ mod tests {
     }
 
     #[test]
-    fn split_wrap_handles_empty_short_medium_and_long_multiline_text() {
+    fn inline_markdown_parses_bold_italic_bold_italic_and_preserves_unmatched_stars() {
         assert_eq!(
-            split_wrap_around_icon("   \n ", 36.0, 300.0),
-            (String::new(), String::new())
+            parse_inline_markdown("Plain **bold** *italic* ***both***."),
+            vec![
+                TextRun {
+                    text: "Plain ".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+                TextRun {
+                    text: "bold".to_owned(),
+                    bold: true,
+                    italic: false,
+                },
+                TextRun {
+                    text: " ".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+                TextRun {
+                    text: "italic".to_owned(),
+                    bold: false,
+                    italic: true,
+                },
+                TextRun {
+                    text: " ".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+                TextRun {
+                    text: "both".to_owned(),
+                    bold: true,
+                    italic: true,
+                },
+                TextRun {
+                    text: ".".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+            ]
         );
 
-        // Short text stays entirely beside the icon.
-        let (beside, below) = split_wrap_around_icon("Verify this citation.", 36.0, 300.0);
-        assert_eq!(beside, "Verify this citation.");
-        assert!(below.is_empty());
-
-        // Medium text (2 lines beside a 28px icon, cap = ceil(30/18) = 2 lines) fits beside icon.
-        let medium = "First sentence sits right next to the callout icon cleanly.";
-        let (beside_m, below_m) = split_wrap_around_icon(medium, 28.0, 300.0);
-        assert_eq!(beside_m.lines().count(), 2);
-        assert!(below_m.is_empty());
-
-        // Long text fills beside-icon lines (cap = 2 for 28px icon) and spills cleanly into full-width `below`.
-        let long = "This detailed scholarly note begins directly in front of the colorful callout icon and then continues seamlessly underneath the icon across the entire width of the card without wasting horizontal space.";
-        let (beside_l, below_l) = split_wrap_around_icon(long, 28.0, 300.0);
-        assert_eq!(beside_l.lines().count(), 2);
-        assert!(!below_l.is_empty());
-        let rejoined = format!(
-            "{} {}",
-            beside_l.replace('\n', " "),
-            below_l.replace('\n', " ")
+        // Unmatched stars and multiplication / bullet spacing are preserved literally.
+        assert_eq!(
+            parse_inline_markdown("Check *unclosed and **still open and 2 * 3 * 4"),
+            vec![TextRun {
+                text: "Check *unclosed and **still open and 2 * 3 * 4".to_owned(),
+                bold: false,
+                italic: false,
+            }]
         );
-        assert_eq!(rejoined, long);
-
-        // Larger 36px icon yields 3 lines beside the icon: ceil((36 + 2) / 18) = 3.
-        let (beside_36, below_36) = split_wrap_around_icon(long, 36.0, 300.0);
-        assert_eq!(beside_36.lines().count(), 3);
-        assert!(!below_36.is_empty());
-        let rejoined_36 = format!(
-            "{} {}",
-            beside_36.replace('\n', " "),
-            below_36.replace('\n', " ")
-        );
-        assert_eq!(rejoined_36, long);
-
-        // Explicit paragraph breaks are preserved across beside and below.
-        let multi = "Line one.\nLine two.\nLine three underneath.\nLine four underneath.";
-        let (beside_p, below_p) = split_wrap_around_icon(multi, 28.0, 300.0);
-        assert_eq!(beside_p, "Line one.\nLine two.");
-        assert_eq!(below_p, "Line three underneath.\nLine four underneath.");
     }
 
     #[test]
-    fn margin_icon_solver_picks_closer_edge_and_avoids_vertical_collisions() {
+    fn dropcap_split_calibrates_lines_beside_icon_and_preserves_markdown_across_wrap() {
+        let empty = parse_inline_markdown("   \n ");
+        assert_eq!(
+            split_runs_around_icon(&empty, 36.0, 300.0),
+            (Vec::new(), Vec::new())
+        );
+
+        // Short text stays entirely beside the icon.
+        let short = parse_inline_markdown("Verify **this** citation.");
+        let (beside_s, below_s) = split_runs_around_icon(&short, 36.0, 300.0);
+        assert_eq!(plain_text(&beside_s), "Verify this citation.");
+        assert!(beside_s.iter().any(|r| r.bold && r.text == "this"));
+        assert!(below_s.is_empty());
+
+        // For 36px icon and 18px line height, floor(36/18) = 2 lines sit beside the icon, and line 3
+        // flows immediately flush-left underneath while keeping bold styling across the split.
+        let long = "This detailed scholarly note begins directly beside the callout icon and **continues with a long bold phrase that spans across line two onto line three cleanly** without wasting space.";
+        let parsed = parse_inline_markdown(long);
+        let (beside_36, below_36) = split_runs_around_icon(&parsed, 36.0, 300.0);
+        assert_eq!(plain_text(&beside_36).lines().count(), 2);
+        assert!(!below_36.is_empty());
+        assert!(
+            below_36.iter().any(|r| r.bold),
+            "bold formatting must survive the beside->below drop-cap split"
+        );
+        let rejoined = format!(
+            "{} {}",
+            plain_text(&beside_36).replace('\n', " "),
+            plain_text(&below_36).replace('\n', " ")
+        );
+        assert_eq!(
+            rejoined,
+            long.replace("**", ""),
+            "all words must remain intact in exact order"
+        );
+
+        // Smaller 28px icon yields floor(28/18) = 1 line beside the icon.
+        let multi = "Line one.\nLine two underneath.\nLine three underneath.";
+        let parsed_multi = parse_inline_markdown(multi);
+        let (beside_p, below_p) = split_runs_around_icon(&parsed_multi, 28.0, 300.0);
+        assert_eq!(plain_text(&beside_p), "Line one.");
+        assert_eq!(
+            plain_text(&below_p),
+            "Line two underneath.\nLine three underneath."
+        );
+
+        // Both drop-cap ON and OFF modes construct cleanly with inline Markdown content.
+        let _dropcap_on = callout_text_body(
+            CommentKind::Note,
+            long,
+            36.0,
+            300.0,
+            true,
+            CommentIconPack::Tango,
+        );
+        let _dropcap_off = callout_text_body(
+            CommentKind::Note,
+            long,
+            36.0,
+            300.0,
+            false,
+            CommentIconPack::TangoScroll,
+        );
+    }
+
+    #[test]
+    fn invert_to_screen_round_trips_rotations_scales_and_offsets() {
+        let transforms = [
+            // 0 deg, scaled 1.5x, offset
+            ToScreen::through((120.0, 45.0), (121.5, 45.0), (120.0, 46.5)),
+            // 90 deg clockwise, scaled 2x
+            ToScreen::through((640.0, 30.0), (640.0, 32.0), (638.0, 30.0)),
+            // 180 deg, scaled 0.75x
+            ToScreen::through((500.0, 700.0), (499.25, 700.0), (500.0, 699.25)),
+            // 270 deg clockwise, scaled 1.25x
+            ToScreen::through((80.0, 900.0), (80.0, 898.75), (81.25, 900.0)),
+        ];
+        let sample = PagePoint {
+            x: 142.5,
+            y: 318.25,
+        };
+        for map in transforms {
+            let (sx, sy) = map.apply(sample);
+            let recovered = invert_to_screen(map, sx, sy).expect("invertible transform");
+            assert!(
+                (recovered.x - sample.x).abs() < 1e-3 && (recovered.y - sample.y).abs() < 1e-3,
+                "expected {sample:?}, got {recovered:?} for {map:?}"
+            );
+        }
+        // Singular matrix returns None.
+        let singular = ToScreen {
+            m: [0.0, 0.0, 0.0, 0.0, 10.0, 20.0],
+        };
+        assert_eq!(invert_to_screen(singular, 10.0, 20.0), None);
+    }
+
+    #[test]
+    fn margin_icon_solver_scales_with_icon_size_and_respects_custom_icon_pos() {
         let to_screen = ToScreen::through((100.0, 20.0), (101.0, 20.0), (100.0, 21.0));
         let maps = vec![(0, to_screen, 600.0, 800.0)];
 
@@ -698,22 +1637,99 @@ mod tests {
         right_c.id = "c".to_owned();
         right_c.contents = "Legacy right comment".to_owned();
 
-        let slots = compute_margin_icon_slots(&maps, &[(0, vec![left_a, left_b, right_c])]);
-        assert_eq!(slots.len(), 3);
+        // Freely dragged comment placed right in the middle of the page.
+        let mut custom_d = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 100.0, 200.0, 114.0)]),
+            Style::default(),
+            "reader",
+        );
+        custom_d.id = "d".to_owned();
+        custom_d.icon = CommentKind::Tip.pdf_name().to_owned();
+        custom_d.contents = "Custom center icon".to_owned();
+        custom_d.icon_pos = Some(PagePoint { x: 300.0, y: 250.0 });
 
-        let left_slots: Vec<&MarginIconSlot> = slots.iter().filter(|s| s.is_left).collect();
-        let right_slots: Vec<&MarginIconSlot> = slots.iter().filter(|s| !s.is_left).collect();
-        assert_eq!(left_slots.len(), 2);
-        assert_eq!(right_slots.len(), 1);
-        assert!(left_slots[0].x < 100.0, "left icon hugs left page gutter");
-        assert!(
-            right_slots[0].x > 700.0,
-            "right icon hugs right page gutter"
+        let slots = compute_margin_icon_slots(
+            &maps,
+            &[(0, vec![left_a, left_b, right_c, custom_d])],
+            DEFAULT_MARGIN_ICON_SIZE,
         );
-        assert_eq!(right_slots[0].kind, CommentKind::Comment);
+        assert_eq!(slots.len(), 4);
+
+        let btn_size = DEFAULT_MARGIN_ICON_SIZE + MARGIN_BTN_PADDING;
+        let expected_min_spacing = btn_size + MARGIN_SLOT_GAP;
+
+        let auto_left: Vec<&MarginIconSlot> = slots
+            .iter()
+            .filter(|s| !s.custom_positioned && s.is_left)
+            .collect();
+        let auto_right: Vec<&MarginIconSlot> = slots
+            .iter()
+            .filter(|s| !s.custom_positioned && !s.is_left)
+            .collect();
+        let custom = slots
+            .iter()
+            .find(|s| s.target.id == "d")
+            .expect("custom slot present");
+
+        assert_eq!(auto_left.len(), 2);
+        assert_eq!(auto_right.len(), 1);
         assert!(
-            left_slots[1].y - left_slots[0].y >= MARGIN_MIN_SPACING - 1e-3,
-            "nearby icons on the same side stack without overlapping"
+            100.0 - (auto_left[0].x + btn_size) >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
+            "left outer icon must be at least 5mm from left page edge (x={}, btn={btn_size})",
+            auto_left[0].x
         );
+        assert!(
+            auto_right[0].x - 700.0 >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
+            "right outer icon must be at least 5mm from right page edge (x={})",
+            auto_right[0].x
+        );
+        assert_eq!(auto_right[0].kind, CommentKind::Comment);
+
+        // When zoomed in (no outer gutter), both left and right inner icons stay >= 5mm from page edges.
+        let zoomed_screen = ToScreen::through((12.0, 20.0), (14.0, 20.0), (12.0, 22.0));
+        let zoomed_maps = vec![(0, zoomed_screen, 600.0, 800.0)];
+        let mut z_left = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 100.0, 200.0, 114.0)]),
+            Style::default(),
+            "reader",
+        );
+        z_left.id = "zl".to_owned();
+        z_left.contents = "Zoomed left".to_owned();
+        let mut z_right = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(380.0, 200.0, 540.0, 214.0)]),
+            Style::default(),
+            "reader",
+        );
+        z_right.id = "zr".to_owned();
+        z_right.contents = "Zoomed right".to_owned();
+        let zoomed_slots = compute_margin_icon_slots(
+            &zoomed_maps,
+            &[(0, vec![z_left, z_right])],
+            DEFAULT_MARGIN_ICON_SIZE,
+        );
+        let z_left_slot = zoomed_slots.iter().find(|s| s.target.id == "zl").unwrap();
+        let z_right_slot = zoomed_slots.iter().find(|s| s.target.id == "zr").unwrap();
+        let expected_zoomed_gap = MARGIN_EDGE_PAGE_PT * 2.0; // scale = 2.0 (> 18.90 px)
+        assert!(
+            z_left_slot.x - 12.0 >= expected_zoomed_gap - 1e-3,
+            "left inner icon must be at least 5mm from left page edge"
+        );
+        assert!(
+            1212.0 - (z_right_slot.x + btn_size) >= expected_zoomed_gap - 1e-3,
+            "right inner icon must be at least 5mm from right page edge"
+        );
+        assert!(
+            auto_left[1].y - auto_left[0].y >= expected_min_spacing - 1e-3,
+            "nearby icons on the same side stack using scaled 56px spacing"
+        );
+
+        // Custom-positioned icon stays exactly where placed (not snapped to page edge).
+        let (expected_sx, expected_sy) = to_screen.apply(PagePoint { x: 300.0, y: 250.0 });
+        assert!(custom.custom_positioned);
+        assert!((custom.x - (expected_sx - btn_size * 0.5)).abs() < 1e-3);
+        assert!((custom.y - (expected_sy - btn_size * 0.5)).abs() < 1e-3);
     }
 }

@@ -20,12 +20,13 @@ use crate::tabs::{Tone, action_button};
 const QUARTER: f32 = 90.0;
 
 impl AnnotateState {
-    /// Turns the lasso on, putting the pen's eraser away, or off again.
+    /// Turns the lasso on, clearing conflicting pointer tools, or off again.
     pub(crate) fn toggle_lasso(self) {
-        let on = !untracked(|| self.lasso.get());
-        self.lasso.set(on);
-        if on {
-            self.eraser.set(None);
+        if untracked(|| self.lasso.get()) {
+            self.lasso.set(false);
+        } else {
+            self.clear_pointer_tools();
+            self.lasso.set(true);
         }
     }
 

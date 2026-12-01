@@ -4,6 +4,7 @@
 //! dialog and the printer), for O.22; and [`display`] (the system's high contrast), for U.4. The rest of K.19's
 //! services (clipboard, speech, key store, notifications, memory pressure) come with the features that need them.
 
+pub mod app_icon;
 pub mod associations;
 pub mod display;
 pub mod instance;

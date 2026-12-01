@@ -359,18 +359,27 @@ impl LayoutCtx {
 }
 
 /// Lays out a parsed [`MathNode`] and renders an inline baseline-aligned `<svg>` string.
-pub(crate) fn render_inline_svg(node: &MathNode, base_pt: f32) -> String {
+pub(crate) fn render_inline_svg(
+    node: &MathNode,
+    base_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let ctx = LayoutCtx::new(base_pt, Style::Text);
     let mbox = layout_node(node, &ctx);
-    emit_inline_svg(&mbox, ctx.base_pt)
+    emit_inline_svg(&mbox, ctx.base_pt, math_font_family)
 }
 
 /// Lays out a parsed [`MathNode`] and renders a centered `<div class="math-block"><svg>...</svg></div>`
 /// string, scaling down smoothly if the natural equation width exceeds `max_width_pt`.
-pub(crate) fn render_display_svg(node: &MathNode, base_pt: f32, max_width_pt: f32) -> String {
+pub(crate) fn render_display_svg(
+    node: &MathNode,
+    base_pt: f32,
+    max_width_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let ctx = LayoutCtx::new(base_pt, Style::Display);
     let mbox = layout_node(node, &ctx);
-    emit_display_svg(&mbox, ctx.base_pt, max_width_pt)
+    emit_display_svg(&mbox, ctx.base_pt, max_width_pt, math_font_family)
 }
 
 /// Lays out a single [`MathNode`] into a [`MathBox`].
@@ -2531,22 +2540,51 @@ fn finalize_svg_metrics(mbox: &MathBox, base_pt: f32) -> (f32, f32, f32, f32) {
     (w, h, a, d)
 }
 
+/// Sanitizes an optional user-chosen math system font family into a safe SVG `font-family`
+/// attribute value with a `serif` fallback (returns `None` when empty or unset).
+fn sanitize_math_font_attr(math_font_family: Option<&str>) -> Option<String> {
+    let cleaned: String = math_font_family?
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | '<' | '>' | '&' | ';' | ','))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("{trimmed}, serif"))
+    }
+}
+
 /// Serializes a laid-out [`MathBox`] as an inline baseline-aligned `<svg>` tag.
-fn emit_inline_svg(mbox: &MathBox, base_pt: f32) -> String {
+fn emit_inline_svg(mbox: &MathBox, base_pt: f32, math_font_family: Option<&str>) -> String {
     let (w, h, ascent, depth) = finalize_svg_metrics(mbox, base_pt);
+    let custom_serif = sanitize_math_font_attr(math_font_family);
     let mut out = String::with_capacity(256 + mbox.ops.len() * 96);
     let _ = write!(
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.2}pt\" height=\"{h:.2}pt\" viewBox=\"0 0 {w:.2} {h:.2}\" style=\"display:inline;width:{w:.2}pt;height:{h:.2}pt;vertical-align:-{depth:.2}pt;\">"
     );
-    emit_ops(&mut out, &mbox.ops, SVG_HORIZONTAL_PAD_PT, ascent);
+    emit_ops(
+        &mut out,
+        &mbox.ops,
+        SVG_HORIZONTAL_PAD_PT,
+        ascent,
+        custom_serif.as_deref(),
+    );
     out.push_str("</svg>");
     out
 }
 
 /// Serializes a laid-out [`MathBox`] as a centered display `<div class="math-block"><svg>...</svg></div>`.
-fn emit_display_svg(mbox: &MathBox, base_pt: f32, max_width_pt: f32) -> String {
+fn emit_display_svg(
+    mbox: &MathBox,
+    base_pt: f32,
+    max_width_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let (w, h, ascent, _depth) = finalize_svg_metrics(mbox, base_pt);
+    let custom_serif = sanitize_math_font_attr(math_font_family);
     let limit = if max_width_pt.is_finite() && max_width_pt > 20.0 {
         max_width_pt
     } else {
@@ -2564,13 +2602,25 @@ fn emit_display_svg(mbox: &MathBox, base_pt: f32, max_width_pt: f32) -> String {
         out,
         "<div class=\"math-block\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{disp_w:.2}pt\" height=\"{disp_h:.2}pt\" viewBox=\"0 0 {w:.2} {h:.2}\" style=\"display:inline;width:{disp_w:.2}pt;height:{disp_h:.2}pt;\">"
     );
-    emit_ops(&mut out, &mbox.ops, SVG_HORIZONTAL_PAD_PT, ascent);
+    emit_ops(
+        &mut out,
+        &mbox.ops,
+        SVG_HORIZONTAL_PAD_PT,
+        ascent,
+        custom_serif.as_deref(),
+    );
     out.push_str("</svg></div>");
     out
 }
 
 /// Appends XML-safe SVG primitives for `ops`, shifting coordinates by `(origin_x, origin_y)`.
-fn emit_ops(out: &mut String, ops: &[DrawOp], origin_x: f32, origin_y: f32) {
+fn emit_ops(
+    out: &mut String,
+    ops: &[DrawOp],
+    origin_x: f32,
+    origin_y: f32,
+    custom_serif: Option<&str>,
+) {
     for op in ops {
         match op {
             DrawOp::Text {
@@ -2586,10 +2636,13 @@ fn emit_ops(out: &mut String, ops: &[DrawOp], origin_x: f32, origin_y: f32) {
                 let px = finite_or(*x + origin_x, 0.0);
                 let py = finite_or(*y + origin_y, 0.0);
                 let sz = finite_or(*font_size, 12.0).max(1.0);
+                let family_attr = match family {
+                    FontFamily::Serif => custom_serif.unwrap_or(family.as_svg_attr()),
+                    FontFamily::Sans | FontFamily::Mono => family.as_svg_attr(),
+                };
                 let _ = write!(
                     out,
-                    "<text x=\"{px:.2}\" y=\"{py:.2}\" fill=\"{color}\" font-family=\"{}\" font-size=\"{sz:.2}\"",
-                    family.as_svg_attr()
+                    "<text x=\"{px:.2}\" y=\"{py:.2}\" fill=\"{color}\" font-family=\"{family_attr}\" font-size=\"{sz:.2}\""
                 );
                 if *italic {
                     out.push_str(" font-style=\"italic\"");

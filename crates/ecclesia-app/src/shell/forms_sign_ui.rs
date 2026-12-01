@@ -1,10 +1,14 @@
 //! Phase 7 Forms filling, validation, export/import, autofill profiles, flattening, and
 //! digital signature verification/signing/LTV UI (`O.11`–`O.16`, `O.20`).
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ecclesia_core::forms::{AcroForm, FieldKind, FieldValue, FlattenTarget, flatten_pdf_bytes};
+use base64::Engine as _;
+use ecclesia_core::forms::{
+    AcroForm, FieldKind, FieldValue, FlattenTarget, FormField, flatten_pdf_bytes,
+};
 use ecclesia_core::signing::{
     CertRole, CertValidity, DistinguishedName, DocMdpPermission, DocumentEditKind, PadesLevel,
     SignatureAppearance, TrustStore, VisibleAppearance, VisibleSignatureContent, X509Certificate,
@@ -18,15 +22,18 @@ use ecclesia_features::signing::{
     EditGuardDecision, LtvRevocationEvidence, OnlineTimestampConsent, SignaturePanelModel,
     SigningWorkflow, TimestampConfig, evaluate_edit_guard, extract_signed_revision,
 };
+use ecclesia_mupdf::{PagePoint, PageRect};
 use ed25519_dalek::SigningKey;
-use nsh_base::{input, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
+use crate::bookmarks::field;
 use crate::editing::show_message;
+use crate::forms_overlay::{apply_updated_pdf_bytes_live, commit_form_to_live_pdf};
 use crate::list_dialog::{card, list_dialog};
-use crate::panes::Panes;
+use crate::panes::{Pane, Panes};
 use crate::settings::{self, Live, write_atomically};
 use crate::settings_window::{segment_owned, segmented};
 use crate::workspaces::Workspaces;
@@ -35,6 +42,16 @@ use crate::workspaces::Workspaces;
 pub(crate) const TSA_REMOTE_CONSENT: &str = "tsa_remote_consent";
 /// `settings.toml` key storing an optional remote TSA URL (`O.14` / `O.20`).
 pub(crate) const TSA_REMOTE_URL: &str = "tsa_remote_url";
+
+/// Logical dimensions of the interactive handwritten signature drawing pad inside the signing modal.
+const SIGN_PAD_W: f32 = 340.0;
+const SIGN_PAD_H: f32 = 88.0;
+
+/// High-contrast paper ink used for the signature preview and drawing pad (readable in Light & Dark modes).
+const SIGN_PAPER_INK: u32 = 0x0F_172A;
+const SIGN_PAPER_MUTED: u32 = 0x47_5569;
+const SIGN_AMBER_BORDER: u32 = 0xD9_7706;
+const SIGN_GREEN_BORDER: u32 = 0x16_A34A;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -64,6 +81,25 @@ pub(crate) enum FormsTab {
     ExchangeAndProfiles,
 }
 
+/// Visual appearance style inside the Digital Signatures wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SignatureStyle {
+    /// Typed signer name rendered with Helvetica inside the signature box.
+    #[default]
+    Typed,
+    /// Freehand handwritten strokes drawn on the signature pad.
+    Handwritten,
+}
+
+/// Pre-targeted PDF signature form field (e.g. clicked directly on the page or in Forms Fill tab).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SignTarget {
+    pub(crate) field_name: String,
+    pub(crate) page: usize,
+    pub(crate) rect: PageRect,
+    pub(crate) already_signed: bool,
+}
+
 /// Lazily allocated reactive state backing Forms and Digital Signatures dialogs.
 #[derive(Clone, Copy)]
 struct FormsSignInner {
@@ -76,6 +112,12 @@ struct FormsSignInner {
     forms_status: Signal<String>,
     sig_panel: Stored<Option<SignaturePanelModel>>,
     sig_rev: Signal<u64>,
+    sign_target: Signal<Option<SignTarget>>,
+    available_sig_fields: Stored<Vec<SignTarget>>,
+    sign_style: Signal<SignatureStyle>,
+    drawn_strokes: Stored<Vec<Vec<PagePoint>>>,
+    drawing_active: Signal<bool>,
+    draw_rev: Signal<u64>,
     signer_name: Signal<String>,
     sign_reason: Signal<String>,
     sign_location: Signal<String>,
@@ -96,6 +138,12 @@ impl FormsSignInner {
             forms_status: signal(String::new()),
             sig_panel: stored(None),
             sig_rev: signal(0),
+            sign_target: signal(None),
+            available_sig_fields: stored(Vec::new()),
+            sign_style: signal(SignatureStyle::Typed),
+            drawn_strokes: stored(Vec::new()),
+            drawing_active: signal(false),
+            draw_rev: signal(0),
             signer_name: signal("Document Signer".to_owned()),
             sign_reason: signal("Approved".to_owned()),
             sign_location: signal(String::new()),
@@ -106,13 +154,14 @@ impl FormsSignInner {
     }
 }
 
-/// Persistent UI state for Forms & Digital Signatures dialogs.
+/// Persistent UI state for Forms & Digital Signatures dialogs and on-page form editing focus.
 /// Heavy dialog signals and session/signature stores are deferred until first open.
 #[derive(Clone, Copy)]
 pub(crate) struct FormsSignUiState {
     owner: Owner,
     forms_open: Signal<bool>,
     signatures_open: Signal<bool>,
+    inline_editing: Signal<bool>,
     inner: Stored<Option<FormsSignInner>>,
 }
 
@@ -123,6 +172,7 @@ impl FormsSignUiState {
             owner: Owner::current(),
             forms_open: signal(false),
             signatures_open: signal(false),
+            inline_editing: signal(false),
             inner: stored(None),
         }
     }
@@ -137,13 +187,26 @@ impl FormsSignUiState {
         self.forms_open.get() || self.signatures_open.get()
     }
 
+    /// True while an on-page AcroForm text input or choice dropdown has keyboard focus (tracked).
+    pub(crate) fn is_inline_editing(self) -> bool {
+        self.inline_editing.get()
+    }
+
+    /// Updates whether an on-page AcroForm widget is currently capturing keyboard input.
+    pub(crate) fn set_inline_editing(self, editing: bool) {
+        if untracked(|| self.inline_editing.get()) != editing {
+            self.inline_editing.set(editing);
+        }
+    }
+
     /// Opens the Forms dialog and loads the active PDF's AcroForm (`O.11`–`O.12`).
     pub(crate) fn open_forms(self, panes: Panes) {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
+        let resolved = crate::expdf::resolve_open_path(&path);
         let inner = self.ensure_initialized();
-        let bytes = std::fs::read(&path).unwrap_or_default();
+        let bytes = std::fs::read(&resolved).unwrap_or_default();
         match AcroForm::from_pdf_bytes(&bytes) {
             Ok(form) => {
                 let session = FormSession::new(form);
@@ -176,6 +239,7 @@ impl FormsSignUiState {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
+        let resolved = crate::expdf::resolve_open_path(&path);
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -190,7 +254,7 @@ impl FormsSignUiState {
                 return;
             };
             let res = blocking(move || {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(&resolved).map_err(|e| e.to_string())?;
                 let flat = flatten_pdf_bytes(&bytes, FlattenTarget::FormsOnly)
                     .map_err(|e| e.to_string())?;
                 write_atomically(&dest, &flat).map_err(|e| e.to_string())?;
@@ -213,42 +277,180 @@ impl FormsSignUiState {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
+        let resolved = crate::expdf::resolve_open_path(&path);
         let inner = self.ensure_initialized();
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        let store = TrustStore::new();
-        match SignaturePanelModel::inspect(&bytes, &store) {
-            Ok(panel) => {
-                inner.sig_panel.with(|slot| *slot = Some(panel));
-                inner.sig_status.set(String::new());
-            }
-            Err(err) => {
-                inner.sig_panel.with(|slot| *slot = None);
-                inner.sig_status.set(err.to_string());
-            }
-        }
-        inner.sig_rev.update(|r| *r = r.wrapping_add(1));
+        refresh_signatures_state(inner, &resolved);
+        // Auto-select the first unsigned visible signature form field when present.
+        let default_target = inner
+            .available_sig_fields
+            .with(|fields| fields.iter().find(|f| !f.already_signed).cloned());
+        inner.sign_target.set(default_target);
+        inner.sign_visible.set(true);
+        self.signatures_open.set(true);
+    }
+
+    /// Opens the Digital Signatures dialog pre-targeted at a specific PDF signature form field
+    /// (invoked directly from the on-page signature badge or the Forms Fill tab).
+    pub(crate) fn open_sign_field(
+        self,
+        pane: Pane,
+        field_name: String,
+        page: usize,
+        rect: PageRect,
+        already_signed: bool,
+    ) {
+        let Some(path) = untracked(|| pane.tabs.shown_path()) else {
+            return;
+        };
+        let resolved = crate::expdf::resolve_open_path(&path);
+        let inner = self.ensure_initialized();
+        refresh_signatures_state(inner, &resolved);
+        inner.sign_target.set(Some(SignTarget {
+            field_name,
+            page,
+            rect,
+            already_signed,
+        }));
+        inner.sign_visible.set(true);
+        self.forms_open.set(false);
         self.signatures_open.set(true);
     }
 }
 
-fn field_value_display(field: &ecclesia_core::forms::FormField) -> String {
-    match &field.value {
-        FieldValue::None => String::new(),
-        FieldValue::Text(s) => s.clone(),
-        FieldValue::Boolean(b) => {
-            if *b {
-                "true".to_owned()
+fn collect_signature_targets(bytes: &[u8]) -> Vec<SignTarget> {
+    let Ok(form) = AcroForm::from_pdf_bytes(bytes) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    for f in form.fields() {
+        if let FieldKind::Signature { signed, .. } = &f.kind {
+            if let Some(widget) = f.widgets.first() {
+                let w = (widget.rect.x1 - widget.rect.x0).abs();
+                let h = (widget.rect.y1 - widget.rect.y0).abs();
+                let rect = if w >= 2.0 && h >= 2.0 {
+                    widget.rect
+                } else {
+                    PageRect {
+                        x0: 40.0,
+                        y0: 40.0,
+                        x1: 240.0,
+                        y1: 96.0,
+                    }
+                };
+                targets.push(SignTarget {
+                    field_name: f.name.clone(),
+                    page: widget.page,
+                    rect,
+                    already_signed: *signed,
+                });
             } else {
-                "false".to_owned()
+                targets.push(SignTarget {
+                    field_name: f.name.clone(),
+                    page: 0,
+                    rect: PageRect {
+                        x0: 40.0,
+                        y0: 40.0,
+                        x1: 240.0,
+                        y1: 96.0,
+                    },
+                    already_signed: *signed,
+                });
             }
         }
-        FieldValue::Choice(v) => v.join(", "),
+    }
+    targets
+}
+
+fn refresh_signatures_state(inner: FormsSignInner, resolved: &std::path::Path) {
+    let bytes = std::fs::read(resolved).unwrap_or_default();
+    let store = TrustStore::new();
+    match SignaturePanelModel::inspect(&bytes, &store) {
+        Ok(panel) => {
+            inner.sig_panel.with(|slot| *slot = Some(panel));
+            inner.sig_status.set(String::new());
+        }
+        Err(err) => {
+            inner.sig_panel.with(|slot| *slot = None);
+            inner.sig_status.set(err.to_string());
+        }
+    }
+    let sig_fields = collect_signature_targets(&bytes);
+    inner.available_sig_fields.with(|slot| *slot = sig_fields);
+    inner.sig_rev.update(|r| *r = r.wrapping_add(1));
+}
+
+fn field_value_display(field: &FormField) -> String {
+    match &field.kind {
+        FieldKind::Signature {
+            signed,
+            signer_name,
+        } => {
+            if *signed {
+                signer_name
+                    .clone()
+                    .unwrap_or_else(|| t!("forms.sig.signed_badge"))
+            } else {
+                String::new()
+            }
+        }
+        _ => match &field.value {
+            FieldValue::None => String::new(),
+            FieldValue::Text(s) => s.clone(),
+            FieldValue::Boolean(b) => {
+                if *b {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
+            FieldValue::Choice(v) => v.join(", "),
+        },
+    }
+}
+
+fn field_list_label(field: &FormField) -> String {
+    let unsigned_tag = if matches!(field.kind, FieldKind::Signature { signed: false, .. }) {
+        t!("forms.sig.sign_here")
+    } else {
+        String::new()
+    };
+    field_list_label_with(field, &unsigned_tag)
+}
+
+fn field_list_label_with(field: &FormField, unsigned_tag: &str) -> String {
+    match &field.kind {
+        FieldKind::Signature {
+            signed: true,
+            signer_name,
+        } => {
+            let who = signer_name.as_deref().unwrap_or("Signed");
+            format!("✓ {} [{}]", field.name, who)
+        }
+        FieldKind::Signature { signed: false, .. } => {
+            format!("✍ {} [{}]", field.name, unsigned_tag)
+        }
+        FieldKind::Checkbox { .. } => {
+            let mark = if matches!(field.value, FieldValue::Boolean(true)) {
+                "☑"
+            } else {
+                "☐"
+            };
+            format!("{mark} {}", field.name)
+        }
+        _ => {
+            let disp = field_value_display(field);
+            format!(
+                "{}: {}",
+                field.name,
+                if disp.is_empty() { "—" } else { &disp }
+            )
+        }
     }
 }
 
 fn parse_value_for_field(kind: &FieldKind, raw: &str) -> FieldValue {
     match kind {
-        FieldKind::Checkbox { .. } | FieldKind::RadioGroup { .. } => {
+        FieldKind::Checkbox { .. } => {
             let trimmed = raw.trim();
             FieldValue::Boolean(
                 trimmed.eq_ignore_ascii_case("true")
@@ -257,16 +459,76 @@ fn parse_value_for_field(kind: &FieldKind, raw: &str) -> FieldValue {
                     || trimmed.eq_ignore_ascii_case("on"),
             )
         }
+        FieldKind::RadioGroup { .. } => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                FieldValue::None
+            } else {
+                FieldValue::Text(trimmed.to_owned())
+            }
+        }
         FieldKind::Choice { .. } => {
             let items: Vec<String> = raw
                 .split(',')
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
-            FieldValue::Choice(items)
+            if items.is_empty() {
+                FieldValue::None
+            } else {
+                FieldValue::Choice(items)
+            }
+        }
+        FieldKind::Text { .. } => {
+            if raw.is_empty() {
+                FieldValue::None
+            } else {
+                FieldValue::Text(raw.to_owned())
+            }
         }
         _ => FieldValue::Text(raw.to_owned()),
     }
+}
+
+/// Encodes normalized `[0..1] × [0..1]` handwritten strokes as a crisp inline SVG data URI for
+/// live rendering in the Digital Signatures drawing pad.
+fn signature_strokes_svg_data_uri(strokes: &[Vec<PagePoint>], width: f32, height: f32) -> String {
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0} {height:.0}" width="{width:.0}" height="{height:.0}">"#
+    );
+    let _ = write!(
+        svg,
+        r##"<line x1="12" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#CBD5E1" stroke-width="1" stroke-dasharray="4 3"/>"##,
+        height - 18.0,
+        width - 12.0,
+        height - 18.0
+    );
+    for stroke in strokes {
+        if let Some((first, rest)) = stroke.split_first() {
+            let mut path = format!("M {:.1} {:.1}", first.x * width, first.y * height);
+            if rest.is_empty() {
+                let _ = write!(
+                    path,
+                    " L {:.1} {:.1}",
+                    first.x * width + 0.5,
+                    first.y * height + 0.5
+                );
+            } else {
+                for pt in rest {
+                    let _ = write!(path, " L {:.1} {:.1}", pt.x * width, pt.y * height);
+                }
+            }
+            let _ = write!(
+                svg,
+                r##"<path d="{path}" fill="none" stroke="#0F172A" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"##
+            );
+        }
+    }
+    svg.push_str("</svg>");
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+    )
 }
 
 /// Renders open Forms and Signatures modals.
@@ -309,14 +571,29 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
             move || state.forms_tab.set(FormsTab::ExchangeAndProfiles),
         ));
 
+    let apply_live = move || {
+        let Some(session) = state.form_session.with(|s| s.clone()) else {
+            return;
+        };
+        match commit_form_to_live_pdf(panes.active(), session.form(), None) {
+            Ok(()) => {
+                state.forms_status.set(t!("forms.saved"));
+            }
+            Err(err) => {
+                state.forms_status.set(err);
+            }
+        }
+    };
+
     let save_pdf = move || {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
+        let resolved = crate::expdf::resolve_open_path(&path);
         let Some(session) = state.form_session.with(|s| s.clone()) else {
             return;
         };
-        let orig = std::fs::read(&path).unwrap_or_default();
+        let orig = std::fs::read(&resolved).unwrap_or_default();
         if let Ok(EditGuardDecision::WarnUser { reason, .. }) =
             evaluate_edit_guard(&orig, &DocumentEditKind::FormFill { field_name: None })
         {
@@ -352,8 +629,8 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
 
     let body = card(
         view()
-            .w(px(640.0))
-            .max_h(px(540.0))
+            .w(px(660.0))
+            .max_h(px(560.0))
             .gap_3()
             .child(tabs)
             .child(when(
@@ -362,7 +639,7 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
             ))
             .child(when(
                 move || state.forms_tab.get() == FormsTab::Fill,
-                move || forms_fill_body(state),
+                move || forms_fill_body(ui, state, panes),
             ))
             .child(when(
                 move || state.forms_tab.get() == FormsTab::ExchangeAndProfiles,
@@ -371,12 +648,14 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .justify_end()
                     .gap_2()
                     .child(pill_button(t!("forms.flatten.button"), false, move || {
                         ui.flatten_forms(panes);
                     }))
-                    .child(pill_button(t!("forms.save_pdf"), true, save_pdf))
+                    .child(pill_button(t!("forms.save_pdf"), false, save_pdf))
+                    .child(pill_button(t!("forms.apply_live"), true, apply_live))
                     .child(pill_button(t!("action.close"), false, close)),
             ),
     );
@@ -384,9 +663,10 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
     list_dialog(t!("forms.title"), close, body)
 }
 
-fn forms_fill_body(state: FormsSignInner) -> impl IntoElement {
+fn forms_fill_body(ui: FormsSignUiState, state: FormsSignInner, panes: Panes) -> impl IntoElement {
     let apply_active = move || {
         let val_str = state.field_value_draft.get_untracked();
+        let mut committed_form: Option<(AcroForm, String)> = None;
         state.form_session.with(|opt| {
             let Some(session) = opt else {
                 return;
@@ -402,11 +682,45 @@ fn forms_fill_body(state: FormsSignInner) -> impl IntoElement {
                             "forms.recalculated",
                             count = report.updated_fields.len()
                         ));
+                        committed_form = Some((session.form().clone(), name));
                     }
                     Err(err) => state.forms_status.set(err.to_string()),
                 }
             }
         });
+        if let Some((form, fname)) = committed_form
+            && let Err(err) = commit_form_to_live_pdf(panes.active(), &form, Some(fname))
+        {
+            state.forms_status.set(err);
+        }
+        state.form_rev.update(|r| *r = r.wrapping_add(1));
+    };
+
+    let apply_direct_value = move |name: String, val: FieldValue| {
+        let mut committed_form: Option<AcroForm> = None;
+        state.form_session.with(|opt| {
+            let Some(session) = opt else {
+                return;
+            };
+            match session.set_field(&name, val) {
+                Ok(report) => {
+                    state.forms_status.set(t!(
+                        "forms.recalculated",
+                        count = report.updated_fields.len()
+                    ));
+                    if let Some(f) = session.form().field(&name) {
+                        state.field_value_draft.set(field_value_display(f));
+                    }
+                    committed_form = Some(session.form().clone());
+                }
+                Err(err) => state.forms_status.set(err.to_string()),
+            }
+        });
+        if let Some(form) = committed_form
+            && let Err(err) = commit_form_to_live_pdf(panes.active(), &form, Some(name))
+        {
+            state.forms_status.set(err);
+        }
         state.form_rev.update(|r| *r = r.wrapping_add(1));
     };
 
@@ -451,13 +765,244 @@ fn forms_fill_body(state: FormsSignInner) -> impl IntoElement {
     };
 
     let reset_all = move || {
+        let mut committed_form: Option<AcroForm> = None;
         state.form_session.with(|opt| {
             if let Some(session) = opt {
                 let _ = session.reset_to_defaults();
+                if let Some(active) = session.active_field()
+                    && let Some(f) = session.form().field(active)
+                {
+                    state.field_value_draft.set(field_value_display(f));
+                }
+                committed_form = Some(session.form().clone());
             }
         });
+        if let Some(form) = committed_form
+            && let Err(err) = commit_form_to_live_pdf(panes.active(), &form, None)
+        {
+            state.forms_status.set(err);
+        }
         state.form_rev.update(|r| *r = r.wrapping_add(1));
     };
+
+    let active_editor = dynamic(move || {
+        let _rev = state.form_rev.get();
+        let active_field = state.form_session.with(|opt| {
+            opt.as_ref()
+                .and_then(|s| s.active_field().and_then(|n| s.form().field(n)).cloned())
+        });
+        let Some(f) = active_field else {
+            return view().into_element();
+        };
+
+        let fname = f.name.clone();
+        match f.kind.clone() {
+            FieldKind::Signature {
+                signed,
+                signer_name,
+            } => {
+                let (page, rect) = f.widgets.first().map_or(
+                    (
+                        0usize,
+                        PageRect {
+                            x0: 40.0,
+                            y0: 40.0,
+                            x1: 240.0,
+                            y1: 96.0,
+                        },
+                    ),
+                    |w| (w.page, w.rect),
+                );
+                let border_hex = if signed {
+                    SIGN_GREEN_BORDER
+                } else {
+                    SIGN_AMBER_BORDER
+                };
+                let status_line = if signed {
+                    let who = signer_name.as_deref().unwrap_or("Signer");
+                    t!("forms.sig.signed_tooltip", name = who)
+                } else {
+                    t!("forms.sig.unsigned_tooltip", field = fname.clone())
+                };
+                let btn_label = if signed {
+                    t!("forms.sig.inspect_field")
+                } else {
+                    t!("forms.sig.sign_field")
+                };
+                view()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .border_2()
+                    .border_color(Hsla::from(rgb(border_hex)))
+                    .bg(move || theme().card)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap_1()
+                            .child(
+                                text(format!("✍ {fname}"))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(status_line)
+                                    .text_size(px(11.5))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(pill_button(btn_label, true, move || {
+                        ui.open_sign_field(panes.active(), fname.clone(), page, rect, signed);
+                    }))
+                    .into_element()
+            }
+            FieldKind::Checkbox { .. } => {
+                let checked = matches!(f.value, FieldValue::Boolean(true));
+                let fname_toggle = fname.clone();
+                view()
+                    .p_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        text(format!("{} ({})", fname, if checked { "☑" } else { "☐" }))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(pill_button(
+                        if checked {
+                            t!("forms.checkbox.checked")
+                        } else {
+                            t!("forms.checkbox.unchecked")
+                        },
+                        checked,
+                        move || {
+                            apply_direct_value(fname_toggle.clone(), FieldValue::Boolean(!checked))
+                        },
+                    ))
+                    .into_element()
+            }
+            FieldKind::RadioGroup { options } => {
+                let selected = match &f.value {
+                    FieldValue::Text(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let mut row = view().flex_row().flex_wrap().items_center().gap_2().child(
+                    text(format!("{fname}:"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                );
+                for opt in options {
+                    let on = opt.on_state.clone();
+                    let caption = opt.caption.unwrap_or_else(|| on.clone());
+                    let is_sel = selected.as_deref() == Some(on.as_str());
+                    let fname_pick = fname.clone();
+                    row = row.child(pill_button(caption, is_sel, move || {
+                        apply_direct_value(fname_pick.clone(), FieldValue::Text(on.clone()));
+                    }));
+                }
+                row.into_element()
+            }
+            FieldKind::Choice {
+                options,
+                editable,
+                multi_select,
+                ..
+            } => {
+                let current_items: Vec<String> = match &f.value {
+                    FieldValue::Choice(v) => v.clone(),
+                    FieldValue::Text(s) if !s.is_empty() => vec![s.clone()],
+                    _ => Vec::new(),
+                };
+                let mut container = view().gap_2();
+                let mut chips = view().flex_row().flex_wrap().items_center().gap_1().child(
+                    text(format!("{fname}:"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                );
+                for opt in options {
+                    let exp = opt.export_value.clone();
+                    let disp = opt.display_label.clone();
+                    let is_sel = current_items
+                        .iter()
+                        .any(|s| s == &opt.export_value || s == &opt.display_label);
+                    let cur = current_items.clone();
+                    let fname_pick = fname.clone();
+                    chips = chips.child(pill_button(disp, is_sel, move || {
+                        let next = if multi_select {
+                            let mut v = cur.clone();
+                            if let Some(pos) = v.iter().position(|s| s == &exp) {
+                                v.remove(pos);
+                            } else {
+                                v.push(exp.clone());
+                            }
+                            v
+                        } else {
+                            vec![exp.clone()]
+                        };
+                        let val = if next.is_empty() {
+                            FieldValue::None
+                        } else {
+                            FieldValue::Choice(next)
+                        };
+                        apply_direct_value(fname_pick.clone(), val);
+                    }));
+                }
+                container = container.child(chips);
+                if editable {
+                    container = container.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                field(
+                                    input()
+                                        .value(move || state.field_value_draft.get())
+                                        .on_change(move |v: &str| {
+                                            state.field_value_draft.set(v.to_owned())
+                                        })
+                                        .on_submit(move |_: &str| apply_active())
+                                        .placeholder(t!("forms.value_placeholder"))
+                                        .label(t!("forms.value_label")),
+                                )
+                                .flex_1(),
+                            )
+                            .child(pill_button(t!("forms.apply_field"), true, apply_active)),
+                    );
+                }
+                container.into_element()
+            }
+            _ => view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    field(
+                        input()
+                            .value(move || state.field_value_draft.get())
+                            .on_change(move |v: &str| state.field_value_draft.set(v.to_owned()))
+                            .on_submit(move |_: &str| apply_active())
+                            .placeholder(t!("forms.value_placeholder"))
+                            .label(t!("forms.value_label")),
+                    )
+                    .flex_1(),
+                )
+                .child(pill_button(t!("forms.apply_field"), true, apply_active))
+                .into_element(),
+        }
+    });
 
     view()
         .gap_2()
@@ -475,27 +1020,7 @@ fn forms_fill_body(state: FormsSignInner) -> impl IntoElement {
                 .child(pill_button(t!("forms.validate"), false, validate_all))
                 .child(pill_button(t!("forms.reset"), false, reset_all)),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    input()
-                        .value(move || state.field_value_draft.get())
-                        .on_change(move |v: &str| state.field_value_draft.set(v.to_owned()))
-                        .on_submit(move |_: &str| apply_active())
-                        .placeholder(t!("forms.value_placeholder"))
-                        .label(t!("forms.value_label"))
-                        .flex_1()
-                        .h(px(34.0))
-                        .px_3()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().input),
-                )
-                .child(pill_button(t!("forms.apply_field"), true, apply_active)),
-        )
+        .child(active_editor)
         .child(scroll().max_h(px(230.0)).child(dynamic(move || {
             let _rev = state.form_rev.get();
             let Some(session) = state.form_session.with(|s| s.clone()) else {
@@ -506,9 +1031,8 @@ fn forms_fill_body(state: FormsSignInner) -> impl IntoElement {
             for f in session.form().tab_ordered_fields() {
                 let fname = f.name.clone();
                 let is_active = active.as_deref() == Some(fname.as_str());
-                let disp = field_value_display(f);
-                let val_for_pick = disp.clone();
-                let label = format!("{}: {}", fname, if disp.is_empty() { "—" } else { &disp });
+                let val_for_pick = field_value_display(f);
+                let label = field_list_label(f);
                 list = list.child(pill_button(label, is_active, move || {
                     state.form_session.with(|opt| {
                         if let Some(s) = opt {
@@ -737,6 +1261,151 @@ fn forms_exchange_body(state: FormsSignInner) -> impl IntoElement {
         })))
 }
 
+struct SignExecutionParams {
+    bytes: Vec<u8>,
+    signer: String,
+    reason: String,
+    location: String,
+    visible: bool,
+    style: SignatureStyle,
+    strokes: Vec<Vec<PagePoint>>,
+    target: Option<SignTarget>,
+    tsa_consent: OnlineTimestampConsent,
+    tsa_url: String,
+}
+
+fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String> {
+    let dir = signing_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let now = now_secs();
+    let seed: [u8; 32] = {
+        let key_path = dir.join("default-ed25519.key");
+        if let Ok(raw) = std::fs::read(&key_path)
+            && raw.len() == 32
+        {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            arr
+        } else {
+            let arr = [0x42u8; 32];
+            let _ = write_atomically(&key_path, arr);
+            arr
+        }
+    };
+    let key = SigningKey::from_bytes(&seed);
+    let signer_name = if params.signer.trim().is_empty() {
+        "Document Signer".to_owned()
+    } else {
+        params.signer.trim().to_owned()
+    };
+    let cert = X509Certificate::issue_ed25519(
+        &DistinguishedName {
+            common_name: signer_name.clone(),
+            organization: Some("EcclesiaPDF".to_owned()),
+            country: Some("US".to_owned()),
+        },
+        &key.verifying_key(),
+        None,
+        &key,
+        CertValidity {
+            not_before: now.saturating_sub(60),
+            not_after: now.saturating_add(365 * 24 * 3600),
+        },
+        CertRole::EndEntity,
+        1,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (field_name, page, rect) = match &params.target {
+        Some(t) => (t.field_name.clone(), t.page, t.rect),
+        None => (
+            format!("Sig_{now}"),
+            0,
+            PageRect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 240.0,
+                y1: 96.0,
+            },
+        ),
+    };
+
+    let appearance = if params.visible {
+        let content = match params.style {
+            SignatureStyle::Handwritten if !params.strokes.is_empty() => {
+                VisibleSignatureContent::Handwritten {
+                    strokes: params.strokes,
+                    stroke_width: 2.2,
+                }
+            }
+            _ => VisibleSignatureContent::Typed {
+                text: signer_name.clone(),
+                font_name: "Helv".to_owned(),
+            },
+        };
+        let caption_text = if params.reason.trim().is_empty() {
+            Some(format!("Signed by {signer_name}"))
+        } else {
+            Some(format!("{} — {}", signer_name, params.reason.trim()))
+        };
+        SignatureAppearance::Visible(VisibleAppearance {
+            page,
+            rect,
+            content,
+            caption: caption_text,
+        })
+    } else {
+        SignatureAppearance::Invisible
+    };
+
+    let tsa_cfg = if !params.tsa_url.trim().is_empty()
+        && params.tsa_consent == OnlineTimestampConsent::Allowed
+    {
+        TimestampConfig::Remote {
+            url: params.tsa_url,
+            consent: params.tsa_consent,
+        }
+    } else {
+        TimestampConfig::None
+    };
+
+    let wf = SigningWorkflow {
+        signer_cert: &cert,
+        chain_certs: &[],
+        signing_key: &key,
+        field_name,
+        reason: (!params.reason.trim().is_empty()).then_some(params.reason),
+        location: (!params.location.trim().is_empty()).then_some(params.location),
+        signing_time: now,
+        appearance,
+        certification: Some(DocMdpPermission::FormFillAndSign),
+        timestamp: tsa_cfg,
+        ltv_revocation: Some(LtvRevocationEvidence::default()),
+    };
+    wf.execute(&params.bytes).map_err(|e| e.to_string())
+}
+
+fn collect_sign_params(state: FormsSignInner, live: Live, bytes: Vec<u8>) -> SignExecutionParams {
+    let tsa_consent = if live.read(|s| s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)) {
+        OnlineTimestampConsent::Allowed
+    } else {
+        OnlineTimestampConsent::Denied
+    };
+    let tsa_url = live.read(|s| s.text(TSA_REMOTE_URL).unwrap_or_default().to_owned());
+    SignExecutionParams {
+        bytes,
+        signer: state.signer_name.get_untracked(),
+        reason: state.sign_reason.get_untracked(),
+        location: state.sign_location.get_untracked(),
+        visible: state.sign_visible.get_untracked(),
+        style: state.sign_style.get_untracked(),
+        strokes: state.drawn_strokes.with(|v| v.clone()),
+        target: state.sign_target.get_untracked(),
+        tsa_consent,
+        tsa_url,
+    }
+}
+
 fn signatures_dialog(
     state: FormsSignUiState,
     panes: Panes,
@@ -744,23 +1413,54 @@ fn signatures_dialog(
     live: Live,
 ) -> impl IntoElement {
     let close = move || state.signatures_open.set(false);
+    let ui = state;
     let state = state.ensure_initialized();
 
-    let sign_now = move || {
+    let sign_in_place = move || {
+        let pane = panes.active();
+        let Some(path) = pane.tabs.shown_path() else {
+            return;
+        };
+        let resolved = crate::expdf::resolve_open_path(&path);
+        if let Some(doc) = pane.editing.document()
+            && doc.has_unsaved_changes()
+        {
+            let _ = doc.save();
+        }
+        let Ok(bytes) = std::fs::read(&resolved) else {
+            state
+                .sig_status
+                .set("Could not read active PDF file".to_owned());
+            return;
+        };
+        let params = collect_sign_params(state, live, bytes);
+        spawn(async move {
+            let res = blocking(move || execute_signing_bytes(params)).await;
+            match res {
+                Ok(Ok(signed_bytes)) => {
+                    match apply_updated_pdf_bytes_live(pane, &resolved, &signed_bytes) {
+                        Ok(()) => {
+                            refresh_signatures_state(state, &resolved);
+                            state.sign_target.set(None);
+                            state
+                                .sig_status
+                                .set(t!("sign.signed_ok", path = resolved.to_string_lossy()));
+                            ui.signatures_open.set(false);
+                        }
+                        Err(err) => state.sig_status.set(err),
+                    }
+                }
+                Ok(Err(err)) => state.sig_status.set(err),
+                Err(err) => state.sig_status.set(err.to_string()),
+            }
+        });
+    };
+
+    let sign_save_copy = move || {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let signer = state.signer_name.get_untracked();
-        let reason = state.sign_reason.get_untracked();
-        let location = state.sign_location.get_untracked();
-        let visible = state.sign_visible.get_untracked();
-        let tsa_consent = if live.read(|s| s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)) {
-            OnlineTimestampConsent::Allowed
-        } else {
-            OnlineTimestampConsent::Denied
-        };
-        let tsa_url = live.read(|s| s.text(TSA_REMOTE_URL).unwrap_or_default().to_owned());
-
+        let resolved = crate::expdf::resolve_open_path(&path);
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -774,85 +1474,15 @@ fn signatures_dialog(
             let Ok(Some(dest)) = answer.await else {
                 return;
             };
+            let Ok(bytes) = std::fs::read(&resolved) else {
+                state
+                    .sig_status
+                    .set("Could not read active PDF file".to_owned());
+                return;
+            };
+            let params = collect_sign_params(state, live, bytes);
             let res = blocking(move || {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let dir = signing_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let now = now_secs();
-                let seed: [u8; 32] = {
-                    let key_path = dir.join("default-ed25519.key");
-                    if let Ok(raw) = std::fs::read(&key_path)
-                        && raw.len() == 32
-                    {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&raw);
-                        arr
-                    } else {
-                        let arr = [0x42u8; 32];
-                        let _ = write_atomically(&key_path, arr);
-                        arr
-                    }
-                };
-                let key = SigningKey::from_bytes(&seed);
-                let cert = X509Certificate::issue_ed25519(
-                    &DistinguishedName {
-                        common_name: signer.clone(),
-                        organization: Some("EcclesiaPDF".to_owned()),
-                        country: Some("US".to_owned()),
-                    },
-                    &key.verifying_key(),
-                    None,
-                    &key,
-                    CertValidity {
-                        not_before: now.saturating_sub(60),
-                        not_after: now.saturating_add(365 * 24 * 3600),
-                    },
-                    CertRole::EndEntity,
-                    1,
-                )
-                .map_err(|e| e.to_string())?;
-                let appearance = if visible {
-                    SignatureAppearance::Visible(VisibleAppearance {
-                        page: 0,
-                        rect: ecclesia_mupdf::PageRect {
-                            x0: 40.0,
-                            y0: 40.0,
-                            x1: 240.0,
-                            y1: 96.0,
-                        },
-                        content: VisibleSignatureContent::Typed {
-                            text: signer.clone(),
-                            font_name: "Helv".to_owned(),
-                        },
-                        caption: Some(reason.clone()),
-                    })
-                } else {
-                    SignatureAppearance::Invisible
-                };
-                let tsa_cfg = if !tsa_url.trim().is_empty()
-                    && tsa_consent == OnlineTimestampConsent::Allowed
-                {
-                    TimestampConfig::Remote {
-                        url: tsa_url,
-                        consent: tsa_consent,
-                    }
-                } else {
-                    TimestampConfig::None
-                };
-                let wf = SigningWorkflow {
-                    signer_cert: &cert,
-                    chain_certs: &[],
-                    signing_key: &key,
-                    field_name: format!("Sig_{now}"),
-                    reason: (!reason.trim().is_empty()).then_some(reason),
-                    location: (!location.trim().is_empty()).then_some(location),
-                    signing_time: now,
-                    appearance,
-                    certification: Some(DocMdpPermission::FormFillAndSign),
-                    timestamp: tsa_cfg,
-                    ltv_revocation: Some(LtvRevocationEvidence::default()),
-                };
-                let signed = wf.execute(&bytes).map_err(|e| e.to_string())?;
+                let signed = execute_signing_bytes(params)?;
                 write_atomically(&dest, &signed).map_err(|e| e.to_string())?;
                 Ok::<_, String>(dest)
             })
@@ -870,16 +1500,267 @@ fn signatures_dialog(
         });
     };
 
+    let target_selector = dynamic(move || {
+        let _rev = state.sig_rev.get();
+        let active_target = state.sign_target.get();
+        let available = state.available_sig_fields.with(|v| v.clone());
+        if active_target.is_none() && available.is_empty() {
+            return view().into_element();
+        }
+        let mut section = view()
+            .p_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(Hsla::from(rgb(SIGN_AMBER_BORDER)))
+            .bg(move || theme().card)
+            .gap_2();
+
+        if let Some(target) = active_target.clone() {
+            section = section.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        text(t!(
+                            "sign.target_field",
+                            field = target.field_name.clone(),
+                            page = target.page + 1
+                        ))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                    )
+                    .child(pill_button(t!("sign.clear_target"), false, move || {
+                        state.sign_target.set(None);
+                    })),
+            );
+        }
+
+        if !available.is_empty() {
+            let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
+            for item in available {
+                let is_selected = active_target
+                    .as_ref()
+                    .is_some_and(|t| t.field_name == item.field_name);
+                let label = if item.already_signed {
+                    format!("✓ {} (p.{})", item.field_name, item.page + 1)
+                } else {
+                    format!("✍ {} (p.{})", item.field_name, item.page + 1)
+                };
+                let pick = item.clone();
+                chips = chips.child(pill_button(label, is_selected, move || {
+                    state.sign_target.set(Some(pick.clone()));
+                    state.sign_visible.set(true);
+                }));
+            }
+            section = section.child(chips);
+        }
+
+        section.into_element()
+    });
+
+    let visual_signature_section = when(
+        move || state.sign_visible.get(),
+        move || {
+            let style_tabs = segmented()
+                .child(segment_owned(
+                    t!("sign.style.typed"),
+                    move || state.sign_style.get() == SignatureStyle::Typed,
+                    move || state.sign_style.set(SignatureStyle::Typed),
+                ))
+                .child(segment_owned(
+                    t!("sign.style.draw"),
+                    move || state.sign_style.get() == SignatureStyle::Handwritten,
+                    move || state.sign_style.set(SignatureStyle::Handwritten),
+                ));
+
+            let typed_preview = when(
+                move || state.sign_style.get() == SignatureStyle::Typed,
+                move || {
+                    view()
+                        .w(px(SIGN_PAD_W))
+                        .h(px(64.0))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(Hsla::from(rgb(0xFF_FFFF)))
+                        .justify_center()
+                        .gap_1()
+                        .child(
+                            text(move || {
+                                let name = state.signer_name.get();
+                                if name.trim().is_empty() {
+                                    "Document Signer".to_owned()
+                                } else {
+                                    name
+                                }
+                            })
+                            .text_size(px(18.0))
+                            .italic()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Hsla::from(rgb(SIGN_PAPER_INK))),
+                        )
+                        .child(
+                            text(move || {
+                                let r = state.sign_reason.get();
+                                if r.trim().is_empty() {
+                                    t!("sign.preview_caption")
+                                } else {
+                                    r
+                                }
+                            })
+                            .text_size(px(11.0))
+                            .text_color(Hsla::from(rgb(SIGN_PAPER_MUTED))),
+                        )
+                },
+            );
+
+            let draw_pad = when(
+                move || state.sign_style.get() == SignatureStyle::Handwritten,
+                move || {
+                    let add_point = move |x: f32, y: f32, start_new: bool| {
+                        let nx = (x / SIGN_PAD_W).clamp(0.0, 1.0);
+                        let ny = (y / SIGN_PAD_H).clamp(0.0, 1.0);
+                        let pt = PagePoint { x: nx, y: ny };
+                        state.drawn_strokes.with(|strokes| {
+                            if start_new || strokes.is_empty() {
+                                strokes.push(vec![pt]);
+                            } else if let Some(last) = strokes.last_mut() {
+                                let far_enough = last.last().is_none_or(|prev| {
+                                    (prev.x - pt.x).hypot(prev.y - pt.y) > 0.008
+                                });
+                                if far_enough {
+                                    last.push(pt);
+                                }
+                            }
+                        });
+                        state.draw_rev.update(|r| *r = r.wrapping_add(1));
+                    };
+
+                    view()
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(t!("sign.draw_hint"))
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(pill_button(t!("sign.clear_drawing"), false, move || {
+                                    state.drawn_strokes.with(Vec::clear);
+                                    state.draw_rev.update(|r| *r = r.wrapping_add(1));
+                                })),
+                        )
+                        .child(
+                            view()
+                                .w(px(SIGN_PAD_W))
+                                .h(px(SIGN_PAD_H))
+                                .rounded(px(8.0))
+                                .border_2()
+                                .border_color(move || theme().ring)
+                                .bg(Hsla::from(rgb(0xFF_FFFF)))
+                                .overflow_hidden()
+                                .cursor(Cursor::Crosshair)
+                                .on_press_down(move |ev: &PressEvent| {
+                                    state.drawing_active.set(true);
+                                    add_point(ev.position.x.0, ev.position.y.0, true);
+                                })
+                                .on_mouse_move(move |ev: &MouseEvent| {
+                                    if !untracked(|| state.drawing_active.get()) {
+                                        return;
+                                    }
+                                    if ev.pressed_button.is_none() {
+                                        state.drawing_active.set(false);
+                                        return;
+                                    }
+                                    add_point(ev.position.x.0, ev.position.y.0, false);
+                                })
+                                .on_mouse_up(move |_: &MouseEvent| {
+                                    state.drawing_active.set(false);
+                                })
+                                .on_press_up(move |_: &PressEvent| {
+                                    state.drawing_active.set(false);
+                                })
+                                .child(
+                                    view()
+                                        .w(px(SIGN_PAD_W))
+                                        .h(px(SIGN_PAD_H))
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            image(move || {
+                                                let _rev = state.draw_rev.get();
+                                                state.drawn_strokes.with(|strokes| {
+                                                    signature_strokes_svg_data_uri(
+                                                        strokes, SIGN_PAD_W, SIGN_PAD_H,
+                                                    )
+                                                })
+                                            })
+                                            .w(px(SIGN_PAD_W))
+                                            .h(px(SIGN_PAD_H)),
+                                        ),
+                                ),
+                        )
+                },
+            );
+
+            view()
+                .gap_2()
+                .child(style_tabs)
+                .child(typed_preview)
+                .child(draw_pad)
+        },
+    );
+
+    let visible_toggle_btn = button()
+        .accessibility_label(move || {
+            let label = if state.sign_visible.get() {
+                t!("sign.visible_on")
+            } else {
+                t!("sign.visible_off")
+            };
+            Some(SharedString::from(label))
+        })
+        .on_press(move || state.sign_visible.update(|v| *v = !*v))
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || {
+                if state.sign_visible.get() {
+                    t!("sign.visible_on")
+                } else {
+                    t!("sign.visible_off")
+                }
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().secondary_foreground),
+        );
+
     let body = card(
         view()
-            .w(px(620.0))
-            .max_h(px(540.0))
+            .w(px(640.0))
+            .max_h(px(620.0))
             .gap_3()
             .child(when(
                 move || !state.sig_status.get().is_empty(),
                 move || status_caption(move || state.sig_status.get()),
             ))
-            .child(scroll().max_h(px(190.0)).child(dynamic(move || {
+            .child(target_selector)
+            .child(scroll().max_h(px(130.0)).child(dynamic(move || {
                 let _rev = state.sig_rev.get();
                 let Some(panel) = state.sig_panel.with(|p| p.clone()) else {
                     return status_caption(move || t!("sign.empty")).into_element();
@@ -909,19 +1790,22 @@ fn signatures_dialog(
                                     .gap_1()
                                     .child(
                                         text(format!("{field_name}: {status_txt}"))
-                                            .text_size(px(12.0)),
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
                                     )
                                     .child(status_caption(move || issuer.clone())),
                             )
                             .child(pill_button(t!("sign.view_revision"), false, move || {
-                                if let Some(path) = panes.active().tabs.shown_path()
-                                    && let Ok(bytes) = std::fs::read(&path)
-                                    && let Ok(rev_bytes) = extract_signed_revision(&bytes, idx)
-                                {
-                                    let tmp = std::env::temp_dir()
-                                        .join(format!("signed-rev-{}.pdf", idx + 1));
-                                    if write_atomically(&tmp, &rev_bytes).is_ok() {
-                                        workspaces.open_paths(vec![tmp]);
+                                if let Some(path) = panes.active().tabs.shown_path() {
+                                    let resolved = crate::expdf::resolve_open_path(&path);
+                                    if let Ok(bytes) = std::fs::read(&resolved)
+                                        && let Ok(rev_bytes) = extract_signed_revision(&bytes, idx)
+                                    {
+                                        let tmp = std::env::temp_dir()
+                                            .join(format!("signed-rev-{}.pdf", idx + 1));
+                                        if write_atomically(&tmp, &rev_bytes).is_ok() {
+                                            workspaces.open_paths(vec![tmp]);
+                                        }
                                     }
                                 }
                             })),
@@ -950,6 +1834,7 @@ fn signatures_dialog(
                         t!("sign.location_placeholder"),
                         t!("sign.location_label"),
                     ))
+                    .child(visual_signature_section)
                     .child(
                         segmented()
                             .child(segment_owned(
@@ -977,21 +1862,103 @@ fn signatures_dialog(
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .justify_end()
                     .gap_2()
-                    .child(pill_button(
-                        if state.sign_visible.get() {
-                            t!("sign.visible_on")
-                        } else {
-                            t!("sign.visible_off")
-                        },
-                        false,
-                        move || state.sign_visible.update(|v| *v = !*v),
-                    ))
-                    .child(pill_button(t!("sign.apply_button"), true, sign_now))
+                    .child(visible_toggle_btn)
+                    .child(pill_button(t!("sign.apply_button"), false, sign_save_copy))
+                    .child(pill_button(t!("sign.apply_in_place"), true, sign_in_place))
                     .child(pill_button(t!("action.close"), false, close)),
             ),
     );
 
     list_dialog(t!("sign.title"), close, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use ecclesia_core::forms::{ChoiceKind, ChoiceOption, RadioOption};
+
+    use super::*;
+
+    #[test]
+    fn parse_value_for_field_handles_radio_checkbox_choice_and_text() {
+        let radio = FieldKind::RadioGroup {
+            options: vec![
+                RadioOption {
+                    on_state: "PlanA".to_owned(),
+                    caption: None,
+                },
+                RadioOption {
+                    on_state: "PlanB".to_owned(),
+                    caption: None,
+                },
+            ],
+        };
+        assert_eq!(
+            parse_value_for_field(&radio, "PlanB"),
+            FieldValue::Text("PlanB".to_owned())
+        );
+        assert_eq!(parse_value_for_field(&radio, "Off"), FieldValue::None);
+
+        let checkbox = FieldKind::Checkbox {
+            export_value: "Yes".to_owned(),
+        };
+        assert_eq!(
+            parse_value_for_field(&checkbox, "yes"),
+            FieldValue::Boolean(true)
+        );
+        assert_eq!(
+            parse_value_for_field(&checkbox, "false"),
+            FieldValue::Boolean(false)
+        );
+
+        let choice = FieldKind::Choice {
+            kind: ChoiceKind::Combo,
+            options: vec![ChoiceOption::simple("Alpha"), ChoiceOption::simple("Beta")],
+            editable: false,
+            multi_select: false,
+        };
+        assert_eq!(
+            parse_value_for_field(&choice, "Alpha"),
+            FieldValue::Choice(vec!["Alpha".to_owned()])
+        );
+        assert_eq!(parse_value_for_field(&choice, "   "), FieldValue::None);
+    }
+
+    #[test]
+    fn signature_fields_render_distinct_labels_and_svg_pad_uri() {
+        let mut unsigned = FormField::text("ApplicantSig", "");
+        unsigned.kind = FieldKind::Signature {
+            signed: false,
+            signer_name: None,
+        };
+        let unsigned_label = field_list_label_with(&unsigned, "Sign here");
+        assert!(unsigned_label.contains("ApplicantSig"));
+        assert!(unsigned_label.contains('✍'));
+        assert!(unsigned_label.contains("Sign here"));
+
+        let mut signed = FormField::text("ApproverSig", "");
+        signed.kind = FieldKind::Signature {
+            signed: true,
+            signer_name: Some("Ada Lovelace".to_owned()),
+        };
+        let label = field_list_label_with(&signed, "Sign here");
+        assert!(label.contains("ApproverSig"));
+        assert!(label.contains("Ada Lovelace"));
+
+        let empty_uri = signature_strokes_svg_data_uri(&[], 320.0, 88.0);
+        assert!(empty_uri.starts_with("data:image/svg+xml;base64,"));
+
+        let stroke_uri = signature_strokes_svg_data_uri(
+            &[vec![
+                PagePoint { x: 0.1, y: 0.6 },
+                PagePoint { x: 0.5, y: 0.3 },
+                PagePoint { x: 0.9, y: 0.7 },
+            ]],
+            320.0,
+            88.0,
+        );
+        assert!(stroke_uri.len() > empty_uri.len());
+    }
 }

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="q-shadow" cx="24" cy="41.4" rx="21" ry="7.4" r="21" gradientTransform="matrix(1 0 0 0.35 0 26.9)" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#000000" stop-opacity="0.44"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Exact Emblem-wiki-blue.svg ground shadow -->
+  <ellipse cx="24.2" cy="41.4" rx="21.1" ry="7.4" fill="url(#q-shadow)"/>
+  <!-- Exact Emblem-wiki-blue.svg blue circle + dark Tango outline -->
+  <path d="M 46.138718,23.42804 A 22.008699,21.213203 0 1 1 2.1213188,23.42804 A 22.008699,21.213203 0 1 1 46.138718,23.42804 z"
+        transform="matrix(0.94463,0,0,0.980053,1.504174,-1.556912)"
+        fill="#0055d4" stroke="#2e3436" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Exact Emblem-wiki-blue.svg ice-blue inner bevel ring -->
+  <path d="M 46.138718,23.42804 A 22.008699,21.213203 0 1 1 2.1213188,23.42804 A 22.008699,21.213203 0 1 1 46.138718,23.42804 z"
+        transform="matrix(0.914086,0,0,0.948364,2.380576,-0.905815)"
+        fill="none" stroke="#aaccff" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Exact Emblem-wiki-blue.svg glossy curved upper dome highlight -->
+  <path d="M 43.676426,20.47678 C 43.676426,31.307396 37.624257,16.170581 25.001688,20.863168 C 12.279172,25.592912 4.4350535,31.307396 4.4350535,20.47678 C 4.4350535,9.6461627 13.22512,0.85609769 24.05574,0.85609769 C 34.886359,0.85609769 43.676426,9.6461627 43.676426,20.47678 z"
+        fill="#3779dd"/>
+  <!-- Classic bold slab-serif Tango '?' matching tango-info.svg 'i' -->
+  <g fill="#122c52" opacity="0.42" transform="translate(0.4, 1.0)">
+    <path d="M16.2 15.8 C16.2 11.4 19.6 8.4 24.4 8.4 C29.6 8.4 33.1 11.2 33.1 15.5 C33.1 18.8 31.3 20.8 28.4 22.4 C26.7 23.4 26.2 24.2 26.2 26.4 H21.6 C21.6 22.7 22.7 21.1 25.2 19.6 C27.2 18.4 27.9 17.4 27.9 15.6 C27.9 13.4 26.4 12.0 24.2 12.0 C22.1 12.0 21.1 13.3 21.1 15.6 V16.4 H16.2 Z"/>
+    <circle cx="24.0" cy="32.2" r="3.2"/>
+  </g>
+  <g fill="#ffffff" stroke="#16325c" stroke-width="0.9" stroke-linejoin="round">
+    <path d="M16.2 15.8 C16.2 11.4 19.6 8.4 24.4 8.4 C29.6 8.4 33.1 11.2 33.1 15.5 C33.1 18.8 31.3 20.8 28.4 22.4 C26.7 23.4 26.2 24.2 26.2 26.4 H21.6 C21.6 22.7 22.7 21.1 25.2 19.6 C27.2 18.4 27.9 17.4 27.9 15.6 C27.9 13.4 26.4 12.0 24.2 12.0 C22.1 12.0 21.1 13.3 21.1 15.6 V16.4 H16.2 Z"/>
+    <circle cx="24.0" cy="32.2" r="3.2"/>
+  </g>
+</svg>

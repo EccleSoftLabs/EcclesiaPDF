@@ -5,11 +5,30 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use ecclesia_mupdf::{ReflowStyle, Result, html_to_a4_pdf};
+use ecclesia_mupdf::{
+    A4_HEIGHT_PT, A4_WIDTH_PT, ReflowStyle, Result, html_to_a4_pdf_with_orientation,
+};
 
 use crate::markdown_math::{
-    DEFAULT_DISPLAY_MAX_WIDTH_PT, render_display_math_svg, render_inline_math_svg,
+    DEFAULT_DISPLAY_MAX_WIDTH_PT, render_display_math_svg_with_font,
+    render_inline_math_svg_with_font,
 };
+
+/// Horizontal margin in points passed to `ex_html_to_paged_pdf` for A4 Markdown rendering.
+const A4_MARGIN_X_PT: f32 = 54.0;
+
+/// Available horizontal content width in points on an A4 Portrait page (`595.28 - 108.0`).
+const PORTRAIT_CONTENT_WIDTH_PT: f32 = A4_WIDTH_PT - 2.0 * A4_MARGIN_X_PT;
+
+/// Available horizontal content width in points on an A4 Landscape page (`841.89 - 108.0`).
+const LANDSCAPE_CONTENT_WIDTH_PT: f32 = A4_HEIGHT_PT - 2.0 * A4_MARGIN_X_PT;
+
+/// Collapsed table cell border width in points (`th, td { border: 0.6pt ... }`).
+const TABLE_BORDER_PT: f32 = 0.6;
+
+/// Safety buffer subtracted from available width so floating-point rounding never pushes a
+/// fixed-column table past MuPDF's content box.
+const TABLE_FIT_BUFFER_PT: f32 = 3.0;
 
 /// Maximum rendered width in points for display math blocks inside ISO A4 margins.
 const MAX_MATH_WIDTH_PT: f32 = DEFAULT_DISPLAY_MAX_WIDTH_PT;
@@ -85,10 +104,11 @@ blockquote p {
 }
 code {
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 0.88em;
+    font-size: 0.90em;
     background-color: #f1f3f6;
     color: #1f2328;
-    padding: 1pt 3pt;
+    padding: 0 2.5pt;
+    vertical-align: baseline;
     overflow-wrap: break-word;
 }
 pre {
@@ -126,6 +146,34 @@ th {
     background-color: #eef2f6;
     font-weight: bold;
     color: #161b22;
+}
+table.table-wide-1 {
+    font-size: 0.88em;
+    line-height: 1.42;
+}
+table.table-wide-1 th, table.table-wide-1 td {
+    padding: 4.5pt 5pt;
+}
+table.table-wide-2 {
+    font-size: 0.80em;
+    line-height: 1.38;
+}
+table.table-wide-2 th, table.table-wide-2 td {
+    padding: 3.8pt 3.8pt;
+}
+table.table-wide-3 {
+    font-size: 0.72em;
+    line-height: 1.34;
+}
+table.table-wide-3 th, table.table-wide-3 td {
+    padding: 3.2pt 3.0pt;
+}
+table.table-wide-4 {
+    font-size: 0.64em;
+    line-height: 1.30;
+}
+table.table-wide-4 th, table.table-wide-4 td {
+    padding: 2.6pt 2.2pt;
 }
 hr {
     border: none;
@@ -165,6 +213,59 @@ pub fn is_markdown_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
+/// Returns `true` when `markdown` contains at least one wide GFM table (`>= 6` columns, or `>= 5`
+/// columns whose estimated natural width exceeds the A4 Portrait content width of `487.28 pt`).
+/// Fenced code blocks are skipped while scanning.
+#[must_use]
+pub fn markdown_has_wide_table(markdown: &str) -> bool {
+    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let lines: Vec<&str> = source
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((fence_ch, fence_len, _)) = opening_fence(line.trim_start()) {
+            i += 1;
+            while i < lines.len() {
+                let closing = is_closing_fence(lines[i].trim_start(), fence_ch, fence_len);
+                i += 1;
+                if closing {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if i + 1 < lines.len() && line.contains('|') && is_table_separator(lines[i + 1]) {
+            let headers = split_table_row(line);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains('|') {
+                rows.push(split_table_row(lines[i]));
+                i += 1;
+            }
+            let col_count = rows.iter().map(Vec::len).fold(headers.len(), usize::max);
+            if col_count >= 6 {
+                return true;
+            }
+            if col_count >= 5
+                && estimate_table_natural_width_pt(&headers, &rows, DEFAULT_MARKDOWN_FONT_SIZE_PT)
+                    > PORTRAIT_CONTENT_WIDTH_PT
+            {
+                return true;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
 /// Renders UTF-8 Markdown source into a multi-page A4 PDF (`595.28 × 841.89 pt`) with `12 pt`
 /// default typography and centered `1/n` page footers.
 ///
@@ -179,9 +280,10 @@ pub fn render_markdown_to_a4_pdf(markdown: &str) -> Result<Vec<u8>> {
     )
 }
 
-/// Renders UTF-8 Markdown source into a multi-page A4 PDF (`595.28 × 841.89 pt`) at `font_size`
-/// points (clamped to `8.0..=32.0`) with centered `1/n` page footers and optional user CSS /
-/// font-family overrides from `style`.
+/// Renders UTF-8 Markdown source into a multi-page A4 PDF (`595.28 × 841.89 pt`, or A4 Landscape
+/// `841.89 × 595.28 pt` when `style.markdown_landscape_wide_tables` is `true` and the document
+/// contains a wide table) at `font_size` points (clamped to `8.0..=32.0`) with centered `1/n` page
+/// footers and optional user CSS / font-family overrides from `style`.
 ///
 /// # Errors
 ///
@@ -192,7 +294,18 @@ pub fn render_markdown_to_a4_pdf_with_style(
     style: &ReflowStyle,
 ) -> Result<Vec<u8>> {
     let size = clamp_markdown_font_size(font_size);
-    let body = markdown_to_html_with_font_size(markdown, size);
+    let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
+    let avail_w = if landscape {
+        LANDSCAPE_CONTENT_WIDTH_PT
+    } else {
+        PORTRAIT_CONTENT_WIDTH_PT
+    };
+    let body = markdown_to_html_with_options(
+        markdown,
+        size,
+        avail_w,
+        style.markdown_math_font_family.as_deref(),
+    );
     let html = format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>{body}</body></html>"
     );
@@ -216,21 +329,54 @@ pub fn render_markdown_to_a4_pdf_with_style(
     }
     let clean_css = css.replace('\0', "");
 
-    html_to_a4_pdf(&clean_html, &clean_css, size)
+    html_to_a4_pdf_with_orientation(&clean_html, &clean_css, size, landscape)
 }
 
 /// Converts GFM Markdown source to clean semantic HTML suitable for MuPDF's story layout engine
-/// at the default body font size ([`DEFAULT_MARKDOWN_FONT_SIZE_PT`]).
+/// at the default body font size ([`DEFAULT_MARKDOWN_FONT_SIZE_PT`]) and portrait A4 content width.
 #[must_use]
 pub fn markdown_to_html(markdown: &str) -> String {
     markdown_to_html_with_font_size(markdown, DEFAULT_MARKDOWN_FONT_SIZE_PT)
 }
 
 /// Converts GFM Markdown source (including inline and display LaTeX mathematics rendered as vector
-/// SVGs) to clean semantic HTML calibrated to `font_size` points.
+/// SVGs) to clean semantic HTML calibrated to `font_size` points and portrait A4 content width.
 #[must_use]
 pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String {
+    markdown_to_html_with_layout(markdown, font_size, PORTRAIT_CONTENT_WIDTH_PT)
+}
+
+/// Converts GFM Markdown source (including inline and display LaTeX mathematics rendered as vector
+/// SVGs) to clean semantic HTML calibrated to `font_size` points and `avail_width_pt` points of
+/// horizontal content width, applying proportional fixed-point column widths to wide tables so
+/// MuPDF never clips their right edge.
+#[must_use]
+pub fn markdown_to_html_with_layout(markdown: &str, font_size: f32, avail_width_pt: f32) -> String {
+    markdown_to_html_with_options(markdown, font_size, avail_width_pt, None)
+}
+
+/// Converts GFM Markdown source (including inline and display LaTeX mathematics rendered as vector
+/// SVGs) to clean semantic HTML calibrated to `font_size` points, `avail_width_pt` points of
+/// horizontal content width, and an optional system `math_font_family` for LaTeX math SVGs
+/// (`None` uses the default built-in `serif` math typography).
+#[must_use]
+pub fn markdown_to_html_with_options(
+    markdown: &str,
+    font_size: f32,
+    avail_width_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let size = clamp_markdown_font_size(font_size);
+    let avail_w = if avail_width_pt.is_finite() && avail_width_pt >= 120.0 {
+        avail_width_pt
+    } else {
+        PORTRAIT_CONTENT_WIDTH_PT
+    };
+    let max_math_width = if avail_w > PORTRAIT_CONTENT_WIDTH_PT + 1.0 {
+        (avail_w - 12.0).max(MAX_MATH_WIDTH_PT)
+    } else {
+        MAX_MATH_WIDTH_PT.min(avail_w)
+    };
     let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let lines: Vec<&str> = source
         .lines()
@@ -266,7 +412,12 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
                 let _ = writeln!(
                     out,
                     "{}",
-                    render_display_math_svg(&code, size, MAX_MATH_WIDTH_PT)
+                    render_display_math_svg_with_font(
+                        &code,
+                        size,
+                        max_math_width,
+                        math_font_family
+                    )
                 );
             } else {
                 let _ = writeln!(out, "<pre><code>{}</code></pre>", escape_html(&code));
@@ -313,7 +464,7 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg(&expr, size, MAX_MATH_WIDTH_PT)
+                render_display_math_svg_with_font(&expr, size, max_math_width, math_font_family)
             );
             continue;
         }
@@ -357,7 +508,7 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg(&expr, size, MAX_MATH_WIDTH_PT)
+                render_display_math_svg_with_font(&expr, size, max_math_width, math_font_family)
             );
             continue;
         }
@@ -380,14 +531,18 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg(&buf, size, MAX_MATH_WIDTH_PT)
+                render_display_math_svg_with_font(&buf, size, max_math_width, math_font_family)
             );
             continue;
         }
 
         // ATX Heading (# .. ######)
         if let Some((level, title)) = parse_atx_heading(line) {
-            let _ = writeln!(out, "<h{level}>{}</h{level}>", render_inline(title, size));
+            let _ = writeln!(
+                out,
+                "<h{level}>{}</h{level}>",
+                render_inline(title, size, math_font_family)
+            );
             i += 1;
             continue;
         }
@@ -411,7 +566,12 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
                     break;
                 }
             }
-            let inner = markdown_to_html_with_font_size(&quote_lines.join("\n"), size);
+            let inner = markdown_to_html_with_options(
+                &quote_lines.join("\n"),
+                size,
+                (avail_w - 24.0).max(120.0),
+                math_font_family,
+            );
             let _ = writeln!(out, "<blockquote>{inner}</blockquote>");
             continue;
         }
@@ -420,22 +580,12 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
         if i + 1 < lines.len() && line.contains('|') && is_table_separator(lines[i + 1]) {
             let headers = split_table_row(line);
             i += 2;
-            out.push_str("<table><thead><tr>");
-            for cell in &headers {
-                let _ = write!(out, "<th>{}</th>", render_inline(cell, size));
-            }
-            out.push_str("</tr></thead><tbody>\n");
+            let mut rows = Vec::new();
             while i < lines.len() && !lines[i].trim().is_empty() && lines[i].contains('|') {
-                let cells = split_table_row(lines[i]);
-                out.push_str("<tr>");
-                for col in 0..headers.len().max(cells.len()) {
-                    let cell = cells.get(col).map_or("", String::as_str);
-                    let _ = write!(out, "<td>{}</td>", render_inline(cell, size));
-                }
-                out.push_str("</tr>\n");
+                rows.push(split_table_row(lines[i]));
                 i += 1;
             }
-            out.push_str("</tbody></table>\n");
+            emit_table_html(&mut out, &headers, &rows, size, avail_w, math_font_family);
             continue;
         }
 
@@ -444,7 +594,7 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
             out.push_str("<ul>\n");
             while i < lines.len() {
                 if let Some(item) = parse_ul_item(lines[i]) {
-                    let item_html = render_list_item(item, size);
+                    let item_html = render_list_item(item, size, math_font_family);
                     let _ = writeln!(out, "<li>{item_html}</li>");
                     i += 1;
                 } else {
@@ -460,7 +610,7 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
             out.push_str("<ol>\n");
             while i < lines.len() {
                 if let Some(item) = parse_ol_item(lines[i]) {
-                    let item_html = render_list_item(item, size);
+                    let item_html = render_list_item(item, size, math_font_family);
                     let _ = writeln!(out, "<li>{item_html}</li>");
                     i += 1;
                 } else {
@@ -475,7 +625,11 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
         if i + 1 < lines.len()
             && let Some(level) = setext_level(lines[i + 1])
         {
-            let _ = writeln!(out, "<h{level}>{}</h{level}>", render_inline(trimmed, size));
+            let _ = writeln!(
+                out,
+                "<h{level}>{}</h{level}>",
+                render_inline(trimmed, size, math_font_family)
+            );
             i += 2;
             continue;
         }
@@ -505,7 +659,11 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
         }
         if !para.is_empty() {
             let joined = para.join(" ");
-            let _ = writeln!(out, "<p>{}</p>", render_inline(&joined, size));
+            let _ = writeln!(
+                out,
+                "<p>{}</p>",
+                render_inline(&joined, size, math_font_family)
+            );
         }
     }
 
@@ -515,16 +673,22 @@ pub fn markdown_to_html_with_font_size(markdown: &str, font_size: f32) -> String
     out
 }
 
-fn render_list_item(item: &str, font_size: f32) -> String {
+fn render_list_item(item: &str, font_size: f32, math_font_family: Option<&str>) -> String {
     if let Some(rest) = item
         .strip_prefix("[x] ")
         .or_else(|| item.strip_prefix("[X] "))
     {
-        format!("&#9745; {}", render_inline(rest, font_size))
+        format!(
+            "&#9745; {}",
+            render_inline(rest, font_size, math_font_family)
+        )
     } else if let Some(rest) = item.strip_prefix("[ ] ") {
-        format!("&#9744; {}", render_inline(rest, font_size))
+        format!(
+            "&#9744; {}",
+            render_inline(rest, font_size, math_font_family)
+        )
     } else {
-        render_inline(item, font_size)
+        render_inline(item, font_size, math_font_family)
     }
 }
 
@@ -664,6 +828,379 @@ fn split_table_row(line: &str) -> Vec<String> {
         .collect()
 }
 
+struct WideTableTier {
+    class_name: &'static str,
+    pad_x_pt: f32,
+}
+
+fn wide_table_tier(avail_w: f32, ncol: usize) -> WideTableTier {
+    let avg_col_w = avail_w / (ncol.max(1) as f32);
+    if avg_col_w >= 82.0 {
+        WideTableTier {
+            class_name: "table-wide-1",
+            pad_x_pt: 5.0,
+        }
+    } else if avg_col_w >= 62.0 {
+        WideTableTier {
+            class_name: "table-wide-2",
+            pad_x_pt: 3.8,
+        }
+    } else if avg_col_w >= 48.0 {
+        WideTableTier {
+            class_name: "table-wide-3",
+            pad_x_pt: 3.0,
+        }
+    } else {
+        WideTableTier {
+            class_name: "table-wide-4",
+            pad_x_pt: 2.2,
+        }
+    }
+}
+
+/// Extracts approximate visible plain text from a raw Markdown table cell for proportional column
+/// width estimation (stripping emphasis markers, backticks, and link URLs while keeping link
+/// labels and text).
+fn strip_markdown_visible_text(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Inline code: `...` or ``...``
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let delim = &input[i..i + ticks];
+            if let Some(end) = input[i + ticks..].find(delim) {
+                let raw = &input[i + ticks..i + ticks + end];
+                out.push_str(raw.trim());
+                i += ticks + end + ticks;
+                continue;
+            }
+        }
+
+        // Image: ![alt](url) -> [Image: alt]
+        if input[i..].starts_with("![")
+            && let Some(mid) = input[i + 2..].find("](")
+        {
+            let alt = &input[i + 2..i + 2 + mid];
+            let after = i + 2 + mid + 2;
+            if !alt.contains(']')
+                && let Some(close) = input[after..].find(')')
+            {
+                out.push_str("[Image: ");
+                out.push_str(alt);
+                out.push(']');
+                i = after + close + 1;
+                continue;
+            }
+        }
+
+        // Link: [label](url) -> visible text of label
+        if bytes[i] == b'['
+            && let Some(mid) = input[i + 1..].find("](")
+        {
+            let label = &input[i + 1..i + 1 + mid];
+            let after = i + 1 + mid + 2;
+            if !label.contains(']')
+                && let Some(close) = input[after..].find(')')
+            {
+                out.push_str(&strip_markdown_visible_text(label));
+                i = after + close + 1;
+                continue;
+            }
+        }
+
+        // Emphasis / strikethrough delimiters
+        if input[i..].starts_with("***") || input[i..].starts_with("___") {
+            i += 3;
+            continue;
+        }
+        if input[i..].starts_with("**")
+            || input[i..].starts_with("__")
+            || input[i..].starts_with("~~")
+        {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            i += 1;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn estimate_table_natural_width_pt(
+    headers: &[String],
+    rows: &[Vec<String>],
+    font_size: f32,
+) -> f32 {
+    let col_count = rows.iter().map(Vec::len).fold(headers.len(), usize::max);
+    if col_count == 0 {
+        return 0.0;
+    }
+    let char_w = font_size * 0.92 * 0.52;
+    let default_pad_x = 7.0;
+    let mut total = TABLE_BORDER_PT;
+
+    for col in 0..col_count {
+        let header_vis = strip_markdown_visible_text(headers.get(col).map_or("", String::as_str));
+        let header_chars = header_vis.chars().count();
+        let mut max_word_chars = header_vis
+            .split_whitespace()
+            .map(|w| w.chars().count())
+            .max()
+            .unwrap_or(0);
+
+        let mut body_lens: Vec<usize> = rows
+            .iter()
+            .map(|row| {
+                let vis = strip_markdown_visible_text(row.get(col).map_or("", String::as_str));
+                for word in vis.split_whitespace() {
+                    max_word_chars = max_word_chars.max(word.chars().count());
+                }
+                vis.chars().count()
+            })
+            .collect();
+        body_lens.sort_unstable();
+        let p75_chars = if body_lens.is_empty() {
+            0
+        } else {
+            body_lens[(body_lens.len() - 1) * 3 / 4]
+        };
+
+        let col_chars = max_word_chars
+            .max(header_chars.min(18))
+            .max(p75_chars.min(40));
+        total += (col_chars as f32) * char_w + 2.0 * default_pad_x + TABLE_BORDER_PT;
+    }
+    total
+}
+
+/// Computes content-proportional fixed `pt` cell text widths whose sum plus MuPDF's collapsed
+/// borders and horizontal padding is strictly `<= avail_w - TABLE_FIT_BUFFER_PT`.
+fn compute_wide_table_column_widths(
+    headers: &[String],
+    rows: &[Vec<String>],
+    col_count: usize,
+    avail_w: f32,
+    pad_x_pt: f32,
+    font_size: f32,
+) -> Vec<f32> {
+    let total_pad_and_border =
+        (col_count as f32) * (2.0 * pad_x_pt) + ((col_count + 1) as f32) * TABLE_BORDER_PT;
+    let usable_text_w =
+        (avail_w - TABLE_FIT_BUFFER_PT - total_pad_and_border).max((col_count as f32) * 8.0);
+    let avg_usable = usable_text_w / (col_count as f32);
+
+    let non_compact_max_w = if col_count >= 5 {
+        usable_text_w * 0.42
+    } else if col_count >= 3 {
+        usable_text_w * 0.60
+    } else {
+        usable_text_w
+    };
+
+    let mut raw_weights = Vec::with_capacity(col_count);
+    let mut min_ws = Vec::with_capacity(col_count);
+    let mut max_ws = Vec::with_capacity(col_count);
+
+    for col in 0..col_count {
+        let header_vis = strip_markdown_visible_text(headers.get(col).map_or("", String::as_str));
+        let header_len = header_vis.chars().count();
+        let header_longest_word = header_vis
+            .split_whitespace()
+            .map(|w| w.chars().count())
+            .max()
+            .unwrap_or(0);
+
+        let mut body_lens: Vec<usize> = rows
+            .iter()
+            .map(|row| {
+                strip_markdown_visible_text(row.get(col).map_or("", String::as_str))
+                    .chars()
+                    .count()
+            })
+            .collect();
+        body_lens.sort_unstable();
+        let max_len = body_lens.last().copied().unwrap_or(0);
+        let p75_len = if body_lens.is_empty() {
+            0
+        } else {
+            body_lens[(body_lens.len() - 1) * 3 / 4]
+        };
+
+        let is_compact_index = max_len <= 4 && header_len <= 3;
+        if is_compact_index {
+            let rw = (header_len.max(max_len).max(1) as f32) * 0.9;
+            let min_w = (font_size * 1.45).clamp(16.0, 22.0).min(avg_usable);
+            let max_w = 32.0_f32.max(min_w);
+            raw_weights.push(rw);
+            min_ws.push(min_w);
+            max_ws.push(max_w);
+        } else {
+            let rw = ((header_len.min(18) as f32) * 0.45
+                + (p75_len.min(60) as f32) * 0.55
+                + (max_len as f32).sqrt() * 1.2
+                + (header_longest_word.min(12) as f32) * 0.15)
+                .max(3.0);
+            let min_w = 24.0_f32.min(avg_usable);
+            let max_w = non_compact_max_w.max(min_w);
+            raw_weights.push(rw);
+            min_ws.push(min_w);
+            max_ws.push(max_w);
+        }
+    }
+
+    let mut locked = vec![false; col_count];
+    let mut widths = vec![0.0_f32; col_count];
+    for _ in 0..=col_count {
+        let locked_sum: f32 = widths
+            .iter()
+            .zip(&locked)
+            .filter_map(|(&w, &is_locked)| is_locked.then_some(w))
+            .sum();
+        let remaining = (usable_text_w - locked_sum).max(0.0);
+        let weight_sum: f32 = raw_weights
+            .iter()
+            .zip(&locked)
+            .filter_map(|(&rw, &is_locked)| (!is_locked).then_some(rw))
+            .sum();
+        if weight_sum <= 0.0 {
+            break;
+        }
+        let mut newly_locked = false;
+        for c in 0..col_count {
+            if locked[c] {
+                continue;
+            }
+            let tentative = remaining * (raw_weights[c] / weight_sum);
+            if tentative < min_ws[c] {
+                widths[c] = min_ws[c];
+                locked[c] = true;
+                newly_locked = true;
+            } else if tentative > max_ws[c] {
+                widths[c] = max_ws[c];
+                locked[c] = true;
+                newly_locked = true;
+            } else {
+                widths[c] = tentative;
+            }
+        }
+        if !newly_locked {
+            break;
+        }
+    }
+
+    let sum: f32 = widths.iter().sum();
+    if sum > usable_text_w && sum > 0.0 {
+        let scale = usable_text_w / sum;
+        for w in &mut widths {
+            *w *= scale;
+        }
+    } else if sum < usable_text_w - 0.5 {
+        let deficit = usable_text_w - sum;
+        let w_sum: f32 = raw_weights.iter().sum();
+        if w_sum > 0.0 {
+            for (w, &rw) in widths.iter_mut().zip(&raw_weights) {
+                *w += deficit * (rw / w_sum);
+            }
+        }
+    }
+
+    // Floor each width to 0.01 pt so formatted widths never sum above `usable_text_w`.
+    for w in &mut widths {
+        *w = ((*w * 100.0).floor() / 100.0).max(8.0);
+    }
+    widths
+}
+
+/// Emits HTML for a parsed GFM table. For wide tables (`col_count >= 5` or natural width > 95% of
+/// `avail_w`), emits a responsive density class plus explicit `pt` widths on EVERY `<th>` and EVERY
+/// `<td>` so MuPDF marks every cell fixed (`tc->fixed = 1`) and wraps overflowing words via
+/// `overflow-wrap: break-word` with zero right-edge clipping.
+fn emit_table_html(
+    out: &mut String,
+    headers: &[String],
+    rows: &[Vec<String>],
+    font_size: f32,
+    avail_w: f32,
+    math_font_family: Option<&str>,
+) {
+    let col_count = rows.iter().map(Vec::len).fold(headers.len(), usize::max);
+    if col_count == 0 {
+        return;
+    }
+
+    let natural_w = estimate_table_natural_width_pt(headers, rows, font_size);
+    let use_auto_fit = col_count >= 5 || natural_w > avail_w * 0.95;
+
+    if use_auto_fit {
+        let tier = wide_table_tier(avail_w, col_count);
+        let col_widths = compute_wide_table_column_widths(
+            headers,
+            rows,
+            col_count,
+            avail_w,
+            tier.pad_x_pt,
+            font_size,
+        );
+        let _ = write!(out, "<table class=\"{}\"><thead><tr>", tier.class_name);
+        for (col, &w) in col_widths.iter().enumerate() {
+            let cell = headers.get(col).map_or("", String::as_str);
+            let _ = write!(
+                out,
+                "<th style=\"width:{w:.2}pt\">{}</th>",
+                render_inline(cell, font_size, math_font_family)
+            );
+        }
+        out.push_str("</tr></thead><tbody>\n");
+        for row in rows {
+            out.push_str("<tr>");
+            for (col, &w) in col_widths.iter().enumerate() {
+                let cell = row.get(col).map_or("", String::as_str);
+                let _ = write!(
+                    out,
+                    "<td style=\"width:{w:.2}pt\">{}</td>",
+                    render_inline(cell, font_size, math_font_family)
+                );
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</tbody></table>\n");
+    } else {
+        out.push_str("<table><thead><tr>");
+        for col in 0..col_count {
+            let cell = headers.get(col).map_or("", String::as_str);
+            let _ = write!(
+                out,
+                "<th>{}</th>",
+                render_inline(cell, font_size, math_font_family)
+            );
+        }
+        out.push_str("</tr></thead><tbody>\n");
+        for row in rows {
+            out.push_str("<tr>");
+            for col in 0..col_count {
+                let cell = row.get(col).map_or("", String::as_str);
+                let _ = write!(
+                    out,
+                    "<td>{}</td>",
+                    render_inline(cell, font_size, math_font_family)
+                );
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</tbody></table>\n");
+    }
+}
+
 fn parse_ul_item(line: &str) -> Option<&str> {
     let s = line.trim_start();
     s.strip_prefix("- ")
@@ -771,7 +1308,7 @@ fn find_closing_inline_dollar(rest: &str) -> Option<usize> {
 
 /// Renders inline Markdown formatting (`code`, inline/display math, `***bold italic***`,
 /// `**bold**`, `*italic*`, `~~strike~~`, `[text](url)`, `![alt](url)`).
-fn render_inline(input: &str, font_size: f32) -> String {
+fn render_inline(input: &str, font_size: f32, math_font_family: Option<&str>) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 16);
     let mut i = 0;
@@ -808,7 +1345,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
         {
             let inner = input[i + 2..i + 2 + end].trim();
             if !inner.is_empty() {
-                out.push_str(&render_inline_math_svg(inner, font_size));
+                out.push_str(&render_inline_math_svg_with_font(
+                    inner,
+                    font_size,
+                    math_font_family,
+                ));
                 i += 2 + end + 2;
                 continue;
             }
@@ -820,7 +1361,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
         {
             let inner = input[i + 2..i + 2 + end].trim();
             if !inner.is_empty() {
-                out.push_str(&render_inline_math_svg(inner, font_size));
+                out.push_str(&render_inline_math_svg_with_font(
+                    inner,
+                    font_size,
+                    math_font_family,
+                ));
                 i += 2 + end + 2;
                 continue;
             }
@@ -832,10 +1377,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
         {
             let inner = input[i + 2..i + 2 + end].trim();
             if !inner.is_empty() {
-                out.push_str(&render_display_math_svg(
+                out.push_str(&render_display_math_svg_with_font(
                     inner,
                     font_size,
                     MAX_MATH_WIDTH_PT,
+                    math_font_family,
                 ));
                 i += 2 + end + 2;
                 continue;
@@ -848,7 +1394,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
             && let Some(end) = find_closing_inline_dollar(&input[i + 1..])
         {
             let inner = &input[i + 1..i + 1 + end];
-            out.push_str(&render_inline_math_svg(inner, font_size));
+            out.push_str(&render_inline_math_svg_with_font(
+                inner,
+                font_size,
+                math_font_family,
+            ));
             i += 1 + end + 1;
             continue;
         }
@@ -862,7 +1412,7 @@ fn render_inline(input: &str, font_size: f32) -> String {
                     let _ = write!(
                         out,
                         "<strong><em>{}</em></strong>",
-                        render_inline(inner, font_size)
+                        render_inline(inner, font_size, math_font_family)
                     );
                     i += end + 6;
                     continue;
@@ -885,7 +1435,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
                 }
                 let inner = &input[i + 2..i + 2 + end];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    let _ = write!(out, "<strong>{}</strong>", render_inline(inner, font_size));
+                    let _ = write!(
+                        out,
+                        "<strong>{}</strong>",
+                        render_inline(inner, font_size, math_font_family)
+                    );
                     i += end + 4;
                     continue;
                 }
@@ -898,7 +1452,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
         {
             let inner = &input[i + 2..i + 2 + end];
             if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                let _ = write!(out, "<del>{}</del>", render_inline(inner, font_size));
+                let _ = write!(
+                    out,
+                    "<del>{}</del>",
+                    render_inline(inner, font_size, math_font_family)
+                );
                 i += end + 4;
                 continue;
             }
@@ -910,7 +1468,11 @@ fn render_inline(input: &str, font_size: f32) -> String {
         {
             let inner = &input[i + 1..i + 1 + end];
             if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                let _ = write!(out, "<em>{}</em>", render_inline(inner, font_size));
+                let _ = write!(
+                    out,
+                    "<em>{}</em>",
+                    render_inline(inner, font_size, math_font_family)
+                );
                 i += end + 2;
                 continue;
             }
@@ -945,7 +1507,7 @@ fn render_inline(input: &str, font_size: f32) -> String {
                     out,
                     "<a href=\"{}\">{}</a>",
                     escape_html(url),
-                    render_inline(label, font_size)
+                    render_inline(label, font_size, math_font_family)
                 );
                 i = after + close + 1;
                 continue;
@@ -981,7 +1543,7 @@ fn push_escaped_char(out: &mut String, ch: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ecclesia_mupdf::{A4_HEIGHT_PT, A4_WIDTH_PT, Document, build_reflow_css};
+    use ecclesia_mupdf::{Document, build_reflow_css};
 
     #[test]
     fn markdown_renders_to_a4_pdf_with_1_of_n_page_numbers() {
@@ -1043,6 +1605,7 @@ mod tests {
         let large_style = ReflowStyle {
             use_document_css: true,
             user_css: build_reflow_css(Some("Georgia"), None),
+            ..ReflowStyle::default()
         };
         let large_pdf =
             render_markdown_to_a4_pdf_with_style(&md, 18.0, &large_style).expect("render at 18pt");
@@ -1196,5 +1759,315 @@ mod tests {
         let text = page.text(None).expect("stext").text().expect("page text");
         assert!(text.contains("Physics & Math"));
         assert!(text.contains("Price is $5 and $10"));
+    }
+
+    const WIDE_FONT_CATALOG_MD: &str = concat!(
+        "# Open-Source Font Catalog\n\n",
+        "A comparison of popular modern typefaces with eight columns, prose descriptions, and long URLs.\n\n",
+        "| # | Font | License | First Release | Latest Version / Update | Vibe & Why People Recommend It | Official Website | Download / Repo |\n",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| 1 | **Inter** | SIL OFL 1.1 | 2017 | v4.1 (Nov 2024) | Clean, crisp UI sans-serif with tall x-height, tabular numerals, and optical sizing loved by product designers. | [rsms.me/inter](https://rsms.me/inter/) | https://github.com/rsms/inter |\n",
+        "| 2 | **IBM Plex Sans** | SIL OFL 1.1 | 2017 | v6.4 (2024) | Friendly neo-grotesque engineered for technical documentation, reports, and long-form screen legibility. | [ibm.com/plex](https://www.ibm.com/plex/) | https://github.com/IBM/plex |\n",
+        "| 3 | **JetBrains Mono** | SIL OFL 1.1 | 2020 | v2.304 (2024) | Purpose-built developer monospace with increased letter height, crisp punctuation, and optional coding ligatures. | [jetbrains.com/lp/mono](https://www.jetbrains.com/lp/mono/) | https://github.com/JetBrains/JetBrainsMono |\n",
+        "| 4 | **Source Serif 4** | SIL OFL 1.1 | 2014 | v4.005 (2023) | Warm transitional serif with optical sizes designed for books, journals, and academic publications. | [adobe-fonts.github.io](https://adobe-fonts.github.io/source-serif/) | https://github.com/adobe-fonts/source-serif |\n",
+    );
+
+    #[test]
+    fn markdown_has_wide_table_detects_wide_tables_and_skips_fences() {
+        assert!(markdown_has_wide_table(WIDE_FONT_CATALOG_MD));
+
+        // 4-column table is not considered a wide landscape trigger.
+        let narrow = "| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n";
+        assert!(!markdown_has_wide_table(narrow));
+
+        // Compact 5-column table that naturally fits portrait width stays portrait.
+        let compact_five =
+            "| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 |\n";
+        assert!(!markdown_has_wide_table(compact_five));
+
+        // Wide 5-column table with substantial content triggers landscape detection.
+        let wide_five = concat!(
+            "| Package Name | License Type | Detailed Architectural Summary | Homepage URL | Repository URL |\n",
+            "| --- | --- | --- | --- | --- |\n",
+            "| ecclesia-markdown-renderer | Apache-2.0 / MIT | Paginated A4 PDF layout with vector math and responsive tables | https://example.org/ecclesia/docs | https://github.com/example/ecclesia-pdf-viewer |\n",
+        );
+        assert!(markdown_has_wide_table(wide_five));
+
+        // Wide table inside a fenced code block must be ignored.
+        let fenced_only = concat!(
+            "```markdown\n",
+            "| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |\n",
+            "| - | - | - | - | - | - | - | - |\n",
+            "| a | b | c | d | e | f | g | h |\n",
+            "```\n",
+        );
+        assert!(!markdown_has_wide_table(fenced_only));
+    }
+
+    #[test]
+    fn wide_eight_column_table_auto_fits_portrait_and_supports_landscape_mode() {
+        // 1. Default Portrait mode (markdown_landscape_wide_tables = false): zero right-edge clipping.
+        let portrait_html = markdown_to_html(WIDE_FONT_CATALOG_MD);
+        assert!(
+            portrait_html.contains("<table class=\"table-wide-3\">"),
+            "8-column table on portrait A4 should use table-wide-3 tier: {portrait_html}"
+        );
+        assert!(
+            portrait_html.contains("<th style=\"width:")
+                && portrait_html.contains("<td style=\"width:"),
+            "every <th> and <td> in wide table must have explicit pt widths: {portrait_html}"
+        );
+
+        let portrait_pdf = render_markdown_to_a4_pdf(WIDE_FONT_CATALOG_MD)
+            .expect("render 8-col wide table in default portrait mode");
+        let portrait_doc =
+            Document::from_bytes(&portrait_pdf, "application/pdf").expect("open portrait PDF");
+        let portrait_pages = portrait_doc.page_count().expect("portrait page count");
+        assert!(portrait_pages >= 1);
+
+        let mut portrait_joined = String::new();
+        for p in 0..portrait_pages {
+            let page = portrait_doc.load_page(p).expect("load portrait page");
+            let bounds = page.bounds().expect("portrait bounds");
+            assert!(
+                (bounds.width() - A4_WIDTH_PT).abs() < 0.5
+                    && (bounds.height() - A4_HEIGHT_PT).abs() < 0.5,
+                "default mode must be A4 Portrait ({A4_WIDTH_PT}x{A4_HEIGHT_PT}), got {}x{}",
+                bounds.width(),
+                bounds.height()
+            );
+            let stext = page.text(None).expect("portrait stext");
+            let layout = stext.layout();
+            for line in &layout.lines {
+                let line_text: String = layout.chars[line.chars.clone()]
+                    .iter()
+                    .map(|ch| ch.c)
+                    .collect();
+                assert!(
+                    line.bbox.x1 <= A4_WIDTH_PT - 50.0,
+                    "portrait wide table text overflowed right margin on page {}: bbox={:?}, text={line_text:?}",
+                    p + 1,
+                    line.bbox
+                );
+            }
+            portrait_joined.push_str(&stext.text().expect("portrait text"));
+        }
+        let normalize_wrapped = |s: &str| -> String {
+            s.chars()
+                .filter(|c| {
+                    !c.is_whitespace() && !matches!(*c, '-' | '\u{2010}' | '\u{2011}' | '\u{00ad}')
+                })
+                .collect()
+        };
+        let portrait_compact = normalize_wrapped(&portrait_joined);
+        for expected in [
+            "Download/Repo",
+            "github.com/rsms/inter",
+            "github.com/IBM/plex",
+            "github.com/JetBrains/JetBrainsMono",
+            "github.com/adobe-fonts/source-serif",
+        ] {
+            assert!(
+                portrait_compact.contains(&normalize_wrapped(expected)),
+                "8th column content `{expected}` was clipped or missing in Portrait mode:\n{portrait_joined}"
+            );
+        }
+
+        // 2. Landscape mode (markdown_landscape_wide_tables = true): A4 Landscape, wider table-wide-1 tier, zero clipping.
+        let landscape_style = ReflowStyle {
+            markdown_landscape_wide_tables: true,
+            ..ReflowStyle::default()
+        };
+        let landscape_pdf = render_markdown_to_a4_pdf_with_style(
+            WIDE_FONT_CATALOG_MD,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &landscape_style,
+        )
+        .expect("render 8-col wide table in landscape mode");
+        let landscape_doc =
+            Document::from_bytes(&landscape_pdf, "application/pdf").expect("open landscape PDF");
+        let landscape_pages = landscape_doc.page_count().expect("landscape page count");
+        assert!(landscape_pages >= 1);
+
+        let mut landscape_joined = String::new();
+        for p in 0..landscape_pages {
+            let page = landscape_doc.load_page(p).expect("load landscape page");
+            let bounds = page.bounds().expect("landscape bounds");
+            assert!(
+                (bounds.width() - A4_HEIGHT_PT).abs() < 0.5
+                    && (bounds.height() - A4_WIDTH_PT).abs() < 0.5,
+                "landscape wide-table mode must be A4 Landscape ({A4_HEIGHT_PT}x{A4_WIDTH_PT}), got {}x{}",
+                bounds.width(),
+                bounds.height()
+            );
+            let stext = page.text(None).expect("landscape stext");
+            let layout = stext.layout();
+            for line in &layout.lines {
+                let line_text: String = layout.chars[line.chars.clone()]
+                    .iter()
+                    .map(|ch| ch.c)
+                    .collect();
+                assert!(
+                    line.bbox.x1 <= A4_HEIGHT_PT - 50.0,
+                    "landscape wide table text overflowed right margin on page {}: bbox={:?}, text={line_text:?}",
+                    p + 1,
+                    line.bbox
+                );
+            }
+            landscape_joined.push_str(&stext.text().expect("landscape text"));
+        }
+        let landscape_compact = normalize_wrapped(&landscape_joined);
+        for expected in [
+            "Download/Repo",
+            "github.com/rsms/inter",
+            "github.com/IBM/plex",
+            "github.com/JetBrains/JetBrainsMono",
+            "github.com/adobe-fonts/source-serif",
+        ] {
+            assert!(
+                landscape_compact.contains(&normalize_wrapped(expected)),
+                "8th column content `{expected}` was clipped or missing in Landscape mode:\n{landscape_joined}"
+            );
+        }
+
+        // 3. Non-wide document stays A4 Portrait even when markdown_landscape_wide_tables is enabled.
+        let plain_md = concat!(
+            "# Regular Notes\n\n",
+            "A normal document with a small 2-column table.\n\n",
+            "| Key | Value |\n| --- | --- |\n| Orientation | Portrait |\n",
+        );
+        let plain_pdf = render_markdown_to_a4_pdf_with_style(
+            plain_md,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &landscape_style,
+        )
+        .expect("render non-wide doc with landscape toggle on");
+        let plain_doc =
+            Document::from_bytes(&plain_pdf, "application/pdf").expect("open plain PDF");
+        let plain_bounds = plain_doc
+            .load_page(0)
+            .expect("plain page 0")
+            .bounds()
+            .expect("plain bounds");
+        assert!(
+            (plain_bounds.width() - A4_WIDTH_PT).abs() < 0.5
+                && (plain_bounds.height() - A4_HEIGHT_PT).abs() < 0.5,
+            "non-wide document must stay A4 Portrait even when landscape_wide_tables=true, got {}x{}",
+            plain_bounds.width(),
+            plain_bounds.height()
+        );
+    }
+
+    #[test]
+    fn markdown_math_system_font_family_propagates_sanitizes_and_renders_pdf() {
+        let md = concat!(
+            "# Math System Font\n\n",
+            "Inline $x^2 + y^2 = r^2$ inside a paragraph.\n\n",
+            "- List item with $\\alpha + \\beta$\n\n",
+            "> Quoted math $\\gamma = 1$\n\n",
+            "| Expr | Value |\n| --- | --- |\n| $\\theta$ | 0 |\n\n",
+            "$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n",
+        );
+
+        // 1. Default (`None`): inline & display math SVGs emit `font-family="serif"`.
+        let default_inline = markdown_to_html_with_options(
+            "Inline $x^2$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            None,
+        );
+        let default_display = markdown_to_html_with_options(
+            "$$\\frac{a}{b}$$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            None,
+        );
+        assert!(
+            default_inline.contains("font-family=\"serif\""),
+            "default inline math SVG should emit serif: {default_inline}"
+        );
+        assert!(
+            default_display.contains("font-family=\"serif\""),
+            "default display math SVG should emit serif: {default_display}"
+        );
+
+        // 2. Custom system math font (`Some("Cambria Math")`): inline & display math SVGs emit
+        // `font-family="Cambria Math, serif"` across paragraphs, lists, blockquotes, tables, and display blocks.
+        let custom_inline = markdown_to_html_with_options(
+            "Inline $x^2$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            Some("Cambria Math"),
+        );
+        let custom_display = markdown_to_html_with_options(
+            "$$\\frac{a}{b}$$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            Some("Cambria Math"),
+        );
+        assert!(
+            custom_inline.contains("font-family=\"Cambria Math, serif\"")
+                && !custom_inline.contains("font-family=\"serif\""),
+            "custom inline math SVG should use Cambria Math with serif fallback: {custom_inline}"
+        );
+        assert!(
+            custom_display.contains("font-family=\"Cambria Math, serif\"")
+                && !custom_display.contains("font-family=\"serif\""),
+            "custom display math SVG should use Cambria Math with serif fallback: {custom_display}"
+        );
+
+        let full_custom_html = markdown_to_html_with_options(
+            md,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            Some("Cambria Math"),
+        );
+        assert!(
+            full_custom_html.contains("font-family=\"Cambria Math, serif\"")
+                && !full_custom_html.contains("font-family=\"serif\""),
+            "all math blocks and inline contexts should propagate math font family: {full_custom_html}"
+        );
+
+        // 3. Unsafe XML/CSS attribute characters are stripped cleanly.
+        let sanitized_html = markdown_to_html_with_options(
+            "Inline $x^2$\n\n$$y = x$$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            Some("Cambria\"<>'&;, Math\n"),
+        );
+        assert!(
+            sanitized_html.contains("font-family=\"Cambria Math, serif\""),
+            "unsafe XML characters should be stripped from math font family: {sanitized_html}"
+        );
+        let stripped_empty_html = markdown_to_html_with_options(
+            "Inline $x^2$",
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            PORTRAIT_CONTENT_WIDTH_PT,
+            Some("\"'<>&;,\t"),
+        );
+        assert!(
+            stripped_empty_html.contains("font-family=\"serif\""),
+            "font family with only stripped characters should fall back to serif: {stripped_empty_html}"
+        );
+
+        // 4. End-to-end PDF rendering with `ReflowStyle.markdown_math_font_family` produces a valid A4 PDF.
+        let style = ReflowStyle {
+            markdown_math_font_family: Some("Cambria Math".into()),
+            ..ReflowStyle::default()
+        };
+        let pdf = render_markdown_to_a4_pdf_with_style(md, DEFAULT_MARKDOWN_FONT_SIZE_PT, &style)
+            .expect("render markdown with custom math system font to A4 PDF");
+        let doc = Document::from_bytes(&pdf, "application/pdf").expect("open generated math PDF");
+        let pages = doc.page_count().expect("page count");
+        assert!(pages >= 1, "expected at least one A4 page");
+        let page = doc.load_page(0).expect("load page 0");
+        let bounds = page.bounds().expect("page bounds");
+        assert!(
+            (bounds.width() - A4_WIDTH_PT).abs() < 0.5
+                && (bounds.height() - A4_HEIGHT_PT).abs() < 0.5,
+            "generated PDF page must be A4 ({A4_WIDTH_PT}x{A4_HEIGHT_PT}), got {}x{}",
+            bounds.width(),
+            bounds.height()
+        );
     }
 }

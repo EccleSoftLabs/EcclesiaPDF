@@ -160,8 +160,37 @@ fn describe(pages: &Pages, index: usize) -> String {
     }
 }
 
+/// `page_number_font_size` in `settings.toml`: font size (px) of the title-bar page indicator (`10.0..=20.0`, default `14.0`).
+pub(crate) const PAGE_NUMBER_FONT_SIZE: &str = "page_number_font_size";
+/// Default font size (px) for the title-bar page number box.
+pub(crate) const DEFAULT_PAGE_NUMBER_FONT_SIZE: f32 = 14.0;
+/// Minimum allowed font size (px) for the title-bar page number box.
+pub(crate) const MIN_PAGE_NUMBER_FONT_SIZE: f32 = 10.0;
+/// Maximum allowed font size (px) for the title-bar page number box.
+pub(crate) const MAX_PAGE_NUMBER_FONT_SIZE: f32 = 20.0;
+
+fn clamp_page_number_font_size(raw: Option<f64>) -> f32 {
+    raw.filter(|value| value.is_finite())
+        .map_or(DEFAULT_PAGE_NUMBER_FONT_SIZE, |value| {
+            (value as f32).clamp(MIN_PAGE_NUMBER_FONT_SIZE, MAX_PAGE_NUMBER_FONT_SIZE)
+        })
+}
+
+fn page_number_font_size_in(settings: &crate::settings::Settings) -> f32 {
+    clamp_page_number_font_size(settings.number(PAGE_NUMBER_FONT_SIZE))
+}
+
+/// Reads the live font size (px) for the title-bar page number box (`10.0..=20.0`, default `14.0`).
+pub(crate) fn page_number_font_size(live: crate::settings::Live) -> f32 {
+    live.read(page_number_font_size_in)
+}
+
 /// The reader's page in the title bar; pressing it opens the go-to box. Shown only while a document has pages.
-pub(crate) fn page_button(state: PageState, open: impl Fn() + Copy + 'static) -> impl IntoElement {
+pub(crate) fn page_button(
+    state: PageState,
+    live: crate::settings::Live,
+    open: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     when(
         move || state.has_pages(),
         move || {
@@ -175,19 +204,27 @@ pub(crate) fn page_button(state: PageState, open: impl Fn() + Copy + 'static) ->
                         )))
                     })
                     .on_press(open)
-                    .h(px(26.0))
-                    .px_2()
+                    .min_h(px(26.0))
+                    .px(px(10.0))
+                    .py(px(2.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().muted_foreground)
+                    .bg(move || theme().secondary)
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(move || theme().sidebar_accent))
+                    .hover(|s| {
+                        s.bg(move || theme().sidebar_accent)
+                            .border_color(move || theme().foreground)
+                    })
                     .active(|s| s.opacity(0.7))
                     .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                     .child(
                         text(move || state.status())
-                            .text_size(px(12.0))
+                            .text_size(move || px(page_number_font_size(live)))
+                            .font_weight(FontWeight::MEDIUM)
                             .tabular_nums()
-                            .text_color(move || theme().sidebar_foreground),
+                            .text_color(move || theme().foreground),
                     ),
             )
         },
@@ -236,7 +273,9 @@ pub(crate) fn goto_dialog(
                 .auto_focus(true)
                 .flex_1()
                 .text_size(px(16.0))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || theme().popover_foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().popover_foreground)),
         )
         .child(
             text(move || t!("goto.of", count = state.pages.with(Pages::count)))
@@ -356,7 +395,9 @@ pub(crate) fn custom_zoom_dialog(
                 .auto_focus(true)
                 .flex_1()
                 .text_size(px(16.0))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || theme().popover_foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().popover_foreground)),
         )
         .child(
             text("%")
@@ -455,7 +496,9 @@ pub(crate) fn rename_dialog(open: Signal<bool>, tabs: crate::tabs::TabState) -> 
                 .auto_focus(true)
                 .flex_1()
                 .text_size(px(15.0))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || theme().popover_foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().popover_foreground)),
         );
     let message = text(move || error.get().unwrap_or_else(|| t!("rename.hint")))
         .px_4()
@@ -490,5 +533,42 @@ mod tests {
         assert_eq!(parse_zoom_percent(""), None);
         assert_eq!(parse_zoom_percent("abc"), None);
         assert_eq!(parse_zoom_percent("NaN"), None);
+    }
+
+    #[test]
+    fn page_number_font_size_defaults_to_14_and_clamps_to_range() {
+        let mut settings = crate::settings::Settings::default();
+        assert_eq!(page_number_font_size_in(&settings), 14.0);
+        assert_eq!(DEFAULT_PAGE_NUMBER_FONT_SIZE, 14.0);
+
+        settings.set_number(PAGE_NUMBER_FONT_SIZE, Some(6.0));
+        assert_eq!(
+            page_number_font_size_in(&settings),
+            MIN_PAGE_NUMBER_FONT_SIZE
+        );
+
+        settings.set_number(PAGE_NUMBER_FONT_SIZE, Some(10.0));
+        assert_eq!(page_number_font_size_in(&settings), 10.0);
+
+        settings.set_number(PAGE_NUMBER_FONT_SIZE, Some(16.5));
+        assert_eq!(page_number_font_size_in(&settings), 16.5);
+
+        settings.set_number(PAGE_NUMBER_FONT_SIZE, Some(20.0));
+        assert_eq!(page_number_font_size_in(&settings), 20.0);
+
+        settings.set_number(PAGE_NUMBER_FONT_SIZE, Some(36.0));
+        assert_eq!(
+            page_number_font_size_in(&settings),
+            MAX_PAGE_NUMBER_FONT_SIZE
+        );
+
+        assert_eq!(
+            clamp_page_number_font_size(Some(f64::NAN)),
+            DEFAULT_PAGE_NUMBER_FONT_SIZE
+        );
+        assert_eq!(
+            clamp_page_number_font_size(Some(f64::INFINITY)),
+            DEFAULT_PAGE_NUMBER_FONT_SIZE
+        );
     }
 }

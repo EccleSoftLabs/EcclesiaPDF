@@ -96,18 +96,22 @@ impl AnnotateState {
     }
 
     /// Takes the first saved pen of `kind` in hand, saving one as it comes when there is none (H.2's commands),
-    /// putting any eraser or lasso away.
+    /// or disarms the pen when `kind` is already armed.
     pub(crate) fn choose_pen(self, kind: PenKind) {
-        change(self.live, |bar| {
-            bar.choose_kind(kind);
-        });
-        self.put_tools_away();
+        if untracked(|| self.is_on(CommandId::Pen(kind))) {
+            self.pen_armed.set(false);
+        } else {
+            change(self.live, |bar| {
+                bar.choose_kind(kind);
+            });
+            self.arm_pen();
+        }
     }
 
-    /// Takes saved pen `index` in hand.
+    /// Takes saved pen `index` in hand and arms it, clearing conflicting pointer tools.
     pub(super) fn choose_favorite(self, index: usize) {
         change(self.live, |bar| bar.choose(index));
-        self.put_tools_away();
+        self.arm_pen();
     }
 
     /// Saves the pen in hand again at the end of the bar, and opens it to edit.
@@ -173,11 +177,6 @@ impl AnnotateState {
             }
         });
     }
-
-    fn put_tools_away(self) {
-        self.eraser.set(None);
-        self.lasso.set(false);
-    }
 }
 
 /// Why an import failed, in the reader's words.
@@ -204,7 +203,7 @@ pub(crate) fn favorites_bar(state: AnnotateState) -> impl IntoElement {
     dynamic(move || {
         let bar = favorites(state.live);
         let chosen = bar.chosen();
-        let on_pen = state.eraser.get().is_none() && !state.lasso.get();
+        let on_pen = state.is_pen_armed();
         let pack = crate::toolbar_icons::active_pack(state.live);
         let icon_px = crate::toolbar_icons::toolbar_icon_size(state.live);
         let add_side = (icon_px + 11.0).max(28.0);
@@ -271,13 +270,10 @@ fn pen_button(
         .pressed(move || in_hand)
         .accessibility_label(label.clone())
         .on_change(move |_: &bool| {
-            let currently_in_hand = untracked(|| {
-                state.eraser.get().is_none()
-                    && !state.lasso.get()
-                    && favorites(state.live).chosen() == index
-            });
+            let currently_in_hand =
+                untracked(|| state.is_pen_armed() && favorites(state.live).chosen() == index);
             if currently_in_hand {
-                state.editing_pen.set(Some(index));
+                state.pen_armed.set(false);
             } else {
                 state.choose_favorite(index);
             }

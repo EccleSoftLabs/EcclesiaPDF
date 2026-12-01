@@ -1,0 +1,326 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Verbatim Wikimedia Quill Definitions -->
+    <linearGradient id="hq_h">
+      <stop offset="0" stop-color="#565248"/>
+      <stop offset="1" stop-color="#565248" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="hq_g">
+      <stop offset="0" stop-color="#bcbcbc"/>
+      <stop offset="1" stop-color="#bcbcbc" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient xlink:href="#hq_g" id="hq_t" x1="35.142857" x2="25.7876" y1="23.393801" y2="14.036657" gradientTransform="translate(44.270791)" gradientUnits="userSpaceOnUse"/>
+    <linearGradient xlink:href="#hq_h" id="hq_u" x1="36.434109" x2="30.825758" y1="15.992968" y2="7.4215388" gradientTransform="translate(44.270791)" gradientUnits="userSpaceOnUse"/>
+
+    <!-- Ground shadow beneath bottom roller -->
+    <radialGradient id="groundShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2a1505" stop-opacity="0.38"/>
+      <stop offset="65%" stop-color="#3a1f08" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#3a1f08" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous warm manuscript parchment -->
+    <linearGradient id="parchmentBase" x1="15%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#fffaf0"/>
+      <stop offset="28%" stop-color="#fdf1d0"/>
+      <stop offset="64%" stop-color="#f7e2a8"/>
+      <stop offset="88%" stop-color="#e8c876"/>
+      <stop offset="100%" stop-color="#ddb552"/>
+    </linearGradient>
+
+    <!-- Subtle radial glow across upper-center parchment for jewel-sharp text contrast -->
+    <radialGradient id="parchmentGlow" cx="48%" cy="40%" r="52%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+      <stop offset="60%" stop-color="#fff8e3" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#c9962e" stop-opacity="0.08"/>
+    </radialGradient>
+
+    <!-- Top & bottom roller cast shadows onto parchment -->
+    <linearGradient id="topLipShadow" x1="0" y1="43" x2="0" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5a3306" stop-opacity="0.52"/>
+      <stop offset="42%" stop-color="#8c5512" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8c5512" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="botLipShadow" x1="0" y1="211" x2="0" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5a3306" stop-opacity="0.48"/>
+      <stop offset="45%" stop-color="#8c5512" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#8c5512" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Rich multi-stop golden-amber metallic scroll rollers -->
+    <linearGradient id="goldRoller" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7c4a08"/>
+      <stop offset="14%" stop-color="#d49b28"/>
+      <stop offset="30%" stop-color="#fff5c8"/>
+      <stop offset="46%" stop-color="#f5ca5c"/>
+      <stop offset="68%" stop-color="#cf9222"/>
+      <stop offset="86%" stop-color="#8f570b"/>
+      <stop offset="100%" stop-color="#593204"/>
+    </linearGradient>
+
+    <!-- Brighter raised collar gold -->
+    <linearGradient id="goldCollar" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#693b05"/>
+      <stop offset="18%" stop-color="#e3ad34"/>
+      <stop offset="34%" stop-color="#fff9db"/>
+      <stop offset="56%" stop-color="#e5ae36"/>
+      <stop offset="84%" stop-color="#94590a"/>
+      <stop offset="100%" stop-color="#4f2a03"/>
+    </linearGradient>
+
+    <!-- Turned wooden/gold end finials -->
+    <linearGradient id="woodFinial" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4a1f08"/>
+      <stop offset="22%" stop-color="#9e5418"/>
+      <stop offset="38%" stop-color="#e8b24c"/>
+      <stop offset="58%" stop-color="#7d3b10"/>
+      <stop offset="85%" stop-color="#4a1d06"/>
+      <stop offset="100%" stop-color="#2e1003"/>
+    </linearGradient>
+
+    <!-- Crimson enamel ring accent on rollers -->
+    <linearGradient id="enamelCrimson" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4e060a"/>
+      <stop offset="30%" stop-color="#c9232c"/>
+      <stop offset="52%" stop-color="#9e0f1a"/>
+      <stop offset="100%" stop-color="#4a0508"/>
+    </linearGradient>
+
+    <!-- Flowing deep-crimson bookmark ribbon gradients -->
+    <linearGradient id="ribbonBack" x1="0%" y1="0%" x2="100%" y2="95%">
+      <stop offset="0%" stop-color="#7a0a0f"/>
+      <stop offset="32%" stop-color="#b81d24"/>
+      <stop offset="68%" stop-color="#8c0e14"/>
+      <stop offset="100%" stop-color="#5e070b"/>
+    </linearGradient>
+    <linearGradient id="ribbonFront" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#991218"/>
+      <stop offset="24%" stop-color="#cf242c"/>
+      <stop offset="56%" stop-color="#b81d24"/>
+      <stop offset="84%" stop-color="#820c12"/>
+      <stop offset="100%" stop-color="#6e090d"/>
+    </linearGradient>
+    <linearGradient id="ribbonSheen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff9ea3" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#ff7a82" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Typography gradients -->
+    <linearGradient id="inkEcclesia" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2e1f10"/>
+      <stop offset="55%" stop-color="#1e140a"/>
+      <stop offset="100%" stop-color="#120b05"/>
+    </linearGradient>
+    <linearGradient id="rubyPdf" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#cc1c28"/>
+      <stop offset="46%" stop-color="#9e0f1a"/>
+      <stop offset="84%" stop-color="#7d0a13"/>
+      <stop offset="100%" stop-color="#63060e"/>
+    </linearGradient>
+    <linearGradient id="ornamentGold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#b87f1c" stop-opacity="0"/>
+      <stop offset="22%" stop-color="#c48a1e"/>
+      <stop offset="50%" stop-color="#e3ad36"/>
+      <stop offset="78%" stop-color="#c48a1e"/>
+      <stop offset="100%" stop-color="#b87f1c" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Clip path for parchment interior shading -->
+    <clipPath id="parchmentClip">
+      <path d="M 63,44 L 229,44 C 237,104 185,148 193,210 L 27,210 C 19,148 71,104 63,44 Z"/>
+    </clipPath>
+
+    <!-- Crisp luminous drop shadow for the Wikimedia feathered quill -->
+    <filter id="quillShadow" x="-18%" y="-18%" width="142%" height="142%">
+      <feDropShadow dx="1.8" dy="3.2" stdDeviation="2.6" flood-color="#2b1404" flood-opacity="0.46"/>
+    </filter>
+    <!-- Soft shadow for scroll assembly -->
+    <filter id="scrollShadow" x="-10%" y="-10%" width="122%" height="122%">
+      <feDropShadow dx="0" dy="3.5" stdDeviation="3.2" flood-color="#2b1605" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Grounding ellipse shadow -->
+  <ellipse cx="116" cy="242" rx="88" ry="8.5" fill="url(#groundShadow)"/>
+
+  <!-- Main Scroll Assembly -->
+  <g filter="url(#scrollShadow)">
+
+    <!-- PARCHMENT BODY (Right-tilting integral S-curve) -->
+    <path d="M 63,44 L 229,44 C 237,104 185,148 193,210 L 27,210 C 19,148 71,104 63,44 Z"
+          fill="url(#parchmentBase)" stroke="#6b3f0b" stroke-width="2.2" stroke-linejoin="round"/>
+
+    <!-- Parchment interior luminous sheen & roller lip shadows -->
+    <g clip-path="url(#parchmentClip)">
+      <rect x="16" y="42" width="228" height="170" fill="url(#parchmentGlow)"/>
+      <!-- Subtle warm golden edge depth along left & right curves -->
+      <path d="M 63,44 C 71,104 19,148 27,210" fill="none" stroke="#c8922c" stroke-width="6.5" stroke-opacity="0.22"/>
+      <path d="M 229,44 C 237,104 185,148 193,210" fill="none" stroke="#a67016" stroke-width="7.5" stroke-opacity="0.25"/>
+      <!-- Subtle luminous edge highlight inside left edge -->
+      <path d="M 66.5,46 C 74.5,104 22.5,148 30.5,208" fill="none" stroke="#fffdf5" stroke-width="2" stroke-opacity="0.55"/>
+      <!-- Top & bottom cylinder cast shadows -->
+      <rect x="16" y="43" width="228" height="24" fill="url(#topLipShadow)"/>
+      <rect x="16" y="187" width="228" height="24" fill="url(#botLipShadow)"/>
+    </g>
+
+    <!-- INNER DOUBLE-RULED CRIMSON & GOLD ILLUMINATED FRAME (follows exact S-curve) -->
+    <!-- Outer crimson illuminated rule -->
+    <path d="M 71,54 L 221,54 C 228.5,107 177.5,147 185,200 L 35,200 C 27.5,147 78.5,107 71,54 Z"
+          fill="none" stroke="#9e121b" stroke-width="1.75" stroke-linejoin="round" opacity="0.92"/>
+    <!-- Inner antique-gold rule -->
+    <path d="M 75,58 L 217,58 C 224,109 174,145 181,196 L 39,196 C 32,145 82,109 75,58 Z"
+          fill="none" stroke="#c99022" stroke-width="1.05" stroke-linejoin="round" opacity="0.9"/>
+
+    <!-- Illuminated corner diamond jewels -->
+    <g fill="#9e121b" stroke="#d9a12b" stroke-width="0.9">
+      <polygon points="73,53 76.2,56.2 73,59.4 69.8,56.2"/>
+      <polygon points="219,53 222.2,56.2 219,59.4 215.8,56.2"/>
+      <polygon points="37,194.6 40.2,197.8 37,201 33.8,197.8"/>
+      <polygon points="183,194.6 186.2,197.8 183,201 179.8,197.8"/>
+    </g>
+
+    <!-- FLOWING DEEP-CRIMSON BOOKMARK RIBBON (right side, twin gold-trimmed silk tails, strictly behind top roller & quill) -->
+    <g id="crimson_bookmark_ribbon">
+      <!-- Soft cast shadow under ribbon onto parchment right edge -->
+      <path d="M 224,41 C 234,68 228,100 216,134 C 210,152 208,170 212,188 L 222,182 C 219,166 221,150 227,134 C 238,100 242,68 230,39 Z"
+            fill="#3d1706" opacity="0.22"/>
+
+      <!-- Outer (right) ribbon tail -->
+      <path d="M 229.5,38
+               C 242,60 249,94 244,128
+               C 240,148 240,166 247,183
+               L 237,177 L 230,187
+               C 224,168 225,148 230,126
+               C 235,94 235,64 225.5,40 Z"
+            fill="url(#ribbonBack)" stroke="#520609" stroke-width="1.15" stroke-linejoin="round"/>
+      <!-- Outer tail gold edge piping & sheen -->
+      <path d="M 229,41 C 240,62 246.5,94 241.5,127 C 238,146 238,163 243.5,178"
+            fill="none" stroke="#e8ba54" stroke-width="0.75" opacity="0.7"/>
+      <path d="M 228,45 C 238,67 242,96 237,128 C 234,146 234,161 237,174"
+            fill="none" stroke="url(#ribbonSheen)" stroke-width="3.2" stroke-linecap="round"/>
+
+      <!-- Inner (left-of-pair) ribbon tail -->
+      <path d="M 227.5,38
+               C 239.5,64 238,98 228,132
+               C 222,152 220,172 226,192
+               L 216,186 L 208,197
+               C 203,176 206,154 213,130
+               C 223.5,96 227,66 222.5,41 Z"
+            fill="url(#ribbonFront)" stroke="#520609" stroke-width="1.15" stroke-linejoin="round"/>
+      <!-- Inner tail silk sheen & gold edge piping -->
+      <path d="M 225.5,44 C 234,70 232.5,100 222,132 C 216,151 214,168 217,183"
+            fill="none" stroke="url(#ribbonSheen)" stroke-width="3.8" stroke-linecap="round"/>
+      <path d="M 223.8,42 C 228.5,67 225,96 215,129 C 208.5,152 206,173 210,191"
+            fill="none" stroke="#f0c869" stroke-width="0.8" opacity="0.78"/>
+      <path d="M 226.8,41 C 237.5,66 236,98 226,131 C 220,151 218.5,169 223,187"
+            fill="none" stroke="#e8ba54" stroke-width="0.7" opacity="0.65"/>
+    </g>
+
+    <!-- TOP SCROLL ROLLER (center x=146, shifted +18px right, y=18..46) -->
+    <g id="top_roller">
+      <!-- Left turned wooden/gold finial -->
+      <rect x="44" y="26.5" width="7.5" height="11" rx="3.75" fill="url(#woodFinial)" stroke="#4a2106" stroke-width="1.1"/>
+      <rect x="50.5" y="24" width="6.5" height="16" rx="2.8" fill="url(#goldCollar)" stroke="#5c3405" stroke-width="1.1"/>
+      <!-- Right turned wooden/gold finial -->
+      <rect x="240.5" y="26.5" width="7.5" height="11" rx="3.75" fill="url(#woodFinial)" stroke="#4a2106" stroke-width="1.1"/>
+      <rect x="235" y="24" width="6.5" height="16" rx="2.8" fill="url(#goldCollar)" stroke="#5c3405" stroke-width="1.1"/>
+
+      <!-- Main golden metallic cylinder -->
+      <rect x="57" y="18" width="178" height="28" rx="6.5" fill="url(#goldRoller)" stroke="#5e3606" stroke-width="1.7"/>
+      <!-- Raised gilded end-collar rings -->
+      <rect x="56" y="19.5" width="7.5" height="25" rx="2.5" fill="url(#goldCollar)" stroke="#5e3606" stroke-width="1.2"/>
+      <rect x="228.5" y="19.5" width="7.5" height="25" rx="2.5" fill="url(#goldCollar)" stroke="#5e3606" stroke-width="1.2"/>
+      <!-- Royal crimson enamel accent bands -->
+      <rect x="64.5" y="19" width="4" height="26" rx="1" fill="url(#enamelCrimson)" stroke="#5c2f06" stroke-width="0.6"/>
+      <rect x="223.5" y="19" width="4" height="26" rx="1" fill="url(#enamelCrimson)" stroke="#5c2f06" stroke-width="0.6"/>
+      <!-- Specular highlight line across cylinder -->
+      <line x1="72" y1="25.5" x2="220" y2="25.5" stroke="#fffdf0" stroke-width="2.1" stroke-linecap="round" opacity="0.82"/>
+      <!-- Subtle gold bead detail on finial tips -->
+      <circle cx="46.8" cy="30.5" r="1.4" fill="#ffe799" opacity="0.78"/>
+      <circle cx="245.2" cy="30.5" r="1.4" fill="#ffe799" opacity="0.78"/>
+    </g>
+
+    <!-- BOTTOM SCROLL ROLLER (center x=110, shifted -18px left, y=208..236) -->
+    <g id="bottom_roller">
+      <!-- Left turned wooden/gold finial -->
+      <rect x="8" y="216.5" width="7.5" height="11" rx="3.75" fill="url(#woodFinial)" stroke="#4a2106" stroke-width="1.1"/>
+      <rect x="14.5" y="214" width="6.5" height="16" rx="2.8" fill="url(#goldCollar)" stroke="#5c3405" stroke-width="1.1"/>
+      <!-- Right turned wooden/gold finial -->
+      <rect x="204.5" y="216.5" width="7.5" height="11" rx="3.75" fill="url(#woodFinial)" stroke="#4a2106" stroke-width="1.1"/>
+      <rect x="199" y="214" width="6.5" height="16" rx="2.8" fill="url(#goldCollar)" stroke="#5c3405" stroke-width="1.1"/>
+
+      <!-- Main golden metallic cylinder -->
+      <rect x="21" y="208" width="178" height="28" rx="6.5" fill="url(#goldRoller)" stroke="#5e3606" stroke-width="1.7"/>
+      <!-- Raised gilded end-collar rings -->
+      <rect x="20" y="209.5" width="7.5" height="25" rx="2.5" fill="url(#goldCollar)" stroke="#5e3606" stroke-width="1.2"/>
+      <rect x="192.5" y="209.5" width="7.5" height="25" rx="2.5" fill="url(#goldCollar)" stroke="#5e3606" stroke-width="1.2"/>
+      <!-- Royal crimson enamel accent bands -->
+      <rect x="28.5" y="209" width="4" height="26" rx="1" fill="url(#enamelCrimson)" stroke="#5c2f06" stroke-width="0.6"/>
+      <rect x="187.5" y="209" width="4" height="26" rx="1" fill="url(#enamelCrimson)" stroke="#5c2f06" stroke-width="0.6"/>
+      <!-- Specular highlight line across cylinder -->
+      <line x1="36" y1="215.5" x2="184" y2="215.5" stroke="#fffdf0" stroke-width="2.1" stroke-linecap="round" opacity="0.82"/>
+      <!-- Subtle gold bead detail on finial tips -->
+      <circle cx="10.8" cy="220.5" r="1.4" fill="#ffe799" opacity="0.78"/>
+      <circle cx="209.2" cy="220.5" r="1.4" fill="#ffe799" opacity="0.78"/>
+    </g>
+
+    <!-- TYPOGRAPHY: "Ecclesia" + Illuminated Rule + Embossed Crimson "PDF" -->
+    <g id="manuscript_typography">
+      <!-- "Ecclesia" warm letterpress highlight -->
+      <text x="140" y="99.5" text-anchor="middle"
+            font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="37"
+            letter-spacing="-0.6" fill="#fff9e6" opacity="0.82">Ecclesia</text>
+      <!-- "Ecclesia" main deep ink -->
+      <text x="140" y="98" text-anchor="middle"
+            font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="37"
+            letter-spacing="-0.6" fill="url(#inkEcclesia)">Ecclesia</text>
+
+      <!-- Tiny golden-crimson ornamental divider rule & diamond flourish -->
+      <g transform="translate(133, 111.5)">
+        <line x1="-52" y1="0" x2="-9" y2="0" stroke="url(#ornamentGold)" stroke-width="1.4" stroke-linecap="round"/>
+        <line x1="9" y1="0" x2="52" y2="0" stroke="url(#ornamentGold)" stroke-width="1.4" stroke-linecap="round"/>
+        <line x1="-34" y1="0" x2="-10" y2="0" stroke="#9e121b" stroke-width="0.7" opacity="0.75"/>
+        <line x1="10" y1="0" x2="34" y2="0" stroke="#9e121b" stroke-width="0.7" opacity="0.75"/>
+        <circle cx="-11.5" cy="0" r="1.5" fill="#c99022"/>
+        <circle cx="11.5" cy="0" r="1.5" fill="#c99022"/>
+        <polygon points="0,-4.4 5.2,0 0,4.4 -5.2,0" fill="#9e0f1a" stroke="#d9a12b" stroke-width="1.15"/>
+        <circle cx="0" cy="0" r="1.1" fill="#fff4c4"/>
+      </g>
+
+      <!-- "PDF" subtle embossed depth shadow -->
+      <text x="117.5" y="175" text-anchor="middle"
+            font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="60"
+            letter-spacing="1.2" fill="#3b0408" opacity="0.28">PDF</text>
+      <!-- "PDF" crisp parchment bevel highlight -->
+      <text x="116" y="172.2" text-anchor="middle"
+            font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="60"
+            letter-spacing="1.2" fill="#fff6d9" opacity="0.75">PDF</text>
+      <!-- "PDF" bold embossed crimson serif -->
+      <text x="116.5" y="173.2" text-anchor="middle"
+            font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="60"
+            letter-spacing="1.2" fill="url(#rubyPdf)" stroke="#5e070e" stroke-width="0.95"
+            paint-order="stroke fill">PDF</text>
+    </g>
+  </g>
+
+  <!-- EXACT WIKIMEDIA FEATHERED QUILL (lower-right diagonal sweep, verbatim geometry) -->
+  <!-- Subtle warm luminous halo underneath for jewel-sharp separation over parchment & PDF -->
+  <g filter="url(#quillShadow)">
+    <g transform="translate(4.5, 2.0) scale(5.22)">
+  <g id="exact_wikimedia_quill">
+    <g transform="matrix(.70899 0 0 .72505 -15.071524 16.962361)">
+      <path fill="#fff" d="M86.844107 3.4999997C79.662178 10.961015 67.642889 9.6428904 66.674554 15.030904l-1.020903 4.252193-2.102044-2.745225c-.018512-.191292-5.411493 6.057885-5.852245 16.321156 5.726456-4.961268 15.424356-6.019069 15.424356-6.019069l-2.608104-1.798446 4.374467-1.15172c8.263006-1.488191 11.954026-20.3897933 11.954026-20.3897933z"/>
+      <path fill="#eee" d="M86.844107 3.4999997C79.662178 10.961015 67.642889 9.6428904 66.674554 15.030904l-1.020903 4.252193-2.102044-2.745225s-1.84874 7.849187-2.780816 13.035442c4.940741-.88984 12.352927-2.733355 12.352927-2.733355l-2.608104-1.798446 4.374467-1.15172c8.263006-1.488191 11.954026-20.3897933 11.954026-20.3897933z"/>
+      <path fill="url(#hq_t)" stroke="#888a85" stroke-width="1.39475262" d="M86.844107 3.4999997C79.662178 10.961015 67.642889 9.6428904 66.674554 15.030904l-1.020903 4.252193-1.030615-3.280939c-.018512-.191292-6.482922 6.593599-6.923674 16.85687 5.726456-4.961268 15.424356-6.019069 15.424356-6.019069l-2.608104-1.798446 4.374467-1.15172c8.263006-1.488191 11.954026-20.3897933 11.954026-20.3897933z"/>
+      <path fill="url(#hq_u)" d="M77.141666 9.8879772c3.191068-1.0755438 6.111336-2.4348041 8.499448-4.3516044-.604265 2.6520729-1.447727 5.3397232-2.554795 7.9025232-2.4911-1.014774-9.881422 3.411643-9.881422 3.411643s4.958737-5.633028 3.936769-6.9625618z"/>
+      <path fill="#888a85" d="M48.056505 41.428571c9.624294-8.038738 16.479656-16.441455 25.596476-25.013055-5.851297 6.904026-20.510649 21.236398-20.963253 23.36743l-4.633223 1.645625z"/>
+      <path fill="#aaa" d="M66.405448 25.234543c.277428-.090305.555263-.184827.833653-.283612.371663-.149527.736867-.274125 1.076419-.188078.297756.125471.583521.314867.866667.513615.029534.020566.059068.041137.088604.061705l-.267818-.77887c-.028814-.018483-.057628-.03696-.08644-.055439-.284693-.181249-.568465-.369844-.866241-.484291-.341356-.074183-.709191.076246-1.079903.220845-.286698.095301-.572249.18085-.852952.226512l.288011.767613zm-1.435581 1.62481c.417511-.048485.842925-.140299 1.263816-.206434.65609-.073079 1.336664-.193077 1.921166.008065.286849.162557.552172.376532.807646.607167-.919254-.82236-.013486-.026688.308296.25364l-.425255-.619775c.102574.100108.413287.394532.30772.300323-.204518-.182511-.406321-.370452-.609483-.555677-.25717-.221693-.517958-.44149-.814791-.574127-.59168-.158001-1.265654-.018007-1.913233.045707-.432594.058393-.880736.153673-1.291106.117328l.445224.623783zm-1.745901-2.139034c.70828.537722.520406.282954.748637-.536118.128871-.444155.213891-.884023.271273-1.319677.05526-.412716.013525-.784844-.019406-1.156945-.031003-.247187-.088121-.474988-.147888-.700801-.025483-.07733-.053688-.152182-.08053-.228274l-.599363-.224333c.000041.00012.076067.216276.079111.220022.061923.223711.12593.445288.162137.688842.037446.364094.086413.726323.036311 1.132607-.055491.429457-.134814.862814-.261996 1.301263-.247689.872771-.383848.929026.326214 1.245952l-.5145-.422538zm-1.803744 1.864021c1.047047.450812.772552.348577.83851-.519298.06506-.588945.082482-1.161152.010358-1.695487-.064972-.391798-.24026-.706827-.421973-1.013105.006251-.014542-.149688-.188248-.157122-.197598L60.770791 23c.055611.061559.119503.114488.166832.184673.19015.29517.37622.597802.452324.979902.085329.522351.080884 1.086342.010186 1.672293-.10222.938106-.230636.903744.813879 1.163132l-.79379-.41566zm6.557323-3.804598c.41568-.090305.831971-.184827 1.249092-.283612.556876-.149527 1.104074-.274125 1.612837-.188078.446139.125471.874311.314867 1.298558.513615.044253.020566.088504.041137.132759.061705l-.401282-.77887c-.043173-.018483-.086345-.03696-.129516-.055439-.426565-.181249-.851751-.369844-1.29792-.484291-.511465-.074183-1.062606.076246-1.618057.220845-.429569.095301-.85742.18085-1.278008.226512l.431537.767613zm2.724783-1.883372c.41568-.090305.831971-.184827 1.249092-.283612.556876-.149527 1.104074-.274125 1.612837-.188078.446139.125471.874311.314867 1.298558.513615.044253.020566.088504.041137.132759.061705l-.401282-.77887c-.043173-.018483-.086345-.03696-.129516-.055439-.426565-.181249-.851751-.369844-1.29792-.484291-.511465-.074183-1.062606.076246-1.618057.220845-.429569.095301-.85742.18085-1.278008.226512l.431537.767613z" opacity=".71354167"/>
+      <path fill="#aaa" d="M67.282186 21.577462c.70828.537722.520406.282954.748637-.536118.128871-.444155.213891-.884023.271273-1.319677.05526-.412716.013525-.784844-.019406-1.156945-.031003-.247187-.088121-.474988-.147888-.700801-.025483-.07733-.053688-.152182-.08053-.228274l-.599363-.224333c.000041.00012.076067.216276.079111.220022.061923.223711.12593.445288.162137.688842.037446.364094.086413.726323.036311 1.132607-.055491.429457-.134814.862814-.261996 1.301263-.247689.872771-.383848.929026.326214 1.245952l-.5145-.422538zm1.94178-2.411314c.70828.537722.520406.282954.748637-.536118.128871-.444155.213891-.884023.271273-1.319677.05526-.412716.013525-.784844-.019406-1.156945-.031003-.247187-.088121-.474988-.147888-.700801-.025483-.07733-.053688-.152182-.08053-.228274L69.396689 15c.000041.00012.076067.216276.079111.220022.061923.223711.12593.445288.162137.688842.037446.364094.086413.726323.036311 1.132607-.055491.429457-.134814.862814-.261996 1.301263-.247689.872771-.383848.929026.326214 1.245952l-.5145-.422538z" opacity=".71354167"/>
+      <path fill="none" stroke="#fff" stroke-width="1.39475262" d="M84.488508 7.1724349c-3.236368 2.2172958-6.610754 3.2174801-9.72824 4.2074721-2.011154.638664-3.347372 1.159898-4.565818 1.825656-1.218446.665758-1.963153 1.075167-2.131734 2.013187l-1.103515 4.491782c-.107114.421578-.554374 3.513946-.980642 3.600532-.426267.086586-1.206096-1.693462-1.469201-2.87869l-.440334-1.446977c-.471827.670698-1.176286 1.457058-1.814986 2.73995-1.109292 2.228122-2.165988 4.315098-2.724088 8.128912 4.58809-2.598907 7.296358-3.093156 9.734847-3.781057-1.137103-.622343-.626354-1.021763-1.774993-1.538358l2.749737-.892357c1.490694-.39131 2.965253-.784325 4.46875-1.117577 1.653413-.366482 3.046035-1.514355 4.454725-3.365762 1.40869-1.851407 2.489395-4.045726 3.441608-6.440398.893292-2.246495 1.420307-3.8294793 1.883884-5.5463151z" opacity=".3125"/>
+    </g>
+    <path fill="#2e3436" d="m19 47 4.402709-4.00529.539585.478657c-.635935.771133-1.317314 1.509158-1.662119 2.337263L19 47z"/>
+  </g>
+    </g>
+  </g>
+</svg>

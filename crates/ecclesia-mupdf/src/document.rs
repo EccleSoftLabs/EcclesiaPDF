@@ -34,6 +34,12 @@ pub struct ReflowStyle {
     pub use_document_css: bool,
     /// Optional user CSS rules (synthesized font-family rule and/or custom `.css` stylesheet contents).
     pub user_css: Option<String>,
+    /// When `true` and a Markdown document contains a wide table, render its A4 PDF in landscape
+    /// (`841.89 × 595.28 pt`) instead of portrait (`false` by default).
+    pub markdown_landscape_wide_tables: bool,
+    /// Optional installed system font family used for Markdown LaTeX math equations (`None` uses
+    /// the default built-in serif math typography).
+    pub markdown_math_font_family: Option<String>,
 }
 
 impl Default for ReflowStyle {
@@ -41,6 +47,8 @@ impl Default for ReflowStyle {
         Self {
             use_document_css: true,
             user_css: None,
+            markdown_landscape_wide_tables: false,
+            markdown_math_font_family: None,
         }
     }
 }
@@ -427,6 +435,7 @@ mod tests {
         doc.set_reflow_style(&ReflowStyle {
             use_document_css: true,
             user_css: styled_css,
+            ..ReflowStyle::default()
         })
         .expect("apply custom style");
         doc.reflow(reflow, None).expect("styled reflow");

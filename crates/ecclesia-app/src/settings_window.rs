@@ -17,9 +17,7 @@ use ecclesia_features::read::autoscroll::{DEFAULT_SPEED, SPEEDS};
 use ecclesia_features::read::links::DEFAULT_PROTOCOLS;
 use ecclesia_features::read::ruler::{self, MAX_HEIGHT, MIN_HEIGHT};
 use ecclesia_features::split::Follow;
-use nsh_base::{
-    SliderValue, button, color_swatch, input, number_input, slider, switch, theme, toggle,
-};
+use nsh_base::{SliderValue, button, color_swatch, input, slider, switch, theme, toggle};
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::{OpenChange, WindowRef, current_window, open_window};
 use nsh_core::keymap::When;
@@ -33,6 +31,10 @@ use crate::annotate::selection_popup::{
 use crate::autoreload::{AUTO_RELOAD_MODE, AutoReloadMode};
 use crate::color_picker_ui::{FullPickerConfig, hex_from_hsla, nsh_full_picker};
 use crate::commands::{COMMANDS, CommandId};
+use crate::goto::{
+    DEFAULT_PAGE_NUMBER_FONT_SIZE, MAX_PAGE_NUMBER_FONT_SIZE, MIN_PAGE_NUMBER_FONT_SIZE,
+    PAGE_NUMBER_FONT_SIZE,
+};
 use crate::home::{
     DEFAULT_HOME_MAX_RECENT, DEFAULT_HOME_THUMB_SIZE, HOME_DESIGN_STYLE, HOME_FIXED_HEADER,
     HOME_FULL_PAGE_THUMBNAILS, HOME_MAX_RECENT, HOME_SHOW_PROGRESS, HOME_SORT_BY_FREQUENCY,
@@ -49,14 +51,20 @@ use crate::panes::{CLOSE_PANE_TABS, ClosingTabs, SYNC_SCROLL, SYNC_ZOOM};
 use crate::print::{PRINT_ANNOTATIONS, PRINT_SCALING};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
-    FOCUS_SCOPE, MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE,
-    READING_INK, READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH,
-    REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH,
-    RULER_COLOR, RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex,
+    FOCUS_SCOPE, MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES,
+    MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MATH_FONT_FAMILY, MAX_PREVIEW_DELAY,
+    MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK, READING_PAPER,
+    REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE,
+    REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH, RULER_COLOR, RULER_HEIGHT, RULER_INVERT,
+    RULER_OPACITY, Reading, hex, parse_hex,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ChromeIcon, check_mark, chrome_icon, dropdown_arrow};
+use crate::shell::{
+    LEFT_DRAWER_DEFAULT_WIDTH, LEFT_DRAWER_MIN_WIDTH, SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX,
+    SIDEBAR_MIN_HEIGHT_PX, SIDEBAR_WIDTH_PX,
+};
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
     MAX_TAB_FONT_SIZE_PX, MAX_TAB_HEIGHT_PX, MAX_TAB_MIN_WIDTH_PX, MIN_TAB_FONT_SIZE_PX,
@@ -236,6 +244,15 @@ impl SettingsSection {
                     "settings.follow_system_contrast",
                     "settings.follow_system_contrast_hint",
                 ),
+                (
+                    "settings.page_number_font_size",
+                    "settings.page_number_font_size_hint",
+                ),
+                ("settings.sidebar_width", "settings.sidebar_width_hint"),
+                ("settings.sidebar_height", "settings.sidebar_height_hint"),
+                ("settings.app_icon", "settings.app_icon_hint"),
+                ("settings.file_type_icons", "settings.file_type_icons_hint"),
+                ("settings.default_viewer", "settings.default_viewer_hint"),
             ],
             Self::Reading => &[
                 ("settings.document_colors", "settings.document_colors_hint"),
@@ -249,6 +266,26 @@ impl SettingsSection {
                 (
                     "settings.reflow_font_family",
                     "settings.reflow_font_family_hint",
+                ),
+                (
+                    "settings.markdown_math_font_family",
+                    "settings.markdown_math_font_family_hint",
+                ),
+                (
+                    "settings.markdown_justify_document",
+                    "settings.markdown_justify_document_hint",
+                ),
+                (
+                    "settings.markdown_justify_paragraphs",
+                    "settings.markdown_justify_paragraphs_hint",
+                ),
+                (
+                    "settings.markdown_justify_tables",
+                    "settings.markdown_justify_tables_hint",
+                ),
+                (
+                    "settings.markdown_landscape_wide_tables",
+                    "settings.markdown_landscape_wide_tables_hint",
                 ),
                 (
                     "settings.reflow_use_document_css",
@@ -313,6 +350,18 @@ impl SettingsSection {
                     "settings.annotation_colors_hint",
                 ),
                 ("settings.margin_notes", "settings.margin_notes_hint"),
+                (
+                    "settings.comment_icon_pack",
+                    "settings.comment_icon_pack_hint",
+                ),
+                (
+                    "settings.comment_margin_icon_size",
+                    "settings.comment_margin_icon_size_hint",
+                ),
+                (
+                    "settings.callout_dropcap_wrap",
+                    "settings.callout_dropcap_wrap_hint",
+                ),
                 ("settings.polygon_sides", "settings.polygon_sides_hint"),
                 ("settings.star_points", "settings.star_points_hint"),
                 ("settings.pen_to_write", "settings.pen_to_write_hint"),
@@ -567,11 +616,17 @@ impl SettingsWindow {
             .default_size(size(px(STANDALONE_WIDTH), px(STANDALONE_HEIGHT)))
             .restore_bounds(true)
             .on_open_change(move |event: &OpenChange| {
-                if !event.open {
+                if event.open {
+                    crate::app_icon::apply_current_window_icon(live);
+                } else {
                     let _ = self.detached.try_with(|slot| *slot = None);
                 }
             })
             .content(move || {
+                spawn(async move {
+                    next_frame().await;
+                    crate::app_icon::apply_current_window_icon(live);
+                });
                 let close = move || self.close();
                 let hand_over = move |id: CommandId| {
                     self.close();
@@ -1356,6 +1411,67 @@ fn appearance_cards(
                 },
             ),
         ),
+        RowItem::new(
+            "settings.page_number_font_size",
+            "settings.page_number_font_size_hint",
+            number_field(
+                live,
+                "settings.page_number_font_size",
+                PAGE_NUMBER_FONT_SIZE,
+                f64::from(DEFAULT_PAGE_NUMBER_FONT_SIZE),
+                (
+                    f64::from(MIN_PAGE_NUMBER_FONT_SIZE),
+                    f64::from(MAX_PAGE_NUMBER_FONT_SIZE),
+                ),
+                1.0,
+                "settings.unit.pixels",
+            ),
+        ),
+        RowItem::new(
+            "settings.sidebar_width",
+            "settings.sidebar_width_hint",
+            optional_number_field(
+                live,
+                "settings.sidebar_width",
+                SIDEBAR_WIDTH_PX,
+                format_setting_number(f64::from(LEFT_DRAWER_DEFAULT_WIDTH)),
+                (f64::from(LEFT_DRAWER_MIN_WIDTH), 2000.0),
+                "settings.unit.pixels",
+            ),
+        ),
+        RowItem::new(
+            "settings.sidebar_height",
+            "settings.sidebar_height_hint",
+            optional_number_field(
+                live,
+                "settings.sidebar_height",
+                SIDEBAR_HEIGHT_PX,
+                t!("settings.sidebar_height_default"),
+                (
+                    f64::from(SIDEBAR_MIN_HEIGHT_PX),
+                    f64::from(SIDEBAR_MAX_HEIGHT_PX),
+                ),
+                "settings.unit.pixels",
+            ),
+        ),
+        RowItem::new(
+            "settings.app_icon",
+            "settings.app_icon_hint",
+            app_icon_picker(live),
+        ),
+        RowItem::new(
+            "settings.file_type_icons",
+            "settings.file_type_icons_hint",
+            file_type_icon_pack_picker(live),
+        ),
+        RowItem::new(
+            "settings.default_viewer",
+            "settings.default_viewer_hint",
+            picker_button(
+                move || t!("command.set_default_viewer"),
+                move || crate::open::set_as_default_viewer(live),
+            ),
+        ),
     ];
     card_from_rows("settings.section.appearance", query, rows)
         .into_iter()
@@ -1591,7 +1707,86 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
             RowItem::new(
                 "settings.reflow_font_family",
                 "settings.reflow_font_family_hint",
-                reflow_font_picker(live),
+                system_font_picker(
+                    live,
+                    REFLOW_FONT_FAMILY,
+                    "settings.reflow_font_family",
+                    "settings.reflow_font_default",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_math_font_family",
+                "settings.markdown_math_font_family_hint",
+                system_font_picker(
+                    live,
+                    MARKDOWN_MATH_FONT_FAMILY,
+                    "settings.markdown_math_font_family",
+                    "settings.markdown_math_font_default",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_justify_document",
+                "settings.markdown_justify_document_hint",
+                on_off(
+                    "settings.markdown_justify_document",
+                    move || {
+                        live.read(|s| s.flag(MARKDOWN_JUSTIFY_DOCUMENT))
+                            .unwrap_or(false)
+                    },
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(MARKDOWN_JUSTIFY_DOCUMENT, on.then_some(true));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_justify_paragraphs",
+                "settings.markdown_justify_paragraphs_hint",
+                on_off(
+                    "settings.markdown_justify_paragraphs",
+                    move || {
+                        live.read(|s| s.flag(MARKDOWN_JUSTIFY_PARAGRAPHS))
+                            .unwrap_or(false)
+                    },
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(MARKDOWN_JUSTIFY_PARAGRAPHS, on.then_some(true));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_justify_tables",
+                "settings.markdown_justify_tables_hint",
+                on_off(
+                    "settings.markdown_justify_tables",
+                    move || {
+                        live.read(|s| s.flag(MARKDOWN_JUSTIFY_TABLES))
+                            .unwrap_or(false)
+                    },
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(MARKDOWN_JUSTIFY_TABLES, on.then_some(true));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_landscape_wide_tables",
+                "settings.markdown_landscape_wide_tables_hint",
+                on_off(
+                    "settings.markdown_landscape_wide_tables",
+                    move || {
+                        live.read(|s| s.flag(MARKDOWN_LANDSCAPE_WIDE_TABLES))
+                            .unwrap_or(false)
+                    },
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(MARKDOWN_LANDSCAPE_WIDE_TABLES, on.then_some(true));
+                        });
+                    },
+                ),
             ),
             RowItem::new(
                 "settings.reflow_use_document_css",
@@ -1859,22 +2054,27 @@ fn reading_theme_dropdown(reading: Reading) -> View {
     view().items_end().gap(px(6.0)).child(trigger).child(panel)
 }
 
-/// Searchable system-font picker for reflowable books (EPUB, FB2, MOBI, HTML, Markdown).
-fn reflow_font_picker(live: Live) -> View {
+/// Searchable system-font picker backed by settings key `key` (`None` = default labelled by `default_key`).
+fn system_font_picker(
+    live: Live,
+    key: &'static str,
+    label_key: &'static str,
+    default_key: &'static str,
+) -> View {
     let open = signal(false);
     let filter = signal(String::new());
     let chosen = move || {
         live.read(|s| {
-            s.text(REFLOW_FONT_FAMILY)
+            s.text(key)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         })
     };
-    let button_label = move || chosen().unwrap_or_else(|| t!("settings.reflow_font_default"));
+    let button_label = move || chosen().unwrap_or_else(|| t!(default_key));
 
     let trigger = button()
-        .accessibility_label(t!("settings.reflow_font_family"))
+        .accessibility_label(t!(label_key))
         .on_press(move || {
             let next = !open.get();
             if next {
@@ -1920,21 +2120,19 @@ fn reflow_font_picker(live: Live) -> View {
                 .bg(move || theme().background)
                 .text_size(px(12.5))
                 .text_color(move || theme().foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().foreground))
                 .focus_visible(|s| s.border_color(move || theme().ring));
 
             let list = dynamic(move || {
                 let needle = filter.with(|q| q.trim().to_ascii_lowercase());
                 let active = chosen();
                 let mut rows: Vec<AnyElement> = Vec::new();
-                if needle.is_empty()
-                    || t!("settings.reflow_font_default")
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                {
+                if needle.is_empty() || t!(default_key).to_ascii_lowercase().contains(&needle) {
                     let is_active = active.is_none();
                     rows.push(
-                        font_option_row(t!("settings.reflow_font_default"), is_active, move || {
-                            live.change(|s| s.set_text(REFLOW_FONT_FAMILY, None));
+                        font_option_row(t!(default_key), is_active, move || {
+                            live.change(|s| s.set_text(key, None));
                             open.set(false);
                         })
                         .into_element(),
@@ -1949,7 +2147,7 @@ fn reflow_font_picker(live: Live) -> View {
                     rows.push(
                         font_option_row(family.clone(), is_active, move || {
                             live.change(|s| {
-                                s.set_text(REFLOW_FONT_FAMILY, Some(family_pick.as_str()));
+                                s.set_text(key, Some(family_pick.as_str()));
                             });
                             open.set(false);
                         })
@@ -2477,6 +2675,10 @@ fn home_cards(live: Live, query: Option<&str>) -> Vec<View> {
 // ---------------------------------------------------------------------------
 
 fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
+    use crate::annotate::callout::{
+        CALLOUT_DROPCAP_WRAP, COMMENT_MARGIN_ICON_SIZE, DEFAULT_MARGIN_ICON_SIZE,
+        MAX_MARGIN_ICON_SIZE, MIN_MARGIN_ICON_SIZE,
+    };
     use crate::annotate::margin::MARGIN_NOTES;
     use crate::annotate::{POLYGON_SIDES, STAR_POINTS, colors};
     use ecclesia_features::annotate::colors::Palette as AnnotPalette;
@@ -2536,6 +2738,40 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     "settings.margin_notes",
                     move || live.read(|s| s.flag(MARGIN_NOTES).unwrap_or(false)),
                     move |on| live.change(|s| s.set_flag(MARGIN_NOTES, on.then_some(true))),
+                ),
+            ),
+            RowItem::new(
+                "settings.comment_icon_pack",
+                "settings.comment_icon_pack_hint",
+                comment_icon_pack_picker(live),
+            ),
+            RowItem::new(
+                "settings.comment_margin_icon_size",
+                "settings.comment_margin_icon_size_hint",
+                number_field(
+                    live,
+                    "settings.comment_margin_icon_size",
+                    COMMENT_MARGIN_ICON_SIZE,
+                    f64::from(DEFAULT_MARGIN_ICON_SIZE),
+                    (
+                        f64::from(MIN_MARGIN_ICON_SIZE),
+                        f64::from(MAX_MARGIN_ICON_SIZE),
+                    ),
+                    4.0,
+                    "settings.unit.pixels",
+                ),
+            ),
+            RowItem::new(
+                "settings.callout_dropcap_wrap",
+                "settings.callout_dropcap_wrap_hint",
+                on_off(
+                    "settings.callout_dropcap_wrap",
+                    move || live.read(|s| s.flag(CALLOUT_DROPCAP_WRAP).unwrap_or(true)),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(CALLOUT_DROPCAP_WRAP, (!on).then_some(false));
+                        });
+                    },
                 ),
             ),
             RowItem::new(
@@ -4273,6 +4509,398 @@ fn color_field(
         )
 }
 
+/// Selectable comment icon pack cards with live 5-icon full-color previews.
+fn comment_icon_pack_picker(live: Live) -> impl IntoElement {
+    use crate::annotate::callout::{
+        COMMENT_ICON_PACK, CommentIconPack, CommentKind, comment_icon_pack,
+    };
+
+    const PREVIEW_KINDS: [CommentKind; 5] = [
+        CommentKind::Warning,
+        CommentKind::Tip,
+        CommentKind::Note,
+        CommentKind::Question,
+        CommentKind::Verified,
+    ];
+
+    CommentIconPack::ALL
+        .iter()
+        .copied()
+        .fold(view().w(px(330.0)).gap(px(6.0)), |col, pack| {
+            let selected = move || comment_icon_pack(live) == pack;
+            let preview_strip = PREVIEW_KINDS.into_iter().fold(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink(0.0),
+                |strip, kind| strip.child(kind.icon_view_for(pack, 18.0)),
+            );
+            col.child(
+                button()
+                    .accessibility_label(move || Some(SharedString::from(t!(pack.label_key()))))
+                    .on_press(move || {
+                        live.change(|s| {
+                            s.set_text(
+                                COMMENT_ICON_PACK,
+                                (pack != CommentIconPack::Tango).then_some(pack.id()),
+                            );
+                        });
+                    })
+                    .w_full()
+                    .h(px(36.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(preview_strip)
+                            .child(
+                                text(move || t!(pack.label_key()))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if selected() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(selected, move || {
+                                check_mark(13.0, move || theme().primary)
+                            })),
+                    ),
+            )
+        })
+}
+
+/// Selectable Main App Icon picker (`S1` Default, `App T1`, `App T1 Inscribed`, `App G1`,
+/// `App G1 Inscribed`): persists `app_icon_style` and live-swaps taskbar/window/UI icons without
+/// restarting the app.
+fn app_icon_picker(live: Live) -> impl IntoElement {
+    use ecclesia_platform::app_icon::AppIconStyle;
+
+    AppIconStyle::ALL
+        .into_iter()
+        .fold(view().w(px(330.0)).gap(px(6.0)), |col, style| {
+            let label_key = crate::app_icon::label_key(style);
+            let selected = move || crate::app_icon::current(live) == style;
+            col.child(
+                button()
+                    .accessibility_label(move || Some(SharedString::from(t!(label_key))))
+                    .on_press(move || crate::app_icon::set(live, style))
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(px(42.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                image(crate::app_icon::data_uri(style))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink(0.0)
+                                    .rounded(px(5.0))
+                                    .object_fit(ResizeMode::Contain)
+                                    .accessibility_elements_hidden(true),
+                            )
+                            .child(
+                                text(move || t!(label_key))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if selected() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(selected, move || {
+                                check_mark(13.0, move || theme().primary)
+                            })),
+                    ),
+            )
+        })
+}
+
+/// Selectable Windows Explorer per-filetype icon packs (`T3 — Tango Flush` default, `T1 — Tango Pill`,
+/// `T4 — Tango Clean Ink`, `G1 — GNOME Disc`, and `G2 — GNOME Flush`) with live 3-icon full-color previews
+/// (PDF, Blue Markdown, DjVu). Switching updates `settings.toml` and refreshes Windows Explorer's
+/// `DefaultIcon` registry entries immediately.
+fn file_type_icon_pack_picker(live: Live) -> impl IntoElement {
+    use std::sync::OnceLock;
+
+    use base64::Engine as _;
+    use ecclesia_platform::associations::FileTypeIconStyle;
+
+    const T3_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/t3-pdf.png");
+    const T3_MD: &[u8] = include_bytes!("../assets/icons/filetypes/t3-md.png");
+    const T3_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/t3-djvu.png");
+    const T1_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/t1-pdf.png");
+    const T1_MD: &[u8] = include_bytes!("../assets/icons/filetypes/t1-md.png");
+    const T1_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/t1-djvu.png");
+    const T4_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/t4-pdf.png");
+    const T4_MD: &[u8] = include_bytes!("../assets/icons/filetypes/t4-md.png");
+    const T4_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/t4-djvu.png");
+    const G1_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/g1-pdf.png");
+    const G1_MD: &[u8] = include_bytes!("../assets/icons/filetypes/g1-md.png");
+    const G1_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/g1-djvu.png");
+    const G2_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/g2-pdf.png");
+    const G2_MD: &[u8] = include_bytes!("../assets/icons/filetypes/g2-md.png");
+    const G2_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/g2-djvu.png");
+
+    fn png_data_uri(slot: usize, bytes: &'static [u8]) -> String {
+        static CACHE: [OnceLock<String>; 15] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        CACHE[slot]
+            .get_or_init(|| {
+                format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+            .clone()
+    }
+
+    type PreviewSlot = (usize, &'static [u8]);
+    let options: [(FileTypeIconStyle, &'static str, [PreviewSlot; 3]); 5] = [
+        (
+            FileTypeIconStyle::TangoT3,
+            "settings.file_type_icons.t3",
+            [(0, T3_PDF), (1, T3_MD), (2, T3_DJVU)],
+        ),
+        (
+            FileTypeIconStyle::TangoT1,
+            "settings.file_type_icons.t1",
+            [(3, T1_PDF), (4, T1_MD), (5, T1_DJVU)],
+        ),
+        (
+            FileTypeIconStyle::TangoT4,
+            "settings.file_type_icons.t4",
+            [(6, T4_PDF), (7, T4_MD), (8, T4_DJVU)],
+        ),
+        (
+            FileTypeIconStyle::GnomeG1,
+            "settings.file_type_icons.g1",
+            [(9, G1_PDF), (10, G1_MD), (11, G1_DJVU)],
+        ),
+        (
+            FileTypeIconStyle::GnomeG2,
+            "settings.file_type_icons.g2",
+            [(12, G2_PDF), (13, G2_MD), (14, G2_DJVU)],
+        ),
+    ];
+
+    options.into_iter().fold(
+        view().w(px(330.0)).gap(px(6.0)),
+        |col, (style, label_key, previews)| {
+            let selected = move || crate::open::file_type_icon_style(live) == style;
+            let preview_strip = previews.into_iter().fold(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink(0.0),
+                |strip, (slot, bytes)| {
+                    strip.child(
+                        image(png_data_uri(slot, bytes))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex_shrink(0.0)
+                            .object_fit(ResizeMode::Contain)
+                            .accessibility_elements_hidden(true),
+                    )
+                },
+            );
+            col.child(
+                button()
+                    .accessibility_label(move || Some(SharedString::from(t!(label_key))))
+                    .on_press(move || crate::open::set_file_type_icon_style(live, style))
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(px(40.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().accent
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(preview_strip)
+                            .child(
+                                text(move || t!(label_key))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if selected() {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(when(selected, move || {
+                                check_mark(13.0, move || theme().primary)
+                            })),
+                    ),
+            )
+        },
+    )
+}
+
+/// Formats a numeric setting cleanly: integers without `.0`, decimals trimmed to at most 2 places.
+fn format_setting_number(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+    if (normalized - normalized.round()).abs() < 1e-6 {
+        format!("{:.0}", normalized.round())
+    } else {
+        let s = format!("{normalized:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Parses a user-typed numeric setting, rejects non-finite inputs, clamps to `[min, max]`,
+/// and rounds to at most 2 decimal places.
+fn parse_and_clamp_setting_number(raw: &str, min: f64, max: f64) -> Option<f64> {
+    let parsed = raw.trim().parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let clamped = parsed.clamp(min, max);
+    let rounded = ((clamped * 100.0).round() / 100.0).clamp(min, max);
+    let normalized = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+    Some(normalized)
+}
+
 /// A number setting's field, `default` when unset; a value equal to the default is kept as unset.
 fn number_field(
     live: Live,
@@ -4283,30 +4911,236 @@ fn number_field(
     step: f64,
     unit: &'static str,
 ) -> impl IntoElement {
-    number_input()
-        .value(move || Some(live.read(|s| s.number(key)).unwrap_or(default)))
-        .min(Some(min))
-        .max(Some(max))
-        .step(step)
-        .accessibility_label(t!(label))
-        .on_change(move |value: &Option<f64>| {
-            let value = value.map(|v| v.clamp(min, max));
-            live.change(|s| s.set_number(key, value.filter(|v| *v != default)));
-        })
-        .suffix(
-            text(move || t!(unit))
-                .pr_2()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .w(px(132.0))
-        .h(px(32.0))
+    let current_val = move || {
+        live.read(|s| s.number(key))
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+            .clamp(min, max)
+    };
+    let draft = signal(format_setting_number(untracked(current_val)));
+    let focused = signal(false);
+    let input_ref = element_ref();
+
+    effect(move || {
+        let v = current_val();
+        if !focused.get() {
+            let formatted = format_setting_number(v);
+            if untracked(|| draft.get()) != formatted {
+                draft.set(formatted);
+            }
+        }
+    });
+
+    let commit = move || {
+        let raw = untracked(|| draft.get());
+        if let Some(v) = parse_and_clamp_setting_number(&raw, min, max) {
+            live.change(|s| {
+                let is_def = (v - default).abs() < 1e-6;
+                s.set_number(key, (!is_def).then_some(v));
+            });
+            draft.set(format_setting_number(v));
+        } else {
+            draft.set(format_setting_number(untracked(current_val)));
+        }
+    };
+
+    input_ref.on_focus_in(move || focused.set(true));
+    input_ref.on_focus_out(move || {
+        focused.set(false);
+        commit();
+    });
+
+    let step_by = move |delta: f64| {
+        let base = parse_and_clamp_setting_number(&untracked(|| draft.get()), min, max)
+            .unwrap_or_else(|| untracked(current_val));
+        let next = ((base + delta).clamp(min, max) * 100.0).round() / 100.0;
+        let next = next.clamp(min, max);
+        live.change(|s| {
+            let is_def = (next - default).abs() < 1e-6;
+            s.set_number(key, (!is_def).then_some(next));
+        });
+        draft.set(format_setting_number(next));
+    };
+
+    view()
         .flex_row()
         .items_center()
+        .h(px(32.0))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(move || theme().input)
-        .input_style(|s| s.flex_1().px_3().text_size(px(13.0)).tabular_nums())
+        .border_color(move || {
+            if focused.get() {
+                theme().ring
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || theme().background)
+        .overflow_hidden()
+        .child(
+            button()
+                .accessibility_label(t!("settings.number.decrease", name = t!(label)))
+                .on_press(move || step_by(-step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_r_1()
+                .border_r_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .child(
+                    text("−")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            input()
+                .value(move || draft.get())
+                .element_ref(&input_ref)
+                .on_change(move |s: &str| draft.set(s.to_owned()))
+                .on_submit(move |_: &str| commit())
+                .label(t!(label))
+                .text_color(move || theme().foreground)
+                .text_size(px(13.0))
+                .tabular_nums()
+                .w(px(54.0))
+                .px_2(),
+        )
+        .child(
+            text(move || t!(unit))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .pr_1(),
+        )
+        .child(
+            button()
+                .accessibility_label(t!("settings.number.increase", name = t!(label)))
+                .on_press(move || step_by(step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_l_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .child(
+                    text("+")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
+/// An optional numeric setting field: stays empty when unset so `placeholder` shows the default
+/// visibly in the background; typing a valid number updates the setting live and clearing it
+/// resets the setting to `None`.
+fn optional_number_field(
+    live: Live,
+    label_key: &'static str,
+    key: &'static str,
+    placeholder: String,
+    (min, max): (f64, f64),
+    unit_key: &'static str,
+) -> impl IntoElement {
+    let current_val = move || {
+        live.read(|s| s.number(key))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(min, max))
+    };
+    let draft = signal(
+        untracked(current_val)
+            .map(format_setting_number)
+            .unwrap_or_default(),
+    );
+    let focused = signal(false);
+    let input_ref = element_ref();
+
+    effect(move || {
+        let saved = current_val();
+        if !focused.get() {
+            let formatted = saved.map(format_setting_number).unwrap_or_default();
+            if untracked(|| draft.get()) != formatted {
+                draft.set(formatted);
+            }
+        }
+    });
+
+    let commit = move || {
+        let raw = untracked(|| draft.get());
+        if raw.trim().is_empty() {
+            live.change(|s| s.set_number(key, None));
+            draft.set(String::new());
+        } else if let Some(v) = parse_and_clamp_setting_number(&raw, min, max) {
+            live.change(|s| s.set_number(key, Some(v)));
+            draft.set(format_setting_number(v));
+        } else {
+            draft.set(
+                untracked(current_val)
+                    .map(format_setting_number)
+                    .unwrap_or_default(),
+            );
+        }
+    };
+
+    input_ref.on_focus_in(move || focused.set(true));
+    input_ref.on_focus_out(move || {
+        focused.set(false);
+        commit();
+    });
+
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(32.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || {
+            if focused.get() {
+                theme().ring
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || theme().background)
+        .overflow_hidden()
+        .child(
+            input()
+                .value(move || draft.get())
+                .element_ref(&input_ref)
+                .placeholder(placeholder)
+                .label(t!(label_key))
+                .on_change(move |raw: &str| {
+                    draft.set(raw.to_owned());
+                    if raw.trim().is_empty() {
+                        live.change(|s| s.set_number(key, None));
+                    } else if let Some(val) = parse_and_clamp_setting_number(raw, min, max) {
+                        live.change(|s| s.set_number(key, Some(val)));
+                    }
+                })
+                .on_submit(move |_: &str| commit())
+                .text_color(move || theme().foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().foreground))
+                .text_size(px(13.0))
+                .tabular_nums()
+                .w(px(118.0))
+                .px(px(10.0)),
+        )
+        .child(
+            text(move || t!(unit_key))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .pr(px(10.0)),
+        )
 }
 
 #[cfg(test)]
@@ -4340,5 +5174,40 @@ mod tests {
             "https,http,mailto"
         );
         assert_eq!(tidy_protocols(""), "");
+    }
+
+    #[test]
+    fn format_setting_number_trims_trailing_zeros() {
+        assert_eq!(format_setting_number(12.0), "12");
+        assert_eq!(format_setting_number(14.0), "14");
+        assert_eq!(format_setting_number(12.5), "12.5");
+        assert_eq!(format_setting_number(12.25), "12.25");
+        assert_eq!(format_setting_number(12.50), "12.5");
+        assert_eq!(format_setting_number(12.346), "12.35");
+        assert_eq!(format_setting_number(0.0), "0");
+        assert_eq!(format_setting_number(-0.0), "0");
+        assert_eq!(format_setting_number(-3.5), "-3.5");
+        assert_eq!(format_setting_number(f64::NAN), "");
+    }
+
+    #[test]
+    fn parse_and_clamp_setting_number_validates_and_clamps() {
+        assert_eq!(parse_and_clamp_setting_number("14", 10.0, 20.0), Some(14.0));
+        assert_eq!(
+            parse_and_clamp_setting_number("  16.5  ", 10.0, 20.0),
+            Some(16.5)
+        );
+        assert_eq!(parse_and_clamp_setting_number("5", 10.0, 20.0), Some(10.0));
+        assert_eq!(parse_and_clamp_setting_number("99", 10.0, 20.0), Some(20.0));
+        assert_eq!(
+            parse_and_clamp_setting_number("12.346", 0.0, 100.0),
+            Some(12.35)
+        );
+        assert_eq!(parse_and_clamp_setting_number("", 10.0, 20.0), None);
+        assert_eq!(parse_and_clamp_setting_number("   ", 10.0, 20.0), None);
+        assert_eq!(parse_and_clamp_setting_number("abc", 10.0, 20.0), None);
+        assert_eq!(parse_and_clamp_setting_number("NaN", 10.0, 20.0), None);
+        assert_eq!(parse_and_clamp_setting_number("inf", 10.0, 20.0), None);
+        assert_eq!(parse_and_clamp_setting_number("-inf", 10.0, 20.0), None);
     }
 }

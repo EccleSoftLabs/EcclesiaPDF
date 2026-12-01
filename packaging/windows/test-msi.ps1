@@ -146,12 +146,16 @@ try {
         $shortcutProps = Read-Table 'MsiShortcutProperty' @('MsiShortcutProperty', 'Shortcut_', 'PropertyKey', 'PropVariantValue')
         $startMenuAumid = $shortcutProps | Where-Object { $_.Shortcut_ -eq 'StartMenu' -and $_.PropertyKey -eq 'System.AppUserModel.ID' } | Select-Object -First 1
         Assert-True ($null -ne $startMenuAumid -and $startMenuAumid.PropVariantValue -eq 'com.ecclesiapdf.app') "Missing StartMenu MsiShortcutProperty System.AppUserModel.ID = com.ecclesiapdf.app"
-        $expectedExtensions = @('.pdf', '.xps', '.oxps', '.epub', '.cbz', '.cbr', '.mobi', '.prc', '.fb2', '.djvu', '.expdf', '.md', '.html', '.htm', '.xhtml', '.svg')
+        $expectedExtensions = @('.pdf', '.xps', '.oxps', '.epub', '.cbz', '.cbr', '.mobi', '.prc', '.fb2', '.djvu', '.expdf', '.md', '.markdown', '.html', '.htm', '.xhtml', '.svg')
         foreach ($ext in $expectedExtensions) {
+            $extTag = $ext.TrimStart('.')
+            $expectedProgId = "EcclesiaPDF.$extTag"
             $capRow = $regRows | Where-Object { $_.Key -eq 'Software\EcclesiaPDF\Capabilities\FileAssociations' -and $_.Name -eq $ext } | Select-Object -First 1
-            Assert-True ($null -ne $capRow -and $capRow.Value -eq 'EcclesiaPDF.Document') "Missing Capabilities\FileAssociations entry for $ext"
-            $owRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$ext\OpenWithProgids" -and $_.Name -eq 'EcclesiaPDF.Document' } | Select-Object -First 1
-            Assert-True ($null -ne $owRow) "Missing Software\Classes\$ext\OpenWithProgids entry for EcclesiaPDF.Document"
+            Assert-True ($null -ne $capRow -and $capRow.Value -eq $expectedProgId) "Missing Capabilities\FileAssociations entry for $ext -> $expectedProgId"
+            $owRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$ext\OpenWithProgids" -and $_.Name -eq $expectedProgId } | Select-Object -First 1
+            Assert-True ($null -ne $owRow) "Missing Software\Classes\$ext\OpenWithProgids entry for $expectedProgId"
+            $iconRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$expectedProgId\DefaultIcon" -and $_.Name -eq '' } | Select-Object -First 1
+            Assert-True ($null -ne $iconRow -and $iconRow.Value -match '^\[INSTALLDIR\]ecclesiapdf\.exe,-\d+$') "Missing Tango DefaultIcon resource for $expectedProgId"
             $supRow = $regRows | Where-Object { $_.Key -eq 'Software\Classes\Applications\ecclesiapdf.exe\SupportedTypes' -and $_.Name -eq $ext } | Select-Object -First 1
             Assert-True ($null -ne $supRow) "Missing Applications\ecclesiapdf.exe\SupportedTypes entry for $ext"
             $ctxVerb = $regRows | Where-Object { $_.Key -eq "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open" -and $_.Name -eq '' } | Select-Object -First 1
@@ -373,7 +377,7 @@ try {
     $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/a', "`"$msiPath`"", '/qn', "TARGETDIR=`"$extractDir`"", '/l*v', "`"$logPath`"") -Wait -PassThru
     Assert-True ($proc.ExitCode -eq 0) "msiexec /a exited with code $($proc.ExitCode) (see $logPath)"
 
-    $exeFull = (Resolve-Path (Join-Path $root $Exe)).Path
+    $exeFull = if ([IO.Path]::IsPathRooted($Exe)) { (Resolve-Path $Exe).Path } else { (Resolve-Path (Join-Path $root $Exe)).Path }
     if (-not $CrtDir) {
         $CrtDir = Get-ChildItem -Directory -ErrorAction SilentlyContinue -Path @(
             "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT",

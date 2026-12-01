@@ -42,6 +42,11 @@ impl SnapshotState {
         self.on.update(|on| *on = !*on);
     }
 
+    /// Turns snapshot mode off.
+    pub(crate) fn set_off(self) {
+        self.on.set(false);
+    }
+
     /// Whether snapshot mode is on, for the toolbar.
     pub(crate) fn is_on(self) -> bool {
         self.on.get()

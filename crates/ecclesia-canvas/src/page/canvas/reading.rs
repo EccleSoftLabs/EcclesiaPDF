@@ -473,14 +473,15 @@ impl<H: Host> PageCanvas<H> {
         self.emit("autoScrollSpeed", serde_json::json!({ "speed": speed }));
     }
 
-    /// Escape: the ruler, focus mode, auto-scroll and middle-click scrolling all stop.
+    /// Escape: the reference hover popover, ruler, focus mode, auto-scroll and middle-click scrolling all stop.
     pub fn leave_modes(&mut self) {
+        let dismissed_popover = self.dismiss_popover();
         let reading = &mut self.reading;
         let was = reading.wants_line() || reading.auto.is_some() || reading.pan.is_some();
         reading.ruler = false;
         reading.focus = false;
         reading.reset();
-        if was {
+        if was || dismissed_popover {
             self.invalidate();
         }
     }

@@ -235,10 +235,13 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// Computes and emits deduplicated logical-DIP anchor geometry for the external text,
-    /// rectangular block, or selected-annotation / lasso-group popup.
+    /// rectangular block, or selected-annotation / lasso-group popup, prioritizing any active
+    /// Reference Hover Popup text selection over background selections.
     pub(super) fn update_external_popup(&mut self) {
         let s = self.dpi_scale().max(f32::EPSILON);
-        let anchor = if !self.selecting && self.selection.is_some_and(|sel| !sel.is_collapsed()) {
+        let anchor = if let Some((cx, top, bottom)) = self.popover_selection_screen_bounds() {
+            Some((cx / s, top / s, bottom / s, false, None))
+        } else if !self.selecting && self.selection.is_some_and(|sel| !sel.is_collapsed()) {
             let quads = self.selection_quads();
             match (quads.first(), quads.last()) {
                 (Some(first), Some(last)) => {
@@ -345,11 +348,15 @@ impl<H: Host> PageCanvas<H> {
         self.emit("selectionPopup", payload);
     }
 
-    /// Uses `tool` on the selection, block selection, or an insert at the click's caret; waits for
-    /// unread pages' text first on text selections.
+    /// Uses `tool` on the popover selection, main-page selection, block selection, or an insert at
+    /// the click's caret; waits for unread pages' text first on main-page text selections.
     pub(super) fn use_tool(&mut self, tool: Tool) {
         if !self.can_mark() {
             self.markbar.pending_icon = None;
+            return;
+        }
+        if let Some(popover_selection) = self.popover_selection() {
+            self.use_tool_on_popover(tool, popover_selection);
             return;
         }
         let selection = self.selection.filter(|s| !s.is_collapsed());
@@ -399,6 +406,143 @@ impl<H: Host> PageCanvas<H> {
         self.emit(name, data);
         self.host.selection_changed();
         self.invalidate();
+    }
+
+    /// Applies `tool` directly to the text selected inside the open Reference Hover Popup on its
+    /// destination page(s), keeping the popover pinned so the live highlight renders in place
+    /// without navigating the main viewport away.
+    fn use_tool_on_popover(&mut self, tool: Tool, selection: Selection) {
+        self.markbar.pending = None;
+        let icon = self.markbar.pending_icon.take();
+        let popover_anchor = (matches!(tool, Tool::Note) || icon.is_some())
+            .then(|| {
+                let s = self.dpi_scale().max(f32::EPSILON);
+                let (cx, top, bottom) = self.popover_selection_screen_bounds()?;
+                Some(serde_json::json!({
+                    "x": cx / s,
+                    "topY": top / s,
+                    "bottomY": bottom / s,
+                    "viewW": self.viewport.width() / s,
+                    "viewH": self.viewport.height() / s,
+                }))
+            })
+            .flatten();
+        let event = match tool {
+            Tool::Mark(kind) => self.popover_markup_event(kind, selection, icon, popover_anchor),
+            Tool::Note => self
+                .popover_markup_event(Markup::Highlight, selection, icon, popover_anchor)
+                .map(|(name, mut data)| {
+                    data["note"] = serde_json::Value::Bool(true);
+                    (name, data)
+                }),
+            Tool::Replace => self.popover_replace_event(selection),
+            Tool::Insert => self.popover_insert_event(selection),
+        };
+        let Some((name, data)) = event else {
+            return;
+        };
+        self.finish_popover_markup();
+        self.markbar.frame = None;
+        // Dismiss the old selection popup before emitting `markup` so callout comments open
+        // immediately without being cleared by a trailing `selectionPopup { visible: false }`.
+        self.clear_external_popup();
+        self.emit(name, data);
+        self.host.selection_changed();
+        self.invalidate();
+    }
+
+    fn popover_selected_on(
+        &self,
+        selection: Selection,
+        page: usize,
+    ) -> Option<(&PageText, Range<usize>)> {
+        let text = self.popover_text(page)?;
+        let range = selection.range_on(page, text)?;
+        (!text.text(range.clone()).trim().is_empty()).then_some((text, range))
+    }
+
+    fn popover_markup_event(
+        &self,
+        kind: Markup,
+        selection: Selection,
+        icon: Option<String>,
+        popover_anchor: Option<serde_json::Value>,
+    ) -> Option<(&'static str, serde_json::Value)> {
+        let mut pages = Vec::new();
+        for page in selection.pages() {
+            let Some((text, range)) = self.popover_selected_on(selection, page) else {
+                continue;
+            };
+            pages.push(serde_json::json!({
+                "page": page,
+                "quads": quads(text, range.clone()),
+                "quote": popover_quote(text, range),
+            }));
+        }
+        if pages.is_empty() {
+            return None;
+        }
+        let style = self.tool_style(Tool::Mark(kind));
+        let mut data = serde_json::json!({
+            "note": false,
+            "kind": kind_name(kind),
+            "color": style.rgb(),
+            "opacity": style.opacity,
+            "pages": pages,
+        });
+        if let Some(icon) = icon {
+            data["icon"] = serde_json::Value::String(icon);
+        }
+        if let Some(anchor) = popover_anchor {
+            data["popoverAnchor"] = anchor;
+        }
+        Some(("markup", data))
+    }
+
+    fn popover_replace_event(
+        &self,
+        selection: Selection,
+    ) -> Option<(&'static str, serde_json::Value)> {
+        let (page, text, range) = selection.pages().rev().find_map(|page| {
+            self.popover_selected_on(selection, page)
+                .map(|(text, range)| (page, text, range))
+        })?;
+        let foot = text.highlight(range.clone()).last()?.lr;
+        let data = serde_json::json!({
+            "mode": "replace",
+            "color": self.tool_style(Tool::Replace).rgb(),
+            "opacity": self.tool_style(Tool::Replace).opacity,
+            "page": page,
+            "quads": quads(text, range.clone()),
+            "quote": popover_quote(text, range.clone()),
+            "foot": [foot.x, foot.y],
+            "selected": text.text(range),
+        });
+        Some(("textEdit", data))
+    }
+
+    fn popover_insert_event(
+        &self,
+        selection: Selection,
+    ) -> Option<(&'static str, serde_json::Value)> {
+        let at = selection.pages().rev().find_map(|page| {
+            let (_, range) = self.popover_selected_on(selection, page)?;
+            Some(TextPos {
+                page,
+                index: range.end,
+            })
+        })?;
+        let foot = foot(self.popover_text(at.page)?, at.index)?;
+        let data = serde_json::json!({
+            "mode": "insert",
+            "color": self.tool_style(Tool::Insert).rgb(),
+            "opacity": self.tool_style(Tool::Insert).opacity,
+            "page": at.page,
+            "quads": [],
+            "foot": [foot.x, foot.y],
+            "selected": "",
+        });
+        Some(("textEdit", data))
     }
 
     /// Highlights the active rectangular block selection with exact rectangular quads per page
@@ -669,11 +813,16 @@ impl<H: Host> PageCanvas<H> {
             self.update_external_popup();
             return Ok(());
         }
-        let shown = self.selection.is_some_and(|s| !s.is_collapsed()) && !self.selecting;
-        if !shown || !self.can_mark() {
+        let quads = if self.popover_selection().is_some() {
+            self.popover_selection_quads()
+        } else if self.selection.is_some_and(|s| !s.is_collapsed()) && !self.selecting {
+            self.selection_quads()
+        } else {
+            return Ok(());
+        };
+        if !self.can_mark() {
             return Ok(());
         }
-        let quads = self.selection_quads();
         let (Some(first), Some(last)) = (quads.first(), quads.last()) else {
             return Ok(());
         };
@@ -851,6 +1000,16 @@ fn quote(text: &PageText, flat: &FlatText, page: usize, range: Range<usize>) -> 
         "exact": text.text(range.clone()),
         "suffix": text.text(range.end..range.end + CONTEXT),
         "start": flat.offset(TextPos { page, index: range.start }),
+    })
+}
+
+/// Quote metadata for a popover selection on a destination page that may not be loaded in `self.texts`.
+fn popover_quote(text: &PageText, range: Range<usize>) -> serde_json::Value {
+    serde_json::json!({
+        "prefix": text.text(range.start.saturating_sub(CONTEXT)..range.start),
+        "exact": text.text(range.clone()),
+        "suffix": text.text(range.end..range.end + CONTEXT),
+        "start": range.start,
     })
 }
 

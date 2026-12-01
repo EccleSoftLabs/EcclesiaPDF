@@ -80,6 +80,16 @@ impl<H: Host> PageCanvas<H> {
                         .and_then(JsonValue::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
+                    markdown_landscape_wide_tables: val
+                        .get("markdownLandscapeWideTables")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                    markdown_math_font_family: val
+                        .get("markdownMathFontFamily")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                 });
                 self.set_reflow_style(style);
             }

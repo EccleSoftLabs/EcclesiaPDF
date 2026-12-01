@@ -504,7 +504,7 @@ fn document_panel(
             move || {
                 view()
                     .element_ref(&bar)
-                    .child(crate::find::find_bar(pane.find))
+                    .child(crate::find::find_bar(pane.find, shared.reading.live()))
             },
         ))
         .child(when(mounted, move || {
@@ -601,6 +601,8 @@ pub(crate) fn pages_view(
     } = pane;
     let reading = shared.reading;
     let canvas_ref = canvas;
+    let modes = use_context::<crate::modes::Modes>();
+    let tools = use_context::<crate::shell::CanvasTools>();
     effect(move || {
         present.sync_document(tabs.shown_path(), pane.pages.count(), pane.pages.current());
     });
@@ -616,6 +618,7 @@ pub(crate) fn pages_view(
         .overflow_hidden()
         .relative()
         .child(canvas)
+        .child(crate::forms_overlay::forms_overlay(pane, tools, modes))
         .child(crate::annotate::callout::comment_margin_icons_overlay(
             annotate,
         ))
@@ -733,15 +736,14 @@ fn apply_mode_and_present_canvas_props(
         .prop("writeMode", move || {
             let in_write =
                 modes.is_some_and(|m| m.current() == ecclesia_features::modes::Mode::Write);
-            let armed_place = tools.is_some_and(|t| t.armed_placing.get().is_some());
             let measuring = tools.is_some_and(|t| t.pro_pdf.is_measure_active());
             let active = in_write
+                && annotate.is_pen_armed()
                 && !annotate.is_on(CommandId::Lasso)
                 && !annotate.is_on(CommandId::Tape)
                 && !annotate.is_on(CommandId::BlockSelect)
                 && !annotate.is_on(CommandId::Eyedropper)
                 && annotate.drawing_prop().is_null()
-                && !armed_place
                 && !snapshot.is_on()
                 && !measuring;
             JsonValue::from(active)
@@ -839,26 +841,6 @@ fn build_page_canvas(
                 "penContact" => {
                     if let Some(modes) = modes.or_else(use_context::<crate::modes::Modes>) {
                         modes.pen_contact();
-                    }
-                }
-                "pagePress" => {
-                    if let Some(tools) = tools
-                        && let Some(cmd) = untracked(|| tools.armed_placing.get())
-                        && matches!(
-                            cmd,
-                            CommandId::StickyNote
-                                | CommandId::TextBox
-                                | CommandId::Typewriter
-                                | CommandId::Callout
-                                | CommandId::Stamp
-                        )
-                    {
-                        tools.armed_placing.set(None);
-                    }
-                }
-                "pageDraw" => {
-                    if let Some(tools) = tools {
-                        tools.armed_placing.set(None);
                     }
                 }
                 "measurePoints" => {

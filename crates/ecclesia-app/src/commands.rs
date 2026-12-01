@@ -481,6 +481,7 @@ impl CommandId {
                     | Self::ReadAloud
                     | Self::ReflowMode
                     | Self::BionicReading
+                    | Self::Snapshot
                     | Self::TwoColumnScroll
                     | Self::SyncTex
                     | Self::GenerateOutline
@@ -3676,6 +3677,8 @@ mod tests {
         assert!(!CommandId::DocumentProperties.is_available(false));
         assert!(!CommandId::OpenNextInFolder.is_available(false));
         assert!(!CommandId::OpenPrevInFolder.is_available(false));
+        assert!(!CommandId::Snapshot.is_available(false));
+        assert!(CommandId::Snapshot.is_available(true));
         assert!(CommandId::NewWindow.is_available(false));
         assert!(CommandId::ToggleToolbar.is_available(false));
         assert!(CommandId::ToggleMenuBar.is_available(false));

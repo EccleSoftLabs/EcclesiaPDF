@@ -1869,6 +1869,41 @@ svg_load_font(fz_context *ctx, svg_document *doc, const svg_state *state)
 	if (font)
 		return font;
 
+	/* EcclesiaPDF: try named installed system font families (e.g. "Cambria Math", "Georgia",
+	 * "STIX Two Math") before falling back to Base14 serif/sans/mono, skipping generic CSS keywords. */
+	if (state->font_family)
+	{
+		const char *p = state->font_family;
+		char name[100];
+		while (*p)
+		{
+			int n = 0;
+			while (*p == ',' || *p == '"' || *p == '\'' || svg_is_whitespace(*p))
+				++p;
+			while (*p && *p != ',' && *p != '"' && *p != '\'')
+			{
+				if (n < (int)sizeof name - 1)
+					name[n++] = *p;
+				++p;
+			}
+			while (n > 0 && svg_is_whitespace(name[n - 1]))
+				--n;
+			name[n] = 0;
+			if (n > 0
+				&& fz_strcasecmp(name, "serif")
+				&& fz_strcasecmp(name, "sans-serif")
+				&& fz_strcasecmp(name, "monospace")
+				&& fz_strcasecmp(name, "cursive")
+				&& fz_strcasecmp(name, "fantasy")
+				&& fz_strcasecmp(name, "math"))
+			{
+				font = fz_load_system_font(ctx, name, bold, italic, 0);
+				if (font)
+					return font;
+			}
+		}
+	}
+
 	/* scan font-family property for common fallback names */
 
 	if (!mono && strstr(state->font_family, "monospace")) mono = 1;

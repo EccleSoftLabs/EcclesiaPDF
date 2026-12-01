@@ -1023,10 +1023,9 @@ impl<H: Host> PageCanvas<H> {
         if self.markbar_down(x, y) {
             return false;
         }
-        match self.popover_down(x, y) {
+        match self.popover_down(x, y, time, limits) {
             PopoverPress::Ignored => {}
-            PopoverPress::Navigated => return false,
-            PopoverPress::StartedResize => return true,
+            PopoverPress::StartedResize | PopoverPress::StartedSelect => return true,
         }
         if self.minimap_down(x, y)
             || self.guide_down(x, y)
@@ -1122,7 +1121,7 @@ impl<H: Host> PageCanvas<H> {
             self.pen_up();
             return true;
         }
-        if self.popover_up()
+        if self.popover_up(x, y)
             || self.minimap_up()
             || self.guide_up()
             || self.draw_up(x, y)
@@ -1192,9 +1191,40 @@ impl<H: Host> PageCanvas<H> {
         self.stop_pan();
     }
 
+    /// Returns the active selected text, prioritizing any non-empty Reference Hover Popup
+    /// selection over background main-page text or rectangular block selections.
+    pub fn selected_text(&self) -> Option<String> {
+        if let Some(text) = self.popover_selected_text() {
+            return Some(text);
+        }
+        if let Some(selection) = self.selection.filter(|s| !s.is_collapsed()) {
+            if selection.pages().all(|page| self.texts.get(page).is_some()) {
+                let text = selection.text(|page| self.texts.get(page));
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+            return None;
+        }
+        if self.has_block_selection() {
+            let text = self.block_selection_text();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        None
+    }
+
     /// Copies the selected text: the canvas sends it to the app (`copy`: `{text}`), which puts it on the clipboard.
-    /// Pages of the selection whose text isn't read yet are waited for.
+    /// An active Reference Hover Popup selection takes priority over any background page selection.
+    /// Pages of a main-page selection whose text isn't read yet are waited for.
     pub fn copy(&mut self) {
+        if let Some(text) = self.popover_selected_text() {
+            if !text.is_empty() {
+                self.emit("copy", serde_json::json!({ "text": text }));
+            }
+            return;
+        }
         if self.selection.is_none() && self.has_block_selection() {
             let text = self.block_selection_text();
             if !text.is_empty() {
@@ -1244,17 +1274,18 @@ impl<H: Host> PageCanvas<H> {
     /// first line and `title` is the text; otherwise the top left of what shows of the first page in view, and
     /// `title` is `null`. `zoom` is the reader's (1 is 100 %), `null` while a fit mode sets it.
     pub fn reader_place(&self) {
-        let selected = self
-            .selection
-            .filter(|selection| !selection.is_collapsed())
-            .and_then(|selection| {
-                let (page, top) = selection.pages().find_map(|page| {
-                    let text = self.texts.get(page)?;
-                    let range = selection.range_on(page, text)?;
-                    Some((page, text.highlight(range).first()?.ul))
-                })?;
-                Some((page, top, Some(selection.text(|page| self.texts.get(page)))))
-            });
+        let selected = self.popover_reader_place().or_else(|| {
+            self.selection
+                .filter(|selection| !selection.is_collapsed())
+                .and_then(|selection| {
+                    let (page, top) = selection.pages().find_map(|page| {
+                        let text = self.texts.get(page)?;
+                        let range = selection.range_on(page, text)?;
+                        Some((page, text.highlight(range).first()?.ul))
+                    })?;
+                    Some((page, top, Some(selection.text(|page| self.texts.get(page)))))
+                })
+        });
         let Some((page, point, title)) = selected
             .or_else(|| {
                 let first = self
@@ -2135,8 +2166,8 @@ impl<H: Host> PageCanvas<H> {
             .and_then(|()| self.draw_measure())
             .and_then(|()| self.draw_selected())
             .and_then(|()| self.draw_minimap())
-            .and_then(|()| self.draw_markbar())
             .and_then(|()| self.draw_popover())
+            .and_then(|()| self.draw_markbar())
             .and_then(|()| self.draw_present_overlay(&needed))
             .and_then(|()| self.host.end());
         if let Err(err) = drawn {
@@ -2484,6 +2515,7 @@ impl<H: Host> PageCanvas<H> {
             self.lists.remove(&page);
             self.tiles.mark_page_stale(page);
         }
+        self.refresh_popover_after_edit(&document);
     }
 
     /// The document was edited (the app's `edits` prop): the pages it changed are drawn again.
@@ -2535,6 +2567,7 @@ impl<H: Host> PageCanvas<H> {
         };
         match result {
             Ok(reloaded) => {
+                let saved_popover = self.take_popover_for_reload();
                 self.bounds = reloaded.bounds;
                 self.reflow = reloaded.reflow;
                 self.applied_font_size = reloaded.reflow_font_size;
@@ -2560,6 +2593,7 @@ impl<H: Host> PageCanvas<H> {
                         }
                     }
                 }
+                self.restore_popover_after_reload(saved_popover);
             }
             Err(err) => log::warn!("cannot reload {:?}: {err}", self.path),
         }
@@ -2609,6 +2643,7 @@ impl<H: Host> PageCanvas<H> {
             self.page_colors = colors;
             if self.effective_page_colors() != before {
                 self.tiles.clear();
+                self.rerender_open_popover();
                 self.invalidate();
             }
         }

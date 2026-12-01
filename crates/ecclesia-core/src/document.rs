@@ -1298,6 +1298,7 @@ mod tests {
         let custom_style = ReflowStyle {
             use_document_css: true,
             user_css: build_reflow_css(Some("Georgia"), None),
+            ..ReflowStyle::default()
         };
         let kept = document
             .reflow_with_style(large_reflow, &custom_style, Some(999))

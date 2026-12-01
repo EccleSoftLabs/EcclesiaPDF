@@ -43,6 +43,16 @@ pub(crate) const REFLOW_FONT_FAMILY: &str = "reflow_font_family";
 pub(crate) const REFLOW_USE_DOCUMENT_CSS: &str = "reflow_use_document_css";
 /// Settings key for an optional user `.css` stylesheet file path applied to reflowable documents.
 pub(crate) const REFLOW_USER_CSS_PATH: &str = "reflow_user_css_path";
+/// Settings key for justifying text across the entire Markdown/reflow document.
+pub(crate) const MARKDOWN_JUSTIFY_DOCUMENT: &str = "markdown_justify_document";
+/// Settings key for justifying body paragraphs, lists, and blockquotes in Markdown/reflow documents.
+pub(crate) const MARKDOWN_JUSTIFY_PARAGRAPHS: &str = "markdown_justify_paragraphs";
+/// Settings key for justifying table cells in Markdown/reflow documents.
+pub(crate) const MARKDOWN_JUSTIFY_TABLES: &str = "markdown_justify_tables";
+/// Settings key for rendering Markdown documents with wide tables in A4 Landscape (`false` by default).
+pub(crate) const MARKDOWN_LANDSCAPE_WIDE_TABLES: &str = "markdown_landscape_wide_tables";
+/// Settings key for the optional system font family used for Markdown LaTeX math (`None` = built-in serif).
+pub(crate) const MARKDOWN_MATH_FONT_FAMILY: &str = "markdown_math_font_family";
 pub(crate) const REF_PREVIEW: &str = "ref_preview";
 
 /// The settings flag for the paper's grain over the pages (R.23); off by default.
@@ -75,6 +85,11 @@ impl Reading {
             live,
             preview: signal(None),
         }
+    }
+
+    /// The live settings handle backing reading and toolbar preferences.
+    pub(crate) fn live(self) -> Live {
+        self.live
     }
 
     /// The canvas's `readingRuler` prop, `{height, color, opacity, invert}`: the values the settings hold.
@@ -116,14 +131,19 @@ impl Reading {
             .map_or(JsonValue::Null, JsonValue::from)
     }
 
-    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss}` synthesized from the chosen system font
-    /// family and optional custom `.css` file.
+    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss, markdownLandscapeWideTables, markdownMathFontFamily}`
+    /// synthesized from the chosen system font family, optional custom `.css` file, and Markdown
+    /// reading preferences.
     pub(crate) fn reflow_style_prop(self) -> JsonValue {
         const MAX_CSS_BYTES: usize = 1024 * 1024;
         self.live.read(|settings| {
             let use_document_css = settings.flag(REFLOW_USE_DOCUMENT_CSS).unwrap_or(true);
             let font_family = settings
                 .text(REFLOW_FONT_FAMILY)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let math_font_family = settings
+                .text(MARKDOWN_MATH_FONT_FAMILY)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let file_css = settings
@@ -150,12 +170,35 @@ impl Reading {
                         None
                     }
                 });
+            let justify_doc = settings.flag(MARKDOWN_JUSTIFY_DOCUMENT).unwrap_or(false);
+            let justify_para = settings.flag(MARKDOWN_JUSTIFY_PARAGRAPHS).unwrap_or(false);
+            let justify_tables = settings.flag(MARKDOWN_JUSTIFY_TABLES).unwrap_or(false);
+            let justify_css = build_markdown_justify_css(justify_doc, justify_para, justify_tables);
+            let combined_user_css = match (file_css.as_deref(), justify_css.as_deref()) {
+                (Some(file), Some(just)) => Some(format!("{file}\n{just}")),
+                (Some(file), None) => Some(file.to_owned()),
+                (None, Some(just)) => Some(just.to_owned()),
+                (None, None) => None,
+            };
             let user_css =
-                ecclesia_core::formats::build_reflow_css(font_family, file_css.as_deref());
+                ecclesia_core::formats::build_reflow_css(font_family, combined_user_css.as_deref());
+            let landscape_wide = settings
+                .flag(MARKDOWN_LANDSCAPE_WIDE_TABLES)
+                .unwrap_or(false);
             let mut obj = serde_json::Map::new();
             obj.insert("useDocumentCss".into(), JsonValue::Bool(use_document_css));
+            obj.insert(
+                "markdownLandscapeWideTables".into(),
+                JsonValue::Bool(landscape_wide),
+            );
             if let Some(css) = user_css {
                 obj.insert("userCss".into(), JsonValue::String(css));
+            }
+            if let Some(font) = math_font_family {
+                obj.insert(
+                    "markdownMathFontFamily".into(),
+                    JsonValue::String(font.to_owned()),
+                );
             }
             JsonValue::Object(obj)
         })
@@ -409,9 +452,41 @@ fn clamp_preview_max_width(pct: Option<f64>) -> f64 {
         .clamp(MIN_PREVIEW_MAX_WIDTH, MAX_PREVIEW_MAX_WIDTH)
 }
 
+/// Builds CSS text-justification rules for Markdown/reflow documents from the user's toggles.
+pub(crate) fn build_markdown_justify_css(
+    whole_document: bool,
+    paragraphs: bool,
+    tables: bool,
+) -> Option<String> {
+    if whole_document {
+        return Some("body, p, li, blockquote, td, th { text-align: justify; }".to_owned());
+    }
+    let mut rules = String::new();
+    if paragraphs {
+        rules.push_str("p, li, blockquote { text-align: justify; }\n");
+    }
+    if tables {
+        rules.push_str("td, th { text-align: justify; }\n");
+    }
+    if rules.is_empty() { None } else { Some(rules) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_justify_css_covers_document_paragraphs_and_tables() {
+        assert_eq!(build_markdown_justify_css(false, false, false), None);
+        let doc = build_markdown_justify_css(true, false, false).expect("doc css");
+        assert!(doc.contains("body, p, li, blockquote, td, th") && doc.contains("justify"));
+        let para = build_markdown_justify_css(false, true, false).expect("para css");
+        assert!(para.contains("p, li, blockquote") && !para.contains("td, th"));
+        let tbl = build_markdown_justify_css(false, false, true).expect("table css");
+        assert!(tbl.contains("td, th") && !para.contains("td, th"));
+        let both = build_markdown_justify_css(false, true, true).expect("both css");
+        assert!(both.contains("p, li, blockquote") && both.contains("td, th"));
+    }
 
     #[test]
     fn preview_max_width_never_exceeds_90_percent() {

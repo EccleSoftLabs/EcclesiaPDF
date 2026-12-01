@@ -746,6 +746,7 @@ version = "0.1.0"
 dependencies = [
  "ecclesia-canvas",
  "ecclesia-mupdf",
+ "ecclesia-platform",
  "log",
  "nsh-core",
  "nsh-platform-windows",

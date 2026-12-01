@@ -20,14 +20,12 @@ use nsh_platform_windows::{ComponentContext, NativeComponent};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINTL, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
     RegisterDragDrop, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
@@ -35,11 +33,10 @@ use windows::Win32::UI::Shell::{
     DefSubclassProc, DragQueryFileW, HDROP, RemoveWindowSubclass, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetForegroundWindow, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsWindow,
-    IsWindowVisible, LR_SHARED, LoadImageW, MSG, PM_REMOVE, PeekMessageW, SM_CXICON, SM_CXSMICON,
-    SendMessageW, WM_CHAR, WM_KEYDOWN, WM_NCDESTROY, WM_SETICON, WM_SYSCHAR, WM_SYSKEYDOWN,
+    EnumThreadWindows, GetForegroundWindow, IsWindow, IsWindowVisible, MSG, PM_REMOVE,
+    PeekMessageW, WM_CHAR, WM_KEYDOWN, WM_NCDESTROY, WM_SYSCHAR, WM_SYSKEYDOWN,
 };
-use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement};
+use windows::core::{BOOL, HRESULT, Ref, Result, implement};
 
 /// The component name registered with NSH for the Windows top-level window bridge.
 pub(crate) const NAME: &str = "ecclesia.window-bridge";
@@ -310,7 +307,7 @@ unsafe extern "system" fn collect_visible_proc(hwnd: HWND, lparam: LPARAM) -> BO
     BOOL(1)
 }
 
-/// `EnumThreadWindows` callback that applies the embedded executable icon once per visible window.
+/// `EnumThreadWindows` callback that applies the currently active embedded executable icon once per visible window.
 unsafe extern "system" fn apply_icon_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     // SAFETY: plain Win32 query on a live top-level window enumerated on this thread.
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
@@ -320,35 +317,10 @@ unsafe extern "system" fn apply_icon_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     if already_set {
         return BOOL(1);
     }
-    // SAFETY: loading shared icon resources from this module (`id = 1`) and sending `WM_SETICON`
-    // synchronously to a top-level window on this UI thread.
-    unsafe {
-        let Ok(instance) = GetModuleHandleW(None) else {
-            return BOOL(1);
-        };
-        let dpi = match GetDpiForWindow(hwnd) {
-            0 => 96,
-            dpi => dpi,
-        };
-        for (metric, slot) in [(SM_CXICON, ICON_BIG), (SM_CXSMICON, ICON_SMALL)] {
-            let side = GetSystemMetricsForDpi(metric, dpi).max(16);
-            if let Ok(handle) = LoadImageW(
-                Some(instance.into()),
-                PCWSTR(std::ptr::without_provenance::<u16>(1)),
-                IMAGE_ICON,
-                side,
-                side,
-                LR_SHARED,
-            ) {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(slot as usize)),
-                    Some(LPARAM(handle.0 as isize)),
-                );
-            }
-        }
-    }
+    ecclesia_platform::app_icon::apply_to_window_handle(
+        hwnd.0 as isize,
+        ecclesia_platform::app_icon::active_style(),
+    );
     BOOL(1)
 }
 

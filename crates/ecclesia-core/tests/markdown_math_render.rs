@@ -639,6 +639,7 @@ fn math_scales_with_markdown_font_size_and_fits_a4_width() {
     let custom_style = ReflowStyle {
         use_document_css: true,
         user_css: build_reflow_css(Some("Georgia"), None),
+        ..ReflowStyle::default()
     };
     let pdf_18 = render_markdown_to_a4_pdf_with_style(scaling_md, 18.0, &custom_style)
         .expect("render scaling equations at 18pt");
@@ -671,4 +672,278 @@ fn math_scales_with_markdown_font_size_and_fits_a4_width() {
         ink_18.min_x,
         ink_18.max_x
     );
+}
+
+#[test]
+fn math_renders_as_native_vector_pdf_text_not_raster_images() {
+    let md = concat!(
+        "1. At $\\mathrm{Oh} = 0.002$ on 16 cells ($\\Delta x = 0.0625 R_0$), ",
+        "the viscous diffusion length ",
+        "$\\ell_{v,1} = (\\mathrm{Oh}/(st_\\sigma))^{1/2} \\approx 0.077 R_0 \\approx 1.2\\Delta x$ ",
+        "is barely resolved, while `str04oh002_16` shows the sub-Nyquist spectrum.\n\n",
+        "$$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$\n",
+    );
+
+    let pdf = render_markdown_to_a4_pdf(md).expect("render native vector math PDF");
+
+    // Inline and display math SVGs must be replayed as native vector PDF text + paths,
+    // NEVER rasterized into bitmap /Image XObjects inside the PDF.
+    let pdf_ascii = String::from_utf8_lossy(&pdf);
+    assert!(
+        !pdf_ascii.contains("/Subtype/Image") && !pdf_ascii.contains("/Subtype /Image"),
+        "math PDF must not rasterize SVG math into /Subtype/Image bitmap XObjects"
+    );
+
+    let (doc, page_texts) = open_and_verify_a4_pdf(&pdf);
+    let text = &page_texts[0];
+    for expected in ["Oh", "0.002", "0.0625", "0.077", "str04oh002_16"] {
+        assert!(
+            text.contains(expected),
+            "native vector math should be selectable PDF text containing `{expected}`, got:\n{text}"
+        );
+    }
+
+    let page0 = doc.load_page(0).expect("load page 0");
+    let pix = render_page_rgb(&page0, RENDER_SCALE);
+    maybe_dump_page_ppm("native_vector_math_page_1.ppm", &pix);
+    let ink = analyze_ink(&pix, 0.02, 0.85);
+    assert!(
+        ink.dark_ink_pixels >= 800,
+        "expected crisp vector ink for math + prose, got {}",
+        ink.dark_ink_pixels
+    );
+}
+
+#[test]
+fn multipage_tables_do_not_paint_stray_header_gray_bars_on_later_pages() {
+    let mut md = String::from("# Multi-page table ghost-bar regression\n\n");
+    md.push_str("| Col A | Col B | Col C | Col D |\n| --- | --- | --- | --- |\n");
+    for i in 1..=8 {
+        md.push_str(&format!(
+            "| Row {i} | Sections 2.3 and 6.5 | `A` changes to an `m x m` operator with $\\rho_1 / \\rho_2 \\approx 816$ | Keep full state and observed operators distinct. |\n"
+        ));
+    }
+    md.push('\n');
+    for p in 1..=10 {
+        md.push_str(&format!(
+            "Paragraph {p}: filler prose with inline `code_{p}` and math $\\mathrm{{Oh}} = 0.002$ so the document reliably spans at least two ISO A4 pages.\n\n"
+        ));
+    }
+    md.push_str("## Remaining findings\n\n");
+    md.push_str("| Priority / status | Location | Finding and consequence | Required change |\n");
+    md.push_str("| --- | --- | --- | --- |\n");
+    md.push_str("| Major; confirmed formulation inconsistency | Sections 2.3, 3.5 and 6.5, pp. 5-6, 10-11 and 29 | `A` changes from a full-state derivative to an `m x m` operator on selected observations without specifying the observation map or its assumptions. | Introduce separate full-state and observed operators and describe the observed DMD map as an empirical approximation unless closure is established. |\n");
+
+    let pdf = render_markdown_to_a4_pdf(&md).expect("render multipage table PDF");
+    let (doc, _) = open_and_verify_a4_pdf(&pdf);
+    let page_count = doc.page_count().expect("page count");
+    assert!(
+        page_count >= 2,
+        "regression fixture must span at least 2 pages, got {page_count}"
+    );
+
+    for p in 0..page_count {
+        let page = doc.load_page(p).expect("load dump page");
+        let pix = render_page_rgb(&page, RENDER_SCALE);
+        maybe_dump_page_ppm(&format!("regression_page_{}.ppm", p + 1), &pix);
+    }
+
+    // Inspect the last page's blank lower region (between y=62% and y=90%, above the centered
+    // page-number footer) for stray #eef2f6 horizontal gray bars painted by skipped <th> cells.
+    let last_page = doc.load_page(page_count - 1).expect("load last page");
+    let pix = render_page_rgb(&last_page, RENDER_SCALE);
+    let w = pix.width() as usize;
+    let h = pix.height() as usize;
+    let samples = pix.samples();
+    let stride = pix.stride();
+    let components = pix.components();
+    let y_start = (h as f32 * 0.62) as usize;
+    let y_end = (h as f32 * 0.90) as usize;
+    let mut stray_gray_pixels = 0usize;
+    for y in y_start..y_end {
+        let row_off = y * stride;
+        for x in 0..w {
+            let off = row_off + x * components;
+            let (r, g, b) = (samples[off], samples[off + 1], samples[off + 2]);
+            if r < 252 || g < 252 || b < 252 {
+                stray_gray_pixels += 1;
+            }
+        }
+    }
+    assert_eq!(
+        stray_gray_pixels, 0,
+        "blank lower region of page {page_count} must have ZERO stray gray header bars (found {stray_gray_pixels} non-white pixels)"
+    );
+}
+
+#[test]
+fn wide_eight_column_markdown_table_never_clips_in_portrait_or_landscape() {
+    let md = concat!(
+        "# Best Free Open-Source Fonts\n\n",
+        "An eight-column comparison table verifying proportional auto-fit in Portrait mode and optional A4 Landscape orientation.\n\n",
+        "| # | Font | License | First Release | Latest Version / Update | Vibe & Why People Recommend It | Official Website | Download / Repo |\n",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "| 1 | **Inter** | SIL OFL 1.1 | 2017 | v4.1 (Nov 2024) | Ultra-legible UI sans-serif with tall x-height, tabular figures, and optical sizing favored across modern apps. | [rsms.me/inter](https://rsms.me/inter/) | https://github.com/rsms/inter |\n",
+        "| 2 | **IBM Plex Sans** | SIL OFL 1.1 | 2017 | v6.4 (2024) | Engineered neo-grotesque balancing warmth and precision for technical documents, tables, and long reports. | [ibm.com/plex](https://www.ibm.com/plex/) | https://github.com/IBM/plex |\n",
+        "| 3 | **JetBrains Mono** | SIL OFL 1.1 | 2020 | v2.304 (2024) | Developer-focused monospace with increased letter height, clear punctuation, and optional coding ligatures. | [jetbrains.com/lp/mono](https://www.jetbrains.com/lp/mono/) | https://github.com/JetBrains/JetBrainsMono |\n",
+        "| 4 | **Source Serif 4** | SIL OFL 1.1 | 2014 | v4.005 (2023) | Warm transitional serif with dedicated optical sizes for academic papers, essays, and book typography. | [adobe-fonts.github.io](https://adobe-fonts.github.io/source-serif/) | https://github.com/adobe-fonts/source-serif |\n",
+        "| 5 | **Atkinson Hyperlegible** | SIL OFL 1.1 | 2019 | Next (2025) | Designed by Braille Institute with unambiguous letterforms to maximize character recognition at small sizes. | [brailleinstitute.org](https://www.brailleinstitute.org/freefont/) | https://github.com/googlefonts/atkinson-hyperlegible-next |\n",
+    );
+
+    let expected_col8_tokens = [
+        "Download/Repo",
+        "github.com/rsms/inter",
+        "github.com/IBM/plex",
+        "github.com/JetBrains/JetBrainsMono",
+        "github.com/adobe-fonts/source-serif",
+        "github.com/googlefonts/atkinson-hyperlegible-next",
+    ];
+
+    // Option 1 (default): A4 Portrait with zero right-edge clipping.
+    let portrait_pdf = render_markdown_to_a4_pdf(md).expect("render wide 8-col table in Portrait");
+    let (portrait_doc, portrait_texts) = open_and_verify_a4_pdf(&portrait_pdf);
+    for p in 0..portrait_doc.page_count().expect("portrait pages") {
+        let page = portrait_doc.load_page(p).expect("load portrait page");
+        let layout = page.text(None).expect("portrait stext").layout();
+        for line in &layout.lines {
+            let text: String = layout.chars[line.chars.clone()]
+                .iter()
+                .map(|c| c.c)
+                .collect();
+            assert!(
+                line.bbox.x1 <= A4_WIDTH_PT - 50.0,
+                "portrait wide table line overflowed right edge on page {}: bbox={:?}, text={text:?}",
+                p + 1,
+                line.bbox
+            );
+        }
+        let pix = render_page_rgb(&page, RENDER_SCALE);
+        maybe_dump_page_ppm(&format!("wide_table_portrait_page_{}.ppm", p + 1), &pix);
+        // Right margin strip (last 40 pt on the right edge) must remain pure white (zero clipped ink).
+        let right_strip_x0 = ((A4_WIDTH_PT - 40.0) * RENDER_SCALE) as usize;
+        let samples = pix.samples();
+        let stride = pix.stride();
+        let components = pix.components();
+        let mut right_margin_ink = 0usize;
+        for y in 0..(pix.height() as usize) {
+            let row_off = y * stride;
+            for x in right_strip_x0..(pix.width() as usize) {
+                let off = row_off + x * components;
+                if samples[off] < 245 || samples[off + 1] < 245 || samples[off + 2] < 245 {
+                    right_margin_ink += 1;
+                }
+            }
+        }
+        assert_eq!(
+            right_margin_ink,
+            0,
+            "portrait wide table painted {right_margin_ink} non-white pixels inside the right margin on page {}",
+            p + 1
+        );
+    }
+    let normalize_wrapped = |s: &str| -> String {
+        s.chars()
+            .filter(|c| {
+                !c.is_whitespace() && !matches!(*c, '-' | '\u{2010}' | '\u{2011}' | '\u{00ad}')
+            })
+            .collect()
+    };
+    let portrait_compact = normalize_wrapped(&portrait_texts.join(""));
+    for token in expected_col8_tokens {
+        assert!(
+            portrait_compact.contains(&normalize_wrapped(token)),
+            "8th column token `{token}` missing in Portrait output:\n{}",
+            portrait_texts.join("\n")
+        );
+    }
+
+    // Option 2 (opt-in setting): A4 Landscape with zero right-edge clipping and wider columns.
+    let landscape_style = ReflowStyle {
+        markdown_landscape_wide_tables: true,
+        ..ReflowStyle::default()
+    };
+    let landscape_pdf =
+        render_markdown_to_a4_pdf_with_style(md, DEFAULT_MARKDOWN_FONT_SIZE_PT, &landscape_style)
+            .expect("render wide 8-col table in Landscape");
+    let landscape_doc =
+        Document::from_bytes(&landscape_pdf, "application/pdf").expect("open Landscape PDF");
+    let landscape_total = landscape_doc.page_count().expect("landscape page count");
+    assert!(landscape_total >= 1);
+    let mut landscape_texts = Vec::with_capacity(landscape_total);
+    for p in 0..landscape_total {
+        let page = landscape_doc.load_page(p).expect("load landscape page");
+        let bounds = page.bounds().expect("landscape bounds");
+        assert!(
+            (bounds.width() - A4_HEIGHT_PT).abs() < 1.0
+                && (bounds.height() - A4_WIDTH_PT).abs() < 1.0,
+            "page {} must be A4 Landscape ({A4_HEIGHT_PT}x{A4_WIDTH_PT} pt), got {}x{} pt",
+            p + 1,
+            bounds.width(),
+            bounds.height()
+        );
+        let stext = page.text(None).expect("landscape stext");
+        let layout = stext.layout();
+        for line in &layout.lines {
+            let text: String = layout.chars[line.chars.clone()]
+                .iter()
+                .map(|c| c.c)
+                .collect();
+            assert!(
+                line.bbox.x1 <= A4_HEIGHT_PT - 50.0,
+                "landscape wide table line overflowed right edge on page {}: bbox={:?}, text={text:?}",
+                p + 1,
+                line.bbox
+            );
+        }
+        let page_text = stext.text().expect("landscape text");
+        let expected_footer = format!("{}/{landscape_total}", p + 1);
+        assert!(
+            page_text.contains(&expected_footer),
+            "landscape page {} footer must contain `{expected_footer}`",
+            p + 1
+        );
+        landscape_texts.push(page_text);
+
+        let pix = render_page_rgb(&page, RENDER_SCALE);
+        maybe_dump_page_ppm(&format!("wide_table_landscape_page_{}.ppm", p + 1), &pix);
+        let right_strip_x0 = ((A4_HEIGHT_PT - 40.0) * RENDER_SCALE) as usize;
+        let samples = pix.samples();
+        let stride = pix.stride();
+        let components = pix.components();
+        let mut right_margin_ink = 0usize;
+        for y in 0..(pix.height() as usize) {
+            let row_off = y * stride;
+            for x in right_strip_x0..(pix.width() as usize) {
+                let off = row_off + x * components;
+                if samples[off] < 245 || samples[off + 1] < 245 || samples[off + 2] < 245 {
+                    right_margin_ink += 1;
+                }
+            }
+        }
+        assert_eq!(
+            right_margin_ink,
+            0,
+            "landscape wide table painted {right_margin_ink} non-white pixels inside the right margin on page {}",
+            p + 1
+        );
+    }
+    let landscape_compact = normalize_wrapped(&landscape_texts.join(""));
+    for token in expected_col8_tokens {
+        assert!(
+            landscape_compact.contains(&normalize_wrapped(token)),
+            "8th column token `{token}` missing in Landscape output:\n{}",
+            landscape_texts.join("\n")
+        );
+    }
+
+    // Non-wide document remains A4 Portrait even with markdown_landscape_wide_tables enabled.
+    let non_wide_md =
+        "# Portrait Check\n\n| Column A | Column B |\n| --- | --- |\n| Alpha | Beta |\n";
+    let non_wide_pdf = render_markdown_to_a4_pdf_with_style(
+        non_wide_md,
+        DEFAULT_MARKDOWN_FONT_SIZE_PT,
+        &landscape_style,
+    )
+    .expect("render non-wide markdown with landscape option enabled");
+    let _ = open_and_verify_a4_pdf(&non_wide_pdf);
 }

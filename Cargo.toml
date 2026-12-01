@@ -150,9 +150,6 @@ opt-level = 3
 [profile.release.package.ecclesia-mupdf]
 opt-level = 3
 
-[profile.release.package.ecclesia-core]
-opt-level = 3
-
 [profile.release.package.ecclesia-canvas]
 opt-level = 3
 

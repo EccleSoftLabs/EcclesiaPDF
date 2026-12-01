@@ -342,7 +342,9 @@ pub(crate) fn tab_list(
                         .auto_focus(true)
                         .on_change(move |next: &str| query.set(next.to_owned()))
                         .text_size(px(13.5))
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().foreground)),
                 )
                 .child(when(
                     move || query.with(|q| !q.is_empty()),

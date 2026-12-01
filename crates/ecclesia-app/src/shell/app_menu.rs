@@ -18,7 +18,6 @@ use crate::panes::{PaneAction, Side};
 use crate::tabs::{Action as TabAction, Step};
 use crate::workspaces::WorkspaceAction;
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app-icon-64.png");
 const TRIANGLE_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-down.svg");
 const TRIANGLE_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-right.svg");
 const TRIANGLE_LEFT_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-left.svg");
@@ -34,6 +33,8 @@ const BOOK_SVG: &[u8] = include_bytes!("../../assets/icons/book.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const CLOSE_X_SVG: &[u8] = include_bytes!("../../assets/icons/close-x.svg");
 const TRASH_SVG: &[u8] = include_bytes!("../../assets/icons/trash.svg");
+const THEME_SUN_SVG: &[u8] = include_bytes!("../../assets/icons/theme-sun.svg");
+const THEME_MOON_SVG: &[u8] = include_bytes!("../../assets/icons/theme-moon.svg");
 
 /// Monochrome white-on-transparent chrome icons tinted to the active theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +61,17 @@ pub(crate) enum ChromeIcon {
     CloseX,
     /// Trash-can delete icon for annotation and highlight removal.
     Trash,
+    /// Sun icon for the toolbar Day / Night toggle while dark mode is active.
+    ThemeSun,
+    /// Moon icon for the toolbar Day / Night toggle while light mode is active.
+    ThemeMoon,
 }
 
 impl ChromeIcon {
     fn uri(self) -> String {
-        static CACHE: [OnceLock<String>; 11] = [
+        static CACHE: [OnceLock<String>; 13] = [
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -89,6 +96,8 @@ impl ChromeIcon {
             Self::RailSettings => (8, SETTINGS_SVG),
             Self::CloseX => (9, CLOSE_X_SVG),
             Self::Trash => (10, TRASH_SVG),
+            Self::ThemeSun => (11, THEME_SUN_SVG),
+            Self::ThemeMoon => (12, THEME_MOON_SVG),
         };
         CACHE[slot]
             .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", bytes))
@@ -101,13 +110,6 @@ fn encode_data_uri(prefix: &str, bytes: &[u8]) -> String {
         "{prefix}{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )
-}
-
-/// Returns the cached `data:image/png;base64,...` URI for the Nib & Leaf application icon.
-pub(crate) fn app_icon_src() -> String {
-    static SRC: OnceLock<String> = OnceLock::new();
-    SRC.get_or_init(|| encode_data_uri("data:image/png;base64,", APP_ICON_PNG))
-        .clone()
 }
 
 fn dropdown_arrow_src() -> String {
@@ -373,6 +375,7 @@ fn build_submenu(
 /// Top-left Vivaldi-style app icon and cascading dropdown menu anchored before workspaces and tabs.
 pub(crate) fn app_menu_button(
     open: Signal<bool>,
+    live: crate::settings::Live,
     run: impl Fn(CommandId) + Copy + 'static,
     has_document: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
@@ -468,7 +471,7 @@ pub(crate) fn app_menu_button(
                 .active(|s| s.opacity(0.75))
                 .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                 .child(
-                    image(app_icon_src())
+                    image(move || crate::app_icon::current_data_uri(live))
                         .w(px(18.0))
                         .h(px(18.0))
                         .rounded(px(4.0))
@@ -544,6 +547,8 @@ mod tests {
             ChromeIcon::RailSettings.uri(),
             ChromeIcon::CloseX.uri(),
             ChromeIcon::Trash.uri(),
+            ChromeIcon::ThemeSun.uri(),
+            ChromeIcon::ThemeMoon.uri(),
             dropdown_arrow_src(),
             triangle_right_src(),
             triangle_left_src(),
