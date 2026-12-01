@@ -168,6 +168,9 @@ pub struct PenSample {
 struct Opened {
     document: Arc<Document>,
     bounds: Vec<PageRect>,
+    /// True when pages beyond the initial fast-open prefix were seeded with Page 0's size and
+    /// should be measured lazily in the background after Page 0 renders.
+    bounds_approximate: bool,
     right_to_left: bool,
     /// Each page's label, or `None` when the pages go by number.
     labels: Option<Vec<String>>,
@@ -281,6 +284,8 @@ pub struct PageCanvas<H: Host> {
     on_page: bool,
     /// When the document was asked for, until its first page is drawn complete (logged for the open budget, §13.1).
     opened_at: Option<Instant>,
+    /// True while trailing pages still hold Page 0's seeded box awaiting deferred background measurement.
+    bounds_approximate: bool,
     /// Behind the pages, `0xRRGGBB`.
     background: u32,
     /// The colours the pages are drawn in (R.14); `None`: the document's own.
@@ -427,6 +432,7 @@ impl<H: Host> PageCanvas<H> {
             pressed: None,
             on_page: false,
             opened_at: None,
+            bounds_approximate: false,
             background: BACKGROUND,
             page_colors: None,
             reading: reading::Reading::default(),
@@ -465,19 +471,26 @@ impl<H: Host> PageCanvas<H> {
             self.invalidate();
             return;
         };
-        self.opened_at = Some(Instant::now());
         let page_box = self.view.page_box;
         let reflow = self.reflow_size();
         let reflow_style = self.reflow_style.clone();
         self.opening = self.in_background("open-document", move || {
             open_document(&path, page_box, reflow, reflow_style)
         });
+        self.opened_at = self.opening.is_some().then(Instant::now);
     }
 
     /// The pages a reflowable book is laid out on in this window, at the reader's text size (R.28).
     fn reflow_size(&self) -> Reflow {
-        let (width, height) = self.viewport_size();
+        let (mut width, mut height) = self.viewport_size();
         let ppp = self.viewport.pixels_per_point();
+        // Before the first `draw`/`resize` delivers real window bounds, use a realistic desktop
+        // viewport fallback instead of 0×0 (which would otherwise clamp to tiny 168×144 pt pages
+        // and force a slow 2nd full-book reflow on open).
+        if width < 1.0 || height < 1.0 {
+            width = 900.0 * ppp;
+            height = 700.0 * ppp;
+        }
         // The layout keeps a gap round the pages; the book's pages fill what is left.
         let gaps = 2.0 * crate::layout::GAP;
         formats::reflow_pages(width / ppp - gaps, height / ppp - gaps, self.font_size)
@@ -502,9 +515,11 @@ impl<H: Host> PageCanvas<H> {
 
     /// Whether the currently open path is a Markdown document rendered onto fixed A4 PDF pages.
     fn is_markdown(&self) -> bool {
-        self.path
-            .as_deref()
-            .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+        self.document.as_ref().is_some_and(|doc| !doc.is_editable())
+            && self
+                .path
+                .as_deref()
+                .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
     }
 
     /// Lays a reflowable book out again for the window, text size, and stylesheet, or re-renders an open fixed-A4
@@ -534,6 +549,8 @@ impl<H: Host> PageCanvas<H> {
         {
             return;
         }
+        self.measuring = None;
+        self.bounds_approximate = false;
         let keep = self.viewport.current_page(&self.layout);
         let page_box = self.view.page_box;
         let next_reflow = (!is_markdown).then_some(target);
@@ -1368,6 +1385,7 @@ impl<H: Host> PageCanvas<H> {
         self.trail.clear();
         self.report_pages(None);
         self.opened_at = None;
+        self.bounds_approximate = false;
         self.reading.reset();
     }
 
@@ -1996,6 +2014,9 @@ impl<H: Host> PageCanvas<H> {
                         log::warn!("cannot record a page: {err}");
                     }
                     *list = List::Failed;
+                    if page == 0 {
+                        self.opened_at = None;
+                    }
                 }
                 None => continue,
             }
@@ -2029,12 +2050,20 @@ impl<H: Host> PageCanvas<H> {
 
     /// The document finished opening, if it did.
     fn take_opened(&mut self) -> bool {
+        let was_opening = self.opening.is_some();
         let Some(result) = take_sent(&mut self.opening, "open-document") else {
+            if was_opening && self.opening.is_none() {
+                self.opened_at = None;
+            }
             return false;
         };
         match result {
             Ok(opened) => {
                 self.bounds = opened.bounds;
+                self.bounds_approximate = opened.bounds_approximate;
+                if self.bounds.is_empty() {
+                    self.opened_at = None;
+                }
                 self.reflow = opened.reflow;
                 self.applied_font_size = opened.reflow_font_size;
                 self.applied_reflow_style = opened.reflow_style;
@@ -2064,7 +2093,10 @@ impl<H: Host> PageCanvas<H> {
                 self.reflow();
             }
             // shortcut: the failure is only logged; the error view comes with R.11's open flow.
-            Err(err) => log::error!("cannot open {:?}: {err}", self.path),
+            Err(err) => {
+                self.opened_at = None;
+                log::error!("cannot open {:?}: {err}", self.path);
+            }
         }
         true
     }
@@ -2076,10 +2108,15 @@ impl<H: Host> PageCanvas<H> {
         };
         match result {
             Ok(reflowed) => {
+                self.measuring = None;
+                self.bounds_approximate = false;
                 self.reflow = reflowed.reflow;
                 self.applied_font_size = reflowed.font_size;
                 self.applied_reflow_style = reflowed.style;
                 self.bounds = reflowed.bounds;
+                if self.bounds.is_empty() {
+                    self.opened_at = None;
+                }
                 self.forget_pages();
                 // Page numbers before the layout mean other text now.
                 self.view.history = Default::default();
@@ -2105,8 +2142,12 @@ impl<H: Host> PageCanvas<H> {
         let Some(result) = take_sent(&mut self.measuring, "measure-pages") else {
             return false;
         };
+        self.bounds_approximate = false;
         match result {
             Ok(bounds) if bounds.len() == self.bounds.len() => {
+                if bounds == self.bounds {
+                    return false;
+                }
                 self.bounds = bounds;
                 self.tiles.clear();
                 self.relayout();
@@ -2118,6 +2159,24 @@ impl<H: Host> PageCanvas<H> {
             ),
         }
         true
+    }
+
+    /// Launches deferred background measurement of remaining page boxes once Page 0 has rendered.
+    fn start_deferred_measure(&mut self) {
+        if !self.bounds_approximate || self.measuring.is_some() {
+            return;
+        }
+        let Some(document) = self.document.clone() else {
+            self.bounds_approximate = false;
+            return;
+        };
+        let page_box = self.view.page_box;
+        self.bounds_approximate = false;
+        self.measuring = self.in_background("measure-pages", move || {
+            let mupdf = document.mupdf()?;
+            let mupdf = mupdf.lock().expect("document lock poisoned");
+            Ok(page_boxes(&mupdf, page_box)?)
+        });
     }
 
     /// The view's size in pixels.
@@ -2146,9 +2205,10 @@ impl<H: Host> PageCanvas<H> {
         };
         if !active_inking {
             self.notice_edits();
-            // Defer full-document annotation scanning until the first page has drawn so visible pages
-            // never wait behind a background scan on huge PDFs.
+            // Defer full-document annotation scanning and trailing page-box measurement until the
+            // first page has drawn so visible pages never wait behind background scans.
             if self.opened_at.is_none() {
+                self.start_deferred_measure();
                 self.update_marks();
             }
             self.upload_grain();
@@ -2182,8 +2242,11 @@ impl<H: Host> PageCanvas<H> {
         if !active_inking {
             self.tiles.evict();
             self.report_page();
-            // Every frame, moving or not: the cards follow the pages as they scroll.
-            self.report_margin();
+            // Defer margin-icon / margin-card projection until Page 0 has finished its first paint
+            // so the UI thread never locks MuPDF ahead of Page 0's display list.
+            if self.opened_at.is_none() {
+                self.report_margin();
+            }
             if !moving {
                 self.report_view();
             }
@@ -2328,12 +2391,16 @@ impl<H: Host> PageCanvas<H> {
         let screen = crate::Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         let visible = self.viewport.visible();
         let mut first_complete = None;
+        let mut first_failed = false;
         for (index, page) in self.layout.pages_in(&visible) {
             let on_screen = self.viewport.to_screen(&page);
             host.fill(&on_screen, paper)?;
             let page_tiles = needed.iter().filter(|k| k.page == index);
             let complete = page_tiles.clone().all(|k| self.tiles.ready(k).is_some());
-            first_complete.get_or_insert(complete);
+            if first_complete.is_none() {
+                first_complete = Some(complete);
+                first_failed = matches!(self.lists.get(&index), Some(List::Failed));
+            }
             if !complete {
                 for key in self
                     .tiles
@@ -2371,6 +2438,11 @@ impl<H: Host> PageCanvas<H> {
                 "first page drawn {:.1} ms after the document was asked for",
                 start.elapsed().as_secs_f64() * 1000.0
             );
+            // Trigger one follow-up paint so deferred marks, margin icons, and trailing page boxes start immediately.
+            host.invalidate();
+        } else if first_failed && self.opened_at.take().is_some() {
+            // Do not wedge deferred work if the first visible page fails to record.
+            host.invalidate();
         }
         if !selected.is_empty() {
             host.highlight(&selected, SELECTION, wash)?;
@@ -2530,6 +2602,8 @@ impl<H: Host> PageCanvas<H> {
         let Some(document) = self.document.clone() else {
             return;
         };
+        self.measuring = None;
+        self.bounds_approximate = false;
         let saved = self.place().map(|place| SavedView {
             place,
             spec: self.view.spec,
@@ -2568,7 +2642,12 @@ impl<H: Host> PageCanvas<H> {
         match result {
             Ok(reloaded) => {
                 let saved_popover = self.take_popover_for_reload();
+                self.measuring = None;
+                self.bounds_approximate = false;
                 self.bounds = reloaded.bounds;
+                if self.bounds.is_empty() {
+                    self.opened_at = None;
+                }
                 self.reflow = reloaded.reflow;
                 self.applied_font_size = reloaded.reflow_font_size;
                 self.applied_reflow_style = reloaded.reflow_style;
@@ -2731,8 +2810,41 @@ fn page_boxes(
         .collect()
 }
 
+/// Reads initial page boxes in constant `O(1)` time so Page 0 renders immediately across every
+/// filetype (PDF, Markdown, EPUB, CBZ/CBR, OFD, XPS, multi-page TIFF, HTML/FB2/MOBI).
+///
+/// Returns `(bounds, approximate)`: when `approximate` is `true`, pages beyond the initial prefix
+/// are seeded with Page 0's exact box and refined lazily in the background after Page 0 paints.
+fn page_boxes_initial(
+    document: &ecclesia_mupdf::Document,
+    page_box: PageBox,
+    uniform_pages: bool,
+    is_pdf: bool,
+) -> ecclesia_mupdf::Result<(Vec<PageRect>, bool)> {
+    let count = document.page_count()?;
+    if count == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let first = document.page_box(0, page_box)?;
+    if uniform_pages || count == 1 {
+        return Ok((vec![first; count], false));
+    }
+    let prefix = if is_pdf { count.min(32) } else { 1 };
+    let mut bounds = Vec::with_capacity(count);
+    bounds.push(first);
+    for index in 1..prefix {
+        bounds.push(document.page_box(index, page_box)?);
+    }
+    if prefix < count {
+        bounds.resize(count, first);
+        Ok((bounds, true))
+    } else {
+        Ok((bounds, false))
+    }
+}
+
 /// Opens `path`, or takes it from the registry if it is open, lays a reflowable book out on `reflow`'s pages (R.28),
-/// and reads every page's size and the reading direction (on a background thread).
+/// and reads initial page sizes and the reading direction (on a background thread).
 // shortcut: two views of one book share its layout, so the last to lay it out wins; per-view layouts would need a
 // MuPDF document each (V.1's split views).
 fn open_document(
@@ -2741,14 +2853,18 @@ fn open_document(
     reflow: Reflow,
     reflow_style: ReflowStyle,
 ) -> document::Result<Opened> {
-    let document = registry().open(path)?;
+    let document = registry().open_with_style(path, Some(reflow.font_size), &reflow_style)?;
     document.reflow_with_style(reflow, &reflow_style, None)?;
     let reflow_font_size = reflow.font_size;
-    let (bounds, right_to_left, labels, reflow) = {
+    let is_pdf = document.is_editable();
+    let is_markdown = !is_pdf && ecclesia_core::markdown_pdf::is_markdown_path(path);
+    let (bounds, bounds_approximate, right_to_left, labels, reflow) = {
         let mupdf = document.mupdf()?;
         let mupdf = mupdf.lock().expect("document lock poisoned");
-        let reflow = mupdf.is_reflowable()?.then_some(reflow);
-        let bounds = page_boxes(&mupdf, page_box)?;
+        let is_reflowable = mupdf.is_reflowable()?;
+        let reflow = is_reflowable.then_some(reflow);
+        let (bounds, bounds_approximate) =
+            page_boxes_initial(&mupdf, page_box, is_reflowable || is_markdown, is_pdf)?;
         let right_to_left = mupdf.reads_right_to_left().unwrap_or_else(|err| {
             log::warn!("cannot read the reading direction: {err}");
             false
@@ -2757,11 +2873,12 @@ fn open_document(
             log::warn!("cannot read the page labels: {err}");
             None
         });
-        (bounds, right_to_left, labels, reflow)
+        (bounds, bounds_approximate, right_to_left, labels, reflow)
     };
     Ok(Opened {
         document,
         bounds,
+        bounds_approximate,
         right_to_left,
         labels,
         reflow,

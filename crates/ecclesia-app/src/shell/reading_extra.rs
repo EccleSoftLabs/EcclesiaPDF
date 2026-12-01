@@ -630,7 +630,7 @@ pub(crate) fn extra_format_dialog(state: ReadingExtraState) -> impl IntoElement 
                         Err(err) => doc_text.set(err.to_string()),
                     }
                     status.set(format!(
-                        "{} — {}/{}",
+                        "{} | {}/{}",
                         fmt.extension().to_uppercase(),
                         clamped + 1,
                         count

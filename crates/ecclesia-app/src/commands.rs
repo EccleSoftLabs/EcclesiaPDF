@@ -529,7 +529,7 @@ impl CommandId {
 }
 
 /// One row of the table.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Command {
     pub(crate) id: CommandId,
     /// Its stable name: the palette's item id, and later its key in `settings.toml`.

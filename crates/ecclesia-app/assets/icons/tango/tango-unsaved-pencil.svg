@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="wood" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f7dcb4"/>
+      <stop offset="100%" stop-color="#c99352"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fff47d"/>
+      <stop offset="45%" stop-color="#f5b800"/>
+      <stop offset="100%" stop-color="#d47200"/>
+    </linearGradient>
+    <linearGradient id="ferrule" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f3f4f6"/>
+      <stop offset="50%" stop-color="#b8bdc4"/>
+      <stop offset="100%" stop-color="#7c828a"/>
+    </linearGradient>
+    <linearGradient id="eraser" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffb3ba"/>
+      <stop offset="100%" stop-color="#d95b66"/>
+    </linearGradient>
+    <radialGradient id="sh" cx="22" cy="43" r="16" gradientTransform="matrix(1 0 0 0.22 0 33)" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="22" cy="43" rx="16" ry="3.8" fill="url(#sh)"/>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M33.2 7.2 L40.8 14.8 C42.4 13.2 42.4 10.6 40.8 9.0 L39.0 7.2 C37.4 5.6 34.8 5.6 33.2 7.2 Z" fill="url(#eraser)" stroke="#8c2d38" stroke-width="2.0"/>
+    <path d="M29.4 11.0 L37.0 18.6 L40.8 14.8 L33.2 7.2 Z" fill="url(#ferrule)" stroke="#555753" stroke-width="2.0"/>
+    <path d="M12.2 28.2 L19.8 35.8 L37.0 18.6 L29.4 11.0 Z" fill="url(#body)" stroke="#8f4a00" stroke-width="2.1"/>
+    <path d="M15.4 27.6 L30.2 12.8" stroke="#fffce0" stroke-opacity="0.88" stroke-width="2.4"/>
+    <path d="M18.8 31.2 L33.6 16.4" stroke="#b35900" stroke-opacity="0.45" stroke-width="1.4"/>
+    <path d="M7.2 40.8 L12.2 28.2 L19.8 35.8 Z" fill="url(#wood)" stroke="#8f5902" stroke-width="2.0"/>
+    <path d="M7.2 40.8 L9.6 34.8 L13.2 38.4 Z" fill="#2e3436" stroke="#2e3436" stroke-width="1.0"/>
+  </g>
+</svg>

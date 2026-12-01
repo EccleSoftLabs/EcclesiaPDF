@@ -711,7 +711,8 @@ fn organizer_dialog(
     let body = card(
         view()
             .w(px(640.0))
-            .max_h(px(550.0))
+            .max_h(px(590.0))
+            .p_4()
             .gap_3()
             .child(when(
                 move || !state.status.get().is_empty(),
@@ -882,7 +883,8 @@ fn edit_export_dialog(
     let body = card(
         view()
             .w(px(620.0))
-            .max_h(px(540.0))
+            .max_h(px(580.0))
+            .p_4()
             .gap_3()
             .child(tabs)
             .child(when(
@@ -1439,6 +1441,7 @@ fn security_compress_dialog(
     let body = card(
         view()
             .w(px(560.0))
+            .p_4()
             .gap_3()
             .child(when(
                 move || !state.status.get().is_empty(),
@@ -1656,6 +1659,7 @@ fn bates_headers_dialog(
     let body = card(
         view()
             .w(px(540.0))
+            .p_4()
             .gap_3()
             .child(when(
                 move || !state.status.get().is_empty(),
@@ -1713,6 +1717,7 @@ fn preflight_cad_dialog(state: ProPdfUiState, panes: Panes, live: Live) -> impl 
     let body = card(
         view()
             .w(px(560.0))
+            .p_4()
             .gap_3()
             .child(
                 segmented()
@@ -1865,6 +1870,7 @@ fn compare_extract_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElemen
     let body = card(
         view()
             .w(px(580.0))
+            .p_4()
             .gap_3()
             .child(
                 view()
@@ -1968,7 +1974,7 @@ fn format_segment_readout(
         _ => 0.0,
     };
     let formatted = format_measurement(tool, val, scale);
-    format!("p.{} — {formatted}", page + 1)
+    format!("p.{} | {formatted}", page + 1)
 }
 
 fn measure_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
@@ -1994,7 +2000,7 @@ fn measure_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
     let stamp_measurement = move || {
         let Some((page, x1, y1, x2, y2)) = state.measured_segment.get_untracked() else {
             state.measure_last.set(
-                "No measurement yet — click \"Measure on Page\" and drag on any page first."
+                "No measurement yet: click \"Measure on Page\" and drag on any page first."
                     .to_owned(),
             );
             return;
@@ -2019,6 +2025,7 @@ fn measure_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
     let body = card(
         view()
             .w(px(520.0))
+            .p_4()
             .gap_3()
             .child(status_caption(|| {
                 "Drag on any page to measure distance".to_owned()
@@ -2145,6 +2152,7 @@ fn screencast_dialog(state: ProPdfUiState) -> impl IntoElement {
     let body = card(
         view()
             .w(px(460.0))
+            .p_4()
             .gap_3()
             .child(when(
                 move || !state.status.get().is_empty(),
@@ -2194,7 +2202,8 @@ fn grading_dialog(state: ProPdfUiState, panes: Panes, workspaces: Workspaces) ->
     let body = card(
         view()
             .w(px(620.0))
-            .max_h(px(550.0))
+            .max_h(px(590.0))
+            .p_4()
             .gap_3()
             .child(tabs)
             .child(when(
@@ -2606,6 +2615,7 @@ fn outline_action_dialog(state: ProPdfUiState) -> impl IntoElement {
     let body = card(
         view()
             .w(px(520.0))
+            .p_4()
             .gap_3()
             .child(labeled_field(
                 move || state.outline_uri_input.get(),

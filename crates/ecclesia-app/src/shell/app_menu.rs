@@ -130,7 +130,7 @@ fn triangle_left_src() -> String {
         .clone()
 }
 
-/// Calligraphic checkmark SVG (Option B — softer rounded ends, theme-tintable) used app-wide.
+/// Calligraphic checkmark SVG (Option B: softer rounded ends, theme-tintable) used app-wide.
 const CHECK_MARK_SVG: &[u8] = include_bytes!("../../assets/icons/ws-check.svg");
 
 fn check_mark_src() -> String {

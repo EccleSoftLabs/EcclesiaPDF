@@ -8,7 +8,7 @@ use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 
 use super::{Contrast, FAMILIES, Family, ThemeChoice, apply, save, theme_of};
-use crate::list_dialog::{list_dialog, style};
+use crate::list_dialog::{list_dialog_lazy, style};
 
 /// The theme picker: one unified list of every theme family, preserving the user's high-contrast toggle.
 pub(crate) fn theme_picker(open: Signal<bool>, current: Signal<ThemeChoice>) -> impl IntoElement {
@@ -66,46 +66,44 @@ fn live_picker(
     current: Signal<ThemeChoice>,
     picker: Picker,
 ) -> impl IntoElement {
-    let list = component_ref::<Command>();
-    // The list highlights its first row as it opens, before this picker hears of it; once the list is shown the
-    // highlight moves to the choice in effect, and only from then on does a highlight preview its row. It also takes
-    // the keyboard focus then: a dialog that just closed (the palette that opened this picker) gives the focus back
-    // to what had it before, after this list's `auto_focus`.
-    let placed = signal(false);
-    spawn(async move {
-        next_frame().await;
-        if let Some(api) = list.api::<CommandApi>() {
-            api.highlight((picker.id_of)(current.get_untracked()));
-            api.focus();
-        }
-        placed.set(true);
-    });
     let revert = move || {
         apply(current.get_untracked());
         open.set(false);
     };
-    // Escape goes back even when the focus is elsewhere: a dialog that just closed may return it after the list took
-    // it (on macOS the settings window's close, which hands over to this picker, sometimes does).
-    on_key("escape", move |_| revert());
-    let preview = move |id: &Option<SharedString>| {
-        if !placed.get_untracked() {
-            return;
-        }
-        let now = current.get_untracked();
-        let shown = id.as_deref().and_then(|id| (picker.choice_of)(id, now));
-        apply(shown.unwrap_or(now));
-    };
-    let choose = move |id: &SharedString| {
-        if let Some(choice) = (picker.choice_of)(id, current.get_untracked()) {
-            current.set(choice);
-            apply(choice);
-            save(choice);
-        }
-        open.set(false);
-    };
-    list_dialog(
-        t!(picker.title),
-        revert,
+    list_dialog_lazy(t!(picker.title), revert, move || {
+        let list = component_ref::<Command>();
+        // The list highlights its first row as it opens, before this picker hears of it; once the list is shown the
+        // highlight moves to the choice in effect, and only from then on does a highlight preview its row. It also takes
+        // the keyboard focus then: a dialog that just closed (the palette that opened this picker) gives the focus back
+        // to what had it before, after this list's `auto_focus`.
+        let placed = signal(false);
+        spawn(async move {
+            next_frame().await;
+            if let Some(api) = list.api::<CommandApi>() {
+                api.highlight((picker.id_of)(current.get_untracked()));
+                api.focus();
+            }
+            placed.set(true);
+        });
+        // Escape goes back even when the focus is elsewhere: a dialog that just closed may return it after the list took
+        // it (on macOS the settings window's close, which hands over to this picker, sometimes does).
+        on_key("escape", move |_| revert());
+        let preview = move |id: &Option<SharedString>| {
+            if !placed.get_untracked() {
+                return;
+            }
+            let now = current.get_untracked();
+            let shown = id.as_deref().and_then(|id| (picker.choice_of)(id, now));
+            apply(shown.unwrap_or(now));
+        };
+        let choose = move |id: &SharedString| {
+            if let Some(choice) = (picker.choice_of)(id, current.get_untracked()) {
+                current.set(choice);
+                apply(choice);
+                save(choice);
+            }
+            open.set(false);
+        };
         style(
             command()
                 .component_ref(&list)
@@ -120,8 +118,8 @@ fn live_picker(
                     let contrast = untracked(|| current.get().contrast);
                     row(item, picker.swatch, contrast)
                 }),
-        ),
-    )
+        )
+    })
 }
 
 /// A row: the theme's swatch (theme rows), its name, and a dot on the one in effect.

@@ -442,7 +442,7 @@ fn field_list_label_with(field: &FormField, unsigned_tag: &str) -> String {
             format!(
                 "{}: {}",
                 field.name,
-                if disp.is_empty() { "—" } else { &disp }
+                if disp.is_empty() { "-" } else { &disp }
             )
         }
     }
@@ -630,7 +630,8 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
     let body = card(
         view()
             .w(px(660.0))
-            .max_h(px(560.0))
+            .max_h(px(600.0))
+            .p_5()
             .gap_3()
             .child(tabs)
             .child(when(
@@ -1346,7 +1347,7 @@ fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String>
         let caption_text = if params.reason.trim().is_empty() {
             Some(format!("Signed by {signer_name}"))
         } else {
-            Some(format!("{} — {}", signer_name, params.reason.trim()))
+            Some(format!("{} | {}", signer_name, params.reason.trim()))
         };
         SignatureAppearance::Visible(VisibleAppearance {
             page,
@@ -1750,10 +1751,8 @@ fn signatures_dialog(
             .text_color(move || theme().secondary_foreground),
         );
 
-    let body = card(
+    let scrollable_content = scroll().flex_auto().min_h(px(0.0)).child(
         view()
-            .w(px(640.0))
-            .max_h(px(620.0))
             .gap_3()
             .child(when(
                 move || !state.sig_status.get().is_empty(),
@@ -1772,7 +1771,7 @@ fn signatures_dialog(
                 for (idx, sig) in panel.signatures.into_iter().enumerate() {
                     let field_name = sig.field_name.clone();
                     let status_txt = format!(
-                        "{} — {:?} ({:?})",
+                        "{} | {:?} ({:?})",
                         sig.signer_name, sig.trust_status, panel.pades.achieved_level
                     );
                     let issuer = sig.issuer_name.clone();
@@ -1858,18 +1857,31 @@ fn signatures_dialog(
                                 move || state.pades_level.set(PadesLevel::LTA),
                             )),
                     ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .child(visible_toggle_btn)
-                    .child(pill_button(t!("sign.apply_button"), false, sign_save_copy))
-                    .child(pill_button(t!("sign.apply_in_place"), true, sign_in_place))
-                    .child(pill_button(t!("action.close"), false, close)),
             ),
+    );
+
+    let footer = view()
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap_2()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_t_color(move || theme().border)
+        .child(visible_toggle_btn)
+        .child(pill_button(t!("sign.apply_button"), false, sign_save_copy))
+        .child(pill_button(t!("sign.apply_in_place"), true, sign_in_place))
+        .child(pill_button(t!("action.close"), false, close));
+
+    let body = card(
+        view()
+            .w(px(640.0))
+            .max_h(px(680.0))
+            .p_5()
+            .gap_3()
+            .child(scrollable_content)
+            .child(footer),
     );
 
     list_dialog(t!("sign.title"), close, body)

@@ -168,7 +168,7 @@ pub fn render_annotation_crop(
 #[must_use]
 pub fn export_markdown(config: &ReportConfig, items: &[ReportItem]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# {} — Annotation Summary\n", config.title);
+    let _ = writeln!(out, "# {} | Annotation Summary\n", config.title);
     let doc_uri = DeepLink {
         file: config.file_path.clone(),
         page: None,
@@ -200,7 +200,7 @@ pub fn export_markdown(config: &ReportConfig, items: &[ReportItem]) -> String {
             .unwrap_or_default();
         let _ = writeln!(
             out,
-            "- [Page {} ({})]({}){cat} — *{}*",
+            "- [Page {} ({})]({}){cat} | *{}*",
             item.page,
             item.kind.name(),
             item.deep_link,
@@ -235,7 +235,7 @@ pub fn export_html(config: &ReportConfig, items: &[ReportItem]) -> String {
         String::from("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     let _ = writeln!(
         out,
-        "<title>{} — Annotation Report</title>",
+        "<title>{} | Annotation Report</title>",
         escape_html(&config.title)
     );
     out.push_str(
@@ -251,7 +251,7 @@ blockquote { margin: 0.4rem 0; padding: 0.35rem 0.75rem; border-left: 3px solid 
     );
     let _ = writeln!(
         out,
-        "<h1>{} — Annotation Summary</h1>",
+        "<h1>{} | Annotation Summary</h1>",
         escape_html(&config.title)
     );
     let _ = writeln!(
@@ -347,7 +347,7 @@ pub fn export_pdf_summary(
     let mut body = String::new();
     let _ = writeln!(
         body,
-        "<h1>{} — Annotation Summary</h1>",
+        "<h1>{} | Annotation Summary</h1>",
         escape_html(&config.title)
     );
     let _ = writeln!(body, "<p>Annotations: {}</p>", items.len());
@@ -358,7 +358,7 @@ pub fn export_pdf_summary(
             .unwrap_or_default();
         let _ = writeln!(
             body,
-            "<div class=\"item\"><strong>Page {} ({}){}</strong> — {}</div>",
+            "<div class=\"item\"><strong>Page {} ({}){}</strong> | {}</div>",
             item.page,
             escape_html(item.kind.name()),
             cat,

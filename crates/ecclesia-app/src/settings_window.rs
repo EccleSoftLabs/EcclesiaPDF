@@ -17,7 +17,7 @@ use ecclesia_features::read::autoscroll::{DEFAULT_SPEED, SPEEDS};
 use ecclesia_features::read::links::DEFAULT_PROTOCOLS;
 use ecclesia_features::read::ruler::{self, MAX_HEIGHT, MIN_HEIGHT};
 use ecclesia_features::split::Follow;
-use nsh_base::{SliderValue, button, color_swatch, input, slider, switch, theme, toggle};
+use nsh_base::{SliderValue, button, color_swatch, input, popover, slider, switch, theme, toggle};
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::{OpenChange, WindowRef, current_window, open_window};
 use nsh_core::keymap::When;
@@ -51,25 +51,25 @@ use crate::panes::{CLOSE_PANE_TABS, ClosingTabs, SYNC_SCROLL, SYNC_ZOOM};
 use crate::print::{PRINT_ANNOTATIONS, PRINT_SCALING};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
-    FOCUS_SCOPE, MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES,
-    MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MATH_FONT_FAMILY, MAX_PREVIEW_DELAY,
-    MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK, READING_PAPER,
-    REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE,
-    REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH, RULER_COLOR, RULER_HEIGHT, RULER_INVERT,
-    RULER_OPACITY, Reading, hex, parse_hex,
+    FOCUS_SCOPE, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS,
+    MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MATH_FONT_FAMILY,
+    MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK,
+    READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY,
+    REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH,
+    RULER_COLOR, RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ChromeIcon, check_mark, chrome_icon, dropdown_arrow};
 use crate::shell::{
-    LEFT_DRAWER_DEFAULT_WIDTH, LEFT_DRAWER_MIN_WIDTH, SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX,
-    SIDEBAR_MIN_HEIGHT_PX, SIDEBAR_WIDTH_PX,
+    LEFT_DRAWER_DEFAULT_MAX_PCT, LEFT_DRAWER_MAX_MAX_PCT, LEFT_DRAWER_MIN_MAX_PCT,
+    SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX, SIDEBAR_MAX_WIDTH_PCT, SIDEBAR_MIN_HEIGHT_PX,
 };
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
     MAX_TAB_FONT_SIZE_PX, MAX_TAB_HEIGHT_PX, MAX_TAB_MIN_WIDTH_PX, MIN_TAB_FONT_SIZE_PX,
     MIN_TAB_HEIGHT_PX, MIN_TAB_MIN_WIDTH_PX, TAB_CYCLE_ORDER, TAB_FONT_SIZE_PX, TAB_HEIGHT_PX,
-    TAB_MIN_WIDTH_PX, TAB_STYLE, TabStyle,
+    TAB_MIN_WIDTH_PX, TAB_STYLE, TAB_UNSAVED_ICON, TabStyle, UnsavedTabIcon, unsaved_icon_src,
 };
 use crate::theme::{self as themes, ThemeChoice};
 use crate::workspaces::{Elsewhere, OPEN_ELSEWHERE};
@@ -268,6 +268,10 @@ impl SettingsSection {
                     "settings.reflow_font_family_hint",
                 ),
                 (
+                    "settings.reflow_mono_font_family",
+                    "settings.reflow_mono_font_family_hint",
+                ),
+                (
                     "settings.markdown_math_font_family",
                     "settings.markdown_math_font_family_hint",
                 ),
@@ -282,6 +286,10 @@ impl SettingsSection {
                 (
                     "settings.markdown_justify_tables",
                     "settings.markdown_justify_tables_hint",
+                ),
+                (
+                    "settings.markdown_hyphenate",
+                    "settings.markdown_hyphenate_hint",
                 ),
                 (
                     "settings.markdown_landscape_wide_tables",
@@ -305,6 +313,10 @@ impl SettingsSection {
             ],
             Self::TabsAndPanes => &[
                 ("settings.tab_style", "settings.tab_style_hint"),
+                (
+                    "settings.tab_unsaved_icon",
+                    "settings.tab_unsaved_icon_hint",
+                ),
                 ("settings.tab_min_width", "settings.tab_min_width_hint"),
                 ("settings.tab_height", "settings.tab_height_hint"),
                 ("settings.tab_font_size", "settings.tab_font_size_hint"),
@@ -361,6 +373,10 @@ impl SettingsSection {
                 (
                     "settings.callout_dropcap_wrap",
                     "settings.callout_dropcap_wrap_hint",
+                ),
+                (
+                    "settings.callout_formatting",
+                    "settings.callout_formatting_hint",
                 ),
                 ("settings.polygon_sides", "settings.polygon_sides_hint"),
                 ("settings.star_points", "settings.star_points_hint"),
@@ -502,9 +518,7 @@ impl SettingsSection {
             return true;
         }
         if self == Self::Shortcuts {
-            return COMMANDS
-                .iter()
-                .any(|cmd| matches_query(&t!(cmd.label), needle));
+            return any_shortcut_matches(&keymap::current(), needle);
         }
         false
     }
@@ -635,17 +649,25 @@ impl SettingsWindow {
                     }
                     choose(id);
                 };
+                let shortcut_capture = signal(false);
                 let in_fields = KeyOptions {
                     when: When::Always,
                     ..KeyOptions::default()
                 };
-                on_key_with("escape", in_fields, move |_| close());
+                on_key_with("escape", in_fields, move |_| {
+                    if shortcut_capture.get_untracked() {
+                        shortcut_capture.set(false);
+                    } else {
+                        close();
+                    }
+                });
                 let body = settings_body(
                     live,
                     theme_choice,
                     hand_over,
                     close,
                     SettingsHost::StandaloneWindow,
+                    shortcut_capture,
                 );
                 view()
                     .flex_1()
@@ -685,16 +707,25 @@ impl SettingsWindow {
             close();
             choose(id);
         };
+        let shortcut_capture = signal(false);
+        let cancel = move || {
+            if shortcut_capture.get_untracked() {
+                shortcut_capture.set(false);
+            } else {
+                close();
+            }
+        };
         let body = settings_body(
             live,
             theme_choice,
             hand_over,
             close,
             SettingsHost::ModalFallback,
+            shortcut_capture,
         );
         list_dialog(
             t!("settings.title"),
-            close,
+            cancel,
             card(body).w(px(DIALOG_WIDTH)).h(px(DIALOG_HEIGHT)),
         )
     }
@@ -707,6 +738,7 @@ fn settings_body(
     hand_over: impl Fn(CommandId) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
     host: SettingsHost,
+    shortcut_capture: Signal<bool>,
 ) -> View {
     let active_section = signal(SettingsSection::default());
     let search_query = signal(String::new());
@@ -722,6 +754,7 @@ fn settings_body(
         };
         if content_key.with_untracked(|cur| *cur != next) {
             content_key.set(next);
+            shortcut_capture.set(false);
         }
     });
 
@@ -738,7 +771,15 @@ fn settings_body(
                     .child(dynamic(move || {
                         let key = content_key.get();
                         untracked(move || {
-                            content_view(&key, live, theme_choice, hand_over, close, host)
+                            content_view(
+                                &key,
+                                live,
+                                theme_choice,
+                                hand_over,
+                                close,
+                                host,
+                                shortcut_capture,
+                            )
                         })
                         .into_element()
                     })),
@@ -969,6 +1010,7 @@ fn content_view(
     hand_over: impl Fn(CommandId) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
     host: SettingsHost,
+    shortcut_capture: Signal<bool>,
 ) -> View {
     let mut page = view().w_full().gap(px(22.0));
     if key.query.is_empty() {
@@ -978,7 +1020,14 @@ fn content_view(
             host,
             close,
         ));
-        for card_view in section_cards(key.section, None, live, theme_choice, hand_over) {
+        for card_view in section_cards(
+            key.section,
+            None,
+            live,
+            theme_choice,
+            hand_over,
+            shortcut_capture,
+        ) {
             page = page.child(card_view);
         }
         return page;
@@ -1002,7 +1051,14 @@ fn content_view(
         } else {
             Some(needle.as_str())
         };
-        for card_view in section_cards(section, row_filter, live, theme_choice, hand_over) {
+        for card_view in section_cards(
+            section,
+            row_filter,
+            live,
+            theme_choice,
+            hand_over,
+            shortcut_capture,
+        ) {
             matched_cards += 1;
             page = page.child(card_view);
         }
@@ -1084,6 +1140,7 @@ fn section_cards(
     live: Live,
     theme_choice: Signal<ThemeChoice>,
     hand_over: impl Fn(CommandId) + Copy + 'static,
+    shortcut_capture: Signal<bool>,
 ) -> Vec<View> {
     match section {
         SettingsSection::Appearance => appearance_cards(live, theme_choice, query),
@@ -1092,7 +1149,7 @@ fn section_cards(
         SettingsSection::HomePage => home_cards(live, query),
         SettingsSection::Annotations => annotations_cards(live, query),
         SettingsSection::PrintAndLinks => print_and_links_cards(live, query),
-        SettingsSection::Shortcuts => shortcuts_cards(live, query),
+        SettingsSection::Shortcuts => shortcuts_cards(live, query, shortcut_capture),
         SettingsSection::Help => help_cards(live, hand_over, query),
         SettingsSection::Advanced => advanced_cards(live, query),
     }
@@ -1244,7 +1301,6 @@ fn appearance_cards(
     let theme_open = signal(false);
     let theme_trigger = button()
         .accessibility_label(t!("settings.theme"))
-        .on_press(move || theme_open.update(|o| *o = !*o))
         .h(px(34.0))
         .min_w(px(210.0))
         .max_w(px(250.0))
@@ -1280,9 +1336,19 @@ fn appearance_cards(
         }))
         .child(view().flex_shrink(0.0).child(dropdown_arrow()));
 
-    let theme_dropdown = when(
-        move || theme_open.get(),
-        move || {
+    let theme_picker = popover()
+        .open(move || Some(theme_open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                theme_open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(theme_trigger)
+        .child({
             let list = dynamic(move || {
                 let current = theme_choice.get();
                 themes::FAMILIES
@@ -1360,14 +1426,7 @@ fn appearance_cards(
                 .bg(move || theme().popover)
                 .shadow_lg()
                 .child(scroll().max_h(px(280.0)).child(list))
-        },
-    );
-
-    let theme_picker = view()
-        .items_end()
-        .gap(px(6.0))
-        .child(theme_trigger)
-        .child(theme_dropdown);
+        });
 
     let rows = vec![
         RowItem::new("settings.theme", "settings.theme_hint", theme_picker),
@@ -1433,10 +1492,13 @@ fn appearance_cards(
             optional_number_field(
                 live,
                 "settings.sidebar_width",
-                SIDEBAR_WIDTH_PX,
-                format_setting_number(f64::from(LEFT_DRAWER_DEFAULT_WIDTH)),
-                (f64::from(LEFT_DRAWER_MIN_WIDTH), 2000.0),
-                "settings.unit.pixels",
+                SIDEBAR_MAX_WIDTH_PCT,
+                format_setting_number(f64::from(LEFT_DRAWER_DEFAULT_MAX_PCT)),
+                (
+                    f64::from(LEFT_DRAWER_MIN_MAX_PCT),
+                    f64::from(LEFT_DRAWER_MAX_MAX_PCT),
+                ),
+                "settings.unit.percent",
             ),
         ),
         RowItem::new(
@@ -1516,105 +1578,117 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 )
             },
         );
+        let ruler_picker_trigger = button()
+            .accessibility_label(t!(
+                "settings.reading_pick_color",
+                name = t!("settings.ruler_color")
+            ))
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || {
+                if ruler_picker_open.get() {
+                    theme().ring
+                } else {
+                    theme().input
+                }
+            })
+            .bg(move || {
+                if ruler_picker_open.get() {
+                    theme().accent
+                } else {
+                    theme().background
+                }
+            })
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+            .child(dynamic(move || {
+                let icon = live.read(selected_picker_icon);
+                picker_icon_glyph(icon, 16.0)
+            }));
         row = row.child(
-            button()
-                .accessibility_label(t!(
-                    "settings.reading_pick_color",
-                    name = t!("settings.ruler_color")
-                ))
-                .on_press(move || ruler_picker_open.update(|open| *open = !*open))
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if ruler_picker_open.get() {
-                        theme().ring
-                    } else {
-                        theme().input
+            popover()
+                .open(move || Some(ruler_picker_open.get()))
+                .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+                    if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                        ruler_picker_open.set(next);
                     }
                 })
-                .bg(move || {
-                    if ruler_picker_open.get() {
-                        theme().accent
-                    } else {
-                        theme().background
-                    }
-                })
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(move || theme().accent))
-                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                .child(dynamic(move || {
-                    let icon = live.read(selected_picker_icon);
-                    picker_icon_glyph(icon, 16.0)
-                })),
-        );
-        view().items_end().gap_2().child(row).child(when(
-            move || ruler_picker_open.get(),
-            move || {
-                view()
-                    .w(px(300.0))
-                    .p(px(12.0))
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(move || theme().popover)
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(move || t!("settings.ruler_color"))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().popover_foreground),
-                            )
-                            .child(
-                                button()
-                                    .accessibility_label(t!("settings.reading_picker_done"))
-                                    .on_press(move || ruler_picker_open.set(false))
-                                    .h(px(24.0))
-                                    .px_2()
-                                    .rounded(px(6.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(move || theme().accent))
-                                    .child(
-                                        text(move || t!("settings.reading_picker_done"))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().muted_foreground),
-                                    ),
-                            ),
-                    )
-                    .child(nsh_full_picker(
-                        FullPickerConfig {
-                            area_height: 132.0,
-                            show_alpha: false,
-                        },
-                        move || {
-                            live.read(|s| s.text(RULER_COLOR).and_then(|c| Hsla::parse_hex(c).ok()))
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(px(6.0))
+                .margin(px(8.0))
+                .trigger(ruler_picker_trigger)
+                .child(
+                    view()
+                        .w(px(300.0))
+                        .p(px(12.0))
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(move || theme().popover)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .shadow_lg()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(move || t!("settings.ruler_color"))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(
+                                    button()
+                                        .accessibility_label(t!("settings.reading_picker_done"))
+                                        .on_press(move || ruler_picker_open.set(false))
+                                        .h(px(24.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .child(
+                                            text(move || t!("settings.reading_picker_done"))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                ),
+                        )
+                        .child(nsh_full_picker(
+                            FullPickerConfig {
+                                area_height: 132.0,
+                                show_alpha: false,
+                            },
+                            move || {
+                                live.read(|s| {
+                                    s.text(RULER_COLOR).and_then(|c| Hsla::parse_hex(c).ok())
+                                })
                                 .unwrap_or_else(|| {
                                     Hsla::from(nsh_core::color::rgb(default_ruler_rgb))
                                 })
-                        },
-                        move |chosen| {
-                            let hex_code = hex_from_hsla(chosen);
-                            let default_hex = format!("#{:06x}", default.color);
-                            live.change(|s| {
-                                s.set_text(
-                                    RULER_COLOR,
-                                    (hex_code != default_hex).then_some(hex_code.as_str()),
-                                );
-                            });
-                        },
-                        || view().into_element(),
-                    ))
-            },
-        ))
+                            },
+                            move |chosen| {
+                                let hex_code = hex_from_hsla(chosen);
+                                let default_hex = format!("#{:06x}", default.color);
+                                live.change(|s| {
+                                    s.set_text(
+                                        RULER_COLOR,
+                                        (hex_code != default_hex).then_some(hex_code.as_str()),
+                                    );
+                                });
+                            },
+                            || view().into_element(),
+                        )),
+                ),
+        );
+        row
     };
     let opacity_shown = signal(None::<f64>);
     let opacity = move || {
@@ -1715,6 +1789,16 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.reflow_mono_font_family",
+                "settings.reflow_mono_font_family_hint",
+                system_font_picker(
+                    live,
+                    REFLOW_MONO_FONT_FAMILY,
+                    "settings.reflow_mono_font_family",
+                    "settings.reflow_mono_font_default",
+                ),
+            ),
+            RowItem::new(
                 "settings.markdown_math_font_family",
                 "settings.markdown_math_font_family_hint",
                 system_font_picker(
@@ -1768,6 +1852,19 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     move |on| {
                         live.change(|s| {
                             s.set_flag(MARKDOWN_JUSTIFY_TABLES, on.then_some(true));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_hyphenate",
+                "settings.markdown_hyphenate_hint",
+                on_off(
+                    "settings.markdown_hyphenate",
+                    move || live.read(|s| s.flag(MARKDOWN_HYPHENATE)).unwrap_or(false),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(MARKDOWN_HYPHENATE, on.then_some(true));
                         });
                     },
                 ),
@@ -1910,7 +2007,7 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
 }
 
 /// Compact dropdown selector for the page reading theme right inside Settings.
-fn reading_theme_dropdown(reading: Reading) -> View {
+fn reading_theme_dropdown(reading: Reading) -> impl IntoElement {
     let open = signal(false);
     let swatch = move |choice: ReadingTheme| {
         let palette = move || reading.palette(choice);
@@ -1934,7 +2031,6 @@ fn reading_theme_dropdown(reading: Reading) -> View {
     };
     let trigger = button()
         .accessibility_label(t!("settings.reading_theme"))
-        .on_press(move || open.update(|o| *o = !*o))
         .h(px(34.0))
         .min_w(px(210.0))
         .max_w(px(250.0))
@@ -1970,9 +2066,19 @@ fn reading_theme_dropdown(reading: Reading) -> View {
         }))
         .child(view().flex_shrink(0.0).child(dropdown_arrow()));
 
-    let panel = when(
-        move || open.get(),
-        move || {
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
             let list = dynamic(move || {
                 let active = reading.reading_theme();
                 ReadingTheme::ALL
@@ -2048,10 +2154,7 @@ fn reading_theme_dropdown(reading: Reading) -> View {
                 .bg(move || theme().popover)
                 .shadow_lg()
                 .child(scroll().max_h(px(260.0)).child(list))
-        },
-    );
-
-    view().items_end().gap(px(6.0)).child(trigger).child(panel)
+        })
 }
 
 /// Searchable system-font picker backed by settings key `key` (`None` = default labelled by `default_key`).
@@ -2060,7 +2163,7 @@ fn system_font_picker(
     key: &'static str,
     label_key: &'static str,
     default_key: &'static str,
-) -> View {
+) -> impl IntoElement {
     let open = signal(false);
     let filter = signal(String::new());
     let chosen = move || {
@@ -2075,13 +2178,6 @@ fn system_font_picker(
 
     let trigger = button()
         .accessibility_label(t!(label_key))
-        .on_press(move || {
-            let next = !open.get();
-            if next {
-                filter.set(String::new());
-            }
-            open.set(next);
-        })
         .h(px(32.0))
         .min_w(px(210.0))
         .max_w(px(260.0))
@@ -2098,19 +2194,35 @@ fn system_font_picker(
         .focus_visible(|s| s.border_color(move || theme().ring))
         .child(
             text(button_label)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
                 .text_size(px(13.0))
-                .number_of_lines(1)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(dropdown_arrow());
+        .child(view().flex_shrink(0.0).child(dropdown_arrow()));
 
-    let picker_panel = when(
-        move || open.get(),
-        move || {
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                if next {
+                    filter.set(String::new());
+                }
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
             let search = input()
                 .value(move || filter.get())
                 .placeholder(t!("settings.reflow_font_search"))
                 .label(t!("settings.reflow_font_search"))
+                .auto_focus(true)
                 .on_change(move |next: &str| filter.set(next.to_owned()))
                 .h(px(30.0))
                 .px_2p5()
@@ -2179,17 +2291,11 @@ fn system_font_picker(
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(move || theme().border)
-                .bg(move || theme().background)
+                .bg(move || theme().popover)
+                .shadow_lg()
                 .child(search)
                 .child(scroll().max_h(px(210.0)).child(list))
-        },
-    );
-
-    view()
-        .items_end()
-        .gap(px(6.0))
-        .child(trigger)
-        .child(picker_panel)
+        })
 }
 
 fn font_option_row(label: String, active: bool, on_pick: impl Fn() + 'static) -> impl IntoElement {
@@ -2207,19 +2313,22 @@ fn font_option_row(label: String, active: bool, on_pick: impl Fn() + 'static) ->
             if active {
                 theme().accent
             } else {
-                theme().background
+                Hsla::transparent_black().into()
             }
         })
         .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
         .child(
             text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
                 .text_size(px(12.5))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
-                .number_of_lines(1)
                 .text_color(move || theme().foreground),
         )
 }
@@ -2329,9 +2438,153 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
     let tab_style = move || live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
     let choose_style = move |style: TabStyle| {
         live.change(|s| {
-            s.set_text(TAB_STYLE, (style == TabStyle::Chrome).then_some("chrome"));
+            s.set_text(TAB_STYLE, style.setting_value());
         });
     };
+    let unsaved_icon = move || live.read(|s| UnsavedTabIcon::parse(s.text(TAB_UNSAVED_ICON)));
+    let unsaved_picker_open = signal(false);
+    let unsaved_trigger = button()
+        .accessibility_label(move || Some(SharedString::from(t!("settings.tab_unsaved_icon"))))
+        .cursor(Cursor::Pointer)
+        .w(px(230.0))
+        .h(px(34.0))
+        .px_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    image(move || unsaved_icon_src(unsaved_icon()))
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink(0.0)
+                        .object_fit(ResizeMode::Contain)
+                        .accessibility_elements_hidden(true),
+                )
+                .child(
+                    text(move || t!(unsaved_icon().label_key()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(view().flex_shrink(0.0).child(dropdown_arrow()));
+    let unsaved_picker = popover()
+        .open(move || Some(unsaved_picker_open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                unsaved_picker_open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(unsaved_trigger)
+        .child({
+            let list = UnsavedTabIcon::ALL
+                .into_iter()
+                .fold(view().gap(px(2.0)), |col, choice| {
+                    let selected = move || unsaved_icon() == choice;
+                    col.child(
+                        button()
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!(choice.label_key())))
+                            })
+                            .on_press(move || {
+                                live.change(|s| {
+                                    s.set_text(TAB_UNSAVED_ICON, choice.setting_value());
+                                });
+                                unsaved_picker_open.set(false);
+                            })
+                            .cursor(Cursor::Pointer)
+                            .w_full()
+                            .h(px(34.0))
+                            .px_2p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(move || {
+                                if selected() {
+                                    theme().accent
+                                } else {
+                                    Hsla::transparent_black().into()
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        image(unsaved_icon_src(choice))
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex_shrink(0.0)
+                                            .object_fit(ResizeMode::Contain)
+                                            .accessibility_elements_hidden(true),
+                                    )
+                                    .child(
+                                        text(move || t!(choice.label_key()))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if selected() {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().popover_foreground
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink(0.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(when(selected, move || {
+                                        check_mark(13.0, move || theme().primary)
+                                    })),
+                            ),
+                    )
+                });
+            view()
+                .w(px(230.0))
+                .p(px(4.0))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(list)
+        });
     let order = move || live.read(|s| Cycle::parse(s.text(TAB_CYCLE_ORDER)));
     let choose_cycle = move |cycle: Cycle| {
         live.change(|s| {
@@ -2373,17 +2626,18 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
             RowItem::new(
                 "settings.tab_style",
                 "settings.tab_style_hint",
-                segmented()
-                    .child(segment(
-                        "settings.tab_style.vivaldi",
-                        move || tab_style() == TabStyle::Vivaldi,
-                        move || choose_style(TabStyle::Vivaldi),
+                TabStyle::ALL.into_iter().fold(segmented(), |bar, style| {
+                    bar.child(segment(
+                        style.label_key(),
+                        move || tab_style() == style,
+                        move || choose_style(style),
                     ))
-                    .child(segment(
-                        "settings.tab_style.chrome",
-                        move || tab_style() == TabStyle::Chrome,
-                        move || choose_style(TabStyle::Chrome),
-                    )),
+                }),
+            ),
+            RowItem::new(
+                "settings.tab_unsaved_icon",
+                "settings.tab_unsaved_icon_hint",
+                unsaved_picker,
             ),
             RowItem::new(
                 "settings.tab_min_width",
@@ -2676,8 +2930,8 @@ fn home_cards(live: Live, query: Option<&str>) -> Vec<View> {
 
 fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
     use crate::annotate::callout::{
-        CALLOUT_DROPCAP_WRAP, COMMENT_MARGIN_ICON_SIZE, DEFAULT_MARGIN_ICON_SIZE,
-        MAX_MARGIN_ICON_SIZE, MIN_MARGIN_ICON_SIZE,
+        CALLOUT_DROPCAP_WRAP, CALLOUT_SHOW_RAW_SYNTAX, COMMENT_MARGIN_ICON_SIZE,
+        DEFAULT_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE, MIN_MARGIN_ICON_SIZE,
     };
     use crate::annotate::margin::MARGIN_NOTES;
     use crate::annotate::{POLYGON_SIDES, STAR_POINTS, colors};
@@ -2773,6 +3027,29 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                         });
                     },
                 ),
+            ),
+            RowItem::new(
+                "settings.callout_formatting",
+                "settings.callout_formatting_hint",
+                segmented()
+                    .child(segment(
+                        "settings.callout_formatting.formatted",
+                        move || !live.read(|s| s.flag(CALLOUT_SHOW_RAW_SYNTAX).unwrap_or(false)),
+                        move || {
+                            live.change(|s| {
+                                s.set_flag(CALLOUT_SHOW_RAW_SYNTAX, None);
+                            });
+                        },
+                    ))
+                    .child(segment(
+                        "settings.callout_formatting.markdown",
+                        move || live.read(|s| s.flag(CALLOUT_SHOW_RAW_SYNTAX).unwrap_or(false)),
+                        move || {
+                            live.change(|s| {
+                                s.set_flag(CALLOUT_SHOW_RAW_SYNTAX, Some(true));
+                            });
+                        },
+                    )),
             ),
             RowItem::new(
                 "settings.polygon_sides",
@@ -3893,7 +4170,23 @@ fn toml_inspector_card(live: Live, query: Option<&str>) -> Option<View> {
 // Section 9: Shortcuts
 // ---------------------------------------------------------------------------
 
-fn shortcuts_cards(live: Live, query: Option<&str>) -> Vec<View> {
+/// Settings key remembering whether the Shortcuts page displays 2 columns (`true`, default) or 1 column.
+const SHORTCUTS_TWO_COLUMNS: &str = "shortcuts_two_columns";
+
+/// Returns whether any command's label, canonical name, or active keybinding matches `needle`.
+fn any_shortcut_matches(km: &keymap::Keymap, needle: &str) -> bool {
+    COMMANDS.iter().any(|cmd| {
+        matches_query(&t!(cmd.label), needle)
+            || matches_query(cmd.name, needle)
+            || km.bindings().iter().any(|b| {
+                b.id == cmd.id
+                    && (matches_query(&b.keys, needle)
+                        || matches_query(&key_label(&b.keys), needle))
+            })
+    })
+}
+
+fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<bool>) -> Vec<View> {
     let keymap = move || {
         live.read(|_| ());
         keymap::current()
@@ -3905,23 +4198,6 @@ fn shortcuts_cards(live: Live, query: Option<&str>) -> Vec<View> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
     };
-    let edit = button()
-        .accessibility_label(t!("settings.shortcuts_edit"))
-        .on_press(open_settings_file)
-        .h(px(30.0))
-        .px_3()
-        .rounded(px(CONTROL_RADIUS))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(move || theme().border)
-        .hover(|s| s.bg(move || theme().accent))
-        .focus_visible(|s| s.border_color(move || theme().ring))
-        .child(
-            text(move || t!("settings.shortcuts_edit"))
-                .text_size(px(13.0))
-                .text_color(move || theme().popover_foreground),
-        );
 
     let header_matches = match query {
         None => true,
@@ -3930,28 +4206,645 @@ fn shortcuts_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 || matches_query(&t!("settings.shortcuts_hint"), needle)
         }
     };
+    let global_needle = query.filter(|_| !header_matches).map(str::to_owned);
 
-    let filtered_commands: Vec<_> = COMMANDS
-        .iter()
-        .filter(|command| match query {
-            None => true,
-            Some(_) if header_matches => true,
-            Some(needle) => matches_query(&t!(command.label), needle),
-        })
-        .collect();
-
-    if !header_matches && filtered_commands.is_empty() {
+    if let Some(ref needle) = global_needle
+        && !any_shortcut_matches(&keymap::current(), needle)
+    {
         return Vec::new();
     }
 
-    let mut rows = vec![card_row(
-        RowDivider::First,
-        "settings.shortcuts",
-        "settings.shortcuts_hint",
-        edit,
-    )];
+    let local_search = signal(String::new());
+    let editing_cmd: Signal<Option<&'static crate::commands::Command>> = signal(None);
+    let captured_key: Signal<Option<String>> = signal(None);
+    let capture_error: Signal<Option<String>> = signal(None);
+    let capture_ref = element_ref();
 
-    rows.push(
+    // If Escape cleared `shortcut_capture` from the window handler, close the recorder cleanly.
+    effect(move || {
+        if !shortcut_capture.get() && untracked(|| editing_cmd.with(Option::is_some)) {
+            editing_cmd.set(None);
+            captured_key.set(None);
+            capture_error.set(None);
+        }
+    });
+
+    let two_cols = move || live.read(|s| s.flag(SHORTCUTS_TWO_COLUMNS)).unwrap_or(true);
+
+    let start_edit = move |cmd: &'static crate::commands::Command| {
+        editing_cmd.set(Some(cmd));
+        captured_key.set(None);
+        capture_error.set(None);
+        shortcut_capture.set(true);
+        spawn(async move {
+            next_frame().await;
+            capture_ref.focus();
+        });
+    };
+
+    let cancel_edit = move || {
+        editing_cmd.set(None);
+        captured_key.set(None);
+        capture_error.set(None);
+        shortcut_capture.set(false);
+    };
+
+    let commit_captured = move || {
+        let Some(cmd) = untracked(|| editing_cmd.get()) else {
+            return;
+        };
+        let Some(stroke) = untracked(|| captured_key.get()) else {
+            return;
+        };
+        if let Err(why) = keymap::validate_shortcut(&stroke) {
+            capture_error.set(Some(why));
+            return;
+        }
+        let scope = keymap::preferred_scope(&stroke);
+        live.change(|s| keymap::assign_command_shortcut(s, cmd.name, scope, &stroke));
+        cancel_edit();
+    };
+
+    let has_local_query = move || local_search.with(|q| !q.is_empty());
+    let search_bar = view()
+        .flex_1()
+        .min_w(px(180.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(chrome_icon(ChromeIcon::RailSearch, 14.0, move || {
+            theme().muted_foreground
+        }))
+        .child(
+            input()
+                .flex_1()
+                .min_w(px(0.0))
+                .placeholder(t!("settings.shortcuts.search_placeholder"))
+                .label(t!("settings.shortcuts.search_placeholder"))
+                .text_size(px(12.5))
+                .text_color(move || theme().foreground)
+                .placeholder_color(move || color(theme().muted_foreground))
+                .caret_color(move || color(theme().foreground))
+                .value(move || local_search.get())
+                .on_change(move |v: &str| local_search.set(v.to_owned())),
+        )
+        .child(when(has_local_query, move || {
+            crate::shell::app_menu::close_x_button(
+                t!("settings.search_clear"),
+                18.0,
+                10.0,
+                9.0,
+                move || local_search.set(String::new()),
+            )
+        }));
+
+    let layout_toggle = segmented()
+        .child(segment(
+            "settings.shortcuts.two_columns",
+            two_cols,
+            move || live.change(|s| s.set_flag(SHORTCUTS_TWO_COLUMNS, None)),
+        ))
+        .child(segment(
+            "settings.shortcuts.one_column",
+            move || !two_cols(),
+            move || live.change(|s| s.set_flag(SHORTCUTS_TWO_COLUMNS, Some(false))),
+        ));
+
+    let edit_toml = button()
+        .accessibility_label(t!("settings.shortcuts_edit"))
+        .on_press(open_settings_file)
+        .h(px(32.0))
+        .px_2p5()
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(
+            text(move || t!("settings.shortcuts_edit"))
+                .text_size(px(12.0))
+                .text_color(move || theme().popover_foreground),
+        );
+
+    let toolbar = view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .child(search_bar)
+        .child(layout_toggle)
+        .child(edit_toml);
+
+    // Interactive VS Code-style key-capture panel shown when the user clicks any command row.
+    let recorder_panel = when(
+        move || editing_cmd.with(Option::is_some),
+        move || {
+            let active_cmd = move || editing_cmd.get();
+            let is_custom = move || {
+                active_cmd()
+                    .is_some_and(|cmd| live.read(|s| keymap::is_user_customized(s, cmd.name)))
+            };
+            let conflict_msg = move || {
+                let cmd = active_cmd()?;
+                let stroke = captured_key.get()?;
+                let other_label = keymap::conflict_for(&keymap(), cmd.id, &stroke)?;
+                Some(t!("settings.shortcuts.conflict", action = t!(other_label)))
+            };
+
+            let capture_box = view()
+                .flex_1()
+                .min_w(px(200.0))
+                .h(px(34.0))
+                .px(px(12.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .rounded(px(CONTROL_RADIUS))
+                .border_2()
+                .border_color(move || theme().primary)
+                .bg(move || theme().background)
+                .focusable(true)
+                .element_ref(&capture_ref)
+                .capture_keys(KeyCapture::All)
+                .on_key_down(move |ev: &KeyEvent| {
+                    if ev.repeat {
+                        return;
+                    }
+                    let unmodified = !ev.modifiers.ctrl
+                        && !ev.modifiers.alt
+                        && !ev.modifiers.shift
+                        && !ev.modifiers.cmd;
+                    if unmodified && ev.key.eq_ignore_ascii_case("escape") {
+                        cancel_edit();
+                        return;
+                    }
+                    if unmodified
+                        && ev.key.eq_ignore_ascii_case("enter")
+                        && untracked(|| captured_key.with(Option::is_some))
+                    {
+                        commit_captured();
+                        return;
+                    }
+                    if let Some(stroke) = keymap::key_event_to_shortcut(ev) {
+                        match keymap::validate_shortcut(&stroke) {
+                            Ok(()) => {
+                                capture_error.set(None);
+                                captured_key.set(Some(stroke));
+                            }
+                            Err(why) => {
+                                captured_key.set(None);
+                                capture_error.set(Some(why));
+                            }
+                        }
+                    }
+                })
+                .child(dynamic(move || {
+                    if let Some(stroke) = captured_key.get() {
+                        keycaps(move || vec![key_label(&stroke)], KeycapScope::Window)
+                            .into_element()
+                    } else {
+                        text(move || t!("settings.shortcuts.press_keys"))
+                            .text_size(px(12.5))
+                            .text_color(move || theme().muted_foreground)
+                            .into_element()
+                    }
+                }));
+
+            let action_btn = |label_key: &'static str, primary: bool, press: Box<dyn Fn()>| {
+                button()
+                    .accessibility_label(t!(label_key))
+                    .on_press(press)
+                    .h(px(32.0))
+                    .px_2p5()
+                    .rounded(px(CONTROL_RADIUS))
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(move || {
+                        if primary {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if primary {
+                            theme().primary
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .hover(move |s| {
+                        s.bg(move || {
+                            if primary {
+                                theme().primary
+                            } else {
+                                theme().accent
+                            }
+                        })
+                    })
+                    .child(
+                        text(move || t!(label_key))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if primary {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().popover_foreground
+                                }
+                            }),
+                    )
+            };
+
+            view()
+                .mx(px(16.0))
+                .mb(px(12.0))
+                .p(px(12.0))
+                .gap(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().primary)
+                .bg(move || theme().accent)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                active_cmd().map_or_else(String::new, |cmd| {
+                                    t!("settings.shortcuts.editing_for", action = t!(cmd.label))
+                                })
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(move || {
+                                active_cmd().map_or_else(String::new, |cmd| cmd.name.to_owned())
+                            })
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(capture_box)
+                        .child(when(
+                            move || captured_key.with(Option::is_some),
+                            move || {
+                                action_btn(
+                                    "settings.shortcuts.assign",
+                                    true,
+                                    Box::new(commit_captured),
+                                )
+                            },
+                        ))
+                        .child(action_btn(
+                            "settings.shortcuts.unbind",
+                            false,
+                            Box::new(move || {
+                                if let Some(cmd) = untracked(|| editing_cmd.get()) {
+                                    live.change(|s| {
+                                        keymap::set_command_shortcut(
+                                            s,
+                                            cmd.name,
+                                            Scope::Window,
+                                            None,
+                                        );
+                                    });
+                                    cancel_edit();
+                                }
+                            }),
+                        ))
+                        .child(when(is_custom, move || {
+                            action_btn(
+                                "settings.shortcuts.reset",
+                                false,
+                                Box::new(move || {
+                                    if let Some(cmd) = untracked(|| editing_cmd.get()) {
+                                        live.change(|s| {
+                                            keymap::reset_command_shortcut(s, cmd.name);
+                                        });
+                                        cancel_edit();
+                                    }
+                                }),
+                            )
+                        }))
+                        .child(action_btn(
+                            "settings.shortcuts.cancel",
+                            false,
+                            Box::new(cancel_edit),
+                        )),
+                )
+                .child(when(
+                    move || capture_error.with(Option::is_some),
+                    move || {
+                        text(move || capture_error.get().unwrap_or_default())
+                            .text_size(px(11.5))
+                            .text_color(move || theme().destructive)
+                    },
+                ))
+                .child(when(
+                    move || conflict_msg().is_some(),
+                    move || {
+                        text(move || conflict_msg().unwrap_or_default())
+                            .text_size(px(11.5))
+                            .text_color(move || theme().destructive)
+                    },
+                ))
+        },
+    );
+
+    let list_view = dynamic(move || {
+        let km = keymap();
+        let is_two_col = two_cols();
+        let local_needle = local_search.with(|q| q.trim().to_lowercase());
+        let effective_needle = if !local_needle.is_empty() {
+            Some(local_needle)
+        } else {
+            global_needle.clone()
+        };
+
+        let matching: Vec<&'static crate::commands::Command> = COMMANDS
+            .iter()
+            .filter(|cmd| {
+                let Some(ref needle) = effective_needle else {
+                    return true;
+                };
+                if matches_query(&t!(cmd.label), needle) || matches_query(cmd.name, needle) {
+                    return true;
+                }
+                let has_key_match = km.bindings().iter().any(|b| {
+                    b.id == cmd.id
+                        && (matches_query(&b.keys, needle)
+                            || matches_query(&key_label(&b.keys), needle))
+                });
+                if has_key_match {
+                    return true;
+                }
+                let custom = live.read(|s| keymap::is_user_customized(s, cmd.name));
+                let source_lbl = if custom {
+                    t!("settings.shortcuts.source_user")
+                } else {
+                    t!("settings.shortcuts.source_system")
+                };
+                matches_query(&source_lbl, needle)
+            })
+            .collect();
+
+        if matching.is_empty() {
+            return view()
+                .px(px(16.0))
+                .py(px(20.0))
+                .border_t_1()
+                .border_t_color(move || theme().border)
+                .child(
+                    text(move || t!("settings.shortcuts.no_matches"))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .into_element();
+        }
+
+        let render_cell = |cmd: &'static crate::commands::Command, compact: bool| {
+            let id = cmd.id;
+            let name = cmd.name;
+            let is_editing = move || editing_cmd.with(|e| e.is_some_and(|c| c.id == id));
+            let is_custom = move || live.read(|s| keymap::is_user_customized(s, name));
+            let win_keys: Vec<String> = km
+                .bindings()
+                .iter()
+                .filter(|b| b.id == id && b.scope == Scope::Window)
+                .map(|b| key_label(&b.keys))
+                .collect();
+            let page_keys: Vec<String> = km
+                .bindings()
+                .iter()
+                .filter(|b| b.id == id && b.scope == Scope::Page)
+                .map(|b| key_label(&b.keys))
+                .collect();
+            let unbound = win_keys.is_empty() && page_keys.is_empty();
+            let scope_text = if !win_keys.is_empty() && !page_keys.is_empty() {
+                t!("settings.shortcuts.scope_both")
+            } else if !page_keys.is_empty() {
+                t!("settings.shortcuts.scope_page")
+            } else {
+                t!("settings.shortcuts.scope_window")
+            };
+
+            let keys_view = if unbound {
+                view().child(
+                    text(move || t!("settings.shortcuts.unbound"))
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground),
+                )
+            } else {
+                let mut strip = view().flex_row().items_center().gap_1().flex_shrink_0();
+                if !win_keys.is_empty() {
+                    let wk = win_keys.clone();
+                    strip = strip.child(keycaps(move || wk.clone(), KeycapScope::Window));
+                }
+                if !page_keys.is_empty() {
+                    let pk = page_keys.clone();
+                    strip = strip.child(keycaps(move || pk.clone(), KeycapScope::Page));
+                }
+                strip
+            };
+
+            if compact {
+                button()
+                    .accessibility_label(t!(cmd.label))
+                    .on_press(move || start_edit(cmd))
+                    .cursor(Cursor::Pointer)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(36.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .style_when(is_editing, |s| s.bg(move || theme().accent))
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                text(move || t!(cmd.label))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .child(when(is_custom, move || {
+                                text(move || t!("settings.shortcuts.source_user"))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(move || theme().muted)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().primary)
+                            })),
+                    )
+                    .child(keys_view)
+                    .into_element()
+            } else {
+                button()
+                    .accessibility_label(t!(cmd.label))
+                    .on_press(move || start_edit(cmd))
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .min_h(px(36.0))
+                    .px(px(16.0))
+                    .py(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .border_t_1()
+                    .border_t_color(move || theme().border)
+                    .style_when(is_editing, |s| s.bg(move || theme().accent))
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(move || t!(cmd.label))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .child(
+                        view()
+                            .w(px(180.0))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .child(keys_view),
+                    )
+                    .child(
+                        text(scope_text)
+                            .w(px(84.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        text(move || {
+                            if is_custom() {
+                                t!("settings.shortcuts.source_user")
+                            } else {
+                                t!("settings.shortcuts.source_system")
+                            }
+                        })
+                        .w(px(58.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .style_when(is_custom, |s| {
+                            s.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().primary)
+                        })
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .into_element()
+            }
+        };
+
+        if is_two_col {
+            let mut col = view().w_full();
+            for pair in matching.chunks(2) {
+                let mut row = view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .border_t_1()
+                    .border_t_color(move || theme().border)
+                    .child(render_cell(pair[0], true));
+                row = row.child(view().w(px(1.0)).self_stretch().bg(move || theme().border));
+                if let Some(&right_cmd) = pair.get(1) {
+                    row = row.child(render_cell(right_cmd, true));
+                } else {
+                    row = row.child(view().flex_1().min_w(px(0.0)));
+                }
+                col = col.child(row);
+            }
+            col.into_element()
+        } else {
+            let header = view()
+                .w_full()
+                .h(px(30.0))
+                .px(px(16.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .border_t_1()
+                .border_t_color(move || theme().border)
+                .bg(move || theme().muted)
+                .child(
+                    text(move || t!("settings.shortcuts.col_command"))
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || t!("settings.shortcuts.col_keybinding"))
+                        .w(px(180.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || t!("settings.shortcuts.col_when"))
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || t!("settings.shortcuts.col_source"))
+                        .w(px(58.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                );
+
+            let mut col = view().w_full().child(header);
+            for cmd in matching {
+                col = col.child(render_cell(cmd, false));
+            }
+            col.into_element()
+        }
+    });
+
+    let rows = vec![
+        toolbar,
+        view().w_full().child(recorder_panel),
         view()
             .px(px(16.0))
             .child(each(problems, String::clone, |problem, _| {
@@ -3960,38 +4853,8 @@ fn shortcuts_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     .text_size(px(12.0))
                     .text_color(move || theme().destructive)
             })),
-    );
-
-    let list = filtered_commands.into_iter().fold(view(), |list, command| {
-        let id = command.id;
-        let keys = move |scope: Scope| {
-            keymap()
-                .bindings()
-                .iter()
-                .filter(|b| b.id == id && b.scope == scope)
-                .map(|b| key_label(&b.keys))
-                .collect::<Vec<_>>()
-        };
-        list.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px(px(16.0))
-                .min_h(px(36.0))
-                .border_t_1()
-                .border_t_color(move || theme().border)
-                .child(
-                    text(move || t!(command.label))
-                        .flex_1()
-                        .text_size(px(13.0))
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(keycaps(move || keys(Scope::Window), KeycapScope::Window))
-                .child(keycaps(move || keys(Scope::Page), KeycapScope::Page)),
-        )
-    });
-    rows.push(list);
+        view().w_full().child(list_view),
+    ];
 
     vec![settings_card("settings.section.shortcuts", rows)]
 }
@@ -4611,96 +5474,160 @@ fn comment_icon_pack_picker(live: Live) -> impl IntoElement {
         })
 }
 
-/// Selectable Main App Icon picker (`S1` Default, `App T1`, `App T1 Inscribed`, `App G1`,
-/// `App G1 Inscribed`): persists `app_icon_style` and live-swaps taskbar/window/UI icons without
-/// restarting the app.
+/// Selectable Main App Icon dropdown picker (all 12 app icon styles): persists `app_icon_style`
+/// and live-swaps taskbar/window/UI icons without restarting the app.
 fn app_icon_picker(live: Live) -> impl IntoElement {
     use ecclesia_platform::app_icon::AppIconStyle;
 
-    AppIconStyle::ALL
-        .into_iter()
-        .fold(view().w(px(330.0)).gap(px(6.0)), |col, style| {
-            let label_key = crate::app_icon::label_key(style);
-            let selected = move || crate::app_icon::current(live) == style;
-            col.child(
-                button()
-                    .accessibility_label(move || Some(SharedString::from(t!(label_key))))
-                    .on_press(move || crate::app_icon::set(live, style))
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .h(px(42.0))
-                    .px_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .rounded(px(CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(move || {
-                        if selected() {
-                            theme().primary
-                        } else {
-                            theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if selected() {
-                            theme().accent
-                        } else {
-                            theme().background
-                        }
-                    })
-                    .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(
-                        view()
+    let open = signal(false);
+
+    let trigger = button()
+        .accessibility_label(move || Some(SharedString::from(t!("settings.app_icon"))))
+        .cursor(Cursor::Pointer)
+        .w(px(330.0))
+        .h(px(38.0))
+        .px_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    image(move || crate::app_icon::current_data_uri(live))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex_shrink(0.0)
+                        .rounded(px(5.0))
+                        .object_fit(ResizeMode::Contain)
+                        .accessibility_elements_hidden(true),
+                )
+                .child(
+                    text(move || t!(crate::app_icon::label_key(crate::app_icon::current(live))))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(view().flex_shrink(0.0).child(dropdown_arrow()));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = AppIconStyle::ALL
+                .into_iter()
+                .fold(view().gap(px(2.0)), |col, style| {
+                    let label_key = crate::app_icon::label_key(style);
+                    let selected = move || crate::app_icon::current(live) == style;
+                    col.child(
+                        button()
+                            .accessibility_label(move || Some(SharedString::from(t!(label_key))))
+                            .on_press(move || {
+                                crate::app_icon::set(live, style);
+                                open.set(false);
+                            })
+                            .cursor(Cursor::Pointer)
+                            .w_full()
+                            .h(px(36.0))
+                            .px_2p5()
                             .flex_row()
                             .items_center()
+                            .justify_between()
                             .gap(px(10.0))
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .rounded(px(6.0))
+                            .bg(move || {
+                                if selected() {
+                                    theme().accent
+                                } else {
+                                    Hsla::transparent_black().into()
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                             .child(
-                                image(crate::app_icon::data_uri(style))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink(0.0)
-                                    .rounded(px(5.0))
-                                    .object_fit(ResizeMode::Contain)
-                                    .accessibility_elements_hidden(true),
-                            )
-                            .child(
-                                text(move || t!(label_key))
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if selected() {
-                                            theme().foreground
-                                        } else {
-                                            theme().muted_foreground
-                                        }
-                                    }),
+                                    .child(
+                                        image(crate::app_icon::data_uri(style))
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .flex_shrink(0.0)
+                                            .rounded(px(5.0))
+                                            .object_fit(ResizeMode::Contain)
+                                            .accessibility_elements_hidden(true),
+                                    )
+                                    .child(
+                                        text(move || t!(label_key))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if selected() {
+                                                    theme().foreground
+                                                } else {
+                                                    theme().popover_foreground
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex_shrink(0.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(when(selected, move || {
+                                        check_mark(13.0, move || theme().primary)
+                                    })),
                             ),
                     )
-                    .child(
-                        view()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .flex_shrink(0.0)
-                            .items_center()
-                            .justify_center()
-                            .child(when(selected, move || {
-                                check_mark(13.0, move || theme().primary)
-                            })),
-                    ),
-            )
+                });
+
+            view()
+                .w(px(330.0))
+                .p(px(4.0))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(scroll().max_h(px(280.0)).child(list))
         })
 }
 
-/// Selectable Windows Explorer per-filetype icon packs (`T3 — Tango Flush` default, `T1 — Tango Pill`,
-/// `T4 — Tango Clean Ink`, `G1 — GNOME Disc`, and `G2 — GNOME Flush`) with live 3-icon full-color previews
+/// Selectable Windows Explorer per-filetype icon packs (`T3: Tango Flush` default, `T1: Tango Pill`,
+/// `T4: Tango Clean Ink`, `G1: GNOME Disc`, and `G2: GNOME Flush`) with live 3-icon full-color previews
 /// (PDF, Blue Markdown, DjVu). Switching updates `settings.toml` and refreshes Windows Explorer's
 /// `DefaultIcon` registry entries immediately.
 fn file_type_icon_pack_picker(live: Live) -> impl IntoElement {
@@ -4708,6 +5635,8 @@ fn file_type_icon_pack_picker(live: Live) -> impl IntoElement {
 
     use base64::Engine as _;
     use ecclesia_platform::associations::FileTypeIconStyle;
+
+    type PreviewSlot = (usize, &'static [u8]);
 
     const T3_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/t3-pdf.png");
     const T3_MD: &[u8] = include_bytes!("../assets/icons/filetypes/t3-md.png");
@@ -4724,6 +5653,14 @@ fn file_type_icon_pack_picker(live: Live) -> impl IntoElement {
     const G2_PDF: &[u8] = include_bytes!("../assets/icons/filetypes/g2-pdf.png");
     const G2_MD: &[u8] = include_bytes!("../assets/icons/filetypes/g2-md.png");
     const G2_DJVU: &[u8] = include_bytes!("../assets/icons/filetypes/g2-djvu.png");
+
+    const STYLES: [FileTypeIconStyle; 5] = [
+        FileTypeIconStyle::TangoT3,
+        FileTypeIconStyle::TangoT1,
+        FileTypeIconStyle::TangoT4,
+        FileTypeIconStyle::GnomeG1,
+        FileTypeIconStyle::GnomeG2,
+    ];
 
     fn png_data_uri(slot: usize, bytes: &'static [u8]) -> String {
         static CACHE: [OnceLock<String>; 15] = [
@@ -4753,124 +5690,191 @@ fn file_type_icon_pack_picker(live: Live) -> impl IntoElement {
             .clone()
     }
 
-    type PreviewSlot = (usize, &'static [u8]);
-    let options: [(FileTypeIconStyle, &'static str, [PreviewSlot; 3]); 5] = [
-        (
-            FileTypeIconStyle::TangoT3,
-            "settings.file_type_icons.t3",
-            [(0, T3_PDF), (1, T3_MD), (2, T3_DJVU)],
-        ),
-        (
-            FileTypeIconStyle::TangoT1,
-            "settings.file_type_icons.t1",
-            [(3, T1_PDF), (4, T1_MD), (5, T1_DJVU)],
-        ),
-        (
-            FileTypeIconStyle::TangoT4,
-            "settings.file_type_icons.t4",
-            [(6, T4_PDF), (7, T4_MD), (8, T4_DJVU)],
-        ),
-        (
-            FileTypeIconStyle::GnomeG1,
-            "settings.file_type_icons.g1",
-            [(9, G1_PDF), (10, G1_MD), (11, G1_DJVU)],
-        ),
-        (
-            FileTypeIconStyle::GnomeG2,
-            "settings.file_type_icons.g2",
-            [(12, G2_PDF), (13, G2_MD), (14, G2_DJVU)],
-        ),
-    ];
+    const fn label_for(style: FileTypeIconStyle) -> &'static str {
+        match style {
+            FileTypeIconStyle::TangoT3 => "settings.file_type_icons.t3",
+            FileTypeIconStyle::TangoT1 => "settings.file_type_icons.t1",
+            FileTypeIconStyle::TangoT4 => "settings.file_type_icons.t4",
+            FileTypeIconStyle::GnomeG1 => "settings.file_type_icons.g1",
+            FileTypeIconStyle::GnomeG2 => "settings.file_type_icons.g2",
+        }
+    }
 
-    options.into_iter().fold(
-        view().w(px(330.0)).gap(px(6.0)),
-        |col, (style, label_key, previews)| {
-            let selected = move || crate::open::file_type_icon_style(live) == style;
-            let preview_strip = previews.into_iter().fold(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink(0.0),
-                |strip, (slot, bytes)| {
-                    strip.child(
-                        image(png_data_uri(slot, bytes))
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex_shrink(0.0)
-                            .object_fit(ResizeMode::Contain)
-                            .accessibility_elements_hidden(true),
-                    )
-                },
-            );
-            col.child(
-                button()
-                    .accessibility_label(move || Some(SharedString::from(t!(label_key))))
-                    .on_press(move || crate::open::set_file_type_icon_style(live, style))
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .h(px(40.0))
-                    .px_2p5()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .rounded(px(CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(move || {
-                        if selected() {
-                            theme().primary
-                        } else {
-                            theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if selected() {
-                            theme().accent
-                        } else {
-                            theme().background
-                        }
-                    })
-                    .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(preview_strip)
-                            .child(
-                                text(move || t!(label_key))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if selected() {
-                                            theme().foreground
-                                        } else {
-                                            theme().muted_foreground
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .flex_shrink(0.0)
-                            .items_center()
-                            .justify_center()
-                            .child(when(selected, move || {
-                                check_mark(13.0, move || theme().primary)
-                            })),
-                    ),
+    const fn previews_for(style: FileTypeIconStyle) -> [PreviewSlot; 3] {
+        match style {
+            FileTypeIconStyle::TangoT3 => [(0, T3_PDF), (1, T3_MD), (2, T3_DJVU)],
+            FileTypeIconStyle::TangoT1 => [(3, T1_PDF), (4, T1_MD), (5, T1_DJVU)],
+            FileTypeIconStyle::TangoT4 => [(6, T4_PDF), (7, T4_MD), (8, T4_DJVU)],
+            FileTypeIconStyle::GnomeG1 => [(9, G1_PDF), (10, G1_MD), (11, G1_DJVU)],
+            FileTypeIconStyle::GnomeG2 => [(12, G2_PDF), (13, G2_MD), (14, G2_DJVU)],
+        }
+    }
+
+    let open = signal(false);
+
+    let active_previews = (0..3).fold(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink(0.0),
+        |strip, idx| {
+            strip.child(
+                image(move || {
+                    let (slot, bytes) = previews_for(crate::open::file_type_icon_style(live))[idx];
+                    png_data_uri(slot, bytes)
+                })
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
+                .accessibility_elements_hidden(true),
             )
         },
-    )
+    );
+
+    let trigger = button()
+        .accessibility_label(move || Some(SharedString::from(t!("settings.file_type_icons"))))
+        .cursor(Cursor::Pointer)
+        .w(px(330.0))
+        .h(px(38.0))
+        .px_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(active_previews)
+                .child(
+                    text(move || t!(label_for(crate::open::file_type_icon_style(live))))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(view().flex_shrink(0.0).child(dropdown_arrow()));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = STYLES.into_iter().fold(view().gap(px(2.0)), |col, style| {
+                let label_key = label_for(style);
+                let selected = move || crate::open::file_type_icon_style(live) == style;
+                let preview_strip = previews_for(style).into_iter().fold(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink(0.0),
+                    |strip, (slot, bytes)| {
+                        strip.child(
+                            image(png_data_uri(slot, bytes))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .flex_shrink(0.0)
+                                .object_fit(ResizeMode::Contain)
+                                .accessibility_elements_hidden(true),
+                        )
+                    },
+                );
+                col.child(
+                    button()
+                        .accessibility_label(move || Some(SharedString::from(t!(label_key))))
+                        .on_press(move || {
+                            crate::open::set_file_type_icon_style(live, style);
+                            open.set(false);
+                        })
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .h(px(36.0))
+                        .px_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(move || {
+                            if selected() {
+                                theme().accent
+                            } else {
+                                Hsla::transparent_black().into()
+                            }
+                        })
+                        .hover(|s| s.bg(move || theme().accent))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(preview_strip)
+                                .child(
+                                    text(move || t!(label_key))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if selected() {
+                                                theme().foreground
+                                            } else {
+                                                theme().popover_foreground
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink(0.0)
+                                .items_center()
+                                .justify_center()
+                                .child(when(selected, move || {
+                                    check_mark(13.0, move || theme().primary)
+                                })),
+                        ),
+                )
+            });
+
+            view()
+                .w(px(330.0))
+                .p(px(4.0))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(list)
+        })
 }
 
 /// Formats a numeric setting cleanly: integers without `.0`, decimals trimmed to at most 2 places.

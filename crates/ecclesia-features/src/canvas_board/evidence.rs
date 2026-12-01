@@ -158,7 +158,7 @@ pub fn export_evidence_chains_markdown(board: &CanvasBoard) -> Result<String, Bo
     }
 
     let mut out = String::new();
-    let _ = writeln!(out, "# Evidence Chains — {}\n", board.title());
+    let _ = writeln!(out, "# Evidence Chains | {}\n", board.title());
     let mut all_sources = BTreeMap::<String, SourceCitation>::new();
 
     for claim_id in claims {
@@ -179,7 +179,7 @@ pub fn export_evidence_chains_markdown(board: &CanvasBoard) -> Result<String, Bo
                 if let Some(src) = &step.source_citation {
                     let _ = write!(
                         out,
-                        " — [{} p.{}]({})",
+                        " | [{} p.{}]({})",
                         src.document_path, src.page_one_based, src.deep_link
                     );
                     all_sources.insert(

@@ -610,7 +610,7 @@ pub(crate) fn library_dialog(
                     let p = hit.path.clone();
                     let pg = hit.page;
                     let title = format!(
-                        "{} (p. {}) — {}",
+                        "{} (p. {}) | {}",
                         hit.path
                             .as_ref()
                             .and_then(|fp| fp.file_name())
@@ -1365,7 +1365,7 @@ pub(crate) fn inline_workspace_rules_panel() -> View {
             }
             for r in rules {
                 let rid = r.id.clone();
-                let line = format!("{} — {}", r.name, r.folder_prefix.display());
+                let line = format!("{}: {}", r.name, r.folder_prefix.display());
                 col = col.child(
                     view()
                         .flex_row()
@@ -1558,7 +1558,7 @@ pub(crate) fn workspace_rules_dialog(
             }
             for r in rules {
                 let rid = r.id.clone();
-                let line = format!("{} — {}", r.name, r.folder_prefix.display());
+                let line = format!("{}: {}", r.name, r.folder_prefix.display());
                 col = col.child(
                     view()
                         .flex_row()

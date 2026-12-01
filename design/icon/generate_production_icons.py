@@ -487,8 +487,8 @@ def main() -> None:
         for spec in SPECS:
             svg = make_prod_filetype_svg(spec, style)
             ico_path = ft_root / style / f"{spec.id}.ico"
-            # Crisp compact sizes for Explorer: 16, 32, 48, 128 (32-color quantized RGBA PNGs keep all 75 icons well inside <= 15 MB MSI)
-            sz_b = write_png_ico(svg, ico_path, (16, 32, 48, 128), quantize_colors=32)
+            # Crisp sizes for Explorer including Jumbo 256x256: 16, 32, 48, 256 (Windows scales 256 down to 128 cleanly; 32-color quantized RGBA PNGs keep all 75 icons compact for <= 15 MB MSI)
+            sz_b = write_png_ico(svg, ico_path, (16, 32, 48, 256), quantize_colors=32)
             total_b += sz_b
 
             # Save Settings UI 48x48 preview PNGs for PDF, MD, DJVU across all 5 packs

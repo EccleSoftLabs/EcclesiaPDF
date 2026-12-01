@@ -499,7 +499,7 @@ pub(crate) fn history_timeline_dialog(state: AnnotateState) -> impl IntoElement 
                     .enumerate()
                     .fold(view().gap_1(), |col, (idx, e)| {
                         let step_no = idx + 1;
-                        let label = format!("#{} — {} ({})", step_no, e.name, e.affected_ids.len());
+                        let label = format!("#{}: {} ({})", step_no, e.name, e.affected_ids.len());
                         col.child(segment_owned(
                             label,
                             move || selected_step.get() == step_no,
@@ -789,7 +789,7 @@ pub(crate) fn handwriting_search_dialog(
             hits.get()
                 .into_iter()
                 .fold(view().gap_1(), |col, (pg, word)| {
-                    let label = format!("p. {} — {}", pg + 1, word);
+                    let label = format!("p. {}: {}", pg + 1, word);
                     let a11y = label.clone();
                     col.child(
                         nsh_base::button()

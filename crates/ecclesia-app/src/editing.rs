@@ -424,6 +424,11 @@ impl Editing {
         spawn(async move {
             let resolved = crate::expdf::resolve_open_path(&path);
             let outcome = blocking(move || -> Option<document::Result<Vec<String>>> {
+                // Skip opening documents that have no crash-recovery `.oplog` on disk (100% of
+                // non-PDFs and almost all clean opens) so we never race with `PageCanvas::open`.
+                if !registry().has_oplog(&resolved) {
+                    return None;
+                }
                 let document = registry().open(&resolved).ok()?;
                 if !document.is_recoverable() {
                     return None;

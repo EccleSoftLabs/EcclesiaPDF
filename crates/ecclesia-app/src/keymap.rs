@@ -215,6 +215,331 @@ pub(crate) fn current() -> Arc<Keymap> {
     keymap
 }
 
+/// Returns whether the user has a custom override for `command_name` in `[shortcuts]`.
+pub(crate) fn is_user_customized(settings: &settings::Settings, command_name: &str) -> bool {
+    settings
+        .table(SETTINGS_KEY)
+        .is_some_and(|table| table.contains_key(command_name))
+}
+
+/// Assigns a single shortcut `key` (or unbinds when `key` is `None`) for `command_name` in
+/// `settings.toml`'s `[shortcuts]` table.
+pub(crate) fn set_command_shortcut(
+    settings: &mut settings::Settings,
+    command_name: &str,
+    scope: Scope,
+    key: Option<&str>,
+) {
+    let mut root = settings.table(SETTINGS_KEY).cloned().unwrap_or_default();
+    let mut entry = toml::Table::new();
+    let window_list: Vec<toml::Value> = match (scope, key) {
+        (Scope::Window, Some(k)) => vec![toml::Value::String(k.to_owned())],
+        _ => Vec::new(),
+    };
+    let page_list: Vec<toml::Value> = match (scope, key) {
+        (Scope::Page, Some(k)) => vec![toml::Value::String(k.to_owned())],
+        _ => Vec::new(),
+    };
+    entry.insert("keys".to_owned(), toml::Value::Array(window_list));
+    entry.insert("page_keys".to_owned(), toml::Value::Array(page_list));
+    root.insert(command_name.to_owned(), toml::Value::Table(entry));
+    settings.set_value(SETTINGS_KEY, Some(toml::Value::Table(root)));
+}
+
+/// Assigns `key` at `scope` to `command_name` in `settings.toml`'s `[shortcuts]` table,
+/// first removing any conflicting binding of the same keystroke from every other command
+/// (both user-customized commands and factory-default commands) so `Keymap::new` produces
+/// zero conflicts.
+pub(crate) fn assign_command_shortcut(
+    settings: &mut settings::Settings,
+    command_name: &str,
+    scope: Scope,
+    key: &str,
+) {
+    let os = try_os().unwrap_or(Os::Windows);
+    let apple = try_apple_keys().unwrap_or_else(|| apple_keys(os, false));
+    assign_command_shortcut_with(settings, COMMANDS, command_name, scope, key, apple);
+}
+
+fn assign_command_shortcut_with(
+    settings: &mut settings::Settings,
+    commands: &[Command],
+    command_name: &str,
+    scope: Scope,
+    key: &str,
+    apple: bool,
+) {
+    let mut root = settings.table(SETTINGS_KEY).cloned().unwrap_or_default();
+    if let Ok(wanted) = Keystroke::parse_with(key, apple) {
+        for cmd in commands {
+            if cmd.name == command_name {
+                continue;
+            }
+            let existing_entry = root.get(cmd.name).and_then(toml::Value::as_table);
+            let win_keys = existing_entry
+                .and_then(|t| t.get("keys"))
+                .and_then(strings)
+                .unwrap_or_else(|| owned(cmd.keys));
+            let page_keys = existing_entry
+                .and_then(|t| t.get("page_keys"))
+                .and_then(strings)
+                .unwrap_or_else(|| owned(cmd.page_keys));
+
+            let filtered_win: Vec<String> = win_keys
+                .iter()
+                .filter(|k| Keystroke::parse_with(k, apple).ok() != Some(wanted))
+                .cloned()
+                .collect();
+            let filtered_page: Vec<String> = page_keys
+                .iter()
+                .filter(|k| Keystroke::parse_with(k, apple).ok() != Some(wanted))
+                .cloned()
+                .collect();
+
+            let win_changed = filtered_win.len() != win_keys.len();
+            let page_changed = filtered_page.len() != page_keys.len();
+            if win_changed || page_changed {
+                let mut entry = existing_entry.cloned().unwrap_or_default();
+                if win_changed {
+                    entry.insert(
+                        "keys".to_owned(),
+                        toml::Value::Array(
+                            filtered_win.into_iter().map(toml::Value::String).collect(),
+                        ),
+                    );
+                }
+                if page_changed {
+                    entry.insert(
+                        "page_keys".to_owned(),
+                        toml::Value::Array(
+                            filtered_page.into_iter().map(toml::Value::String).collect(),
+                        ),
+                    );
+                }
+                root.insert(cmd.name.to_owned(), toml::Value::Table(entry));
+            }
+        }
+    }
+
+    let mut entry = toml::Table::new();
+    let window_list: Vec<toml::Value> = match scope {
+        Scope::Window => vec![toml::Value::String(key.to_owned())],
+        Scope::Page => Vec::new(),
+    };
+    let page_list: Vec<toml::Value> = match scope {
+        Scope::Page => vec![toml::Value::String(key.to_owned())],
+        Scope::Window => Vec::new(),
+    };
+    entry.insert("keys".to_owned(), toml::Value::Array(window_list));
+    entry.insert("page_keys".to_owned(), toml::Value::Array(page_list));
+    root.insert(command_name.to_owned(), toml::Value::Table(entry));
+    settings.set_value(SETTINGS_KEY, Some(toml::Value::Table(root)));
+}
+
+/// Chooses the appropriate [`Scope`] for a newly assigned shortcut string.
+///
+/// Unmodified and Shift-only keys that edit text (letters, digits, punctuation, Space, Enter,
+/// arrows, Backspace, Delete, etc.) are scoped to [`Scope::Page`] so they never hijack typing
+/// in Find, Settings, or dialog inputs; modifier chords (`Ctrl`/`Cmd`/`Alt`) and function keys
+/// (`F1`–`F24`) are scoped to [`Scope::Window`].
+pub(crate) fn preferred_scope(candidate: &str) -> Scope {
+    let os = try_os().unwrap_or(Os::Windows);
+    let apple = try_apple_keys().unwrap_or_else(|| apple_keys(os, false));
+    preferred_scope_with(candidate, apple)
+}
+
+fn preferred_scope_with(candidate: &str, apple: bool) -> Scope {
+    match Keystroke::parse_with(candidate, apple) {
+        Ok(stroke)
+            if !stroke.modifiers.ctrl
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.cmd
+                && stroke.edits_text() =>
+        {
+            Scope::Page
+        }
+        _ => Scope::Window,
+    }
+}
+
+/// Removes any user override for `command_name`, restoring its factory default shortcut(s).
+pub(crate) fn reset_command_shortcut(settings: &mut settings::Settings, command_name: &str) {
+    let Some(mut root) = settings.table(SETTINGS_KEY).cloned() else {
+        return;
+    };
+    if root.remove(command_name).is_none() {
+        return;
+    }
+    let next = (!root.is_empty()).then_some(toml::Value::Table(root));
+    settings.set_value(SETTINGS_KEY, next);
+}
+
+/// Returns the label localization key of another command that already claims `candidate`, if any.
+pub(crate) fn conflict_for(
+    keymap: &Keymap,
+    command_id: CommandId,
+    candidate: &str,
+) -> Option<&'static str> {
+    let os = try_os().unwrap_or(Os::Windows);
+    let apple = try_apple_keys().unwrap_or_else(|| apple_keys(os, false));
+    let wanted = Keystroke::parse_with(candidate, apple).ok()?;
+    let existing = keymap.bindings().iter().find(|b| {
+        b.id != command_id && Keystroke::parse_with(&b.keys, apple).ok() == Some(wanted)
+    })?;
+    COMMANDS
+        .iter()
+        .find(|c| c.id == existing.id)
+        .map(|c| c.label)
+}
+
+/// Validates whether `candidate` is a legal, non-reserved keybinding on the current OS.
+pub(crate) fn validate_shortcut(candidate: &str) -> Result<(), String> {
+    let os = try_os().unwrap_or(Os::Windows);
+    let apple = try_apple_keys().unwrap_or_else(|| apple_keys(os, false));
+    let stroke = Keystroke::parse_with(candidate, apple).map_err(|e| e.to_string())?;
+    if let Some(why) = stroke.reserved(os) {
+        return Err(why.to_owned());
+    }
+    Ok(())
+}
+
+/// Converts a live NSH [`KeyEvent`] into a canonical keymap string (e.g. `"mod+shift+k"`, `"f7"`,
+/// `"alt+left"`), returning `None` for bare modifier presses or unsupported keys.
+pub(crate) fn key_event_to_shortcut(ev: &KeyEvent) -> Option<String> {
+    let raw_key = ev.key.as_str();
+    if matches!(
+        raw_key,
+        "" | "Unidentified"
+            | "Control"
+            | "Shift"
+            | "Alt"
+            | "Meta"
+            | "OS"
+            | "Super"
+            | "AltGraph"
+            | "CapsLock"
+            | "NumLock"
+            | "ScrollLock"
+            | "Dead"
+            | "Process"
+    ) {
+        return None;
+    }
+
+    let key_part = canonical_key_name(raw_key, ev.code.as_str())?;
+    let apple =
+        try_apple_keys().unwrap_or_else(|| apple_keys(try_os().unwrap_or(Os::Windows), false));
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if apple {
+        if ev.modifiers.cmd {
+            parts.push("mod".to_owned());
+        }
+        if ev.modifiers.ctrl {
+            parts.push("ctrl".to_owned());
+        }
+    } else {
+        if ev.modifiers.ctrl {
+            parts.push("mod".to_owned());
+        }
+        if ev.modifiers.cmd {
+            parts.push("cmd".to_owned());
+        }
+    }
+    if ev.modifiers.alt {
+        parts.push("alt".to_owned());
+    }
+    if ev.modifiers.shift {
+        parts.push("shift".to_owned());
+    }
+    parts.push(key_part);
+    Some(parts.join("+"))
+}
+
+/// Normalizes a DOM logical key + physical code into NSH `Keystroke::parse` spelling.
+fn canonical_key_name(key: &str, code: &str) -> Option<String> {
+    // Prefer physical DOM `code` for Latin letters, digits, numpad keys, and US punctuation so
+    // shifted strokes like `Ctrl+Shift+1` or `Ctrl+Shift+/` produce `mod+shift+1` / `mod+shift+/`.
+    if let Some(rest) = code.strip_prefix("Key")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Some(rest.to_ascii_lowercase());
+    }
+    if let Some(rest) = code.strip_prefix("Digit")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(rest.to_owned());
+    }
+    if let Some(rest) = code.strip_prefix("Numpad")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(rest.to_owned());
+    }
+    match code {
+        "Minus" | "NumpadSubtract" => return Some("-".to_owned()),
+        "Equal" => return Some("=".to_owned()),
+        "NumpadAdd" => return Some("plus".to_owned()),
+        "NumpadDecimal" => return Some(".".to_owned()),
+        "NumpadDivide" => return Some("/".to_owned()),
+        "NumpadEnter" => return Some("enter".to_owned()),
+        // NSH's `Keystroke::parse_with` has no standalone `*` key (it requires `shift+8`).
+        "NumpadMultiply" => return None,
+        "BracketLeft" => return Some("[".to_owned()),
+        "BracketRight" => return Some("]".to_owned()),
+        "Backslash" => return Some("\\".to_owned()),
+        "Semicolon" => return Some(";".to_owned()),
+        "Quote" => return Some("'".to_owned()),
+        "Backquote" => return Some("`".to_owned()),
+        "Comma" => return Some(",".to_owned()),
+        "Period" => return Some(".".to_owned()),
+        "Slash" => return Some("/".to_owned()),
+        "Space" => return Some("space".to_owned()),
+        _ => {}
+    }
+
+    let named = match key {
+        " " => "space",
+        "+" => "plus",
+        "Enter" => "enter",
+        "Escape" => "escape",
+        "Tab" => "tab",
+        "Backspace" => "backspace",
+        "Delete" => "delete",
+        "Insert" => "insert",
+        "ArrowUp" | "Up" => "up",
+        "ArrowDown" | "Down" => "down",
+        "ArrowLeft" | "Left" => "left",
+        "ArrowRight" | "Right" => "right",
+        "Home" => "home",
+        "End" => "end",
+        "PageUp" => "pageup",
+        "PageDown" => "pagedown",
+        other => {
+            if let Some(num) = other.strip_prefix('F').or_else(|| other.strip_prefix('f'))
+                && let Ok(n) = num.parse::<u8>()
+                && (1..=24).contains(&n)
+            {
+                return Some(format!("f{n}"));
+            }
+            let mut chars = other.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && ch.is_ascii_graphic()
+            {
+                let lowered = ch.to_ascii_lowercase().to_string();
+                // Reject shifted punctuation (e.g. `*`, `!`, `?`) that NSH `Keystroke::parse_with`
+                // cannot represent without an unshifted base key.
+                if Keystroke::parse_with(&lowered, false).is_ok() {
+                    return Some(lowered);
+                }
+            }
+            return None;
+        }
+    };
+    Some(named.to_owned())
+}
+
 fn owned(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|&k| k.to_owned()).collect()
 }
@@ -736,5 +1061,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn canonical_key_name_maps_numpad_plus_and_rejects_shifted_punctuation() {
+        assert_eq!(
+            canonical_key_name("+", "NumpadAdd").as_deref(),
+            Some("plus")
+        );
+        assert_eq!(canonical_key_name("+", "").as_deref(), Some("plus"));
+        assert_eq!(
+            canonical_key_name("-", "NumpadSubtract").as_deref(),
+            Some("-")
+        );
+        assert_eq!(
+            canonical_key_name(".", "NumpadDecimal").as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            canonical_key_name("/", "NumpadDivide").as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            canonical_key_name("Enter", "NumpadEnter").as_deref(),
+            Some("enter")
+        );
+        for d in 0..=9 {
+            let code = format!("Numpad{d}");
+            let digit = d.to_string();
+            assert_eq!(
+                canonical_key_name(&digit, &code).as_deref(),
+                Some(digit.as_str())
+            );
+        }
+        assert_eq!(canonical_key_name("*", "NumpadMultiply"), None);
+        assert_eq!(canonical_key_name("*", ""), None);
+        assert_eq!(canonical_key_name("?", ""), None);
+        assert_eq!(canonical_key_name("!", ""), None);
+    }
+
+    #[test]
+    fn preferred_scope_keeps_unmodified_and_shift_text_keys_page_scoped() {
+        assert_eq!(preferred_scope_with("g", false), Scope::Page);
+        assert_eq!(preferred_scope_with("shift+g", false), Scope::Page);
+        assert_eq!(preferred_scope_with("space", false), Scope::Page);
+        assert_eq!(preferred_scope_with("plus", false), Scope::Page);
+        assert_eq!(preferred_scope_with("f7", false), Scope::Window);
+        assert_eq!(preferred_scope_with("shift+f3", false), Scope::Window);
+        assert_eq!(preferred_scope_with("mod+k", false), Scope::Window);
+        assert_eq!(preferred_scope_with("mod+c", false), Scope::Window);
+        assert_eq!(preferred_scope_with("alt+left", false), Scope::Window);
+    }
+
+    #[test]
+    fn assign_command_shortcut_steals_default_and_custom_keys_without_conflicts() {
+        let mut settings = settings::Settings::default();
+
+        // 1. Steal a default shortcut (`mod+k`, owned by `palette.open`) for `go.to_page`.
+        assign_command_shortcut_with(
+            &mut settings,
+            COMMANDS,
+            "go.to_page",
+            Scope::Window,
+            "mod+k",
+            false,
+        );
+        let km = Keymap::new(COMMANDS, settings.table(SETTINGS_KEY), Os::Windows, false);
+        assert_eq!(
+            km.problems(),
+            [],
+            "stealing default key must produce zero conflicts"
+        );
+        assert_eq!(runs(&km, "mod+k"), Some(CommandId::GoToPage));
+        assert_eq!(
+            runs(&km, "mod+shift+p"),
+            Some(CommandId::OpenPalette),
+            "previous default owner retains its remaining alias"
+        );
+
+        // 2. Steal that same user-customized `mod+k` from `go.to_page` for `view.sidebar`.
+        assign_command_shortcut_with(
+            &mut settings,
+            COMMANDS,
+            "view.sidebar",
+            Scope::Window,
+            "mod+k",
+            false,
+        );
+        let km2 = Keymap::new(COMMANDS, settings.table(SETTINGS_KEY), Os::Windows, false);
+        assert_eq!(
+            km2.problems(),
+            [],
+            "stealing custom key must produce zero conflicts"
+        );
+        assert_eq!(runs(&km2, "mod+k"), Some(CommandId::ToggleSidebar));
+        assert!(
+            !km2.bindings().iter().any(|b| b.id == CommandId::GoToPage),
+            "prior custom owner is cleanly unbound"
+        );
+
+        // 3. Steal an aliased default (`mod+plus`, which collides with `mod+=` on `view.zoom_in`).
+        assign_command_shortcut_with(
+            &mut settings,
+            COMMANDS,
+            "view.inspector",
+            Scope::Window,
+            "mod+plus",
+            false,
+        );
+        let km3 = Keymap::new(COMMANDS, settings.table(SETTINGS_KEY), Os::Windows, false);
+        assert_eq!(
+            km3.problems(),
+            [],
+            "stealing aliased default key must unbind both aliases cleanly"
+        );
+        assert_eq!(runs(&km3, "mod+plus"), Some(CommandId::ToggleInspector));
+        assert_eq!(runs(&km3, "mod+="), None);
     }
 }

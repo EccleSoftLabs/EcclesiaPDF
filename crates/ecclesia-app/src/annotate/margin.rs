@@ -262,6 +262,7 @@ fn card_view(
                     .bg(Hsla::from(rgb(0xFF_FFFF)))
                     .text_size(px(13.0))
                     .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
+                    .auto_correct(false)
                     .on_change(move |text: &str| state.draft.set(text.to_owned()))
                     .label(t!("note.label"))
                     .auto_focus(true)
@@ -270,6 +271,7 @@ fn card_view(
                     .multiline(true)
                     .h(px(EDITOR - 8.0))
                     .py_2()
+                    .auto_correct(false)
                     .on_change(move |text: &str| state.draft.set(text.to_owned()))
                     .label(t!("note.label"))
                     .auto_focus(true)
@@ -301,6 +303,7 @@ fn card_view(
             if let Some(kind) = callout_kind {
                 let dropcap_wrap = state.dropcap_wrap_enabled();
                 let pack = state.comment_icon_pack();
+                let raw_syntax = state.callout_show_raw_syntax();
                 btn = btn.child(callout::callout_text_body(
                     kind,
                     &card.text,
@@ -308,6 +311,7 @@ fn card_view(
                     inner_width,
                     dropcap_wrap,
                     pack,
+                    raw_syntax,
                 ));
             } else {
                 btn = btn.child(

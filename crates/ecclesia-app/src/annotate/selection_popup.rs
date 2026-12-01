@@ -1870,6 +1870,40 @@ fn utf16_len(slice: &str) -> u32 {
     slice.encode_utf16().count() as u32
 }
 
+/// Returns `true` when `before` and `after` immediately surround a span with `marker`.
+fn is_outer_wrapped(before: &str, after: &str, marker: &str) -> bool {
+    match marker {
+        "*" => {
+            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
+            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
+            before_stars % 2 == 1 && after_stars % 2 == 1
+        }
+        "**" => {
+            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
+            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
+            before_stars >= 2 && after_stars >= 2
+        }
+        _ => !marker.is_empty() && before.ends_with(marker) && after.starts_with(marker),
+    }
+}
+
+/// Returns `true` if `s` contains any odd-length run of `*` bytes (a standalone italic `*`
+/// delimiter rather than only `**` bold pairs).
+fn has_standalone_star(s: &str) -> bool {
+    let mut run = 0usize;
+    for b in s.bytes() {
+        if b == b'*' {
+            run += 1;
+        } else {
+            if run % 2 == 1 {
+                return true;
+            }
+            run = 0;
+        }
+    }
+    run % 2 == 1
+}
+
 /// Toggles inline Markdown formatting (`**` for bold, `*` for italic) around the UTF-16 selection
 /// range `sel_utf16` in `text`, returning the updated text and new UTF-16 selection range.
 ///
@@ -1878,6 +1912,8 @@ fn utf16_len(slice: &str) -> u32 {
 ///   and keeps the inner text selected.
 /// - When `sel_utf16` is a collapsed caret, inserts a placeholder (`**bold**` / `*italic*`) and
 ///   selects the placeholder word so typing replaces it immediately.
+/// - When `sel_utf16` selects only whitespace, returns `text` unchanged so invalid Markdown like
+///   `"**   **"` is never emitted.
 pub(crate) fn toggle_markdown_wrap(
     text: &str,
     sel_utf16: (u32, u32),
@@ -1890,13 +1926,12 @@ pub(crate) fn toggle_markdown_wrap(
     };
     let start = utf16_to_byte(text, lo_u16);
     let end = utf16_to_byte(text, hi_u16);
-    let before = &text[..start];
-    let selected = &text[start..end];
-    let after = &text[end..];
     let m_len = marker.len();
     let m_u16 = utf16_len(marker);
 
     if start == end {
+        let before = &text[..start];
+        let after = &text[end..];
         let placeholder = match marker {
             "**" => "bold",
             "*" => "italic",
@@ -1908,20 +1943,36 @@ pub(crate) fn toggle_markdown_wrap(
         return (out, (new_start, new_end));
     }
 
-    let outer_wrapped = match marker {
-        "*" => {
-            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
-            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
-            before_stars % 2 == 1 && after_stars % 2 == 1
-        }
-        "**" => {
-            let before_stars = before.bytes().rev().take_while(|&b| b == b'*').count();
-            let after_stars = after.bytes().take_while(|&b| b == b'*').count();
-            before_stars >= 2 && after_stars >= 2
-        }
-        _ => m_len > 0 && before.ends_with(marker) && after.starts_with(marker),
-    };
-    if outer_wrapped {
+    let raw_selected = &text[start..end];
+    if raw_selected.trim().is_empty() {
+        let clamped_start = utf16_len(&text[..start]);
+        let clamped_end = utf16_len(&text[..end]);
+        return (text.to_owned(), (clamped_start, clamped_end));
+    }
+
+    // Check outer markers on the raw selection first so selecting `"Review the write-up "` inside
+    // `"**Review the write-up **"` cleanly unwraps instead of double-wrapping.
+    let raw_before = &text[..start];
+    let raw_after = &text[end..];
+    if is_outer_wrapped(raw_before, raw_after, marker) {
+        let new_before = &raw_before[..raw_before.len() - m_len];
+        let new_after = &raw_after[m_len..];
+        let out = format!("{new_before}{raw_selected}{new_after}");
+        let new_start = utf16_len(new_before);
+        let new_end = new_start.saturating_add(utf16_len(raw_selected));
+        return (out, (new_start, new_end));
+    }
+
+    // Keep leading/trailing whitespace outside `**...**` / `*...*` so double-clicking a word with
+    // a trailing space (`"Review the write-up "`) emits valid Markdown (`"**Review the write-up** "`).
+    let trim_start = raw_selected.len() - raw_selected.trim_start().len();
+    let trim_end = raw_selected.len() - raw_selected.trim_end().len();
+    let (eff_start, eff_end) = (start + trim_start, end - trim_end);
+    let before = &text[..eff_start];
+    let selected = &text[eff_start..eff_end];
+    let after = &text[eff_end..];
+
+    if is_outer_wrapped(before, after, marker) {
         let new_before = &before[..before.len() - m_len];
         let new_after = &after[m_len..];
         let out = format!("{new_before}{selected}{new_after}");
@@ -1936,10 +1987,20 @@ pub(crate) fn toggle_markdown_wrap(
             "*" => {
                 let lead_stars = selected.bytes().take_while(|&b| b == b'*').count();
                 let trail_stars = selected.bytes().rev().take_while(|&b| b == b'*').count();
-                lead_stars % 2 == 1 && trail_stars % 2 == 1
+                lead_stars % 2 == 1
+                    && trail_stars % 2 == 1
+                    && !has_standalone_star(&selected[m_len..selected.len() - m_len])
             }
-            "**" => selected.starts_with("**") && selected.ends_with("**"),
-            _ => selected.starts_with(marker) && selected.ends_with(marker),
+            "**" => {
+                selected.starts_with("**")
+                    && selected.ends_with("**")
+                    && !selected[m_len..selected.len() - m_len].contains("**")
+            }
+            _ => {
+                selected.starts_with(marker)
+                    && selected.ends_with(marker)
+                    && !selected[m_len..selected.len() - m_len].contains(marker)
+            }
         };
     if inner_wrapped {
         let inner = &selected[m_len..selected.len() - m_len];
@@ -1999,17 +2060,26 @@ fn build_inline_comment_card(
     on_key_with("escape", in_fields, move |_| {
         let was_editing = untracked(|| editing.get());
         draft_cache.with(|slot| *slot = None);
-        annotate.set_popup_comment_editing(false);
-        if was_editing {
-            annotate.set_popup_comment_open(false);
-        } else {
-            annotate.dismiss_selection_popup();
-        }
+        batch(|| {
+            annotate.set_popup_comment_editing(false);
+            if was_editing {
+                editing.set(false);
+                annotate.set_popup_comment_open(false);
+            } else {
+                annotate.dismiss_selection_popup();
+            }
+        });
     });
 
     let body = dynamic(move || {
         let pack = annotate.comment_icon_pack();
         if editing.get() && can_edit {
+            let input_focused = signal(false);
+            let input_ref = element_ref();
+            input_ref.on_focus_in(move || input_focused.set(true));
+            input_ref.on_focus_out(move || input_focused.set(false));
+            cleanup(move || input_focused.set(false));
+
             let apply_format = move |marker: &'static str, target_fmt: &Target| {
                 let current = untracked(|| draft.get());
                 let sel = selection.with(|s| *s);
@@ -2021,13 +2091,19 @@ fn build_inline_comment_card(
                 });
                 draft_cache.with(|slot| *slot = Some((target_fmt.clone(), updated)));
             };
-            let target_bold = target.clone();
-            on_key_with("mod+b", in_fields, move |_| {
-                apply_format("**", &target_bold);
-            });
-            let target_italic = target.clone();
-            on_key_with("mod+i", in_fields, move |_| {
-                apply_format("*", &target_italic);
+            let target_fmt = target.clone();
+            effect(move || {
+                if !input_focused.get() {
+                    return;
+                }
+                let target_bold = target_fmt.clone();
+                on_key_with("mod+b", in_fields, move |_| {
+                    apply_format("**", &target_bold);
+                });
+                let target_italic = target_fmt.clone();
+                on_key_with("mod+i", in_fields, move |_| {
+                    apply_format("*", &target_italic);
+                });
             });
 
             let switcher = CommentKind::ALL.into_iter().fold(
@@ -2109,22 +2185,28 @@ fn build_inline_comment_card(
             let finish_save = move |target_for_save: &Target| {
                 let value = untracked(|| draft.get());
                 draft_cache.with(|slot| *slot = None);
-                annotate.save_annotation_comment(target_for_save, &value);
-                saved_text.set(value.clone());
-                annotate.set_popup_comment_editing(false);
-                if value.trim().is_empty() {
-                    annotate.set_popup_comment_open(false);
-                } else {
-                    editing.set(false);
-                }
+                // Transition out of edit mode BEFORE saving so `edit_revision` does not rebuild
+                // a throwaway RichEdit `input()` mid-save.
+                batch(|| {
+                    saved_text.set(value.clone());
+                    annotate.set_popup_comment_editing(false);
+                    if value.trim().is_empty() {
+                        annotate.set_popup_comment_open(false);
+                    } else {
+                        editing.set(false);
+                    }
+                    annotate.save_annotation_comment(target_for_save, &value);
+                });
             };
 
             let target_change = target.clone();
             let target_submit = target.clone();
             let target_save = target.clone();
             let text_field = input()
+                .element_ref(&input_ref)
                 .value(move || draft.get())
                 .multiline(true)
+                .auto_correct(false)
                 .min_h(px(68.0))
                 .px_3()
                 .py_2()
@@ -2166,13 +2248,14 @@ fn build_inline_comment_card(
                 .on_press(move || {
                     draft_cache.with(|slot| *slot = None);
                     let prev = untracked(|| saved_text.get());
-                    draft.set(prev.clone());
-                    annotate.set_popup_comment_editing(false);
-                    if prev.trim().is_empty() {
-                        annotate.set_popup_comment_open(false);
-                    } else {
+                    batch(|| {
+                        annotate.set_popup_comment_editing(false);
                         editing.set(false);
-                    }
+                        if prev.trim().is_empty() {
+                            annotate.set_popup_comment_open(false);
+                        }
+                        draft.set(prev);
+                    });
                 })
                 .h(px(30.0))
                 .px_3()
@@ -2230,6 +2313,7 @@ fn build_inline_comment_card(
             let cur_kind = active_kind.get();
             let current = saved_text.get();
             let dropcap_wrap = annotate.dropcap_wrap_enabled();
+            let raw_syntax = annotate.callout_show_raw_syntax();
             let inner_width = COMMENT_CARD_WIDTH - 24.0;
             let content: AnyElement = if current.trim().is_empty() {
                 view()
@@ -2253,6 +2337,7 @@ fn build_inline_comment_card(
                     inner_width,
                     dropcap_wrap,
                     pack,
+                    raw_syntax,
                 )
                 .into_element()
             };
@@ -3282,6 +3367,16 @@ mod tests {
         let (back_to_bold, sel) = toggle_markdown_wrap(&both, sel, "*");
         assert_eq!(back_to_bold, "Hello **world**!");
         assert_eq!(sel, (8, 13));
+
+        // Leading and trailing spaces stay outside markers so Ctrl+B / Ctrl+I always emit valid
+        // Markdown even when the user dragged across a trailing space.
+        let (trimmed_bold, sel) =
+            toggle_markdown_wrap("Review the write-up in this area", (0, 20), "**");
+        assert_eq!(trimmed_bold, "**Review the write-up** in this area");
+        assert_eq!(sel, (2, 21));
+        let (trimmed_both, sel) = toggle_markdown_wrap(&trimmed_bold, sel, "*");
+        assert_eq!(trimmed_both, "***Review the write-up*** in this area");
+        assert_eq!(sel, (3, 22));
     }
 
     #[test]
@@ -3322,5 +3417,45 @@ mod tests {
         let (clamped, sel) = toggle_markdown_wrap("Café ☕", (99, 0), "**");
         assert_eq!(clamped, "**Café ☕**");
         assert_eq!(sel, (2, 8));
+    }
+
+    #[test]
+    fn toggle_markdown_wrap_handles_multispan_whitespace_and_padded_markers() {
+        // Multi-span selections must NOT strip outer markers across separate formatted spans.
+        let (bold_multi, sel) = toggle_markdown_wrap("**foo** **bar**", (0, 15), "**");
+        assert_ne!(bold_multi, "foo** **bar");
+        assert_eq!(bold_multi, "****foo** **bar****");
+        assert_eq!(sel, (2, 17));
+
+        let (italic_multi, sel) = toggle_markdown_wrap("*foo* *bar*", (0, 11), "*");
+        assert_ne!(italic_multi, "foo* *bar");
+        assert_eq!(italic_multi, "**foo* *bar**");
+        assert_eq!(sel, (1, 12));
+
+        // Nested bold inside a single italic span still unwraps the outer italic cleanly.
+        let (nested_unwrap, sel) = toggle_markdown_wrap("*hello **bold** world*", (0, 22), "*");
+        assert_eq!(nested_unwrap, "hello **bold** world");
+        assert_eq!(sel, (0, 20));
+
+        // Whitespace-only selections never emit invalid `"**   **"` / `"*   *"` markers.
+        let (ws_bold, sel) = toggle_markdown_wrap("Hello   world", (5, 8), "**");
+        assert_eq!(ws_bold, "Hello   world");
+        assert_eq!(sel, (5, 8));
+        assert!(!ws_bold.contains("**   **"));
+
+        let (ws_italic, sel) = toggle_markdown_wrap("   ", (0, 3), "*");
+        assert_eq!(ws_italic, "   ");
+        assert_eq!(sel, (0, 3));
+
+        // Pre-existing bold/italic with leading or trailing space inside markers unwraps cleanly
+        // instead of double-wrapping.
+        let (unwrapped_padded_bold, sel) =
+            toggle_markdown_wrap("**Review the write-up **", (2, 22), "**");
+        assert_eq!(unwrapped_padded_bold, "Review the write-up ");
+        assert_eq!(sel, (0, 20));
+
+        let (unwrapped_padded_italic, sel) = toggle_markdown_wrap("* note *", (1, 7), "*");
+        assert_eq!(unwrapped_padded_italic, " note ");
+        assert_eq!(sel, (0, 6));
     }
 }

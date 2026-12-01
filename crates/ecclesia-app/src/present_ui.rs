@@ -644,11 +644,11 @@ pub(crate) fn present_overlays(state: PresentState, canvas: ElementRef) -> impl 
             if blank != ScreenBlank::None {
                 let title = match blank {
                     ScreenBlank::Black => format!(
-                        "{} — Click or press Esc to resume",
+                        "{} | Click or press Esc to resume",
                         t!("command.present.blank_black")
                     ),
                     ScreenBlank::White => format!(
-                        "{} — Click or press Esc to resume",
+                        "{} | Click or press Esc to resume",
                         t!("command.present.blank_white")
                     ),
                     ScreenBlank::None => String::new(),
@@ -983,7 +983,7 @@ fn presenter_window_content(state: PresentState) -> impl IntoElement {
                 .child(slide_preview_card(
                     move || {
                         format!(
-                            "Current — Slide {} of {}",
+                            "Current | Slide {} of {}",
                             slide_index() + 1,
                             total_slides()
                         )
@@ -997,9 +997,9 @@ fn presenter_window_content(state: PresentState) -> impl IntoElement {
                         let next = slide_index() + 1;
                         let total = total_slides();
                         if next < total {
-                            format!("Next — Slide {} of {}", next + 1, total)
+                            format!("Next | Slide {} of {}", next + 1, total)
                         } else {
-                            "Next — End of presentation".to_owned()
+                            "Next | End of presentation".to_owned()
                         }
                     },
                     next_preview,

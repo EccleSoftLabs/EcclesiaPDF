@@ -3,14 +3,24 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+use ecclesia_mupdf::ReflowStyle;
 
 use crate::document::{self, Document, FileId};
+
+/// In-flight deduplication gate so concurrent opens of the same file never parse/render it twice.
+#[derive(Debug, Default)]
+struct InflightSlot {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
 
 /// The open documents, by file identity.
 #[derive(Debug)]
 pub struct Registry {
     open: Mutex<HashMap<FileId, Weak<Document>>>,
+    inflight: Mutex<HashMap<FileId, Arc<InflightSlot>>>,
     /// Where the documents' operation logs are kept (K.14).
     log_dir: PathBuf,
 }
@@ -37,8 +47,21 @@ impl Registry {
     pub fn with_log_dir(log_dir: PathBuf) -> Self {
         Self {
             open: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
             log_dir,
         }
+    }
+
+    /// Returns whether an unsaved crash-recovery operation log exists on disk for `path`.
+    ///
+    /// Fast metadata-only check so callers like crash recovery can skip opening documents that have
+    /// no recovery log (100% of non-PDFs and almost all clean opens) without reading file contents.
+    #[must_use]
+    pub fn has_oplog(&self, path: &Path) -> bool {
+        let Ok(key) = FileId::path_key_for(path) else {
+            return false;
+        };
+        self.log_dir.join(format!("{key:016x}.oplog")).is_file()
     }
 
     /// The document for the file at `path`: the one already open, or the file parsed now.
@@ -47,32 +70,105 @@ impl Registry {
     ///
     /// The file can't be read, or MuPDF can't open it.
     pub fn open(&self, path: &Path) -> document::Result<Arc<Document>> {
+        self.open_with_style(path, None, &ReflowStyle::default())
+    }
+
+    /// The document for the file at `path`, passing initial `font_size` and `style` so Markdown
+    /// files render once at the reader's active settings instead of rendering twice on open.
+    ///
+    /// Concurrent opens of the same file deduplicate via singleflight waiting so only one thread
+    /// parses or renders the document.
+    ///
+    /// # Errors
+    ///
+    /// The file can't be read, or MuPDF can't open it.
+    pub fn open_with_style(
+        &self,
+        path: &Path,
+        font_size: Option<f32>,
+        style: &ReflowStyle,
+    ) -> document::Result<Arc<Document>> {
         let id = FileId::of(path)?;
-        {
+        loop {
+            {
+                let mut open = self.open.lock().expect("registry lock poisoned");
+                if let Some(document) = open.get(&id).and_then(Weak::upgrade) {
+                    return Ok(document);
+                }
+                // A document saved since it opened is a new version of its file, which its key doesn't show.
+                let saved = open
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .find(|document| document.id() == id);
+                if let Some(document) = saved {
+                    open.insert(id, Arc::downgrade(&document));
+                    return Ok(document);
+                }
+            }
+
+            // Singleflight gate: if another thread is already parsing this exact FileId, wait for
+            // it to finish and reuse its Arc<Document> instead of parsing twice.
+            let wait_slot = {
+                let mut inflight = self
+                    .inflight
+                    .lock()
+                    .expect("registry inflight lock poisoned");
+                if let Some(existing) = inflight.get(&id) {
+                    Some(Arc::clone(existing))
+                } else {
+                    inflight.insert(id.clone(), Arc::new(InflightSlot::default()));
+                    None
+                }
+            };
+            if let Some(slot) = wait_slot {
+                let mut done = slot.done.lock().expect("inflight slot lock poisoned");
+                while !*done {
+                    done = slot.cv.wait(done).expect("inflight slot condvar poisoned");
+                }
+                continue;
+            }
+
+            // RAII cleanup ensures waiters are always unblocked even on error or panic.
+            struct ClearInflight<'a> {
+                registry: &'a Registry,
+                id: FileId,
+            }
+            impl Drop for ClearInflight<'_> {
+                fn drop(&mut self) {
+                    let slot = self
+                        .registry
+                        .inflight
+                        .lock()
+                        .expect("registry inflight lock poisoned")
+                        .remove(&self.id);
+                    if let Some(slot) = slot {
+                        *slot.done.lock().expect("inflight slot lock poisoned") = true;
+                        slot.cv.notify_all();
+                    }
+                }
+            }
+            let _guard = ClearInflight {
+                registry: self,
+                id: id.clone(),
+            };
+
+            // Parse outside the registry mutex so opening one large file never blocks another tab or
+            // thread checking already-open documents.
+            let parsed = Arc::new(Document::open_as_with_style(
+                id.clone(),
+                path,
+                &self.log_dir,
+                font_size,
+                style,
+            )?);
             let mut open = self.open.lock().expect("registry lock poisoned");
-            if let Some(document) = open.get(&id).and_then(Weak::upgrade) {
-                return Ok(document);
+            if let Some(existing) = open.get(&id).and_then(Weak::upgrade) {
+                return Ok(existing);
             }
-            // A document saved since it opened is a new version of its file, which its key doesn't show.
-            let saved = open
-                .values()
-                .filter_map(Weak::upgrade)
-                .find(|document| document.id() == id);
-            if let Some(document) = saved {
-                open.insert(id, Arc::downgrade(&document));
-                return Ok(document);
-            }
+            open.retain(|_, held| held.strong_count() > 0);
+            open.insert(id, Arc::downgrade(&parsed));
+            return Ok(parsed);
         }
-        // Parse outside the registry mutex so opening one large file never blocks another tab or
-        // thread checking already-open documents.
-        let parsed = Arc::new(Document::open_as(id.clone(), path, &self.log_dir)?);
-        let mut open = self.open.lock().expect("registry lock poisoned");
-        if let Some(existing) = open.get(&id).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        open.retain(|_, held| held.strong_count() > 0);
-        open.insert(id, Arc::downgrade(&parsed));
-        Ok(parsed)
     }
 
     /// Reloads any live open [`Document`] for `path` in place from disk and updates its registry

@@ -10,7 +10,16 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Serializes the 4 headless tests in this binary because `ecclesia_app::settings::shared()` is
+/// process-global and each test switches the shared `toolbar.mode`.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_guard() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use nsh_core::geometry::{px, size};
 use nsh_core::{AccessibilityRole, Checked, NodeId};
@@ -569,6 +578,7 @@ fn assert_only_write_pointer_active(
 
 #[test]
 fn read_toolbar_every_icon_toggles_and_unselects() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
 
     // Exhaustive inventory: every single Read toolbar icon (toggles + non-toggles) is accounted for.
@@ -702,6 +712,7 @@ fn read_toolbar_every_icon_toggles_and_unselects() {
 
 #[test]
 fn annotate_toolbar_every_tool_toggles_off_and_mutually_excludes() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
     switch_mode(&mut app, "Annotate", "markup.highlight");
 
@@ -791,6 +802,7 @@ fn annotate_toolbar_every_tool_toggles_off_and_mutually_excludes() {
 
 #[test]
 fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_excludes() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
     switch_mode(&mut app, "Write", "ink.eraser_stroke");
 
@@ -938,6 +950,7 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
 
 #[test]
 fn escape_and_mode_switch_clear_active_pointer_tools() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
 
     // --- PART A: Escape (`LeaveModes`) clears active pointer tools in Read, Annotate, and Write ---

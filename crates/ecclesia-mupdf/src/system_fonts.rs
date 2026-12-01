@@ -8,7 +8,7 @@
 use core::ffi::{CStr, c_char, c_int};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 /// One installed font face on disk.
 #[derive(Debug, Clone)]
@@ -25,20 +25,43 @@ struct FontFace {
     plain_weight: bool,
 }
 
+type ResolveCache = HashMap<(String, bool, bool), Option<usize>>;
+
 /// Process-wide cache of installed system font families and their faces.
 struct Catalog {
     /// Display family names sorted case-insensitively and deduplicated.
     families: Vec<String>,
     /// Lowercased family name -> candidate faces.
     by_family: HashMap<String, Vec<FontFace>>,
+    /// Memoized `(lower_family, bold, italic)` -> winning index in `by_family[lower_family]`.
+    resolved: RwLock<ResolveCache>,
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
+static AVAILABLE_FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Returns the sorted, deduplicated list of system-installed font family names available for reflowable
 /// documents (EPUB, FB2, MOBI, HTML, Markdown).
+///
+/// Families whose registered font files no longer exist on disk are filtered out lazily on first call and
+/// cached for the remainder of the process so startup performs zero filesystem checks.
 pub fn system_font_families() -> &'static [String] {
-    &catalog().families
+    AVAILABLE_FAMILIES.get_or_init(|| filter_existing_families(catalog()))
+}
+
+fn filter_existing_families(catalog: &Catalog) -> Vec<String> {
+    catalog
+        .families
+        .iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            catalog
+                .by_family
+                .get(&lower)
+                .is_some_and(|faces| faces.iter().any(|face| Path::new(&face.path).is_file()))
+        })
+        .cloned()
+        .collect()
 }
 
 fn catalog() -> &'static Catalog {
@@ -66,6 +89,15 @@ fn is_css_generic(lower: &str) -> bool {
     )
 }
 
+fn face_score(face: &FontFace, bold: bool, italic: bool) -> i32 {
+    let exact_bold = i32::from(face.bold == bold);
+    let exact_italic = i32::from(face.italic == italic);
+    let regular_fallback = i32::from(!face.bold && !face.italic);
+    let plain = i32::from(face.plain_weight);
+    // Priority: exact bold+italic > exact bold > exact italic > plain weight > regular face.
+    (exact_bold + exact_italic) * 16 + exact_bold * 4 + plain * 2 + regular_fallback
+}
+
 /// Resolves `(family, bold, italic)` to a `(path, face_index)` from `catalog`.
 fn resolve_in<'a>(
     catalog: &'a Catalog,
@@ -85,15 +117,31 @@ fn resolve_in<'a>(
         return None;
     }
     let faces = catalog.by_family.get(&lower)?;
-    let best = faces.iter().max_by_key(|face| {
-        let exact_bold = i32::from(face.bold == bold);
-        let exact_italic = i32::from(face.italic == italic);
-        let regular_fallback = i32::from(!face.bold && !face.italic);
-        let plain = i32::from(face.plain_weight);
-        // Priority: exact bold+italic > exact bold > exact italic > plain weight > regular face.
-        (exact_bold + exact_italic) * 16 + exact_bold * 4 + plain * 2 + regular_fallback
-    })?;
-    Some((best.path.as_str(), best.face_index))
+    let cache_key = (lower, bold, italic);
+    if let Ok(cache) = catalog.resolved.read()
+        && let Some(&cached) = cache.get(&cache_key)
+    {
+        return cached
+            .and_then(|idx| faces.get(idx))
+            .map(|face| (face.path.as_str(), face.face_index));
+    }
+
+    let mut ranked: Vec<(i32, usize)> = faces
+        .iter()
+        .enumerate()
+        .map(|(idx, face)| (face_score(face, bold, italic), idx))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    let winner = ranked
+        .into_iter()
+        .find_map(|(_, idx)| Path::new(&faces[idx].path).is_file().then_some(idx));
+
+    if let Ok(mut cache) = catalog.resolved.write() {
+        cache.insert(cache_key, winner);
+    }
+    winner
+        .and_then(|idx| faces.get(idx))
+        .map(|face| (face.path.as_str(), face.face_index))
 }
 
 /// C callback registered with `ex_set_system_font_lookup`.
@@ -242,9 +290,6 @@ fn register_entry(
     let Some(path_str) = path.to_str() else {
         return;
     };
-    if !path.is_file() {
-        return;
-    }
 
     let cleaned = strip_format_tag(raw_name);
     if cleaned.is_empty() {
@@ -288,6 +333,7 @@ fn build_catalog() -> Catalog {
     Catalog {
         families,
         by_family,
+        resolved: RwLock::new(HashMap::new()),
     }
 }
 
@@ -452,6 +498,67 @@ mod tests {
         assert!(is_css_generic("sans-serif"));
         assert!(is_css_generic("monospace"));
         assert!(!is_css_generic("georgia"));
+    }
+
+    #[test]
+    fn filters_ghost_families_and_caches_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia-mupdf-system-fonts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp font dir");
+
+        let real_regular = dir.join("RealFont.ttf");
+        let missing_bold = dir.join("RealFontBold.ttf");
+        let ghost_file = dir.join("GhostFont.ttf");
+        std::fs::write(&real_regular, b"stub").expect("write stub font");
+
+        let mut display_names = BTreeMap::new();
+        let mut by_family = HashMap::new();
+        register_entry(
+            &mut display_names,
+            &mut by_family,
+            "RealFont (TrueType)",
+            &real_regular,
+        );
+        register_entry(
+            &mut display_names,
+            &mut by_family,
+            "RealFont Bold (TrueType)",
+            &missing_bold,
+        );
+        register_entry(
+            &mut display_names,
+            &mut by_family,
+            "GhostFont (TrueType)",
+            &ghost_file,
+        );
+
+        let catalog = Catalog {
+            families: display_names.into_values().collect(),
+            by_family,
+            resolved: RwLock::new(HashMap::new()),
+        };
+
+        assert_eq!(filter_existing_families(&catalog), vec!["RealFont"]);
+        assert_eq!(resolve_in(&catalog, "GhostFont", false, false), None);
+
+        // Bold face file does not exist; falls back to existing Regular face and caches the hit.
+        let resolved_first = resolve_in(&catalog, "RealFont", true, false);
+        assert_eq!(
+            resolved_first,
+            Some((real_regular.to_str().expect("utf8 path"), 0))
+        );
+
+        // Remove the file on disk; memoized lookup must still return the cached entry without stat'ing.
+        std::fs::remove_file(&real_regular).expect("remove stub font");
+        assert_eq!(
+            resolve_in(&catalog, "RealFont", true, false),
+            resolved_first
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

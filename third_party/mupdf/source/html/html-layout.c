@@ -500,24 +500,59 @@ static void layout_line(fz_context *ctx, float indent, float page_w, float line_
 	fz_html_flow **reorder;
 	unsigned int min_level, max_level;
 
-	/* Count the number of nodes on the line */
-	for(i = 0, n = 0, node = start; node != end; node = node->next)
+	if (!start || start == end)
+		return;
+
+	/* Count the number of nodes and expandable space width on the line */
 	{
-		n++;
-		if (node->type == FLOW_SPACE && node->expand && !node->breaks_line)
-			i++;
-		else if (slop > 0 && is_cjk_gap(node, end))
-			i++;
+		float total_space_w = 0;
+		for(i = 0, n = 0, node = start; node != end; node = node->next)
+		{
+			n++;
+			if (node->type == FLOW_SPACE && node->expand && !node->breaks_line)
+			{
+				i++;
+				total_space_w += node->w;
+			}
+			else if (slop > 0 && is_cjk_gap(node, end))
+			{
+				i++;
+				total_space_w += node->box->s.layout.em * 0.25f;
+			}
+		}
+
+		if (align == TA_JUSTIFY)
+		{
+			if (i == 0)
+			{
+				justify = 0;
+			}
+			else if (slop < 0)
+			{
+				/* Allow controlled TeX/Typst space shrinking up to -33.3% without overlapping words. */
+				float min_justify = (total_space_w > 0) ? (-0.333f * (total_space_w / i)) : 0;
+				justify = slop / i;
+				if (justify < min_justify)
+					justify = min_justify;
+			}
+			else if (total_space_w > 0 && slop > total_space_w * 4.5f)
+			{
+				/* Prevent extreme whitespace rivers on lines with a single huge unbreakable token. */
+				justify = 0;
+			}
+			else
+			{
+				justify = slop / i;
+			}
+		}
+		else if (align == TA_RIGHT)
+			x += slop;
+		else if (align == TA_CENTER)
+			x += slop / 2;
 	}
 
-	if (align == TA_JUSTIFY)
-	{
-		justify = slop / (i ? i : 1);
-	}
-	else if (align == TA_RIGHT)
-		x += slop;
-	else if (align == TA_CENTER)
-		x += slop / 2;
+	if (n == 0 || !start)
+		return;
 
 	/* We need a block to hold the node pointers while we reorder */
 	reorder = fz_malloc_array(ctx, n, fz_html_flow*);
@@ -1033,6 +1068,562 @@ static void position_absolute_inlines(fz_context *ctx, layout_data *ld, fz_html_
 	}
 }
 
+enum {
+	KP_START = 0,
+	KP_SPACE = 1,
+	KP_SBREAK = 2,
+	KP_SHYPHEN = 3,
+	KP_END = 4
+};
+
+typedef struct kp_break {
+	fz_html_flow *node;      /* Break node itself (NULL for KP_START or end-of-flow KP_END). */
+	fz_html_flow *next_node; /* First node of the line starting after this break. */
+	float cum_w;             /* Natural width before this break (excluding unbroken SHYPHEN). */
+	float cum_sp;            /* Expandable space width before this break. */
+	int cum_cjk;             /* CJK gap count before this break. */
+	float after_w;           /* Natural width after passing this break unbroken. */
+	float after_sp;          /* Expandable space width after passing this break unbroken. */
+	int after_cjk;           /* CJK gap count after passing this break unbroken. */
+	float brk_w;             /* Width added when breaking here (hyphen width for KP_SHYPHEN). */
+	unsigned char kind;
+} kp_break;
+
+static int kp_fitness_class(float r)
+{
+	if (r < -0.5f) return 0;
+	if (r <= 0.5f) return 1;
+	if (r <= 1.0f) return 2;
+	return 3;
+}
+
+/* Typst-parity Knuth-Plass optimal paragraph line-breaking for justified flows.
+ * Returns 1 if the flow was laid out completely (or paused on page end via restarter),
+ * or 0 to fall back to MuPDF's greedy line breaker. */
+static int layout_flow_knuth_plass(
+	fz_context *ctx,
+	layout_data *ld,
+	fz_html_box *box,
+	float initial_indent,
+	float bounds_w,
+	int align,
+	int justify_align,
+	fz_html_flow *start_flow,
+	fz_html_restarter *restart)
+{
+	const int MAX_BREAKS = 4096;
+	const float INF_COST = 1e30f;
+	const float HYPH_PENALTY = 50.0f;
+	const float SBREAK_PENALTY = 25.0f;
+	const float CONSECUTIVE_HYPH_DEMERIT = 3000.0f;
+	const float FINAL_HYPH_DEMERIT = 3000.0f;
+	const float FITNESS_DEMERIT = 3000.0f;
+	const float RUNT_DEMERIT = 1000.0f;
+	float em = box->s.layout.em > 0 ? box->s.layout.em : 12.0f;
+	fz_html_flow *seg_start = box->u.flow.head;
+	float seg_indent = initial_indent;
+	int skipping = (start_flow != NULL);
+	kp_break *brks = NULL;
+	int brks_cap = 0;
+	float *dp_cost = NULL;
+	int *dp_prev_brk = NULL;
+	unsigned char *dp_prev_st = NULL;
+	int dp_cap = 0;
+	int *path = NULL;
+	int path_cap = 0;
+	int handled = 1;
+
+	if (bounds_w <= 1.0f || align != TA_JUSTIFY)
+		return 0;
+	if (restart && (restart->flags & FZ_HTML_RESTARTER_FLAGS_NO_OVERFLOW))
+		return 0;
+
+	/* Quick pre-check:
+	 * 1) If any single unbreakable word exceeds bounds_w and overflow-wrap is enabled,
+	 *    let MuPDF's greedy loop handle break_word_for_overflow_wrap cleanly.
+	 * 2) If any <br>-separated segment exceeds MAX_BREAKS, fall back to greedy before
+	 *    flushing any segment so we never partially flush and double-layout. */
+	{
+		fz_html_flow *scan;
+		int seg_breaks = 2; /* KP_START + KP_END */
+		for (scan = box->u.flow.head; scan; scan = scan->next)
+		{
+			if (scan->type == FLOW_WORD && scan->w > bounds_w
+				&& !scan->atomic && scan->box->style->overflow_wrap == OVERFLOW_WRAP_BREAK_WORD)
+				return 0;
+			if (scan->type == FLOW_BREAK)
+			{
+				seg_breaks = 2;
+				continue;
+			}
+			if ((scan->type == FLOW_SPACE || scan->type == FLOW_SHYPHEN || scan->type == FLOW_SBREAK)
+				&& scan->next && scan->next->type != FLOW_BREAK)
+			{
+				seg_breaks++;
+				if (seg_breaks > MAX_BREAKS)
+					return 0;
+			}
+		}
+	}
+
+	fz_var(brks);
+	fz_var(dp_cost);
+	fz_var(dp_prev_brk);
+	fz_var(dp_prev_st);
+	fz_var(path);
+
+	fz_try(ctx)
+	{
+		while (seg_start)
+		{
+			fz_html_flow *seg_end = seg_start;
+			fz_html_flow *node;
+			int m = 0;
+			float run_w = 0;
+			float run_sp = 0;
+			int run_cjk = 0;
+			int solved = 0;
+			int pass;
+			int best_st = -1;
+			float best_final = INF_COST;
+			int num_lines = 0;
+			int li;
+
+			while (seg_end && seg_end->type != FLOW_BREAK)
+				seg_end = seg_end->next;
+
+			/* Count interior break opportunities in this sub-paragraph (never emit a break
+			 * for a trailing break node whose next == seg_end). */
+			m = 1; /* index 0 = KP_START */
+			for (node = seg_start; node != seg_end; node = node->next)
+			{
+				if ((node->type == FLOW_SPACE || node->type == FLOW_SHYPHEN || node->type == FLOW_SBREAK)
+					&& node->next != seg_end)
+					m++;
+			}
+			m++; /* final index M = KP_END */
+
+			if (m > brks_cap)
+			{
+				fz_free(ctx, brks);
+				brks = NULL;
+				brks = fz_malloc_array(ctx, m, kp_break);
+				brks_cap = m;
+			}
+			if (m > dp_cap)
+			{
+				fz_free(ctx, dp_cost);
+				dp_cost = NULL;
+				fz_free(ctx, dp_prev_brk);
+				dp_prev_brk = NULL;
+				fz_free(ctx, dp_prev_st);
+				dp_prev_st = NULL;
+				dp_cost = fz_malloc_array(ctx, m * 8, float);
+				dp_prev_brk = fz_malloc_array(ctx, m * 8, int);
+				dp_prev_st = fz_malloc_array(ctx, m * 8, unsigned char);
+				dp_cap = m;
+			}
+			if (m > path_cap)
+			{
+				fz_free(ctx, path);
+				path = NULL;
+				path = fz_malloc_array(ctx, m, int);
+				path_cap = m;
+			}
+
+			/* Populate prefix-sum break table. */
+			brks[0].node = NULL;
+			brks[0].next_node = seg_start;
+			brks[0].cum_w = 0;
+			brks[0].cum_sp = 0;
+			brks[0].cum_cjk = 0;
+			brks[0].after_w = 0;
+			brks[0].after_sp = 0;
+			brks[0].after_cjk = 0;
+			brks[0].brk_w = 0;
+			brks[0].kind = KP_START;
+
+			{
+				int k = 1;
+				for (node = seg_start; node != seg_end; node = node->next)
+				{
+					if (node->type == FLOW_SPACE)
+					{
+						if (node->next != seg_end)
+						{
+							brks[k].node = node;
+							brks[k].next_node = node->next;
+							brks[k].cum_w = run_w;
+							brks[k].cum_sp = run_sp;
+							brks[k].cum_cjk = run_cjk;
+							brks[k].brk_w = 0;
+							brks[k].kind = KP_SPACE;
+							run_w += node->w;
+							if (node->expand)
+								run_sp += node->w;
+							brks[k].after_w = run_w;
+							brks[k].after_sp = run_sp;
+							brks[k].after_cjk = run_cjk;
+							k++;
+						}
+						else
+						{
+							run_w += node->w;
+							if (node->expand)
+								run_sp += node->w;
+						}
+					}
+					else if (node->type == FLOW_SHYPHEN)
+					{
+						if (node->next != seg_end)
+						{
+							brks[k].node = node;
+							brks[k].next_node = node->next;
+							brks[k].cum_w = run_w;
+							brks[k].cum_sp = run_sp;
+							brks[k].cum_cjk = run_cjk;
+							brks[k].brk_w = node->w;
+							brks[k].kind = KP_SHYPHEN;
+							brks[k].after_w = run_w;
+							brks[k].after_sp = run_sp;
+							brks[k].after_cjk = run_cjk;
+							k++;
+						}
+					}
+					else if (node->type == FLOW_SBREAK)
+					{
+						if (node->next != seg_end)
+						{
+							brks[k].node = node;
+							brks[k].next_node = node->next;
+							brks[k].cum_w = run_w;
+							brks[k].cum_sp = run_sp;
+							brks[k].cum_cjk = run_cjk;
+							brks[k].brk_w = 0;
+							brks[k].kind = KP_SBREAK;
+							if (is_cjk_gap(node, seg_end))
+								run_cjk++;
+							brks[k].after_w = run_w;
+							brks[k].after_sp = run_sp;
+							brks[k].after_cjk = run_cjk;
+							k++;
+						}
+					}
+					else
+					{
+						run_w += node->w;
+					}
+				}
+				brks[k].node = seg_end;
+				brks[k].next_node = seg_end ? seg_end->next : NULL;
+				brks[k].cum_w = run_w;
+				brks[k].cum_sp = run_sp;
+				brks[k].cum_cjk = run_cjk;
+				brks[k].after_w = run_w;
+				brks[k].after_sp = run_sp;
+				brks[k].after_cjk = run_cjk;
+				brks[k].brk_w = 0;
+				brks[k].kind = KP_END;
+				m = k; /* M is the index of KP_END */
+			}
+
+			/* Multi-pass Knuth-Plass DP: tight -> relaxed -> emergency. */
+			for (pass = 0; pass < 3 && !solved; pass++)
+			{
+				float max_r = (pass == 0) ? 2.0f : (pass == 1) ? 5.0f : 1e6f;
+				int allow_overfull = (pass == 2);
+				int i, j, st;
+
+				for (i = 0; i <= m; i++)
+				{
+					for (st = 0; st < 8; st++)
+					{
+						dp_cost[i * 8 + st] = INF_COST;
+						dp_prev_brk[i * 8 + st] = -1;
+						dp_prev_st[i * 8 + st] = 0;
+					}
+				}
+				dp_cost[0 * 8 + (1 * 2 + 0)] = 0.0f;
+
+				for (j = 1; j <= m; j++)
+				{
+					int cur_hyph = (brks[j].kind == KP_SHYPHEN) ? 1 : 0;
+					float penalty = (brks[j].kind == KP_SHYPHEN) ? HYPH_PENALTY
+						: (brks[j].kind == KP_SBREAK) ? SBREAK_PENALTY : 0.0f;
+
+					for (i = j - 1; i >= 0; i--)
+					{
+						float line_ind = (i == 0) ? seg_indent : 0.0f;
+						float nat_w = line_ind + (brks[j].cum_w - brks[i].after_w) + brks[j].brk_w;
+						float sp_w = brks[j].cum_sp - brks[i].after_sp;
+						int cjk_n = brks[j].cum_cjk - brks[i].after_cjk;
+						float stretch = sp_w * 0.5f + cjk_n * (em * 0.25f);
+						float shrink = sp_w * 0.333f;
+						float slop = bounds_w - nat_w;
+						float r;
+						int overfull = 0;
+						int cur_fit;
+						float badness, base_demerit;
+
+						if (nat_w - shrink > bounds_w + 0.01f)
+						{
+							if (allow_overfull && i == j - 1)
+							{
+								overfull = 1;
+								r = -1.0f;
+							}
+							else
+							{
+								if (seg_indent >= 0 && nat_w - shrink > bounds_w + em * 2.0f)
+									break;
+								continue;
+							}
+						}
+						else if (j == m)
+						{
+							/* Last line of sub-paragraph: naturally ragged unless overfull. */
+							if (slop < -0.01f)
+							{
+								if (allow_overfull && i == j - 1)
+								{
+									overfull = 1;
+									r = -1.0f;
+								}
+								else
+								{
+									if (seg_indent >= 0 && nat_w > bounds_w + em * 2.0f)
+										break;
+									continue;
+								}
+							}
+							else
+							{
+								r = 0.0f;
+							}
+						}
+						else if (slop >= -0.01f)
+						{
+							if (slop <= 0.0f)
+							{
+								r = 0.0f;
+							}
+							else if (stretch > 0.001f)
+							{
+								r = slop / stretch;
+							}
+							else if (slop <= 0.5f)
+							{
+								r = 0.0f;
+							}
+							else if (pass == 2)
+							{
+								r = 10.0f + slop / em;
+							}
+							else
+							{
+								continue;
+							}
+						}
+						else
+						{
+							r = (shrink > 0.001f) ? (slop / shrink) : -2.0f;
+						}
+
+						if (!overfull && (r < -1.001f || r > max_r))
+						{
+							if (allow_overfull && i == j - 1)
+							{
+								overfull = 1;
+								r = -1.0f;
+							}
+							else
+							{
+								continue;
+							}
+						}
+
+						cur_fit = overfull ? 0 : kp_fitness_class(r);
+						if (overfull)
+						{
+							badness = 10000.0f;
+						}
+						else
+						{
+							float ar = fabsf(r);
+							badness = 100.0f * ar * ar * ar;
+							if (badness > 10000.0f)
+								badness = 10000.0f;
+						}
+
+						{
+							float term = 10.0f + badness + penalty;
+							base_demerit = term * term;
+							if (overfull)
+								base_demerit += 1e9f;
+							if (j == m && i > 0 && nat_w < bounds_w * 0.15f)
+								base_demerit += RUNT_DEMERIT;
+						}
+
+						{
+							int dst_st = cur_fit * 2 + cur_hyph;
+							float *dst_c = &dp_cost[j * 8 + dst_st];
+							for (st = 0; st < 8; st++)
+							{
+								float prev_c = dp_cost[i * 8 + st];
+								float total;
+								int prev_fit, prev_hyph;
+								if (prev_c >= INF_COST * 0.5f)
+									continue;
+								prev_fit = st >> 1;
+								prev_hyph = st & 1;
+								total = prev_c + base_demerit;
+								if (prev_hyph && cur_hyph)
+									total += CONSECUTIVE_HYPH_DEMERIT;
+								if (j == m && prev_hyph)
+									total += FINAL_HYPH_DEMERIT;
+								if (prev_fit - cur_fit > 1 || cur_fit - prev_fit > 1)
+									total += FITNESS_DEMERIT;
+								if (total < *dst_c)
+								{
+									*dst_c = total;
+									dp_prev_brk[j * 8 + dst_st] = i;
+									dp_prev_st[j * 8 + dst_st] = (unsigned char)st;
+								}
+							}
+						}
+					}
+				}
+
+				best_st = -1;
+				best_final = INF_COST;
+				for (st = 0; st < 8; st++)
+				{
+					if (dp_cost[m * 8 + st] < best_final)
+					{
+						best_final = dp_cost[m * 8 + st];
+						best_st = st;
+					}
+				}
+				if (best_st >= 0 && best_final < INF_COST * 0.5f)
+					solved = 1;
+			}
+
+			if (!solved)
+			{
+				handled = 0;
+				break;
+			}
+
+			/* Reconstruct chosen break indices in forward order. */
+			{
+				int cur_b = m;
+				int cur_s = best_st;
+				int rev_n = 0;
+				while (cur_b > 0)
+				{
+					int pb = dp_prev_brk[cur_b * 8 + cur_s];
+					int ps = dp_prev_st[cur_b * 8 + cur_s];
+					path[rev_n++] = cur_b;
+					cur_b = pb;
+					cur_s = ps;
+				}
+				for (li = 0; li < rev_n / 2; li++)
+				{
+					int tmp = path[li];
+					path[li] = path[rev_n - 1 - li];
+					path[rev_n - 1 - li] = tmp;
+				}
+				num_lines = rev_n;
+			}
+
+			/* Flush each chosen line, skipping lines before start_flow when restarting across pages. */
+			{
+				int prev_idx = 0;
+				for (li = 0; li < num_lines; li++)
+				{
+					int end_idx = path[li];
+					fz_html_flow *line_start = brks[prev_idx].next_node;
+					fz_html_flow *line_end = brks[end_idx].next_node;
+					float line_ind = (prev_idx == 0) ? seg_indent : 0.0f;
+					float line_w = line_ind + (brks[end_idx].cum_w - brks[prev_idx].after_w) + brks[end_idx].brk_w;
+					int is_last = (end_idx == m);
+					int line_align = is_last ? justify_align : align;
+
+					if (line_start == line_end)
+					{
+						prev_idx = end_idx;
+						continue;
+					}
+
+					if (skipping)
+					{
+						if (line_start == start_flow)
+						{
+							skipping = 0;
+						}
+						else
+						{
+							/* Also check if start_flow sits inside this line (safety). */
+							fz_html_flow *probe;
+							for (probe = line_start; probe && probe != line_end; probe = probe->next)
+							{
+								if (probe == start_flow)
+								{
+									fz_html_flow *p;
+									line_start = start_flow;
+									line_ind = 0.0f;
+									line_w = 0.0f;
+									for (p = start_flow; p && p != line_end; p = p->next)
+									{
+										if (p == brks[end_idx].node)
+											line_w += brks[end_idx].brk_w;
+										else if (p->type != FLOW_SHYPHEN && p->type != FLOW_SBREAK && p->type != FLOW_BREAK)
+											line_w += p->w;
+									}
+									skipping = 0;
+									break;
+								}
+							}
+							if (skipping)
+							{
+								prev_idx = end_idx;
+								continue;
+							}
+						}
+					}
+
+					if (brks[end_idx].node)
+						brks[end_idx].node->breaks_line = 1;
+
+					if (box->markup_dir == FZ_BIDI_RTL)
+						line_ind = 0;
+
+					if (flush_line(ctx, box, ld, line_w, line_align, line_ind, line_start, line_end, restart))
+						goto done;
+
+					prev_idx = end_idx;
+				}
+			}
+
+			seg_start = seg_end ? seg_end->next : NULL;
+			seg_indent = 0;
+		}
+	done:;
+	}
+	fz_always(ctx)
+	{
+		fz_free(ctx, brks);
+		fz_free(ctx, dp_cost);
+		fz_free(ctx, dp_prev_brk);
+		fz_free(ctx, dp_prev_st);
+		fz_free(ctx, path);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+
+	return handled;
+}
+
 static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_html_box *top)
 {
 	fz_html_flow *node, *line, *candidate, *desperate;
@@ -1201,6 +1792,25 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 	desperate_w = 0;
 	bounds_w = ld->bounds[R] - ld->bounds[L];
 
+	if (align == TA_JUSTIFY)
+	{
+		float full_indent = box->is_first_flow
+			? fz_from_css_number(top->style->text_indent, em, ld->bounds[R] - ld->bounds[L], 0)
+			: 0;
+		if (layout_flow_knuth_plass(ctx, ld, box, full_indent, bounds_w, align, justify_align, start_flow, restart))
+		{
+			if (!restart || !restart->end)
+			{
+				position_absolute_inlines(ctx, ld, box);
+				ld->used[T] = box->s.layout.y;
+				ld->used[R] = box->s.layout.x + box->s.layout.w;
+				ld->used[B] = box->s.layout.b;
+				ld->used[L] = box->s.layout.x;
+			}
+			return;
+		}
+	}
+
 	/* Now collate the measured nodes into a line. */
 	while (node)
 	{
@@ -1245,9 +1855,12 @@ static void layout_flow(fz_context *ctx, layout_data *ld, fz_html_box *box, fz_h
 			break;
 
 		case FLOW_SHYPHEN:
-			// default width if broken, zero width if unbroken
-			candidate = node;
-			candidate_w = line_w + node->w;
+			// default width if broken, zero width if unbroken; only select as fitting candidate if hyphen fits
+			if (!candidate || line_w + node->w <= bounds_w)
+			{
+				candidate = node;
+				candidate_w = line_w + node->w;
+			}
 			break;
 		}
 
@@ -2300,8 +2913,16 @@ static float largest_min_width(fz_context *ctx, fz_html_box *box)
 	{
 		fz_html_flow *flow;
 		for (flow = box->u.flow.head; flow; flow = flow->next)
-			if (flow->w > r_min)
-				r_min = flow->w;
+		{
+			float w;
+			if (flow->type == FLOW_SHYPHEN)
+				continue;
+			w = flow->w;
+			if (flow->next && flow->next->type == FLOW_SHYPHEN)
+				w += flow->next->w;
+			if (w > r_min)
+				r_min = w;
+		}
 	}
 	else
 	{
@@ -2332,7 +2953,8 @@ static float largest_max_width(fz_context *ctx, fz_html_box *box)
 		float max = 0;
 		for (flow = box->u.flow.head; flow; flow = flow->next)
 		{
-			max += flow->w;
+			if (flow->type != FLOW_SHYPHEN)
+				max += flow->w;
 			if (flow->type == FLOW_BREAK)
 			{
 				if (max > r_max)

@@ -1305,6 +1305,7 @@ unsafe extern "C" {
         margin_bottom: f32,
         font_size: f32,
         page_numbers: ::core::ffi::c_int,
+        footer_font_family: *const ::core::ffi::c_char,
         out: *mut *mut fz_buffer,
         err: *mut ex_error,
     ) -> ::core::ffi::c_int;

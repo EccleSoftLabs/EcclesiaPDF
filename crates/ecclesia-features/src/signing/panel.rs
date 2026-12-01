@@ -158,7 +158,7 @@ pub fn extract_signed_revision(
         ));
     }
     let mut rev = pdf_bytes[..sig.covered_revision_end].to_vec();
-    // Blank out the signature's own /Contents hex payload? No — in PDF, the signed revision already
+    // Blank out the signature's own /Contents hex payload? No: in PDF, the signed revision already
     // includes the /Contents placeholder/value at that revision; returning the exact revision prefix
     // ending at %%EOF opens identically in MuPDF and Acrobat.
     if !rev.ends_with(b"\n") {

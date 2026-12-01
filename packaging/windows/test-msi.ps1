@@ -155,7 +155,9 @@ try {
             $owRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$ext\OpenWithProgids" -and $_.Name -eq $expectedProgId } | Select-Object -First 1
             Assert-True ($null -ne $owRow) "Missing Software\Classes\$ext\OpenWithProgids entry for $expectedProgId"
             $iconRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$expectedProgId\DefaultIcon" -and $_.Name -eq '' } | Select-Object -First 1
-            Assert-True ($null -ne $iconRow -and $iconRow.Value -match '^\[INSTALLDIR\]ecclesiapdf\.exe,-\d+$') "Missing Tango DefaultIcon resource for $expectedProgId"
+            Assert-True ($null -ne $iconRow -and $iconRow.Value -match '^"\[INSTALLDIR\]ecclesiapdf\.exe",-\d+$') "Missing quoted Tango DefaultIcon resource for $expectedProgId"
+            $progAppRow = $regRows | Where-Object { $_.Key -eq "Software\Classes\$expectedProgId\Application" -and $_.Name -eq 'ApplicationName' } | Select-Object -First 1
+            Assert-True ($null -ne $progAppRow -and $progAppRow.Value -eq 'Ecclesia PDF') "Missing ProgID ApplicationName for $expectedProgId"
             $supRow = $regRows | Where-Object { $_.Key -eq 'Software\Classes\Applications\ecclesiapdf.exe\SupportedTypes' -and $_.Name -eq $ext } | Select-Object -First 1
             Assert-True ($null -ne $supRow) "Missing Applications\ecclesiapdf.exe\SupportedTypes entry for $ext"
             $ctxVerb = $regRows | Where-Object { $_.Key -eq "Software\Classes\SystemFileAssociations\$ext\shell\EcclesiaPDF.Open" -and $_.Name -eq '' } | Select-Object -First 1
@@ -307,11 +309,13 @@ try {
         # Verify ControlEvent targets (dialogs, custom actions, standard browse events)
         $customActions = @{}
         foreach ($r in (Read-Table 'CustomAction' @('Action', 'Type'))) { $customActions[$r.Action] = [int]$r.Type }
-        Assert-True ($customActions.ContainsKey('OpenDefaultApps') -and $customActions['OpenDefaultApps'] -eq 226) "CustomAction OpenDefaultApps missing or not Type 226"
+        Assert-True ($customActions.ContainsKey('RefreshShell') -and $customActions['RefreshShell'] -eq 98) "CustomAction RefreshShell missing or not Type 98"
+        Assert-True ($customActions.ContainsKey('OpenDefaultApps') -and $customActions['OpenDefaultApps'] -eq 226) "CustomAction OpenDefaultApps missing or not Type 226 (async, ignore exit)"
         Assert-True ($customActions.ContainsKey('StopRunningApp') -and $customActions['StopRunningApp'] -eq 98) "CustomAction StopRunningApp missing or not Type 98 (sync, ignore exit)"
         $execSeq = @{}
         foreach ($r in (Read-Table 'InstallExecuteSequence' @('Action', 'Sequence'))) { $execSeq[$r.Action] = [int]$r.Sequence }
         Assert-True ($execSeq.ContainsKey('StopRunningApp') -and $execSeq.ContainsKey('InstallValidate') -and $execSeq['StopRunningApp'] -lt $execSeq['InstallValidate']) "StopRunningApp must run in InstallExecuteSequence before InstallValidate"
+        Assert-True ($execSeq.ContainsKey('RefreshShell') -and $execSeq.ContainsKey('InstallFinalize') -and $execSeq['RefreshShell'] -gt $execSeq['InstallFinalize']) "RefreshShell must run in InstallExecuteSequence after InstallFinalize"
         $adminSeq = @{}
         foreach ($r in (Read-Table 'AdminExecuteSequence' @('Action', 'Sequence'))) { $adminSeq[$r.Action] = [int]$r.Sequence }
         Assert-True (-not $adminSeq.ContainsKey('StopRunningApp')) "AdminExecuteSequence must not run StopRunningApp"

@@ -21,8 +21,8 @@ use nsh_core::prelude::*;
 use super::group_dialog::color_name;
 use super::model::Tab;
 use super::{
-    GroupColor, GroupId, TAB_STYLE, TabId, TabState, TabStyle, Tabs, min_width_px,
-    tab_font_size_px, tab_height_px,
+    GroupColor, GroupId, TAB_STYLE, TAB_UNSAVED_ICON, TabId, TabState, TabStyle, Tabs,
+    UnsavedTabIcon, min_width_px, tab_font_size_px, tab_height_px,
 };
 use crate::commands::{self, CommandId};
 use crate::editing::Editing;
@@ -33,10 +33,10 @@ use crate::workspaces::Workspaces;
 const PINNED_TAB_WIDTH: f32 = 44.0;
 /// Maximum number of tab buttons mounted concurrently in the strip so 300+ open tabs stay O(1).
 const MAX_STRIP_TABS: usize = 20;
-/// Horizontal gap between tabs in Vivaldi pill mode (logical pixels).
-const VIVALDI_TAB_GAP: f32 = 4.0;
-/// Horizontal gap between tabs in Chrome tab mode (logical pixels).
-const CHROME_TAB_GAP: f32 = 2.0;
+/// Horizontal gap between tabs in D1 Capsules pill mode (logical pixels).
+const CAPSULES_TAB_GAP: f32 = 3.0;
+/// Horizontal gap between tabs in blended modes (D2 Proton, D3 Fluid, D5 IndigoTrack).
+const BLENDED_TAB_GAP: f32 = 0.0;
 /// Minimum horizontal pointer travel before a left-button press becomes a tab reorder drag.
 const DRAG_START_THRESHOLD_PX: f32 = 6.0;
 /// Fraction of one tab slot stride the pointer must cross before stepping one slot (prevents ping-pong).
@@ -55,8 +55,8 @@ struct TabDrag {
 fn tab_slot_stride(pinned: bool, min_tab_px: f32, style: TabStyle) -> f32 {
     let width = if pinned { PINNED_TAB_WIDTH } else { min_tab_px };
     let gap = match style {
-        TabStyle::Vivaldi => VIVALDI_TAB_GAP,
-        TabStyle::Chrome => CHROME_TAB_GAP,
+        TabStyle::Capsules => CAPSULES_TAB_GAP,
+        TabStyle::Proton | TabStyle::Fluid | TabStyle::IndigoTrack => BLENDED_TAB_GAP,
     };
     width + gap
 }
@@ -85,6 +85,14 @@ fn compute_drag_steps(delta_x: f32, slot_stride: f32) -> (isize, f32) {
 }
 
 const HOME_ICON_SVG: &[u8] = include_bytes!("../../assets/icons/home.svg");
+const UNSAVED_AMBER_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-unsaved-warning-amber.svg");
+const UNSAVED_CRIMSON_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-unsaved-warning-crimson.svg");
+const UNSAVED_PENCIL_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-unsaved-pencil.svg");
+const UNSAVED_MODIFIED_PAGE_SVG: &[u8] =
+    include_bytes!("../../assets/icons/tango/tango-unsaved-modified-page.svg");
 
 pub(crate) fn home_icon_src() -> String {
     static SRC: OnceLock<String> = OnceLock::new();
@@ -97,6 +105,29 @@ pub(crate) fn home_icon_src() -> String {
     .clone()
 }
 
+/// Cached full-color base64 SVG data URI for the chosen Tango-style unsaved-annotation tab badge.
+pub(crate) fn unsaved_icon_src(icon: UnsavedTabIcon) -> &'static str {
+    fn encode(slot: &'static OnceLock<String>, bytes: &[u8]) -> &'static str {
+        slot.get_or_init(|| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        })
+        .as_str()
+    }
+    static AMBER: OnceLock<String> = OnceLock::new();
+    static CRIMSON: OnceLock<String> = OnceLock::new();
+    static PENCIL: OnceLock<String> = OnceLock::new();
+    static PAGE: OnceLock<String> = OnceLock::new();
+    match icon {
+        UnsavedTabIcon::AmberWarning => encode(&AMBER, UNSAVED_AMBER_SVG),
+        UnsavedTabIcon::CrimsonWarning => encode(&CRIMSON, UNSAVED_CRIMSON_SVG),
+        UnsavedTabIcon::GoldPencil => encode(&PENCIL, UNSAVED_PENCIL_SVG),
+        UnsavedTabIcon::ModifiedPage => encode(&PAGE, UNSAVED_MODIFIED_PAGE_SVG),
+    }
+}
+
 /// Shared strip handles passed to each tab item in the strip.
 #[derive(Clone, Copy)]
 struct TabStripCx {
@@ -106,6 +137,7 @@ struct TabStripCx {
     editing: Editing,
     workspaces: Workspaces,
     drag: Signal<Option<TabDrag>>,
+    strip_items: Memo<(Vec<Item>, usize)>,
 }
 
 /// The strip: always-accessible Home tab, horizontally scrollable O(1) window of tabs sized by
@@ -129,18 +161,34 @@ pub(crate) fn tab_strip(
         editing,
         workspaces,
         drag,
+        strip_items: strip,
     };
     let list = tabs()
         .flex_row()
         .flex_shrink(0.0)
-        .h_full()
         .style_when(
-            move || tab_style() == TabStyle::Vivaldi,
-            |s| s.items_center().gap(px(VIVALDI_TAB_GAP)),
+            move || tab_style() == TabStyle::Capsules,
+            |s| s.h_full().items_center().gap(px(CAPSULES_TAB_GAP)),
         )
         .style_when(
-            move || tab_style() == TabStyle::Chrome,
-            |s| s.items_end().gap(px(CHROME_TAB_GAP)),
+            move || tab_style() == TabStyle::Proton,
+            |s| s.h_full().items_center().gap(px(BLENDED_TAB_GAP)),
+        )
+        .style_when(
+            move || tab_style() == TabStyle::Fluid,
+            |s| s.h_full().items_end().gap(px(BLENDED_TAB_GAP)),
+        )
+        .style_when(
+            move || tab_style() == TabStyle::IndigoTrack,
+            |s| {
+                s.items_center()
+                    .gap(px(BLENDED_TAB_GAP))
+                    .self_center()
+                    .px(px(3.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(move || theme().secondary)
+            },
         )
         .child(each(
             move || strip.with(|(items, _)| items.clone()),
@@ -458,9 +506,15 @@ fn tab_view(
         editing,
         workspaces,
         drag,
+        strip_items,
     } = cx;
     let tab = computed(move || state.tabs.with(|tabs| tabs.get(id).cloned()));
     let tab_style = move || state.live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
+    let unsaved_icon = move || {
+        state
+            .live
+            .read(|s| UnsavedTabIcon::parse(s.text(TAB_UNSAVED_ICON)))
+    };
     let min_tab_px = move || state.live.read(min_width_px);
     let tab_h = move || state.live.read(tab_height_px);
     let tab_font_px = move || state.live.read(tab_font_size_px);
@@ -473,6 +527,30 @@ fn tab_view(
     });
     let shown = move || {
         !home_open.get() && state.tabs.with(|tabs| tabs.active().map(|tab| tab.id)) == Some(id)
+    };
+    let show_trailing_divider = move || {
+        if !matches!(
+            tab_style(),
+            TabStyle::Proton | TabStyle::Fluid | TabStyle::IndigoTrack
+        ) || shown()
+        {
+            return false;
+        }
+        let active_id = if home_open.get() {
+            None
+        } else {
+            state.tabs.with(|tabs| tabs.active().map(|tab| tab.id))
+        };
+        strip_items.with(|(items, _)| {
+            let Some(pos) = items.iter().position(|it| *it == Item::Tab(id)) else {
+                return false;
+            };
+            match items.get(pos + 1) {
+                Some(Item::Tab(next_id)) => Some(*next_id) != active_id,
+                Some(Item::Group(_)) => true,
+                None => false,
+            }
+        })
     };
     let multi_selected = move || state.is_selected(id);
     let pinned = move || tab.with(|tab| tab.as_ref().is_some_and(|tab| tab.pinned));
@@ -491,16 +569,21 @@ fn tab_view(
                 .map_or(Hsla::transparent_black(), |group| swatch(group.color).0)
         })
     };
-    let mode_accent = move || {
-        use_context::<crate::modes::Modes>()
-            .filter(|_| shown())
-            .map(|modes| crate::modes::accent(modes.current()))
+    let adaptive_alpha = |c: AdaptiveColor, a: f32| AdaptiveColor {
+        light: c.light.alpha(a),
+        dark: c.dark.alpha(a),
     };
-    let chrome_top_accent = move || {
-        custom_fill()
-            .map(AdaptiveColor::from)
-            .or_else(mode_accent)
-            .unwrap_or_else(|| Hsla::transparent_black().into())
+    let indigo_active_bg = AdaptiveColor {
+        light: Hsla::from(rgb(0xEC_F2FF)),
+        dark: Hsla::from(rgb(0x2E_3D6C)),
+    };
+    let indigo_active_border = AdaptiveColor {
+        light: Hsla::from(rgb(0x8C_A6E8)),
+        dark: Hsla::from(rgb(0x62_7CCE)),
+    };
+    let indigo_active_fg = AdaptiveColor {
+        light: Hsla::from(rgb(0x18_265C)),
+        dark: Hsla::from(rgb(0xE8_F0FF)),
     };
     let modifier_press = signal(false);
     let tab_view = nsh_base::tab()
@@ -520,18 +603,49 @@ fn tab_view(
         .gap(px(6.0))
         .h(move || {
             let h = tab_h();
-            px(if tab_style() == TabStyle::Chrome {
-                h + 2.0
-            } else {
-                h
+            px(match tab_style() {
+                TabStyle::Fluid => h + 3.0,
+                TabStyle::IndigoTrack => (h - 4.0).max(22.0),
+                TabStyle::Capsules | TabStyle::Proton => h,
             })
         })
+        // D1: Full-Capsule Rounded Pills (Opera / Arc style, default)
         .style_when(
-            move || tab_style() == TabStyle::Vivaldi,
+            move || tab_style() == TabStyle::Capsules,
             |s| {
-                s.pl(px(10.0))
+                s.pl(px(12.0))
+                    .pr(px(7.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(move || {
+                        if let Some(fill) = custom_fill() {
+                            fill.into()
+                        } else if shown() {
+                            theme().border
+                        } else {
+                            adaptive_alpha(theme().border, 0.35)
+                        }
+                    })
+                    .bg(move || {
+                        if shown() {
+                            theme().background
+                        } else {
+                            theme().secondary
+                        }
+                    })
+            },
+        )
+        .style_when(
+            move || tab_style() == TabStyle::Capsules && shown(),
+            |s| s.shadow_sm(),
+        )
+        // D2: Proton Floating Cards (Firefox / Zen style)
+        .style_when(
+            move || tab_style() == TabStyle::Proton,
+            |s| {
+                s.pl(px(11.0))
                     .pr(px(6.0))
-                    .rounded(px(7.0))
+                    .rounded(px(8.0))
                     .border_1()
                     .border_color(move || {
                         if let Some(fill) = custom_fill() {
@@ -546,37 +660,79 @@ fn tab_view(
                         if shown() {
                             theme().background
                         } else {
-                            theme().secondary
+                            Hsla::transparent_black().into()
                         }
                     })
             },
         )
         .style_when(
-            move || tab_style() == TabStyle::Vivaldi && has_custom_color(),
+            move || tab_style() == TabStyle::Proton && shown(),
+            |s| s.shadow_sm(),
+        )
+        // D3: Fluid Browser Fillets (Chrome Refresh / Edge style)
+        .style_when(
+            move || tab_style() == TabStyle::Fluid,
+            |s| {
+                s.pl(px(12.0))
+                    .pr(px(6.0))
+                    .rounded_t(px(10.0))
+                    .border_b(px(2.0))
+                    .border_b_color(move || {
+                        if has_group() {
+                            underline()
+                        } else {
+                            Hsla::transparent_black()
+                        }
+                    })
+                    .bg(move || {
+                        if shown() {
+                            theme().background
+                        } else {
+                            Hsla::transparent_black().into()
+                        }
+                    })
+            },
+        )
+        // D5: Pill Track + Distinct Soft-Indigo Active Capsule
+        .style_when(
+            move || tab_style() == TabStyle::IndigoTrack,
+            |s| {
+                s.pl(px(12.0))
+                    .pr(px(7.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(move || {
+                        if let Some(fill) = custom_fill() {
+                            fill.into()
+                        } else if shown() {
+                            indigo_active_border
+                        } else {
+                            Hsla::transparent_black().into()
+                        }
+                    })
+                    .bg(move || {
+                        if shown() {
+                            indigo_active_bg
+                        } else {
+                            Hsla::transparent_black().into()
+                        }
+                    })
+            },
+        )
+        .style_when(
+            move || tab_style() == TabStyle::IndigoTrack && shown(),
+            |s| s.shadow_sm(),
+        )
+        .style_when(
+            move || has_custom_color() && tab_style() != TabStyle::Capsules,
             |s| {
                 s.border_t(px(2.5))
                     .border_t_color(move || custom_fill().unwrap_or_else(Hsla::transparent_black))
             },
         )
         .style_when(
-            move || tab_style() == TabStyle::Vivaldi && has_group(),
+            move || has_group() && tab_style() != TabStyle::Fluid,
             |s| s.border_b(px(2.0)).border_b_color(underline),
-        )
-        .style_when(
-            move || tab_style() == TabStyle::Chrome,
-            |s| {
-                s.pl_3()
-                    .pr_1()
-                    .rounded_t(px(8.0))
-                    .border_t(px(2.5))
-                    .border_t_color(chrome_top_accent)
-                    .border_b(px(2.0))
-                    .border_b_color(underline)
-            },
-        )
-        .style_when(
-            move || tab_style() == TabStyle::Chrome && shown(),
-            |s| s.bg(move || theme().background),
         )
         .style_when(multi_selected, |s| {
             s.border_1().border_color(move || theme().primary)
@@ -586,19 +742,20 @@ fn tab_view(
                 .border_color(move || theme().primary)
                 .shadow_md()
         })
-        .hover(|s| s.bg(move || theme().sidebar_accent))
+        .hover(|s| {
+            s.bg(move || {
+                if shown() {
+                    if tab_style() == TabStyle::IndigoTrack {
+                        indigo_active_bg
+                    } else {
+                        theme().background
+                    }
+                } else {
+                    theme().sidebar_accent
+                }
+            })
+        })
         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(when(
-            move || tab_style() == TabStyle::Vivaldi && shown(),
-            move || {
-                view()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded_full()
-                    .flex_shrink(0.0)
-                    .bg(move || mode_accent().unwrap_or(theme().primary))
-            },
-        ))
         .child(when(has_custom_color, move || {
             view()
                 .w(px(7.0))
@@ -610,15 +767,17 @@ fn tab_view(
         .child(when(pinned, || {
             pin_mark(move || theme().sidebar_foreground)
         }))
-        .child(when(dirty, || {
-            view()
+        // Tango-style full-color unsaved-annotation badge: shown ONLY while the document has
+        // unsaved changes and disappears automatically as soon as it is saved (Ctrl+S).
+        .child(when(dirty, move || {
+            image(move || unsaved_icon_src(unsaved_icon()))
                 .label(t!("tabs.unsaved"))
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .bg(move || theme().primary)
+                .w(px(15.0))
+                .h(px(15.0))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
         }))
-        // A file that has gone: a hollow ring where the unsaved dot would be, and the name greyed (R.9).
+        // A file that has gone: a hollow ring where the unsaved icon would be, and the name greyed (R.9).
         .child(when(missing, || {
             view()
                 .label(t!("tabs.missing"))
@@ -636,9 +795,12 @@ fn tab_view(
                 .text_overflow(EllipsizeMode::Middle)
                 .text_size(move || px(tab_font_px()))
                 .font_weight(FontWeight::MEDIUM)
+                .style_when(shown, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if missing() {
                         theme().muted_foreground
+                    } else if shown() && tab_style() == TabStyle::IndigoTrack {
+                        indigo_active_fg
                     } else if shown() {
                         theme().foreground
                     } else {
@@ -736,6 +898,7 @@ fn tab_view(
             }
         })
         .flex_row()
+        .items_center()
         .w(move || {
             if pinned() {
                 px(PINNED_TAB_WIDTH)
@@ -751,7 +914,23 @@ fn tab_view(
             }
         })
         .flex_shrink(0.0)
-        .child(drag_host);
+        .child(drag_host)
+        // Soft rounded-cap vertical micro-divider between inactive tabs in blended styles
+        // (automatically hidden beside the active tab).
+        .child(when(show_trailing_divider, move || {
+            view()
+                .w(px(1.5))
+                .h(move || {
+                    px(if tab_style() == TabStyle::Fluid {
+                        12.0
+                    } else {
+                        10.0
+                    })
+                })
+                .rounded_full()
+                .flex_shrink(0.0)
+                .bg(move || adaptive_alpha(theme().border, 0.72))
+        }));
 
     context_menu()
         .trigger(trigger)
@@ -1366,14 +1545,21 @@ mod tests {
     #[test]
     fn tab_slot_stride_matches_pinned_unpinned_and_tab_style() {
         assert!(
-            (tab_slot_stride(true, 250.0, TabStyle::Vivaldi) - (PINNED_TAB_WIDTH + 4.0)).abs()
+            (tab_slot_stride(true, 250.0, TabStyle::Capsules) - (PINNED_TAB_WIDTH + 3.0)).abs()
                 < f32::EPSILON
         );
-        assert!(
-            (tab_slot_stride(true, 250.0, TabStyle::Chrome) - (PINNED_TAB_WIDTH + 2.0)).abs()
-                < f32::EPSILON
-        );
-        assert!((tab_slot_stride(false, 250.0, TabStyle::Vivaldi) - 254.0).abs() < f32::EPSILON);
-        assert!((tab_slot_stride(false, 250.0, TabStyle::Chrome) - 252.0).abs() < f32::EPSILON);
+        for blended in [TabStyle::Proton, TabStyle::Fluid, TabStyle::IndigoTrack] {
+            assert!(
+                (tab_slot_stride(true, 250.0, blended) - PINNED_TAB_WIDTH).abs() < f32::EPSILON
+            );
+            assert!((tab_slot_stride(false, 250.0, blended) - 250.0).abs() < f32::EPSILON);
+        }
+        assert!((tab_slot_stride(false, 250.0, TabStyle::Capsules) - 253.0).abs() < f32::EPSILON);
+        for icon in UnsavedTabIcon::ALL {
+            assert!(
+                unsaved_icon_src(icon).starts_with("data:image/svg+xml;base64,"),
+                "Tango unsaved icon {icon:?} must embed valid base64 SVG"
+            );
+        }
     }
 }

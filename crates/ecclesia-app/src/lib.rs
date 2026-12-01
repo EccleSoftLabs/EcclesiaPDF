@@ -138,6 +138,7 @@ pub fn root() -> Root {
     let choice = theme::saved();
     theme::follow_system(&settings::shared());
     app_icon::sync_saved();
+    open::sync_saved_file_type_icons();
     Root::of::<App>()
         .translations(l10n::translations())
         .tokens(theme::tokens(choice))

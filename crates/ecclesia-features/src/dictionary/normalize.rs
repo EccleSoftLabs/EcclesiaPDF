@@ -244,7 +244,7 @@ fn resolve_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         "nbsp" => Some(' '),
-        "mdash" => Some('—'),
+        "mdash" => Some('\u{2014}'),
         "ndash" => Some('–'),
         "hellip" => Some('…'),
         "lsquo" => Some('‘'),
@@ -275,7 +275,7 @@ mod tests {
 
         assert_eq!(
             plain_definition("<p>caf&eacute; &#x27;quoted&#39; &#8212; sense</p>"),
-            "café 'quoted' — sense"
+            "café 'quoted' \u{2014} sense"
         );
         assert_eq!(
             plain_definition("inter<b>national</b> &amp; &#39;quoted&#39;"),

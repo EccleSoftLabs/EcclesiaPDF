@@ -170,7 +170,7 @@ pub fn export_document_highlights_markdown(
     };
     let _ = writeln!(out, "source: \"{}\"", escape_yaml(&doc_link.to_uri()));
     out.push_str("---\n\n");
-    let _ = writeln!(out, "# {title} — Highlights\n");
+    let _ = writeln!(out, "# {title} | Highlights\n");
     let _ = writeln!(out, "[Open document]({})\n", doc_link.to_uri());
 
     for h in highlights {

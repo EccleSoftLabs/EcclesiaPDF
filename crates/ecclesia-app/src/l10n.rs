@@ -37,13 +37,29 @@ pub(crate) const PSEUDO: &str = "en-XA";
 /// The settings key of the reader's language: a tag from [`LANGUAGES`], or absent for the system's.
 pub(crate) const LANGUAGE_KEY: &str = "language";
 
+/// Cached English string map for callers that run before the NSH reactive runtime starts.
+static ENGLISH_MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+fn english_map() -> &'static HashMap<String, String> {
+    ENGLISH_MAP.get_or_init(|| parse(LOCALES[0].0, LOCALES[0].1))
+}
+
+/// Looks up an English translation string without touching NSH's reactive runtime.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn english_text(key: &str) -> String {
+    english_map()
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| key.to_owned())
+}
+
 /// Cached startup translations: English (the fallback), plus the pseudo-locale in debug builds.
 /// Other locales in [`LOCALES`] are parsed on demand when selected or requested by the system.
 static BASE_TRANSLATIONS: OnceLock<Translations> = OnceLock::new();
 
 fn base_translations() -> &'static Translations {
     BASE_TRANSLATIONS.get_or_init(|| {
-        let english = parse(LOCALES[0].0, LOCALES[0].1);
+        let english = english_map().clone();
         let mut map = HashMap::with_capacity(if cfg!(debug_assertions) { 2 } else { 1 });
         if cfg!(debug_assertions) {
             let pseudo = english
@@ -273,5 +289,15 @@ mod tests {
         assert_eq!(direction(&settings), LayoutDirection::Ltr);
         settings.set_text(LANGUAGE_KEY, Some("xx"));
         assert_eq!(chosen(&settings), None);
+    }
+
+    #[test]
+    fn locale_files_contain_no_em_dashes() {
+        for (tag, json) in LOCALES {
+            assert!(
+                !json.contains('\u{2014}'),
+                "app/locales/{tag}.json must not contain em dashes (U+2014)"
+            );
+        }
     }
 }

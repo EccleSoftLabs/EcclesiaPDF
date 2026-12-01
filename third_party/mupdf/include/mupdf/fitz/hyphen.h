@@ -35,6 +35,8 @@ struct fz_hyphenator {
 	fz_pool *pool;
 	int node_count;
 	int pattern_count;
+	int left_min;
+	int right_min;
 	fz_hyph_trie *trie;
 };
 

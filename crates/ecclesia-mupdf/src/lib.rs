@@ -42,7 +42,7 @@ pub use annot::{Align, Annot, AnnotData, AnnotKind, Intent, LineEnd};
 pub use attachment::Attachment;
 pub use cookie::Cookie;
 pub use display_list::DisplayList;
-pub use document::{Document, Reflow, ReflowStyle, build_reflow_css};
+pub use document::{Document, Reflow, ReflowStyle, build_reflow_css, build_reflow_css_with_mono};
 pub use edit::{
     CompressFlags, CompressStats, Edit, Forms, MergeOutlineMode, MergeSourceBytes, NewOutlineEntry,
     OutlineChange, PdfPageBoxEdit, PdfPageBoxKind, PdfPageLabelRange, RedactionFlags,
@@ -54,7 +54,8 @@ pub use edit::{
 pub use error::{MuError, Result};
 pub use geometry::{DevicePoint, DeviceRect, Matrix, PageBox, PagePoint, PageRect, Quad};
 pub use html::{
-    A4_HEIGHT_PT, A4_WIDTH_PT, html_to_a4_pdf, html_to_a4_pdf_with_orientation, html_to_pdf,
+    A4_HEIGHT_PT, A4_WIDTH_PT, html_to_a4_pdf, html_to_a4_pdf_with_options,
+    html_to_a4_pdf_with_orientation, html_to_pdf,
 };
 pub use image::PageImage;
 pub use layer::Layer;

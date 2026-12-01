@@ -49,7 +49,7 @@ mod tests {
         for c in [' ', '\t', '\u{a0}'] {
             assert_eq!(class(c), Class::Space, "{c:?}");
         }
-        for c in [',', '(', '—', '中', 'あ', 'カ'] {
+        for c in [',', '(', '\u{2014}', '中', 'あ', 'カ'] {
             assert_eq!(class(c), Class::Alone, "{c}");
         }
     }

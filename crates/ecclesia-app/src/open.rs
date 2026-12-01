@@ -329,14 +329,16 @@ pub(crate) fn set_file_type_icon_style(
             (style != FileTypeIconStyle::TangoT3).then_some(style.id()),
         );
     });
-    sync_file_associations(style);
+    sync_file_associations_with_description(style, nsh_core::t!("associations.description"));
 }
 
 /// Updates Windows per-filetype ProgIDs & `DefaultIcon`s for `style` without opening Default Apps.
-pub(crate) fn sync_file_associations(style: ecclesia_platform::associations::FileTypeIconStyle) {
+fn sync_file_associations_with_description(
+    style: ecclesia_platform::associations::FileTypeIconStyle,
+    description: String,
+) {
     #[cfg(windows)]
     {
-        let description = nsh_core::t!("associations.description");
         let extensions = association_extensions();
         let spawned = std::thread::Builder::new()
             .name("associations-icons".to_owned())
@@ -357,12 +359,40 @@ pub(crate) fn sync_file_associations(style: ecclesia_platform::associations::Fil
         }
     }
     #[cfg(not(windows))]
-    let _ = style;
+    let _ = (style, description);
 }
 
-/// Offers the app for its document types with the active per-filetype icon pack (`T3`, `T1`, or `G2`) and
-/// opens the system's default-apps settings, where the user makes it the default viewer (Windows
-/// lets no app do that itself). Runs on a thread of its own.
+/// Re-applies a non-default saved Windows Explorer filetype icon pack on startup when running from
+/// an installed `ecclesiapdf.exe` (skipping `target\debug` / `target\release` dev builds so they
+/// never shadow an installed MSI's `HKLM` ProgIDs).
+pub(crate) fn sync_saved_file_type_icons() {
+    #[cfg(windows)]
+    {
+        let style = crate::settings::shared()
+            .text(FILE_TYPE_ICON_STYLE)
+            .and_then(ecclesia_platform::associations::FileTypeIconStyle::from_id)
+            .unwrap_or_default();
+        if style == ecclesia_platform::associations::FileTypeIconStyle::default() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe_lower = exe.display().to_string().to_ascii_lowercase();
+        if exe_lower.contains(r"\target\") || exe_lower.contains(r"\.cargo\") {
+            return;
+        }
+        // Runs before `platform::run_app()` enters the NSH reactive runtime, so read the
+        // English fallback description directly without invoking `nsh_core::t!`.
+        let description = crate::l10n::english_text("associations.description");
+        sync_file_associations_with_description(style, description);
+    }
+}
+
+/// Offers the app for its document types with the active per-filetype icon pack (`T3`, `T1`, `T4`,
+/// `G1`, or `G2`) and opens Windows Default Apps directly on Ecclesia PDF's dedicated page so the
+/// user can click "Set default" (for `.pdf`, `.md`, `.epub`, `.djvu`, etc.). Runs on a thread of
+/// its own.
 pub(crate) fn set_as_default_viewer(live: crate::settings::Live) {
     let style = nsh_core::prelude::untracked(|| file_type_icon_style(live));
     #[cfg(windows)]

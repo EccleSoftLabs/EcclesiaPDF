@@ -1,7 +1,7 @@
 //! The Vivaldi-style top-right tab-list dropdown (R.12 steps 3 and 4): a searchable, resizable card
 //! with a `"Search all tabs"` bar + `…` quick-actions menu at the top, followed by four counted,
-//! collapsible section cards — **Open Tabs**, **Inactive Tabs**, **Duplicate Tabs**, and
-//! **Recently Closed Tabs** — each row showing a document icon, truncated title, workspace pill
+//! collapsible section cards (**Open Tabs**, **Inactive Tabs**, **Duplicate Tabs**, and
+//! **Recently Closed Tabs**), each row showing a document icon, truncated title, workspace pill
 //! badge, and a hover-revealed red-hover close (`×`) button.
 
 use std::path::{Path, PathBuf};
