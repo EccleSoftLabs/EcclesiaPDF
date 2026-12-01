@@ -57,8 +57,30 @@ pub fn html_to_a4_pdf_with_orientation(
     font_size: f32,
     landscape: bool,
 ) -> Result<Vec<u8>> {
+    html_to_a4_pdf_with_options(html, css, font_size, landscape, None)
+}
+
+/// Lays `html`, styled by `css`, out across standard A4 PDF pages in portrait (`595.28 × 841.89 pt`)
+/// or landscape (`841.89 × 595.28 pt`) orientation at `font_size` points with generous document
+/// margins and centered `1/n` page numbers styled with `footer_font_family` when set.
+///
+/// # Errors
+///
+/// The HTML, CSS, or font family contains an interior NUL, or MuPDF fails to lay out or write the PDF.
+pub fn html_to_a4_pdf_with_options(
+    html: &str,
+    css: &str,
+    font_size: f32,
+    landscape: bool,
+    footer_font_family: Option<&str>,
+) -> Result<Vec<u8>> {
     let html = CString::new(html).map_err(|_| MuError::argument("the HTML contains a NUL"))?;
     let css = CString::new(css).map_err(|_| MuError::argument("the CSS contains a NUL"))?;
+    let footer_font = footer_font_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| CString::new(s).map_err(|_| MuError::argument("the footer font contains a NUL")))
+        .transpose()?;
     let (page_w, page_h) = if landscape {
         (A4_HEIGHT_PT, A4_WIDTH_PT)
     } else {
@@ -66,7 +88,7 @@ pub fn html_to_a4_pdf_with_orientation(
     };
     with_context(|ctx| {
         let mut buf = ptr::null_mut();
-        // SAFETY: both strings are NUL-terminated and outlive the call; `buf` receives a new buffer.
+        // SAFETY: all strings are NUL-terminated and outlive the call; `buf` receives a new buffer.
         check(|err| unsafe {
             ex_html_to_paged_pdf(
                 ctx,
@@ -79,6 +101,7 @@ pub fn html_to_a4_pdf_with_orientation(
                 60.0,
                 font_size,
                 1,
+                footer_font.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
                 &mut buf,
                 err,
             )

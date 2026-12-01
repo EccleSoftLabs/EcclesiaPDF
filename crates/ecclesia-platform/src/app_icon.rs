@@ -2,11 +2,11 @@
 //!
 //! All 5 selectable app icons are embedded inside `ecclesiapdf.exe` as `RT_GROUP_ICON` resources
 //! (`crates/ecclesia-app/build.rs`):
-//!   - [`AppIconStyle::ScrollS1`] (`"s1"`, `RT_GROUP_ICON` 1 — Golden Scroll & Quill, default)
-//!   - [`AppIconStyle::TangoT1`] (`"t1"`, `RT_GROUP_ICON` 77 — Tango Stack)
-//!   - [`AppIconStyle::TangoT1Inscribed`] (`"t1_inscribed"`, `RT_GROUP_ICON` 78 — Tango Stack "Ecclesia PDF")
-//!   - [`AppIconStyle::GnomeG1`] (`"g1"`, `RT_GROUP_ICON` 79 — GNOME Stack)
-//!   - [`AppIconStyle::GnomeG1Inscribed`] (`"g1_inscribed"`, `RT_GROUP_ICON` 80 — GNOME Stack "Ecclesia PDF")
+//!   - [`AppIconStyle::ScrollS1`] (`"s1"`, `RT_GROUP_ICON` 1: Golden Scroll & Quill, default)
+//!   - [`AppIconStyle::TangoT1`] (`"t1"`, `RT_GROUP_ICON` 77: Tango Stack)
+//!   - [`AppIconStyle::TangoT1Inscribed`] (`"t1_inscribed"`, `RT_GROUP_ICON` 78: Tango Stack "Ecclesia PDF")
+//!   - [`AppIconStyle::GnomeG1`] (`"g1"`, `RT_GROUP_ICON` 79: GNOME Stack)
+//!   - [`AppIconStyle::GnomeG1Inscribed`] (`"g1_inscribed"`, `RT_GROUP_ICON` 80: GNOME Stack "Ecclesia PDF")
 //!
 //! On Windows, [`apply_window_icon`] loads DPI-scaled `ICON_BIG` and `ICON_SMALL` handles from the
 //! running executable's embedded `RT_GROUP_ICON` resource (`LoadImageW` with `LR_SHARED`) and sends
@@ -21,30 +21,30 @@ use std::sync::atomic::{AtomicU16, Ordering};
 /// Selectable Main App Icon style (must stay in sync with `crates/ecclesia-app/build.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppIconStyle {
-    /// Default app icon: `S1` — Golden Scroll & Quill (`RT_GROUP_ICON` 1).
+    /// Default app icon: `S1`: Golden Scroll & Quill (`RT_GROUP_ICON` 1).
     #[default]
     ScrollS1,
-    /// Optional app icon: `S2` — Shiny Scroll Left Tilt (`RT_GROUP_ICON` 85).
+    /// Optional app icon: `S2`: Shiny Scroll Left Tilt (`RT_GROUP_ICON` 85).
     ScrollS2,
-    /// Optional app icon: `S3` — Shiny Scroll Crimson Ribbon (`RT_GROUP_ICON` 86).
+    /// Optional app icon: `S3`: Shiny Scroll Crimson Ribbon (`RT_GROUP_ICON` 86).
     ScrollS3,
-    /// Optional app icon: `S6` — Shiny Scroll Slate Parchment (`RT_GROUP_ICON` 87).
+    /// Optional app icon: `S6`: Shiny Scroll Slate Parchment (`RT_GROUP_ICON` 87).
     ScrollS6,
-    /// Optional app icon: `V1` — Scroll Classic (`RT_GROUP_ICON` 81).
+    /// Optional app icon: `V1`: Scroll Classic (`RT_GROUP_ICON` 81).
     ScrollV1,
-    /// Optional app icon: `V2` — Scroll Left Tilt (`RT_GROUP_ICON` 82).
+    /// Optional app icon: `V2`: Scroll Left Tilt (`RT_GROUP_ICON` 82).
     ScrollV2,
-    /// Optional app icon: `V3` — Scroll Crimson Ribbon (`RT_GROUP_ICON` 83).
+    /// Optional app icon: `V3`: Scroll Crimson Ribbon (`RT_GROUP_ICON` 83).
     ScrollV3,
-    /// Optional app icon: `V6` — Scroll Slate Parchment (`RT_GROUP_ICON` 84).
+    /// Optional app icon: `V6`: Scroll Slate Parchment (`RT_GROUP_ICON` 84).
     ScrollV6,
-    /// Optional app icon: `App T1` — Tango Stack (`RT_GROUP_ICON` 77).
+    /// Optional app icon: `App T1`: Tango Stack (`RT_GROUP_ICON` 77).
     TangoT1,
-    /// Optional app icon: `App T1 Inscribed` — Tango Stack with "Ecclesia PDF" (`RT_GROUP_ICON` 78).
+    /// Optional app icon: `App T1 Inscribed`: Tango Stack with "Ecclesia PDF" (`RT_GROUP_ICON` 78).
     TangoT1Inscribed,
-    /// Optional app icon: `App G1` — GNOME Stack (`RT_GROUP_ICON` 79).
+    /// Optional app icon: `App G1`: GNOME Stack (`RT_GROUP_ICON` 79).
     GnomeG1,
-    /// Optional app icon: `App G1 Inscribed` — GNOME Stack with "Ecclesia PDF" (`RT_GROUP_ICON` 80).
+    /// Optional app icon: `App G1 Inscribed`: GNOME Stack with "Ecclesia PDF" (`RT_GROUP_ICON` 80).
     GnomeG1Inscribed,
 }
 

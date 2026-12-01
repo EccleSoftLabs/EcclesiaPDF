@@ -234,6 +234,7 @@ fn editor(state: AnnotateState, noting: Noting) -> View {
         .multiline(true)
         .min_h(px(120.0))
         .py_2()
+        .auto_correct(false)
         .on_change(move |text: &str| state.draft.set(text.to_owned()))
         .placeholder(t!(placeholder))
         .label(t!(label))

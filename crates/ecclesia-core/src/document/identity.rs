@@ -81,12 +81,28 @@ impl FileId {
         hash.0
     }
 
+    /// Stable path hash for an already-canonicalized path.
+    fn hash_canonical_path(canonical: &Path) -> u64 {
+        let mut hash = Fnv::default();
+        hash.write(canonical.as_os_str().as_encoded_bytes());
+        hash.0
+    }
+
     /// A number for the path alone, the same in every run and through every version of the file: names what
     /// follows the file as it is saved, such as its operation log.
     pub(crate) fn path_key(&self) -> u64 {
-        let mut hash = Fnv::default();
-        hash.write(self.path.as_os_str().as_encoded_bytes());
-        hash.0
+        Self::hash_canonical_path(&self.path)
+    }
+
+    /// Computes the same stable path key as `FileId::path_key` using only path canonicalization,
+    /// without opening or reading file contents.
+    ///
+    /// # Errors
+    ///
+    /// The path cannot be canonicalized (for example, the file does not exist).
+    pub fn path_key_for(path: &Path) -> io::Result<u64> {
+        let canonical = path.canonicalize()?;
+        Ok(Self::hash_canonical_path(&canonical))
     }
 
     /// This version of the file, as the operation log records it.
@@ -145,6 +161,10 @@ mod tests {
         let path = temp_file("identity.bin", &big);
         let first = FileId::of(&path).expect("id");
         assert_eq!(first, FileId::of(&path).expect("id"));
+        assert_eq!(
+            FileId::path_key_for(&path).expect("path key"),
+            first.path_key()
+        );
 
         let mut changed = big.clone();
         *changed.last_mut().expect("bytes") ^= 1;

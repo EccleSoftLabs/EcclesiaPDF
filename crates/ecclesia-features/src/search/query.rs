@@ -462,7 +462,7 @@ fn read_regex(
     }
     Err(QueryParseError {
         position: start_pos,
-        message: "unclosed regex `/` — add a closing `/`".to_owned(),
+        message: "unclosed regex `/`: add a closing `/`".to_owned(),
     })
 }
 
@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
                     Some(close) if close.kind == TokenKind::RParen => Ok(inner),
                     _ => Err(QueryParseError {
                         position: tok.pos,
-                        message: "unclosed `(` — add a matching `)`".to_owned(),
+                        message: "unclosed `(`: add a matching `)`".to_owned(),
                     }),
                 }
             }

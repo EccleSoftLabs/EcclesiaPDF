@@ -211,7 +211,7 @@ impl StudyDraftBatch {
             out.push_str("## Glossary\n\n");
             for entry in accepted_terms {
                 out.push_str(&format!(
-                    "- **{}**: {} (Page {} — \"{}\")\n",
+                    "- **{}**: {} (Page {} | \"{}\")\n",
                     entry.term,
                     entry.definition,
                     entry.citation.page + 1,

@@ -308,7 +308,7 @@ pub(crate) fn template_packs_dialog(state: NotebooksState) -> impl IntoElement {
             }
             list.into_iter().fold(view().gap_1(), |col, item| {
                 let label = format!(
-                    "[{}] {} — {}",
+                    "[{}] {} | {}",
                     item.pack_id, item.entry.name, item.entry.category
                 );
                 let pid = item.pack_id.clone();

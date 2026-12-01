@@ -586,7 +586,7 @@ impl Workspaces {
         }
     }
 
-    /// Moves tab `id` — or all multi-selected tabs when `id` is part of a 2+ tab selection — from
+    /// Moves tab `id` (or all multi-selected tabs when `id` is part of a 2+ tab selection) from
     /// `tabs` into workspace `to`, preserving strip order, pages, and views.
     pub(crate) fn move_tab_to(self, tabs: TabState, id: TabId, to: WorkspaceId) -> bool {
         if to == self.shown.get_untracked() {
@@ -605,7 +605,7 @@ impl Workspaces {
         true
     }
 
-    /// Moves tab `id` — or all multi-selected tabs when `id` is part of a 2+ tab selection — from
+    /// Moves tab `id` (or all multi-selected tabs when `id` is part of a 2+ tab selection) from
     /// `tabs` into a newly created workspace without switching away from the current workspace.
     pub(crate) fn move_tab_to_new_workspace(self, tabs: TabState, id: TabId) -> bool {
         let moved = tabs.take_tabs_for(id);

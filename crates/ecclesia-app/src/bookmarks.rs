@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use ecclesia_core::shared::registry;
+use ecclesia_core::document::FileId;
 use ecclesia_features::bookmarks as model;
 use ecclesia_features::outline::{Spot, title_from_selection};
 use ecclesia_store::bookmarks::{self as library, Bookmark, Details, Place};
@@ -60,6 +60,8 @@ pub(crate) struct BookmarkState {
     list: Signal<Vec<Bookmark>>,
     /// The file the list is from.
     loaded: Signal<Option<PathBuf>>,
+    /// Monotonic generation incremented on every load; stale async completions are dropped.
+    load_gen: Stored<u64>,
     /// What the search field holds.
     query: Signal<String>,
     /// The bookmark last pressed: the one Edit and Delete act on.
@@ -81,6 +83,7 @@ impl BookmarkState {
         let state = Self {
             list: signal(Vec::new()),
             loaded: signal(None),
+            load_gen: stored(0),
             query: signal(String::new()),
             selected: signal(None),
             draft: signal(None),
@@ -201,39 +204,69 @@ impl BookmarkState {
         }));
     }
 
-    /// Reads the shown file's bookmarks, first taking those it had under another name if it was renamed or moved.
+    /// Reads the shown file's bookmarks off the UI thread, first taking those it had under another
+    /// name if it was renamed or moved.
     fn load(self) {
+        let generation = self.load_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
         let Some(path) = untracked(|| self.tabs.shown_path()) else {
+            self.list.set(Vec::new());
+            self.loaded.set(None);
+            self.selected.set(None);
+            self.query.set(String::new());
             return;
         };
         if untracked(|| self.loaded.get()).as_ref() != Some(&path) {
+            self.list.set(Vec::new());
+            self.loaded.set(None);
             self.selected.set(None);
             self.query.set(String::new());
         }
-        // The document is open already: its identity is known without reading the file again.
-        let resolved = crate::expdf::resolve_open_path(&path);
-        let content = registry()
-            .open(&resolved)
-            .map(|document| document.id().content_key())
-            .inspect_err(|err| log::warn!("bookmarks: cannot open {}: {err}", path.display()))
-            .ok();
-        let read = path.clone();
-        let list = change(move |tx| {
-            if let Some(content) = content
-                && library::find_again(tx, &read, content, Path::exists)?
+        let load_path = path.clone();
+        spawn(async move {
+            let read_path = load_path.clone();
+            let list = blocking(move || {
+                let resolved = crate::expdf::resolve_open_path(&read_path);
+                let content = FileId::of(&resolved)
+                    .map(|id| id.content_key())
+                    .inspect_err(|err| {
+                        log::warn!(
+                            "bookmarks: cannot fingerprint {}: {err}",
+                            read_path.display()
+                        );
+                    })
+                    .ok();
+                let query_path = read_path.clone();
+                change(move |tx| {
+                    if let Some(content) = content
+                        && library::find_again(tx, &query_path, content, Path::exists)?
+                    {
+                        log::info!("bookmarks: found again for {}", query_path.display());
+                    }
+                    library::list(tx, &query_path)
+                })
+                .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+
+            // Ignore stale results if another load started or the reader switched to another tab.
+            let current_gen = self.load_gen.with(|g| *g);
+            if current_gen != generation
+                || untracked(|| self.tabs.shown_path()).as_ref() != Some(&load_path)
             {
-                log::info!("bookmarks: found again for {}", read.display());
+                return;
             }
-            library::list(tx, &read)
-        })
-        .unwrap_or_default();
-        self.selected.update(|selected| {
-            if selected.is_some_and(|id| !list.iter().any(|bookmark| bookmark.id == id)) {
-                *selected = None;
-            }
+            self.selected.update(|selected| {
+                if selected.is_some_and(|id| !list.iter().any(|bookmark| bookmark.id == id)) {
+                    *selected = None;
+                }
+            });
+            self.list.set(list);
+            self.loaded.set(Some(load_path));
         });
-        self.list.set(list);
-        self.loaded.set(Some(path));
     }
 
     /// The bookmarks the search finds (tracked).

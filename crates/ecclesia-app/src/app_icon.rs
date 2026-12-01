@@ -3,7 +3,7 @@
 //! Reads and persists `app_icon_style` in `settings.toml` (omitted when set to the default `S1`
 //! Golden Scroll & Quill icon) and immediately pushes changes to all open OS windows via
 //! [`ecclesia_platform::app_icon::apply_window_icon`] and background `.lnk` shortcut updates via
-//! [`ecclesia_platform::app_icon::update_shortcuts`] — zero restart required.
+//! [`ecclesia_platform::app_icon::update_shortcuts`], with zero restart required.
 
 use std::sync::OnceLock;
 

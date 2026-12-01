@@ -32,6 +32,8 @@ pub struct Reflow {
 pub struct ReflowStyle {
     /// Whether to apply the document's own CSS stylesheets (`true` by default).
     pub use_document_css: bool,
+    /// Optional installed system font family chosen for reflowable/Markdown prose and page numbers.
+    pub font_family: Option<String>,
     /// Optional user CSS rules (synthesized font-family rule and/or custom `.css` stylesheet contents).
     pub user_css: Option<String>,
     /// When `true` and a Markdown document contains a wide table, render its A4 PDF in landscape
@@ -46,6 +48,7 @@ impl Default for ReflowStyle {
     fn default() -> Self {
         Self {
             use_document_css: true,
+            font_family: None,
             user_css: None,
             markdown_landscape_wide_tables: false,
             markdown_math_font_family: None,
@@ -60,9 +63,20 @@ impl Default for ReflowStyle {
 /// headings) so inline/fenced code blocks in Markdown and HTML keep monospace formatting unless overridden
 /// by `custom_css`.
 pub fn build_reflow_css(font_family: Option<&str>, custom_css: Option<&str>) -> Option<String> {
+    build_reflow_css_with_mono(font_family, None, custom_css)
+}
+
+/// Builds a combined user CSS string from an optional prose system font family, an optional monospace/code
+/// system font family, and an optional custom CSS stylesheet. Returns `None` when all inputs are empty.
+pub fn build_reflow_css_with_mono(
+    font_family: Option<&str>,
+    mono_font_family: Option<&str>,
+    custom_css: Option<&str>,
+) -> Option<String> {
     let font = font_family.map(str::trim).filter(|s| !s.is_empty());
+    let mono = mono_font_family.map(str::trim).filter(|s| !s.is_empty());
     let custom = custom_css.map(str::trim).filter(|s| !s.is_empty());
-    if font.is_none() && custom.is_none() {
+    if font.is_none() && mono.is_none() && custom.is_none() {
         return None;
     }
     let mut out = String::new();
@@ -73,6 +87,12 @@ pub fn build_reflow_css(font_family: Option<&str>, custom_css: Option<&str>) -> 
         );
         out.push_str(&escaped);
         out.push_str("\", serif !important; }\n");
+    }
+    if let Some(family) = mono {
+        let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str("code, pre, pre code, tt, kbd, samp { font-family: \"");
+        out.push_str(&escaped);
+        out.push_str("\", monospace !important; }\n");
     }
     if let Some(css) = custom {
         out.push_str(css);

@@ -920,7 +920,7 @@ mod tests {
             1
         );
 
-        // Collision filtering: point "cat"'s hash directly at a "dog" record — must return 0 matches!
+        // Collision filtering: point "cat"'s hash directly at a "dog" record; must return 0 matches!
         let col_dir = root.0.join(KAIKKI_PACKS[1].id).join(gen_name);
         let dog = "{\"word\":\"dog\",\"senses\":[{\"glosses\":[\"animal\"]}]}";
         fs::write(col_dir.join("records.jsonl"), dog).expect("write dog");

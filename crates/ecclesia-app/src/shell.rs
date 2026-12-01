@@ -28,12 +28,13 @@ use std::cell::Cell;
 use ecclesia_store::workspace::WorkspaceId;
 use ecclesia_store::workspaces::Workspace;
 use nsh_base::dock::{DockAreaLayout, DockLayout};
-use nsh_base::{CommandEntry, button, command, theme};
+use nsh_base::{CommandEntry, HandleEdge, button, command, resize_handle, theme};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
     OpenChange, WindowRef, current_window, on_last_window_closed, open_window, quit, set_quit_mode,
 };
 use nsh_core::element::{create_root, next_frame};
+use nsh_core::geometry::Axis;
 use nsh_core::platform::Appearance;
 
 use nsh_core::JsonValue;
@@ -72,8 +73,9 @@ use ecclesia_features::annotate::shapes::Kind as ShapeKind;
 use ecclesia_features::modes::Mode;
 use ecclesia_features::present::{ActivePointerTool, ScreenBlank, WhiteboardBackground};
 
-/// Settings key for the optional left viewer sidebar width in pixels (`None` = default 260 px).
-pub(crate) const SIDEBAR_WIDTH_PX: &str = "sidebar_width_px";
+/// Settings key for the optional maximum left viewer sidebar width as a percentage of window width
+/// (`None` = default 33%). Dragging the sidebar edge cannot exceed this cap.
+pub(crate) const SIDEBAR_MAX_WIDTH_PCT: &str = "sidebar_max_width_pct";
 
 /// Settings key for the optional left viewer sidebar height in pixels (`None` = full height).
 pub(crate) const SIDEBAR_HEIGHT_PX: &str = "sidebar_height_px";
@@ -81,20 +83,26 @@ pub(crate) const SIDEBAR_HEIGHT_PX: &str = "sidebar_height_px";
 /// Width of the Vivaldi-style thin vertical left icon rail.
 const LEFT_RAIL_WIDTH: f32 = 38.0;
 
-/// Default width of the expandable left sidebar drawer.
+/// Default initial width of the expandable left sidebar drawer.
 pub(crate) const LEFT_DRAWER_DEFAULT_WIDTH: f32 = 260.0;
 
 /// Minimum user-resized width of the expandable left sidebar drawer.
 pub(crate) const LEFT_DRAWER_MIN_WIDTH: f32 = 180.0;
+
+/// Default maximum percentage of total app window width that the left sidebar may be dragged to.
+pub(crate) const LEFT_DRAWER_DEFAULT_MAX_PCT: f32 = 33.0;
+
+/// Minimum configurable percentage cap for left sidebar width.
+pub(crate) const LEFT_DRAWER_MIN_MAX_PCT: f32 = 15.0;
+
+/// Maximum configurable percentage cap for left sidebar width.
+pub(crate) const LEFT_DRAWER_MAX_MAX_PCT: f32 = 60.0;
 
 /// Minimum user-configured height of the left viewer sidebar in pixels.
 pub(crate) const SIDEBAR_MIN_HEIGHT_PX: f32 = 200.0;
 
 /// Maximum user-configured height of the left viewer sidebar in pixels.
 pub(crate) const SIDEBAR_MAX_HEIGHT_PX: f32 = 2400.0;
-
-/// Maximum share of the total app window width that the expandable left sidebar drawer may occupy.
-const LEFT_DRAWER_MAX_FRACTION: f32 = 0.30;
 
 /// Width of the docked right vertical sidebar.
 const RIGHT_SIDEBAR_WIDTH: f32 = 290.0;
@@ -105,14 +113,16 @@ const WINDOW_SIZE: (f32, f32) = (1100.0, 800.0);
 /// The main window's size the first time it opens, in points; after that it opens where it was left.
 const MAIN_WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 
-/// Optional user-configured left viewer sidebar width from `settings`, clamped to
-/// `LEFT_DRAWER_MIN_WIDTH..=2000.0` (the live drawer further caps width to 30% of window width).
-pub(crate) fn configured_sidebar_width(settings: &settings::Settings) -> Option<f32> {
-    let value = settings.number(SIDEBAR_WIDTH_PX)?;
+/// Maximum left viewer sidebar width percentage from `settings`, defaulting to
+/// [`LEFT_DRAWER_DEFAULT_MAX_PCT`] (`33%`) and clamped to `15..=60`.
+pub(crate) fn configured_sidebar_max_pct(settings: &settings::Settings) -> f32 {
+    let Some(value) = settings.number(SIDEBAR_MAX_WIDTH_PCT) else {
+        return LEFT_DRAWER_DEFAULT_MAX_PCT;
+    };
     if !value.is_finite() || value <= 0.0 {
-        return None;
+        return LEFT_DRAWER_DEFAULT_MAX_PCT;
     }
-    Some((value as f32).clamp(LEFT_DRAWER_MIN_WIDTH, 2000.0))
+    (value as f32).clamp(LEFT_DRAWER_MIN_MAX_PCT, LEFT_DRAWER_MAX_MAX_PCT)
 }
 
 /// Optional user-configured left viewer sidebar height from `settings`, clamped to
@@ -125,15 +135,20 @@ pub(crate) fn configured_sidebar_height(settings: &settings::Settings) -> Option
     Some((value as f32).clamp(SIDEBAR_MIN_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX))
 }
 
-/// Maximum user-resized width of the expandable left sidebar drawer for a window of `window_width` points
-/// (up to 30% of the total app width, never narrower than [`LEFT_DRAWER_DEFAULT_WIDTH`]).
-pub(crate) fn left_drawer_max_width(window_width: f32) -> f32 {
+/// Maximum user-resized width of the expandable left sidebar drawer for a window of `window_width`
+/// points at `max_pct` percent (default `33%`), never narrower than [`LEFT_DRAWER_DEFAULT_WIDTH`].
+pub(crate) fn left_drawer_max_width(window_width: f32, max_pct: f32) -> f32 {
     let width = if window_width.is_finite() && window_width > 1.0 {
         window_width
     } else {
         MAIN_WINDOW_SIZE.0
     };
-    (width * LEFT_DRAWER_MAX_FRACTION).max(LEFT_DRAWER_DEFAULT_WIDTH)
+    let frac = if max_pct.is_finite() {
+        max_pct.clamp(LEFT_DRAWER_MIN_MAX_PCT, LEFT_DRAWER_MAX_MAX_PCT) / 100.0
+    } else {
+        LEFT_DRAWER_DEFAULT_MAX_PCT / 100.0
+    };
+    (width * frac).max(LEFT_DRAWER_DEFAULT_WIDTH)
 }
 
 /// Live width of `window` in points (subscribes reactively via [`WindowRef::state`]), falling back to
@@ -241,7 +256,7 @@ struct SidebarState {
     /// Thumbnail zoom multiplier in the Pages sidebar (`Ctrl+Scroll` / `Ctrl+=` / `Ctrl+-`).
     left_thumb_scale: Signal<f32>,
     /// Active drag state `(start_page_x, start_width)` while resizing the left drawer.
-    left_drag_start: Signal<Option<(f32, f32)>>,
+    left_drag_start: Signal<Option<f32>>,
     /// Whether the right vertical sidebar is open.
     right_open: Signal<bool>,
     /// Active panel tab shown in the right vertical sidebar.
@@ -451,11 +466,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         ..
     } = app;
     let layout = signal(DockAreaLayout::new(DockLayout::tabs().panel("document")));
-    let initial_sidebar_width = untracked(|| live.read(configured_sidebar_width));
     let sidebars = SidebarState {
         left_rail_visible: signal(true),
         left_expanded: signal(None),
-        left_drawer_width: signal(initial_sidebar_width.unwrap_or(LEFT_DRAWER_DEFAULT_WIDTH)),
+        left_drawer_width: signal(LEFT_DRAWER_DEFAULT_WIDTH),
         left_thumb_scale: signal(thumbnails::THUMB_SCALE_DEFAULT),
         left_drag_start: signal(None),
         right_open: signal(false),
@@ -463,27 +477,6 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         left_drawer_focused: signal(false),
         right_sidebar_focused: signal(false),
     };
-    // Keep the left drawer width in sync whenever `sidebar_width_px` changes or is cleared in
-    // Settings, without overwriting manual drag-resize widths on unrelated settings changes.
-    let last_configured_sidebar_width = stored(initial_sidebar_width);
-    effect(move || {
-        let configured = live.read(configured_sidebar_width);
-        let changed = last_configured_sidebar_width
-            .try_with(|prev| {
-                if *prev == configured {
-                    false
-                } else {
-                    *prev = configured;
-                    true
-                }
-            })
-            .unwrap_or(false);
-        if changed {
-            sidebars
-                .left_drawer_width
-                .set(configured.unwrap_or(LEFT_DRAWER_DEFAULT_WIDTH));
-        }
-    });
     let palette_open = signal(false);
     let theme_open = signal(false);
     let appearance_open = signal(false);
@@ -2298,7 +2291,6 @@ fn workspace_body(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let full_screen = shared.full_screen;
-    let window = current_window();
     view()
         .flex_1()
         .w_full()
@@ -2306,29 +2298,6 @@ fn workspace_body(
         .min_h(px(0.0))
         .overflow_hidden()
         .flex_row()
-        .on_mouse_move(move |event: &MouseEvent| {
-            let Some((start_x, start_w)) = state.left_drag_start.get_untracked() else {
-                return;
-            };
-            if event.pressed_button.is_none() {
-                state.left_drag_start.set(None);
-                return;
-            }
-            let max_w = left_drawer_max_width(current_window_width(&window));
-            let next =
-                (start_w + (event.page_position.x.0 - start_x)).clamp(LEFT_DRAWER_MIN_WIDTH, max_w);
-            state.left_drawer_width.set(next);
-        })
-        .on_mouse_up(move |_: &MouseEvent| {
-            if state.left_drag_start.get_untracked().is_some() {
-                state.left_drag_start.set(None);
-            }
-        })
-        .on_mouse_leave(move |_: &MouseEvent| {
-            if state.left_drag_start.get_untracked().is_some() {
-                state.left_drag_start.set(None);
-            }
-        })
         .child(when(
             move || state.left_rail_visible.get() && !full_screen.is_on(),
             move || left_icon_rail(state.left_expanded, live, run),
@@ -2497,11 +2466,16 @@ fn left_drawer(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let window = current_window();
-    let max_drawer_w = computed(move || left_drawer_max_width(current_window_width(&window)));
+    let max_drawer_w = computed(move || {
+        left_drawer_max_width(
+            current_window_width(&window),
+            live.read(configured_sidebar_max_pct),
+        )
+    });
     let max_w = move || {
-        max_drawer_w
-            .try_get()
-            .unwrap_or_else(|| left_drawer_max_width(MAIN_WINDOW_SIZE.0))
+        max_drawer_w.try_get().unwrap_or_else(|| {
+            left_drawer_max_width(MAIN_WINDOW_SIZE.0, LEFT_DRAWER_DEFAULT_MAX_PCT)
+        })
     };
     let effective_drawer_w = move || {
         state
@@ -2510,12 +2484,6 @@ fn left_drawer(
             .clamp(LEFT_DRAWER_MIN_WIDTH, max_w())
     };
     let is_pages = move || state.left_expanded.get() == Some(Panel::Pages);
-    let is_wide = move || {
-        let max = max_w();
-        effective_drawer_w()
-            >= (LEFT_DRAWER_DEFAULT_WIDTH + (max - LEFT_DRAWER_DEFAULT_WIDTH) * 0.55)
-                .max(LEFT_DRAWER_DEFAULT_WIDTH + 24.0)
-    };
     let header_btn = |glyph: &'static str, tip_key: &'static str, press: Box<dyn Fn()>| {
         crate::toolbar_icons::with_tooltip(
             t!(tip_key),
@@ -2569,29 +2537,6 @@ fn left_drawer(
                     );
                 }),
             ))
-            .child(dynamic(move || {
-                let wide = is_wide();
-                let tip_key = if wide {
-                    "thumbnails.collapse_narrow"
-                } else {
-                    "thumbnails.expand_wide"
-                };
-                let glyph = if wide { "⇤" } else { "⇥" };
-                untracked(move || {
-                    header_btn(
-                        glyph,
-                        tip_key,
-                        Box::new(move || {
-                            if wide {
-                                state.left_drawer_width.set(LEFT_DRAWER_DEFAULT_WIDTH);
-                            } else {
-                                state.left_drawer_width.set(untracked(max_w));
-                            }
-                        }),
-                    )
-                    .into_element()
-                })
-            }))
     });
 
     let header = view()
@@ -2640,34 +2585,61 @@ fn left_drawer(
         })
     }));
 
-    let resize_edge = view()
-        .w(px(5.0))
-        .flex_shrink(0.0)
-        .cursor(Cursor::ColResize)
-        .bg(move || theme().sidebar)
-        .border_r_1()
-        .border_r_color(move || theme().border)
-        .hover(|s| s.bg(move || theme().accent))
-        .style_when(
-            move || state.left_drag_start.with(Option::is_some),
-            |s| s.bg(move || theme().accent),
-        )
-        .on_press_down(move |event: &PressEvent| {
-            state.left_drag_start.set(Some((
-                event.page_position.x.0,
-                untracked(effective_drawer_w),
-            )));
+    let drag_delta = move |offset: &Points| {
+        if untracked(|| live.read(crate::l10n::direction)) == LayoutDirection::Rtl {
+            -offset.0
+        } else {
+            offset.0
+        }
+    };
+    let resize_edge = resize_handle()
+        .axis(Axis::Horizontal)
+        .edge(HandleEdge::Trailing)
+        .accessibility_label(t!("sidebar.resize"))
+        .on_drag_start(move || {
+            state
+                .left_drag_start
+                .set(Some(untracked(effective_drawer_w)));
         })
-        .on_press_up(move |_: &PressEvent| state.left_drag_start.set(None));
+        .on_drag_move(move |offset: &Points| {
+            let Some(start_w) = state.left_drag_start.get_untracked() else {
+                return;
+            };
+            let next =
+                (start_w + drag_delta(offset)).clamp(LEFT_DRAWER_MIN_WIDTH, untracked(max_w));
+            state.left_drawer_width.set(next);
+        })
+        .on_drag_end(move |offset: &Points| {
+            if let Some(start_w) = state.left_drag_start.get_untracked() {
+                let next =
+                    (start_w + drag_delta(offset)).clamp(LEFT_DRAWER_MIN_WIDTH, untracked(max_w));
+                state.left_drawer_width.set(next);
+            }
+            state.left_drag_start.set(None);
+        })
+        .child(
+            view()
+                .w(px(2.0))
+                .h_full()
+                .app_class("bg-border group-hover:bg-ring group-active:bg-ring")
+                .style_when(
+                    move || state.left_drag_start.with(Option::is_some),
+                    |s| s.w(px(3.0)),
+                ),
+        );
 
     let custom_h = move || live.read(configured_sidebar_height);
     let drawer_ref = element_ref();
     drawer_ref.on_focus_in(move || state.left_drawer_focused.set(true));
     drawer_ref.on_focus_out(move || state.left_drawer_focused.set(false));
-    cleanup(move || state.left_drawer_focused.set(false));
+    cleanup(move || {
+        state.left_drawer_focused.set(false);
+        state.left_drag_start.set(None);
+    });
 
     view()
         .element_ref(&drawer_ref)
+        .relative()
         .w(move || px(effective_drawer_w()))
         .self_start()
         .h(move || custom_h().map_or(Length::from(relative(1.0)), |h| Length::from(px(h))))
@@ -2685,6 +2657,7 @@ fn left_drawer(
                 .flex_1()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
+                .pr(px(3.0))
                 .child(header)
                 .child(body),
         )
@@ -2937,42 +2910,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn left_drawer_max_width_scales_to_thirty_percent_with_safe_floor_and_fallback() {
-        assert!((left_drawer_max_width(1280.0) - 384.0).abs() < 1e-3);
-        assert!((left_drawer_max_width(1920.0) - 576.0).abs() < 1e-3);
-        assert!((left_drawer_max_width(2560.0) - 768.0).abs() < 1e-3);
+    fn left_drawer_max_width_scales_to_thirty_three_percent_default_and_custom_caps() {
+        assert!((left_drawer_max_width(1280.0, 33.0) - 422.4).abs() < 1e-3);
+        assert!((left_drawer_max_width(1920.0, 33.0) - 633.6).abs() < 1e-3);
+        assert!((left_drawer_max_width(2560.0, 33.0) - 844.8).abs() < 1e-3);
+        assert!((left_drawer_max_width(2000.0, 45.0) - 900.0).abs() < 1e-3);
         // Narrow windows floor to the default drawer width (260 pt).
-        assert!((left_drawer_max_width(600.0) - LEFT_DRAWER_DEFAULT_WIDTH).abs() < 1e-3);
-        // Non-finite, zero, or negative widths fall back to MAIN_WINDOW_SIZE (1280 * 0.30 = 384 pt).
-        let fallback = MAIN_WINDOW_SIZE.0 * LEFT_DRAWER_MAX_FRACTION;
-        assert!((left_drawer_max_width(0.0) - fallback).abs() < 1e-3);
-        assert!((left_drawer_max_width(-400.0) - fallback).abs() < 1e-3);
-        assert!((left_drawer_max_width(f32::NAN) - fallback).abs() < 1e-3);
-        assert!((left_drawer_max_width(f32::INFINITY) - fallback).abs() < 1e-3);
-        assert!((left_drawer_max_width(f32::NEG_INFINITY) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(600.0, 33.0) - LEFT_DRAWER_DEFAULT_WIDTH).abs() < 1e-3);
+        // Non-finite, zero, or negative widths fall back to MAIN_WINDOW_SIZE (1280 * 0.33 = 422.4 pt).
+        let fallback = MAIN_WINDOW_SIZE.0 * (LEFT_DRAWER_DEFAULT_MAX_PCT / 100.0);
+        assert!((left_drawer_max_width(0.0, 33.0) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(-400.0, 33.0) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(f32::NAN, 33.0) - fallback).abs() < 1e-3);
+        assert!((left_drawer_max_width(f32::INFINITY, f32::NAN) - fallback).abs() < 1e-3);
     }
 
     #[test]
-    fn configured_sidebar_width_handles_unset_valid_clamped_and_invalid() {
+    fn configured_sidebar_max_pct_defaults_to_thirty_three_and_clamps() {
         let mut s = settings::Settings::default();
-        assert_eq!(configured_sidebar_width(&s), None);
+        assert_eq!(configured_sidebar_max_pct(&s), LEFT_DRAWER_DEFAULT_MAX_PCT);
 
-        s.set_number(SIDEBAR_WIDTH_PX, Some(320.0));
-        assert_eq!(configured_sidebar_width(&s), Some(320.0));
+        s.set_number(SIDEBAR_MAX_WIDTH_PCT, Some(45.0));
+        assert_eq!(configured_sidebar_max_pct(&s), 45.0);
 
-        s.set_number(SIDEBAR_WIDTH_PX, Some(40.0));
-        assert_eq!(configured_sidebar_width(&s), Some(LEFT_DRAWER_MIN_WIDTH));
+        s.set_number(SIDEBAR_MAX_WIDTH_PCT, Some(5.0));
+        assert_eq!(configured_sidebar_max_pct(&s), LEFT_DRAWER_MIN_MAX_PCT);
 
-        s.set_number(SIDEBAR_WIDTH_PX, Some(5000.0));
-        assert_eq!(configured_sidebar_width(&s), Some(2000.0));
+        s.set_number(SIDEBAR_MAX_WIDTH_PCT, Some(95.0));
+        assert_eq!(configured_sidebar_max_pct(&s), LEFT_DRAWER_MAX_MAX_PCT);
 
         for invalid in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            s.set_number(SIDEBAR_WIDTH_PX, Some(invalid));
-            assert_eq!(configured_sidebar_width(&s), None);
+            s.set_number(SIDEBAR_MAX_WIDTH_PCT, Some(invalid));
+            assert_eq!(configured_sidebar_max_pct(&s), LEFT_DRAWER_DEFAULT_MAX_PCT);
         }
 
-        s.set_number(SIDEBAR_WIDTH_PX, None);
-        assert_eq!(configured_sidebar_width(&s), None);
+        s.set_number(SIDEBAR_MAX_WIDTH_PCT, None);
+        assert_eq!(configured_sidebar_max_pct(&s), LEFT_DRAWER_DEFAULT_MAX_PCT);
     }
 
     #[test]

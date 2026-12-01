@@ -93,6 +93,7 @@ pub(super) fn thread_view(state: AnnotateState, annotation: &Annotation) -> View
         .child(
             field(input().value(move || draft.get()))
                 .multiline(true)
+                .auto_correct(false)
                 .min_h(px(64.0))
                 .py_2()
                 .on_change(move |text: &str| draft.set(text.to_owned()))

@@ -42,6 +42,57 @@ void ex_set_font_loader(ex_font_loader loader)
 
 static ex_system_font_lookup g_system_font_lookup = NULL;
 
+#define EX_SYSFONT_CACHE_CAP 32
+#define EX_SYSFONT_MAX_BYTES (16u * 1024u * 1024u)
+
+typedef struct ex_sysfont_entry {
+	char *path;
+	unsigned char *data;
+	size_t size;
+} ex_sysfont_entry;
+
+#ifdef _WIN32
+#include <windows.h>
+static INIT_ONCE g_sysfont_init_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_sysfont_cs;
+
+static BOOL CALLBACK ex_sysfont_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx_out)
+{
+	(void)once;
+	(void)param;
+	(void)ctx_out;
+	InitializeCriticalSection(&g_sysfont_cs);
+	return TRUE;
+}
+
+static void ex_sysfont_lock(void)
+{
+	InitOnceExecuteOnce(&g_sysfont_init_once, ex_sysfont_init_cb, NULL, NULL);
+	EnterCriticalSection(&g_sysfont_cs);
+}
+
+static void ex_sysfont_unlock(void)
+{
+	LeaveCriticalSection(&g_sysfont_cs);
+}
+#else
+#include <pthread.h>
+static pthread_mutex_t g_sysfont_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void ex_sysfont_lock(void)
+{
+	pthread_mutex_lock(&g_sysfont_mutex);
+}
+
+static void ex_sysfont_unlock(void)
+{
+	pthread_mutex_unlock(&g_sysfont_mutex);
+}
+#endif
+
+static ex_sysfont_entry g_sysfont_cache[EX_SYSFONT_CACHE_CAP];
+static int g_sysfont_next = 0;
+
 void ex_set_system_font_lookup(ex_system_font_lookup lookup)
 {
 	g_system_font_lookup = lookup;
@@ -53,13 +104,120 @@ static fz_font *ex_load_system_font_cb(fz_context *ctx, const char *name, int bo
 	ex_system_font_lookup lookup = g_system_font_lookup;
 	char path[4096];
 	int index = 0;
+	unsigned char *copied = NULL;
+	size_t copied_size = 0;
+	int i;
 
 	(void)needs_exact_metrics;
 	if (!lookup || !name || !name[0])
 		return NULL;
 	if (!lookup(name, bold, italic, path, (int)sizeof path, &index))
 		return NULL;
-	return fz_new_font_from_file(ctx, NULL, path, index, 0);
+
+	/* Copy immutable cached font file bytes under the lock, then construct a freshly-owned
+	 * fz_font outside the lock so no mutable fz_font state or fz_buffer refcount is shared
+	 * across callers or contexts and MuPDF throws can never leave the lock held. */
+	ex_sysfont_lock();
+	for (i = 0; i < EX_SYSFONT_CACHE_CAP; i++)
+	{
+		if (g_sysfont_cache[i].path && strcmp(g_sysfont_cache[i].path, path) == 0)
+		{
+			copied_size = g_sysfont_cache[i].size;
+			copied = (unsigned char *)malloc(copied_size ? copied_size : 1);
+			if (copied && copied_size > 0)
+				memcpy(copied, g_sysfont_cache[i].data, copied_size);
+			break;
+		}
+	}
+	ex_sysfont_unlock();
+
+	if (copied)
+	{
+		fz_buffer *buf = NULL;
+		fz_font *font = NULL;
+
+		fz_var(buf);
+		fz_try(ctx)
+		{
+			buf = fz_new_buffer_from_copied_data(ctx, copied, copied_size);
+			font = fz_new_font_from_buffer(ctx, NULL, buf, index, 0);
+		}
+		fz_always(ctx)
+		{
+			free(copied);
+			fz_drop_buffer(ctx, buf);
+		}
+		fz_catch(ctx)
+			fz_rethrow(ctx);
+		return font;
+	}
+
+	{
+		fz_buffer *buf = NULL;
+		fz_font *font = NULL;
+		unsigned char *raw = NULL;
+		size_t raw_len = 0;
+
+		fz_var(buf);
+		fz_try(ctx)
+		{
+			buf = fz_read_file(ctx, path);
+			font = fz_new_font_from_buffer(ctx, NULL, buf, index, 0);
+		}
+		fz_catch(ctx)
+		{
+			fz_drop_buffer(ctx, buf);
+			fz_rethrow(ctx);
+		}
+
+		raw_len = fz_buffer_storage(ctx, buf, &raw);
+		if (raw && raw_len > 0 && raw_len <= EX_SYSFONT_MAX_BYTES)
+		{
+			size_t path_len = strlen(path);
+			char *path_copy = (char *)malloc(path_len + 1);
+			unsigned char *data_copy = (unsigned char *)malloc(raw_len);
+			if (path_copy && data_copy)
+			{
+				char *evicted_path = NULL;
+				unsigned char *evicted_data = NULL;
+				int found = 0;
+
+				memcpy(path_copy, path, path_len + 1);
+				memcpy(data_copy, raw, raw_len);
+
+				ex_sysfont_lock();
+				for (i = 0; i < EX_SYSFONT_CACHE_CAP; i++)
+				{
+					if (g_sysfont_cache[i].path && strcmp(g_sysfont_cache[i].path, path) == 0)
+					{
+						found = 1;
+						break;
+					}
+				}
+				if (!found)
+				{
+					int slot = g_sysfont_next;
+					g_sysfont_next = (g_sysfont_next + 1) % EX_SYSFONT_CACHE_CAP;
+					evicted_path = g_sysfont_cache[slot].path;
+					evicted_data = g_sysfont_cache[slot].data;
+					g_sysfont_cache[slot].path = path_copy;
+					g_sysfont_cache[slot].data = data_copy;
+					g_sysfont_cache[slot].size = raw_len;
+					path_copy = NULL;
+					data_copy = NULL;
+				}
+				ex_sysfont_unlock();
+
+				free(evicted_path);
+				free(evicted_data);
+			}
+			free(path_copy);
+			free(data_copy);
+		}
+
+		fz_drop_buffer(ctx, buf);
+		return font;
+	}
 }
 
 /* The locks a base context and all its clones share; freed with the last of them. `refs` is guarded by the
@@ -1949,7 +2107,7 @@ int ex_html_to_pdf(fz_context *ctx, const char *html, const char *css, float wid
 
 int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, float page_w, float page_h,
 	float margin_x, float margin_top, float margin_bottom, float font_size, int page_numbers,
-	fz_buffer **out, ex_error *err)
+	const char *footer_font_family, fz_buffer **out, ex_error *err)
 {
 	fz_buffer *text = NULL;
 	fz_story *story = NULL;
@@ -1958,12 +2116,33 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 	int cap = 0;
 	fz_buffer *buf = NULL;
 	fz_document_writer *wri = NULL;
+	fz_font *footer_font = NULL;
+	char footer_family_clean[180];
 	fz_var(text);
 	fz_var(story);
 	fz_var(lists);
 	fz_var(count);
 	fz_var(buf);
 	fz_var(wri);
+	fz_var(footer_font);
+
+	/* Sanitize optional footer font family so it can be resolved once via system font cache. */
+	footer_family_clean[0] = 0;
+	if (footer_font_family && footer_font_family[0])
+	{
+		size_t j = 0;
+		const char *p = footer_font_family;
+		while (*p && j < sizeof(footer_family_clean) - 1)
+		{
+			unsigned char ch = (unsigned char)*p++;
+			if (ch >= 0x20 && ch != '"' && ch != '\'' && ch != '<' && ch != '>' && ch != '&' && ch != ';')
+				footer_family_clean[j++] = (char)ch;
+		}
+		while (j > 0 && footer_family_clean[j - 1] == ' ')
+			j--;
+		footer_family_clean[j] = 0;
+	}
+
 	fz_try(ctx)
 	{
 		fz_rect mediabox;
@@ -2014,43 +2193,45 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 			lists[count++] = dl;
 		} while (more && count < 4096);
 
+		/* Resolve footer font ONCE (cached) instead of instantiating an HTML fz_story per page. */
+		if (page_numbers)
+		{
+			if (footer_family_clean[0])
+				footer_font = fz_load_system_font(ctx, footer_family_clean, 0, 0, 0);
+			if (!footer_font)
+				footer_font = fz_new_base14_font(ctx, "Helvetica");
+		}
+
 		buf = fz_new_buffer(ctx, 8192);
-		wri = fz_new_pdf_writer_with_output(ctx, fz_new_output_with_buffer(ctx, buf), "compress");
+		/* Skip zlib deflate on ephemeral in-memory PDFs consumed immediately by Document::from_bytes. */
+		wri = fz_new_pdf_writer_with_output(ctx, fz_new_output_with_buffer(ctx, buf), "");
 		for (i = 0; i < count; i++) {
 			fz_device *dev = fz_begin_page(ctx, wri, mediabox);
 			fz_run_display_list(ctx, lists[i], dev, fz_identity, mediabox, NULL);
-			if (page_numbers) {
-				char footer[256];
-				fz_buffer *fbuf = NULL;
-				fz_story *fstory = NULL;
-				fz_rect ffilled = fz_empty_rect;
-				fz_rect fbox = fz_make_rect(
-					margin_x,
-					fz_min(page_h - 28.0f, page_h - margin_bottom + 14.0f),
-					page_w - margin_x,
-					page_h - 8.0f
-				);
-				fz_var(fbuf);
-				fz_var(fstory);
-				snprintf(
-					footer,
-					sizeof(footer),
-					"<p style=\"text-align:center;font-family:sans-serif;font-size:10pt;color:#555555;margin:0;\">%d/%d</p>",
-					i + 1,
-					count
-				);
+			if (page_numbers && footer_font) {
+				char label[64];
+				fz_text *ftext = NULL;
+				float footer_sz = 10.0f;
+				float baseline_y = fz_min(page_h - 18.0f, page_h - margin_bottom + 24.0f);
+				float gray[3] = { 0x55 / 255.0f, 0x55 / 255.0f, 0x55 / 255.0f };
+				fz_matrix trm = fz_scale(footer_sz, -footer_sz);
+				fz_matrix adv;
+				float label_w;
+				fz_var(ftext);
+				snprintf(label, sizeof(label), "%d/%d", i + 1, count);
+				adv = fz_measure_string(ctx, footer_font, trm, label, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+				label_w = adv.e - trm.e;
+				trm.e = (page_w - label_w) * 0.5f;
+				trm.f = baseline_y;
 				fz_try(ctx)
 				{
-					fbuf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)footer, strlen(footer));
-					fstory = fz_new_story(ctx, fbuf, "", 10.0f, NULL);
-					fz_place_story(ctx, fstory, fbox, &ffilled);
-					fz_draw_story(ctx, fstory, dev, fz_identity);
+					ftext = fz_new_text(ctx);
+					fz_show_string(ctx, ftext, footer_font, trm, label, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+					fz_fill_text(ctx, dev, ftext, fz_identity, fz_device_rgb(ctx), gray, 1.0f,
+						fz_default_color_params);
 				}
 				fz_always(ctx)
-				{
-					fz_drop_story(ctx, fstory);
-					fz_drop_buffer(ctx, fbuf);
-				}
+					fz_drop_text(ctx, ftext);
 				fz_catch(ctx)
 					fz_rethrow(ctx);
 			}
@@ -2063,6 +2244,7 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 	fz_always(ctx)
 	{
 		int i;
+		fz_drop_font(ctx, footer_font);
 		fz_drop_document_writer(ctx, wri);
 		fz_drop_buffer(ctx, buf);
 		for (i = 0; i < count; i++)

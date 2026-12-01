@@ -143,18 +143,18 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/feature code compact (<= 15 MB MSI budget).
+# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates compact (<= 15 MB MSI budget).
 [profile.release.package.ecclesia-mupdf-sys]
 opt-level = 3
 
 [profile.release.package.ecclesia-mupdf]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.ecclesia-canvas]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.ecclesia-canvas-win]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.ecclesia-ink]
 opt-level = 3

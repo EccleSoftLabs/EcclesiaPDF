@@ -75,6 +75,12 @@ impl<H: Host> PageCanvas<H> {
                         .get("useDocumentCss")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(true),
+                    font_family: val
+                        .get("fontFamily")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     user_css: val
                         .get("userCss")
                         .and_then(JsonValue::as_str)

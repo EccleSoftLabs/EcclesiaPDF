@@ -33,13 +33,19 @@ pub(crate) use groups::{GroupColor, GroupId};
 pub(crate) use list::tab_list;
 pub(crate) use model::{Closed, Cycle, Step, TabId, Tabs};
 pub(crate) use properties::properties_dialog;
-pub(crate) use strip::{home_icon_src, pin_mark_sized, tab_strip};
+pub(crate) use strip::{home_icon_src, pin_mark_sized, tab_strip, unsaved_icon_src};
 
 /// `settings.toml`'s key for the order Ctrl+Tab goes through the tabs in: `"recent"` (the default) or `"strip"`.
 pub(crate) const TAB_CYCLE_ORDER: &str = "tab_cycle_order";
 
-/// `settings.toml`'s key for the tab bar style: `"vivaldi"` (the default) or `"chrome"`.
+/// `settings.toml`'s key for the tab bar style: `"capsules"` (D1, default), `"proton"` (D2),
+/// `"fluid"` (D3), or `"indigo_track"` (D5).
 pub(crate) const TAB_STYLE: &str = "tab_style";
+
+/// `settings.toml`'s key for the Tango-style unsaved-annotation icon on modified tabs:
+/// `"amber_warning"` (U1, default), `"crimson_warning"` (U2), `"gold_pencil"` (U3-A),
+/// or `"modified_page"` (U3-C).
+pub(crate) const TAB_UNSAVED_ICON: &str = "tab_unsaved_icon";
 
 /// `settings.toml`'s key for the minimum unpinned tab width in logical pixels (default `250`).
 pub(crate) const TAB_MIN_WIDTH_PX: &str = "tab_min_width_px";
@@ -89,19 +95,103 @@ const POINTS_PER_CM: f64 = 96.0 / 2.54;
 /// Visual presentation style of tabs in the title bar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum TabStyle {
-    /// Floating rounded-pill tabs with an active mode indicator dot (default).
+    /// D1: Full-capsule rounded pills nestled closely with natural curved separation (default).
     #[default]
-    Vivaldi,
-    /// Chrome-style top-accented attached tabs.
-    Chrome,
+    Capsules,
+    /// D2: Firefox Proton / Zen floating elevated active card with soft pill dividers.
+    Proton,
+    /// D3: Fluid browser tabs merging into the toolbar with 12px rounded micro-pipes.
+    Fluid,
+    /// D5: Unified softly recessed capsule track with a distinct soft-indigo active pill.
+    IndigoTrack,
 }
 
 impl TabStyle {
-    /// Parses a persisted setting string into a [`TabStyle`], defaulting to [`TabStyle::Vivaldi`].
+    /// All selectable tab styles in display order.
+    pub(crate) const ALL: [Self; 4] =
+        [Self::Capsules, Self::Proton, Self::Fluid, Self::IndigoTrack];
+
+    /// Parses a persisted setting string into a [`TabStyle`], defaulting to [`TabStyle::Capsules`].
     pub(crate) fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("chrome") => Self::Chrome,
-            _ => Self::Vivaldi,
+        match value.map(str::trim) {
+            Some("proton") => Self::Proton,
+            Some("fluid" | "chrome") => Self::Fluid,
+            Some("indigo_track") => Self::IndigoTrack,
+            _ => Self::Capsules,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`TabStyle::Capsules`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::Capsules => None,
+            Self::Proton => Some("proton"),
+            Self::Fluid => Some("fluid"),
+            Self::IndigoTrack => Some("indigo_track"),
+        }
+    }
+
+    /// Localization key for this tab style's short label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Capsules => "settings.tab_style.capsules",
+            Self::Proton => "settings.tab_style.proton",
+            Self::Fluid => "settings.tab_style.fluid",
+            Self::IndigoTrack => "settings.tab_style.indigo_track",
+        }
+    }
+}
+
+/// Tango-style full-color unsaved-annotation badge displayed on tabs with unsaved changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum UnsavedTabIcon {
+    /// U1: Glossy Tango amber warning triangle (default).
+    #[default]
+    AmberWarning,
+    /// U2: Glossy Tango crimson warning triangle matching callout warning icons.
+    CrimsonWarning,
+    /// U3-A: Classic Tango diagonal gold edit pencil.
+    GoldPencil,
+    /// U3-C: Miniature Tango folded page overlaid with a glossy orange-gold edit pencil.
+    ModifiedPage,
+}
+
+impl UnsavedTabIcon {
+    /// All selectable Tango unsaved-annotation tab icons in display order.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::AmberWarning,
+        Self::CrimsonWarning,
+        Self::GoldPencil,
+        Self::ModifiedPage,
+    ];
+
+    /// Parses a persisted setting string into an [`UnsavedTabIcon`], defaulting to [`Self::AmberWarning`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("crimson_warning" | "u2") => Self::CrimsonWarning,
+            Some("gold_pencil" | "u3a") => Self::GoldPencil,
+            Some("modified_page" | "u3c") => Self::ModifiedPage,
+            _ => Self::AmberWarning,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::AmberWarning`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::AmberWarning => None,
+            Self::CrimsonWarning => Some("crimson_warning"),
+            Self::GoldPencil => Some("gold_pencil"),
+            Self::ModifiedPage => Some("modified_page"),
+        }
+    }
+
+    /// Localization key for this icon's label in Settings.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::AmberWarning => "settings.tab_unsaved_icon.amber_warning",
+            Self::CrimsonWarning => "settings.tab_unsaved_icon.crimson_warning",
+            Self::GoldPencil => "settings.tab_unsaved_icon.gold_pencil",
+            Self::ModifiedPage => "settings.tab_unsaved_icon.modified_page",
         }
     }
 }
@@ -712,8 +802,8 @@ impl TabState {
         self.take_tabs(&[id]).into_iter().next()
     }
 
-    /// Takes `clicked` — or all multi-selected tabs in strip order when `clicked` is part of a 2+
-    /// tab selection — saving the shown tab's page and view first if it is among them.
+    /// Takes `clicked` (or all multi-selected tabs in strip order when `clicked` is part of a 2+
+    /// tab selection), saving the shown tab's page and view first if it is among them.
     pub(crate) fn take_tabs_for(self, clicked: TabId) -> Vec<Closed> {
         let ids = self
             .tabs
@@ -1334,11 +1424,24 @@ mod tests {
     use crate::settings::Settings;
 
     #[test]
-    fn tab_style_defaults_to_vivaldi_and_parses_chrome() {
-        assert_eq!(TabStyle::default(), TabStyle::Vivaldi);
-        assert_eq!(TabStyle::parse(None), TabStyle::Vivaldi);
-        assert_eq!(TabStyle::parse(Some("vivaldi")), TabStyle::Vivaldi);
-        assert_eq!(TabStyle::parse(Some("chrome")), TabStyle::Chrome);
+    fn tab_style_and_unsaved_icon_defaults_and_parsing() {
+        assert_eq!(TabStyle::default(), TabStyle::Capsules);
+        assert_eq!(TabStyle::parse(None), TabStyle::Capsules);
+        assert_eq!(TabStyle::parse(Some("vivaldi")), TabStyle::Capsules);
+        assert_eq!(TabStyle::parse(Some("capsules")), TabStyle::Capsules);
+        assert_eq!(TabStyle::parse(Some("proton")), TabStyle::Proton);
+        assert_eq!(TabStyle::parse(Some("fluid")), TabStyle::Fluid);
+        assert_eq!(TabStyle::parse(Some("chrome")), TabStyle::Fluid);
+        assert_eq!(TabStyle::parse(Some("indigo_track")), TabStyle::IndigoTrack);
+        for style in TabStyle::ALL {
+            assert_eq!(TabStyle::parse(style.setting_value()), style);
+        }
+
+        assert_eq!(UnsavedTabIcon::default(), UnsavedTabIcon::AmberWarning);
+        assert_eq!(UnsavedTabIcon::parse(None), UnsavedTabIcon::AmberWarning);
+        for icon in UnsavedTabIcon::ALL {
+            assert_eq!(UnsavedTabIcon::parse(icon.setting_value()), icon);
+        }
     }
 
     #[test]

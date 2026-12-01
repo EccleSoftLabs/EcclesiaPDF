@@ -275,6 +275,7 @@ pub(crate) fn step_tab_field(
 struct FormCache {
     key: Option<(PathBuf, u64)>,
     session: Option<FormSession>,
+    load_gen: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +378,7 @@ pub(crate) fn forms_overlay(
         }
     });
 
-    // Reload cached AcroForm ONLY when the active file path or editing revision changes.
+    // Reload cached AcroForm off the UI thread ONLY when the active file path or editing revision changes.
     effect(move || {
         let shown = pane.tabs.shown_path();
         let rev = pane.editing.revision();
@@ -398,23 +399,66 @@ pub(crate) fn forms_overlay(
         if !needs_reload {
             return;
         }
-        let next_session = shown.as_ref().and_then(|path| {
-            if !is_pdf_path(path) {
-                return None;
+        let Some(path) = shown.clone() else {
+            cache.with(|c| {
+                c.load_gen = c.load_gen.wrapping_add(1);
+                c.key = None;
+                c.session = None;
+            });
+            form_version.update(|v| *v = v.wrapping_add(1));
+            return;
+        };
+        if !is_pdf_path(&path) {
+            cache.with(|c| {
+                c.load_gen = c.load_gen.wrapping_add(1);
+                c.key = Some((path, rev));
+                c.session = None;
+            });
+            form_version.update(|v| *v = v.wrapping_add(1));
+            return;
+        }
+        // Mark key immediately so duplicate effects don't re-spawn while parsing in the background.
+        let generation = cache.with(|c| {
+            c.load_gen = c.load_gen.wrapping_add(1);
+            c.key = Some((path.clone(), rev));
+            if changed_path {
+                c.session = None;
             }
-            let resolved = crate::expdf::resolve_open_path(path);
-            let bytes = std::fs::read(&resolved).ok()?;
-            let form = AcroForm::from_pdf_bytes(&bytes).ok()?;
-            if form.fields().is_empty() {
-                return None;
+            c.load_gen
+        });
+        if changed_path {
+            form_version.update(|v| *v = v.wrapping_add(1));
+        }
+        let target_path = path.clone();
+        spawn(async move {
+            let load_path = target_path.clone();
+            let next_session = blocking(move || {
+                let resolved = crate::expdf::resolve_open_path(&load_path);
+                let bytes = std::fs::read(&resolved).ok()?;
+                let form = AcroForm::from_pdf_bytes(&bytes).ok()?;
+                if form.fields().is_empty() {
+                    return None;
+                }
+                Some(FormSession::new(form))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let still_current = untracked(|| {
+                cache.with(|c| c.load_gen == generation)
+                    && pane.tabs.shown_path().as_ref() == Some(&target_path)
+                    && pane.editing.revision() == rev
+            });
+            if !still_current {
+                return;
             }
-            Some(FormSession::new(form))
+            cache.with(|c| {
+                c.key = Some((target_path, rev));
+                c.session = next_session;
+            });
+            form_version.update(|v| *v = v.wrapping_add(1));
         });
-        cache.with(|c| {
-            c.key = shown.map(|p| (p, rev));
-            c.session = next_session;
-        });
-        form_version.update(|v| *v = v.wrapping_add(1));
     });
 
     // Clear inline edits immediately if the user enters Write/ink or another drawing tool.
@@ -438,6 +482,7 @@ pub(crate) fn forms_overlay(
             };
             match session.set_field(&field_name, new_value) {
                 Ok(_) => {
+                    c.load_gen = c.load_gen.wrapping_add(1);
                     updated_form = Some(session.form().clone());
                 }
                 Err(err) => {

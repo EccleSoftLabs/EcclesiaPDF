@@ -138,12 +138,11 @@ fn format_description(extension: &str, fallback: &str) -> String {
         "xhtml" => "XHTML Document",
         "expdf" => "Annotated Package",
         "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "bmp" | "tif" | "tiff" | "jp2"
-        | "j2k" | "jpx" | "jxr" | "wdp" | "hdp" | "pnm" | "pbm" | "pgm" | "ppm" | "pam" | "psd" => {
-            "Image Document"
-        }
+        | "j2k" | "jpx" | "jxr" | "wdp" | "hdp" | "pnm" | "pbm" | "pgm" | "ppm" | "pam" | "psd"
+        | "webp" | "avif" | "heic" | "heif" | "ico" => "Image Document",
         _ => return fallback.to_owned(),
     };
-    format!("{APP_DISPLAY_NAME} — {label}")
+    format!("{APP_DISPLAY_NAME} | {label}")
 }
 
 /// One registry value under `HKEY_CURRENT_USER`: a key, the value's name (`None` for the key's default value) and
@@ -235,7 +234,8 @@ pub fn entries_with_style(
             None,
             command.clone(),
         ),
-        // RegisteredApplications & Capabilities (listed in Windows Settings > Default apps)
+        // RegisteredApplications & Capabilities (listed in Windows Settings > Default apps).
+        // Use one canonical name (`APP_DISPLAY_NAME` = "Ecclesia PDF") matching MSI and Capabilities.
         entry(
             capabilities.clone(),
             Some("ApplicationName"),
@@ -247,16 +247,29 @@ pub fn entries_with_style(
             description,
         ),
         entry(
-            r"Software\RegisteredApplications",
-            Some(APP),
             capabilities.clone(),
+            Some("ApplicationIcon"),
+            format!("\"{exe_text}\",0"),
         ),
         entry(
             r"Software\RegisteredApplications",
             Some(APP_DISPLAY_NAME),
             capabilities.clone(),
         ),
+        // App Paths registration so ShellExecute / Run dialog resolves `ecclesiapdf.exe`.
+        entry(
+            format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"),
+            None,
+            exe_text.clone(),
+        ),
     ];
+    if let Some(parent) = exe.parent() {
+        entries.push(entry(
+            format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"),
+            Some("Path"),
+            parent.display().to_string(),
+        ));
+    }
 
     for extension in extensions {
         let ext_clean = extension
@@ -270,13 +283,38 @@ pub fn entries_with_style(
         let prog_id = format!("{APP}.{ext_clean}");
         let icon_id = icon_resource_id(&ext_clean, style);
         let icon_ref = format!("\"{exe_text}\",-{icon_id}");
+        let app_icon_ref = format!("\"{exe_text}\",0");
         let ext_desc = format_description(&ext_clean, description);
 
-        entries.push(entry(format!(r"{classes}\{prog_id}"), None, ext_desc));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}"),
+            None,
+            ext_desc.clone(),
+        ));
         entries.push(entry(
             format!(r"{classes}\{prog_id}"),
             Some("AppUserModelID"),
             APP_USER_MODEL_ID,
+        ));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}\Application"),
+            Some("ApplicationName"),
+            APP_DISPLAY_NAME,
+        ));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}\Application"),
+            Some("ApplicationCompany"),
+            APP_DISPLAY_NAME,
+        ));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}\Application"),
+            Some("ApplicationDescription"),
+            ext_desc,
+        ));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}\Application"),
+            Some("ApplicationIcon"),
+            app_icon_ref,
         ));
         entries.push(entry(
             format!(r"{classes}\{prog_id}\DefaultIcon"),
@@ -284,10 +322,25 @@ pub fn entries_with_style(
             icon_ref.clone(),
         ));
         entries.push(entry(
+            format!(r"{classes}\{prog_id}\shell\open"),
+            Some("Icon"),
+            icon_ref.clone(),
+        ));
+        entries.push(entry(
+            format!(r"{classes}\{prog_id}\shell\open"),
+            Some("MultiSelectModel"),
+            "Player",
+        ));
+        entries.push(entry(
             format!(r"{classes}\{prog_id}\shell\open\command"),
             None,
             command.clone(),
         ));
+        // Only claim the bare extension default for Ecclesia PDF's own `.expdf` package format;
+        // shared formats like `.pdf` keep OpenWithProgids so the user's choice is respected.
+        if ext_clean == "expdf" {
+            entries.push(entry(format!(r"{classes}\{dotted}"), None, prog_id.clone()));
+        }
         entries.push(entry(
             format!(r"{classes}\{dotted}\OpenWithProgids"),
             Some(&prog_id),
@@ -332,8 +385,29 @@ pub fn register(exe: &Path, extensions: &[&str], description: &str) -> std::io::
     register_with_style(exe, extensions, description, FileTypeIconStyle::default())
 }
 
+/// Broadcasts `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH)` so Windows
+/// Explorer immediately refreshes filetype icons and Default Apps registrations.
+#[cfg(windows)]
+pub fn notify_shell_associations() {
+    use windows::Win32::UI::Shell::{
+        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+    };
+
+    // SAFETY: no items are passed with SHCNE_ASSOCCHANGED.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None) };
+}
+
 /// Registers `exe` for `extensions` for this user with `style` (per-filetype `DefaultIcon`s) and
-/// notifies Windows Explorer immediately via `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)`.
+/// notifies Windows Explorer immediately via `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH)`.
+///
+/// # Errors
+///
+/// Registers `exe` for `extensions` for this user with `style` (per-filetype `DefaultIcon`s) and
+/// notifies Windows Explorer immediately via `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH)`.
+///
+/// When `HKLM` already registers this exact executable (a per-machine MSI install), we avoid
+/// duplicating `HKCU\Software\RegisteredApplications\Ecclesia PDF` so Windows Default Apps never
+/// displays two "Ecclesia PDF" entries or leaves orphaned HKCU entries after per-machine uninstall.
 ///
 /// # Errors
 ///
@@ -346,13 +420,26 @@ pub fn register_with_style(
     style: FileTypeIconStyle,
 ) -> std::io::Result<()> {
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
-    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
     use windows::core::{HSTRING, PCWSTR};
 
+    let machine_registered = registered_app_matches_exe(HKEY_LOCAL_MACHINE, exe);
+    if machine_registered && style == FileTypeIconStyle::default() {
+        notify_shell_associations();
+        return Ok(());
+    }
+
     for Entry { key, name, value } in entries_with_style(exe, extensions, description, style) {
+        if machine_registered
+            && (key.eq_ignore_ascii_case(r"Software\RegisteredApplications")
+                || key
+                    .to_ascii_lowercase()
+                    .starts_with(r"software\ecclesiapdf\capabilities"))
+        {
+            continue;
+        }
         let key = HSTRING::from(key);
         let mut handle = HKEY::default();
         // SAFETY: `key` outlives the call and `handle` is a valid out-pointer.
@@ -387,30 +474,284 @@ pub fn register_with_style(
         let _ = unsafe { RegCloseKey(handle) };
         set.ok().map_err(std::io::Error::other)?;
     }
-    // SAFETY: no items are passed with SHCNE_ASSOCCHANGED.
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    // Remove the legacy duplicate `EcclesiaPDF` RegisteredApplications value if present so
+    // Windows Default Apps displays a single canonical "Ecclesia PDF" entry.
+    let reg_apps = HSTRING::from(r"Software\RegisteredApplications");
+    let mut reg_apps_key = HKEY::default();
+    // SAFETY: `reg_apps` outlives the call; best-effort cleanup.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &reg_apps,
+            None,
+            KEY_SET_VALUE,
+            &raw mut reg_apps_key,
+        )
+    }
+    .is_ok()
+    {
+        let legacy = HSTRING::from(APP);
+        // SAFETY: `reg_apps_key` was opened above with `KEY_SET_VALUE`.
+        let _ = unsafe { RegDeleteValueW(reg_apps_key, &legacy) };
+        // SAFETY: `reg_apps_key` was opened above and is closed once.
+        let _ = unsafe { RegCloseKey(reg_apps_key) };
+    }
+    notify_shell_associations();
     Ok(())
 }
 
-/// Opens the system's default-apps settings at the app, where the user makes it the default viewer.
+/// Returns whether Ecclesia PDF is currently the effective Windows default handler for `extension`
+/// (e.g. `".pdf"` or `"pdf"`), using the documented `IApplicationAssociationRegistration` COM API.
+#[cfg(windows)]
+#[must_use]
+pub fn is_default_for_extension(extension: &str) -> bool {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        AL_EFFECTIVE, AT_FILEEXTENSION, ApplicationAssociationRegistration,
+        IApplicationAssociationRegistration,
+    };
+    use windows::core::HSTRING;
+
+    let clean = extension.trim().trim_start_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    let dotted = HSTRING::from(format!(".{clean}"));
+    // SAFETY: standard COM init + documented shell association query; freed via `CoTaskMemFree`.
+    unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = coinit.is_ok();
+        let is_default = CoCreateInstance::<_, IApplicationAssociationRegistration>(
+            &ApplicationAssociationRegistration,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()
+        .and_then(|reg| {
+            let prog_id = reg
+                .QueryCurrentDefault(&dotted, AT_FILEEXTENSION, AL_EFFECTIVE)
+                .ok()?;
+            let text = prog_id.to_string().ok();
+            CoTaskMemFree(Some(prog_id.as_ptr().cast()));
+            text
+        })
+        .is_some_and(|prog_id| {
+            let lower = prog_id.to_ascii_lowercase();
+            lower.starts_with(&format!("{}.", APP.to_ascii_lowercase()))
+                || lower == r"applications\ecclesiapdf.exe"
+        });
+        if should_uninit {
+            CoUninitialize();
+        }
+        is_default
+    }
+}
+
+/// Opens Windows' native `SHOpenWithDialog` for `extension` (e.g. `".pdf"`).
+///
+/// Note: on Windows 10/11, `SHOpenWithDialog` registration flags are restricted by the OS, so
+/// [`open_default_apps`] is the preferred entry point for setting default file associations.
+///
+/// # Errors
+///
+/// `SHOpenWithDialog` failed, the thread is initialized as COM MTA (`RPC_E_CHANGED_MODE`), or the
+/// extension is empty.
+#[cfg(windows)]
+pub fn prompt_default_for_extension(extension: &str) -> std::io::Result<()> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{
+        OAIF_ALLOW_REGISTRATION, OAIF_FORCE_REGISTRATION, OAIF_REGISTER_EXT, OPENASINFO,
+        SHOpenWithDialog,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    let clean = extension.trim().trim_start_matches('.');
+    if clean.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty extension",
+        ));
+    }
+    let dotted = HSTRING::from(format!(".{clean}"));
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(dotted.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_FORCE_REGISTRATION | OAIF_REGISTER_EXT | OAIF_ALLOW_REGISTRATION,
+    };
+    // SAFETY: `dotted` outlives `info` and `SHOpenWithDialog` is a documented Win32 Shell API.
+    let hr = unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if coinit == RPC_E_CHANGED_MODE {
+            return Err(std::io::Error::other(
+                "COM thread is MTA; SHOpenWithDialog requires STA",
+            ));
+        }
+        let should_uninit = coinit.is_ok();
+        let res = SHOpenWithDialog(None, &info);
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    };
+    match hr {
+        Ok(()) => {
+            notify_shell_associations();
+            Ok(())
+        }
+        // `HRESULT_FROM_WIN32(ERROR_CANCELLED)` = `0x800704C7` means the user closed the dialog.
+        Err(err) if err.code().0 == 0x8007_04C7_u32 as i32 => Ok(()),
+        Err(err) => Err(std::io::Error::other(err)),
+    }
+}
+
+/// Reads a `REG_SZ` string value from `root\subkey` under `value_name`.
+#[cfg(windows)]
+fn read_reg_sz(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::HSTRING;
+
+    let key_path = HSTRING::from(subkey);
+    let mut handle = HKEY::default();
+    // SAFETY: `key_path` outlives the call and `handle` is closed before returning.
+    if unsafe { RegOpenKeyExW(root, &key_path, None, KEY_QUERY_VALUE, &raw mut handle) }.is_err() {
+        return None;
+    }
+    let val_name = HSTRING::from(value_name);
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut bytes_len = 0u32;
+    // SAFETY: querying required byte length first.
+    let size_ok = unsafe {
+        RegQueryValueExW(
+            handle,
+            &val_name,
+            None,
+            Some(&raw mut ty),
+            None,
+            Some(&raw mut bytes_len),
+        )
+    }
+    .is_ok();
+    if !size_ok || ty != REG_SZ || bytes_len < 2 {
+        // SAFETY: `handle` was opened above.
+        let _ = unsafe { RegCloseKey(handle) };
+        return None;
+    }
+    let mut buf = vec![0u8; bytes_len as usize];
+    // SAFETY: `buf` has exact size `bytes_len`.
+    let read_ok = unsafe {
+        RegQueryValueExW(
+            handle,
+            &val_name,
+            None,
+            Some(&raw mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&raw mut bytes_len),
+        )
+    }
+    .is_ok();
+    // SAFETY: `handle` was opened above and is closed once.
+    let _ = unsafe { RegCloseKey(handle) };
+    if !read_ok {
+        return None;
+    }
+    let words: Vec<u16> = buf[..(bytes_len as usize).min(buf.len())]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&w| w != 0)
+        .collect();
+    String::from_utf16(&words).ok()
+}
+
+/// Checks whether `root\Software\RegisteredApplications\Ecclesia PDF` points to a valid
+/// `Capabilities` subkey, returning its `ApplicationIcon` value if present.
+#[cfg(windows)]
+fn registered_app_icon(root: windows::Win32::System::Registry::HKEY) -> Option<String> {
+    let caps_path = read_reg_sz(root, r"Software\RegisteredApplications", APP_DISPLAY_NAME)?;
+    read_reg_sz(root, &caps_path, "ApplicationIcon")
+}
+
+/// Checks whether `root` registers `APP_DISPLAY_NAME` pointing to `exe`.
+#[cfg(windows)]
+fn registered_app_matches_exe(root: windows::Win32::System::Registry::HKEY, exe: &Path) -> bool {
+    let Some(icon_ref) = registered_app_icon(root) else {
+        return false;
+    };
+    let exe_str = exe.display().to_string();
+    let trimmed = icon_ref.trim();
+    let path_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.rsplit_once(',').map_or(trimmed, |(p, _)| p).trim()
+    };
+    path_part.eq_ignore_ascii_case(&exe_str)
+}
+
+/// Opens Windows Default Apps directly on Ecclesia PDF's dedicated page (auto-selecting per-machine
+/// vs per-user registration matching the running executable), where the user can click Windows 11's
+/// "Set default" button.
 ///
 /// # Errors
 ///
 /// The settings could not be opened.
 #[cfg(windows)]
 pub fn open_default_apps() -> std::io::Result<()> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{HSTRING, w};
 
-    let target = HSTRING::from(format!("ms-settings:defaultapps?registeredAppUser={APP}"));
-    // SAFETY: every string outlives the call; no window owns the request.
-    let result = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
+    let current_exe = std::env::current_exe().ok();
+    let uri = if current_exe
+        .as_deref()
+        .is_some_and(|exe| registered_app_matches_exe(HKEY_LOCAL_MACHINE, exe))
+    {
+        "ms-settings:defaultapps?registeredAppMachine=Ecclesia%20PDF"
+    } else if current_exe
+        .as_deref()
+        .is_some_and(|exe| registered_app_matches_exe(HKEY_CURRENT_USER, exe))
+    {
+        "ms-settings:defaultapps?registeredAppUser=Ecclesia%20PDF"
+    } else if registered_app_icon(HKEY_LOCAL_MACHINE).is_some() {
+        "ms-settings:defaultapps?registeredAppMachine=Ecclesia%20PDF"
+    } else if registered_app_icon(HKEY_CURRENT_USER).is_some() {
+        "ms-settings:defaultapps?registeredAppUser=Ecclesia%20PDF"
+    } else {
+        "ms-settings:defaultapps"
+    };
+    let target = HSTRING::from(uri);
+    // SAFETY: COM is initialized per MSDN `ShellExecuteW` guidance; every string outlives the call.
+    let result = unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let should_uninit = coinit.is_ok();
+        let res = ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL);
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    };
     // ShellExecute reports success with a value above 32.
-    if result.0 as usize > 32 {
+    let code = result.0 as usize;
+    if code > 32 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(std::io::Error::other(format!(
+            "ShellExecuteW failed with status code {code}"
+        )))
     }
 }
 
@@ -464,15 +805,50 @@ mod tests {
             );
         }
         assert_eq!(
-            value(r"Software\RegisteredApplications", Some("EcclesiaPDF")).as_deref(),
+            value(r"Software\RegisteredApplications", Some("Ecclesia PDF")).as_deref(),
             Some(r"Software\EcclesiaPDF\Capabilities")
         );
-        // The extension's own default (the user's choice) is never written directly.
+        assert!(
+            value(r"Software\RegisteredApplications", Some("EcclesiaPDF")).is_none(),
+            "only one canonical RegisteredApplications entry ('Ecclesia PDF') may be written"
+        );
+        assert_eq!(
+            value(
+                r"Software\EcclesiaPDF\Capabilities",
+                Some("ApplicationIcon")
+            )
+            .as_deref(),
+            Some(r#""C:\Apps\EcclesiaPDF\ecclesiapdf.exe",0"#)
+        );
+        assert_eq!(
+            value(
+                r"Software\Classes\EcclesiaPDF.pdf\Application",
+                Some("ApplicationName")
+            )
+            .as_deref(),
+            Some("Ecclesia PDF")
+        );
+        assert_eq!(
+            value(
+                r"Software\Microsoft\Windows\CurrentVersion\App Paths\ecclesiapdf.exe",
+                None
+            )
+            .as_deref(),
+            Some(r"C:\Apps\EcclesiaPDF\ecclesiapdf.exe")
+        );
+        // Shared extensions never overwrite `(Default)` (the user's choice), while proprietary
+        // `.expdf` does declare its default ProgID.
         assert!(
             !entries
                 .iter()
                 .any(|entry| entry.key == r"Software\Classes\.pdf" && entry.name.is_none())
         );
+        let expdf_entries = super::entries(&exe, &["expdf"], "Document");
+        assert!(expdf_entries.iter().any(|entry| {
+            entry.key == r"Software\Classes\.expdf"
+                && entry.name.is_none()
+                && entry.value == "EcclesiaPDF.expdf"
+        }));
     }
 
     #[test]

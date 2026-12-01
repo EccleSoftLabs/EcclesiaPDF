@@ -493,7 +493,7 @@ pub(crate) fn language_learning_dialog(state: StudyState) -> impl IntoElement {
             .as_ref()
             .map(|m| m.definition.clone())
             .unwrap_or_else(|| t!("study.language.no_def"));
-        lookup_result.set(format!("{} — {}", card_info.surface_word, meaning_str));
+        lookup_result.set(format!("{}: {}", card_info.surface_word, meaning_str));
 
         let tr = SelectionTranslator::new(
             BergamotPackCatalog::load_from_dir(&bergamot_packs_dir())

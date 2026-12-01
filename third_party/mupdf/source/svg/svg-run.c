@@ -1940,33 +1940,150 @@ svg_load_font(fz_context *ctx, svg_document *doc, const svg_state *state)
 	}
 }
 
+/* EcclesiaPDF: map ASCII Latin and lowercase Greek letters to Unicode Mathematical
+ * (Bold) Italic codepoints for single-face OpenType MATH fonts (e.g. Cambria Math,
+ * Latin Modern Math, STIX Two Math, XITS Math) whose regular face is upright. */
+static int
+svg_math_italic_codepoint(int ucs, int bold)
+{
+	if (!bold)
+	{
+		if (ucs >= 'A' && ucs <= 'Z')
+			return 0x1D434 + (ucs - 'A');
+		if (ucs == 'h')
+			return 0x210E;
+		if (ucs >= 'a' && ucs <= 'z')
+			return 0x1D44E + (ucs - 'a');
+		if (ucs >= 0x03B1 && ucs <= 0x03C9)
+			return 0x1D6FC + (ucs - 0x03B1);
+		switch (ucs)
+		{
+		case 0x03F5: return 0x1D716;
+		case 0x03D1: return 0x1D717;
+		case 0x03F0: return 0x1D718;
+		case 0x03D5: return 0x1D719;
+		case 0x03F1: return 0x1D71A;
+		case 0x03D6: return 0x1D71B;
+		default: return 0;
+		}
+	}
+	else
+	{
+		if (ucs >= 'A' && ucs <= 'Z')
+			return 0x1D468 + (ucs - 'A');
+		if (ucs >= 'a' && ucs <= 'z')
+			return 0x1D482 + (ucs - 'a');
+		if (ucs >= 0x03B1 && ucs <= 0x03C9)
+			return 0x1D736 + (ucs - 0x03B1);
+		switch (ucs)
+		{
+		case 0x03F5: return 0x1D750;
+		case 0x03D1: return 0x1D751;
+		case 0x03F0: return 0x1D752;
+		case 0x03D5: return 0x1D753;
+		case 0x03F1: return 0x1D754;
+		case 0x03D6: return 0x1D755;
+		default: return 0;
+		}
+	}
+}
+
+static char *
+svg_remap_math_italic_utf8(fz_context *ctx, fz_font *font, const char *s, int bold, int *mapped_any)
+{
+	size_t len = strlen(s);
+	/* Each input byte can expand to at most 4 UTF-8 bytes. */
+	char *out = fz_malloc(ctx, len * 4 + 1);
+	char *dst = out;
+	const char *p = s;
+	int any = 0;
+
+	while (*p)
+	{
+		int c;
+		int step = fz_chartorune(&c, p);
+		int repl = svg_math_italic_codepoint(c, bold);
+		if (repl && fz_encode_character(ctx, font, repl) != 0)
+		{
+			dst += fz_runetochar(dst, repl);
+			any = 1;
+		}
+		else
+		{
+			memcpy(dst, p, (size_t)step);
+			dst += step;
+		}
+		p += step;
+	}
+	*dst = 0;
+	*mapped_any = any;
+	return out;
+}
+
 static fz_matrix
 svg_run_text_string(fz_context *ctx, fz_device *dev, svg_document *doc, fz_matrix trm, const char *s, const svg_state *state)
 {
 	fz_font *font = NULL;
 	fz_text *text = NULL;
+	char *mapped = NULL;
 
 	fz_var(font);
 	fz_var(text);
+	fz_var(mapped);
 
 	fz_try(ctx)
 	{
+		const char *s_use = s;
+		fz_matrix draw_trm = trm;
+		int sheared = 0;
+
 		font = svg_load_font(ctx, doc, state);
 		text = fz_new_text(ctx);
 
+		/* EcclesiaPDF: when italic is requested on a single-face upright font (such as OpenType
+		 * MATH fonts like Cambria Math / Latin Modern Math / STIX Two Math, or regular-only
+		 * system fonts), prefer authentic Unicode Mathematical Italic glyphs when the font
+		 * provides them, otherwise apply a 12-degree italic shear to the text matrix so both
+		 * screen rendering and PDF export preserve genuine italic typesetting. */
+		if (state->is_italic && !fz_font_is_italic(ctx, font))
+		{
+			int mapped_any = 0;
+			if (fz_encode_character(ctx, font, 0x1D465) != 0)
+			{
+				mapped = svg_remap_math_italic_utf8(ctx, font, s, state->is_bold, &mapped_any);
+				if (mapped_any)
+					s_use = mapped;
+			}
+			if (!mapped_any)
+			{
+				draw_trm = fz_pre_shear(draw_trm, 0.212556f, 0.0f);
+				sheared = 1;
+			}
+		}
+
 		if (state->text_anchor > 0)
 		{
-			fz_matrix adv = fz_measure_string(ctx, font, trm, s, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+			fz_matrix adv = fz_measure_string(ctx, font, draw_trm, s_use, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
 			if (state->text_anchor == 1)
-				trm.e -= (adv.e - trm.e) / 2;
+				draw_trm.e -= (adv.e - draw_trm.e) / 2;
 			else if (state->text_anchor == 2)
-				trm.e -= (adv.e - trm.e);
+				draw_trm.e -= (adv.e - draw_trm.e);
 		}
 
 		if (state->text_path)
-			trm = svg_show_string_on_path(ctx, text, font, trm, s, state->text_path);
+			draw_trm = svg_show_string_on_path(ctx, text, font, draw_trm, s_use, state->text_path);
 		else
-			trm = fz_show_string(ctx, text, font, trm, s, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+			draw_trm = fz_show_string(ctx, text, font, draw_trm, s_use, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+
+		if (sheared)
+		{
+			trm.e = draw_trm.e;
+			trm.f = draw_trm.f;
+		}
+		else
+		{
+			trm = draw_trm;
+		}
 
 		if (state->fill_is_set)
 			fz_fill_text(ctx, dev, text,
@@ -1986,6 +2103,7 @@ svg_run_text_string(fz_context *ctx, fz_device *dev, svg_document *doc, fz_matri
 	}
 	fz_always(ctx)
 	{
+		fz_free(ctx, mapped);
 		fz_drop_text(ctx, text);
 		fz_drop_font(ctx, font);
 	}

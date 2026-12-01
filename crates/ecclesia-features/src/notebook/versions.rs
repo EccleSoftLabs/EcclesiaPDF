@@ -393,7 +393,7 @@ pub fn thin_snapshots(
 pub fn format_snapshot_summary(meta: &SnapshotMeta) -> String {
     let mut s = format!("{} ({} pages)", meta.label, meta.page_count);
     if !meta.oplog_summary.is_empty() {
-        let _ = fmt::Write::write_str(&mut s, &format!(" — {}", meta.oplog_summary.join(", ")));
+        let _ = fmt::Write::write_str(&mut s, &format!(" | {}", meta.oplog_summary.join(", ")));
     }
     s
 }

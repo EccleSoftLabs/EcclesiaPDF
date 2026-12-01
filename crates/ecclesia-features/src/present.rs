@@ -1,7 +1,7 @@
 //! Teaching and presentation mode (plan §27.11, G.1–G.8).
 //!
 //! Pure Rust state models for full-screen presentation & USB clicker keys ([`session`], G.1),
-//! same-frame canvas pointer overlays — laser with fading trails, spotlight, and magnifier
+//! same-frame canvas pointer overlays: laser with fading trails, spotlight, and magnifier
 //! ([`pointers`], G.2–G.4), temporary & fading slide ink ([`ink`], G.5), temporary whiteboard
 //! pages ([`whiteboard`], G.6), curtain reveal ([`curtain`], G.7), and multi-monitor presenter
 //! view sync with disconnect resilience ([`presenter`], G.8).

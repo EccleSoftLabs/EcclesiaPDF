@@ -2,12 +2,13 @@
 //! documents with clean configurable document typography (default `12 pt`) and centered `1/n` page
 //! numbers on every page.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use ecclesia_mupdf::{
-    A4_HEIGHT_PT, A4_WIDTH_PT, ReflowStyle, Result, html_to_a4_pdf_with_orientation,
-};
+use ecclesia_mupdf::{A4_HEIGHT_PT, A4_WIDTH_PT, ReflowStyle, Result, html_to_a4_pdf_with_options};
 
 use crate::markdown_math::{
     DEFAULT_DISPLAY_MAX_WIDTH_PT, render_display_math_svg_with_font,
@@ -110,6 +111,7 @@ code {
     padding: 0 2.5pt;
     vertical-align: baseline;
     overflow-wrap: break-word;
+    hyphens: none !important;
 }
 pre {
     font-family: "Consolas", "Courier New", monospace;
@@ -121,6 +123,7 @@ pre {
     margin: 8pt 0 10pt 0;
     white-space: pre-wrap;
     overflow-wrap: break-word;
+    hyphens: none !important;
 }
 pre code {
     background-color: transparent;
@@ -128,6 +131,7 @@ pre code {
     font-size: 1em;
     white-space: pre-wrap;
     overflow-wrap: break-word;
+    hyphens: none !important;
 }
 table {
     border-collapse: collapse;
@@ -288,28 +292,120 @@ pub fn render_markdown_to_a4_pdf(markdown: &str) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Returns an error if MuPDF fails to lay out or serialize the generated PDF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkdownHtmlCacheKey {
+    source_hash: u64,
+    source_len: usize,
+    size_bits: u32,
+    avail_w_bits: u32,
+    math_font: Option<String>,
+}
+
+/// Caches the most recent rendered HTML bodies (including vector LaTeX math SVGs) so toggling
+type HtmlCacheEntry = (MarkdownHtmlCacheKey, Arc<String>);
+type PdfCacheEntry = (MarkdownPdfCacheKey, Arc<Vec<u8>>);
+
+/// CSS-only Markdown settings such as justification or main body font skips Markdown/math
+/// re-parsing and reflects instantaneously.
+fn cached_markdown_html(
+    markdown: &str,
+    size: f32,
+    avail_w: f32,
+    math_font_family: Option<&str>,
+) -> Arc<String> {
+    const MAX_ENTRIES: usize = 4;
+    static CACHE: OnceLock<Mutex<Vec<HtmlCacheEntry>>> = OnceLock::new();
+
+    let mut hasher = DefaultHasher::new();
+    markdown.hash(&mut hasher);
+    let key = MarkdownHtmlCacheKey {
+        source_hash: hasher.finish(),
+        source_len: markdown.len(),
+        size_bits: size.to_bits(),
+        avail_w_bits: avail_w.to_bits(),
+        math_font: math_font_family
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_ENTRIES)));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(pos) = guard.iter().position(|(k, _)| *k == key)
+    {
+        let entry = guard.remove(pos);
+        let hit = Arc::clone(&entry.1);
+        guard.push(entry);
+        return hit;
+    }
+
+    let body = markdown_to_html_with_options(markdown, size, avail_w, math_font_family);
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>{body}</body></html>"
+    )
+    .replace('\0', "");
+    let html = Arc::new(html);
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(k, _)| *k != key);
+        if guard.len() >= MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&html)));
+    }
+    html
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkdownPdfCacheKey {
+    source_hash: u64,
+    source_len: usize,
+    size_bits: u32,
+    style: ReflowStyle,
+}
+
+/// Renders a Markdown document into an A4 PDF byte buffer with the given base font size and reflow
+/// styling options (body font, monospace font, math font, justification, hyphenation).
 pub fn render_markdown_to_a4_pdf_with_style(
     markdown: &str,
     font_size: f32,
     style: &ReflowStyle,
 ) -> Result<Vec<u8>> {
+    const MAX_PDF_ENTRIES: usize = 8;
+    static PDF_CACHE: OnceLock<Mutex<Vec<PdfCacheEntry>>> = OnceLock::new();
+
     let size = clamp_markdown_font_size(font_size);
+    let mut hasher = DefaultHasher::new();
+    markdown.hash(&mut hasher);
+    let pdf_key = MarkdownPdfCacheKey {
+        source_hash: hasher.finish(),
+        source_len: markdown.len(),
+        size_bits: size.to_bits(),
+        style: style.clone(),
+    };
+
+    let pdf_cache = PDF_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_PDF_ENTRIES)));
+    if let Ok(mut guard) = pdf_cache.lock()
+        && let Some(pos) = guard.iter().position(|(k, _)| *k == pdf_key)
+    {
+        let entry = guard.remove(pos);
+        let hit = Arc::clone(&entry.1);
+        guard.push(entry);
+        return Ok((*hit).clone());
+    }
+
     let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
     let avail_w = if landscape {
         LANDSCAPE_CONTENT_WIDTH_PT
     } else {
         PORTRAIT_CONTENT_WIDTH_PT
     };
-    let body = markdown_to_html_with_options(
+    let clean_html = cached_markdown_html(
         markdown,
         size,
         avail_w,
         style.markdown_math_font_family.as_deref(),
     );
-    let html = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>{body}</body></html>"
-    );
-    let clean_html = html.replace('\0', "");
 
     let mut css = String::with_capacity(MARKDOWN_A4_BASE_CSS.len() + 256);
     let _ = write!(
@@ -327,9 +423,28 @@ pub fn render_markdown_to_a4_pdf_with_style(
         css.push_str(user_css);
         css.push('\n');
     }
-    let clean_css = css.replace('\0', "");
+    let clean_css = if css.contains('\0') {
+        css.replace('\0', "")
+    } else {
+        css
+    };
 
-    html_to_a4_pdf_with_orientation(&clean_html, &clean_css, size, landscape)
+    let pdf_bytes = html_to_a4_pdf_with_options(
+        &clean_html,
+        &clean_css,
+        size,
+        landscape,
+        style.font_family.as_deref(),
+    )?;
+
+    if let Ok(mut guard) = pdf_cache.lock() {
+        guard.retain(|(k, _)| *k != pdf_key);
+        if guard.len() >= MAX_PDF_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((pdf_key, Arc::new(pdf_bytes.clone())));
+    }
+    Ok(pdf_bytes)
 }
 
 /// Converts GFM Markdown source to clean semantic HTML suitable for MuPDF's story layout engine
@@ -2069,5 +2184,68 @@ mod tests {
             bounds.width(),
             bounds.height()
         );
+    }
+
+    #[test]
+    fn typst_parity_hyphenation_and_knuth_plass_justify_render_valid_pdf_with_footer_and_mono() {
+        // The exact paragraph from Typst's `text(hyphenate)` documentation plus long technical words
+        // and inline code (which must stay unhyphenated with the chosen monospace font).
+        let md = concat!(
+            "This text illustrates how enabling hyphenation can improve justification across narrow ",
+            "and standard academic columns without introducing distracting inter-word rivers or ",
+            "excessive horizontal spacing in multidisciplinary documentation.\n\n",
+            "Inline code `unhyphenated_identifier_example` and fenced code must stay intact:\n\n",
+            "```rust\nfn supercalifragilistic_identifier() {}\n```\n",
+        );
+
+        let hyph_css = crate::formats::build_reflow_css_with_mono(
+            Some("Georgia"),
+            Some("Consolas"),
+            Some(
+                "body, p, li, blockquote { text-align: justify; hyphens: auto; -webkit-hyphens: auto; }",
+            ),
+        );
+        let plain_css = crate::formats::build_reflow_css_with_mono(
+            Some("Georgia"),
+            Some("Consolas"),
+            Some("body, p, li, blockquote { text-align: justify; }"),
+        );
+        let justified_hyphenated = ReflowStyle {
+            font_family: Some("Georgia".into()),
+            user_css: hyph_css,
+            ..ReflowStyle::default()
+        };
+        let justified_plain = ReflowStyle {
+            font_family: Some("Georgia".into()),
+            user_css: plain_css,
+            ..ReflowStyle::default()
+        };
+
+        let pdf_hyph = render_markdown_to_a4_pdf_with_style(
+            md,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &justified_hyphenated,
+        )
+        .expect("render hyphenated justified markdown PDF");
+        let pdf_plain = render_markdown_to_a4_pdf_with_style(
+            md,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &justified_plain,
+        )
+        .expect("render non-hyphenated justified markdown PDF");
+
+        let doc_hyph = Document::from_bytes(&pdf_hyph, "application/pdf").expect("open hyph PDF");
+        let doc_plain =
+            Document::from_bytes(&pdf_plain, "application/pdf").expect("open plain PDF");
+        assert!(doc_hyph.page_count().expect("page count") >= 1);
+        assert!(doc_plain.page_count().expect("page count") >= 1);
+        // Second call with identical style hits the in-memory PDF cache instantaneously.
+        let pdf_cached = render_markdown_to_a4_pdf_with_style(
+            md,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &justified_hyphenated,
+        )
+        .expect("cached markdown PDF");
+        assert_eq!(pdf_hyph, pdf_cached);
     }
 }

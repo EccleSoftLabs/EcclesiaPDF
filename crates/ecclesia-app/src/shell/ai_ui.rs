@@ -720,7 +720,8 @@ fn ai_assistant_dialog(state: AiUiState, panes: Panes, live: Live) -> impl IntoE
     let body = card(
         view()
             .w(px(680.0))
-            .max_h(px(560.0))
+            .max_h(px(600.0))
+            .p_4()
             .gap_3()
             .child(header)
             .child(when(
@@ -1416,7 +1417,7 @@ fn research_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoEleme
                     DraftDecision::Dismissed => t!("ai.draft.dismissed"),
                     _ => t!("ai.draft.pending"),
                 };
-                let quote_line = format!("p.{} — \"{}\"", g.page + 1, g.quote);
+                let quote_line = format!("p.{}: \"{}\"", g.page + 1, g.quote);
                 list = list.child(
                     view()
                         .p_2()
@@ -1674,6 +1675,7 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
     let body = card(
         view()
             .w(px(500.0))
+            .p_4()
             .gap_3()
             .child(status_caption(move || t!("ai.math.preview_hint")))
             .child(labeled_field(
@@ -1781,6 +1783,7 @@ fn visual_search_dialog(state: AiUiState, panes: Panes, live: Live) -> impl Into
     let body = card(
         view()
             .w(px(460.0))
+            .p_4()
             .gap_3()
             .child(status_caption(move || t!("ai.lens.warning")))
             .child(when(

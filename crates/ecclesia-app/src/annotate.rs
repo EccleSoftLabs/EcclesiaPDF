@@ -426,6 +426,11 @@ impl AnnotateState {
         callout::dropcap_wrap_enabled(self.live)
     }
 
+    /// Whether comments show raw Markdown syntax instead of formatted bold/italic runs (tracked).
+    pub(crate) fn callout_show_raw_syntax(self) -> bool {
+        callout::show_raw_syntax(self.live)
+    }
+
     /// Active markup mode used when clicking a swatch dot on the floating selection popup (tracked).
     pub(crate) fn active_markup_tool(self) -> selection_popup::ActiveMarkupTool {
         self.active_markup_tool.get()

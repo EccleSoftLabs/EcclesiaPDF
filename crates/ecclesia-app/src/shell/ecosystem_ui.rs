@@ -543,6 +543,7 @@ fn camera_scan_dialog(state: EcosystemUiState, workspaces: Workspaces) -> impl I
     let body = card(
         view()
             .w(px(560.0))
+            .p_4()
             .gap_3()
             .child(status_caption(move || {
                 let _r = state.scan_rev.get();
@@ -812,7 +813,8 @@ fn excerpt_board_dialog(
     let body = card(
         view()
             .w(px(660.0))
-            .max_h(px(560.0))
+            .max_h(px(600.0))
+            .p_4()
             .gap_3()
             .child(
                 view()
@@ -1004,7 +1006,8 @@ fn knowledge_graph_dialog(
     let body = card(
         view()
             .w(px(620.0))
-            .max_h(px(540.0))
+            .max_h(px(580.0))
+            .p_4()
             .gap_3()
             .child(
                 view()
@@ -1386,6 +1389,7 @@ fn sync_share_dialog(
     let body = card(
         view()
             .w(px(580.0))
+            .p_4()
             .gap_3()
             .child(
                 segmented()
@@ -1485,6 +1489,7 @@ fn live_relay_dialog(state: EcosystemUiState, panes: Panes) -> impl IntoElement 
     let body = card(
         view()
             .w(px(560.0))
+            .p_4()
             .gap_3()
             .child(labeled_field(
                 move || state.relay_url.get(),
@@ -1765,6 +1770,7 @@ fn classroom_dialog(state: EcosystemUiState, panes: Panes) -> impl IntoElement {
     let body = card(
         view()
             .w(px(580.0))
+            .p_4()
             .gap_3()
             .child(
                 segmented()
@@ -1914,7 +1920,8 @@ fn plugins_dialog(state: EcosystemUiState) -> impl IntoElement {
     let body = card(
         view()
             .w(px(600.0))
-            .max_h(px(540.0))
+            .max_h(px(580.0))
+            .p_4()
             .gap_3()
             .child(labeled_field(
                 move || state.plugins_key_hex.get(),

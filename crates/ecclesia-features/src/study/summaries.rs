@@ -162,7 +162,7 @@ pub fn build_offline_summary(
             }
             if detail == SummaryDetail::Full {
                 if !note.is_empty() {
-                    let _ = write!(md, " — Note: {note}");
+                    let _ = write!(md, " | Note: {note}");
                 }
                 if !item.tags.is_empty() {
                     let tags_fmt: Vec<String> = item.tags.iter().map(|t| format!("#{t}")).collect();
@@ -232,6 +232,6 @@ mod tests {
         assert_eq!(summary.sections[1].heading, "2. Results");
         assert_eq!(summary.sections[1].items[0].id, "h2");
         assert!(summary.markdown.contains("# 1. Introduction"));
-        assert!(summary.markdown.contains("*(p. 3)* — Note: Key metric"));
+        assert!(summary.markdown.contains("*(p. 3)* | Note: Key metric"));
     }
 }

@@ -102,9 +102,9 @@ pub(crate) fn step_thumbnail_scale(
 fn cell_box_scaled(drawer_width: f32, cols: usize, scale: f32) -> (f32, f32) {
     let cols_f = cols.max(1) as f32;
     let gaps = 6.0 * cols.saturating_sub(1) as f32;
-    // Account for 5 px resize edge, 12 px outer horizontal padding (6 px each side), ~8 px scrollbar gutter,
+    // Account for 3 px trailing resize gutter, 12 px outer horizontal padding (6 px each side), ~7 px scrollbar,
     // and 12 px active-ring/frame padding per tile.
-    let avail = ((drawer_width - 26.0 - gaps) / cols_f) - 12.0;
+    let avail = ((drawer_width - 22.0 - gaps) / cols_f) - 12.0;
     let target_cap = (240.0 * scale.clamp(THUMB_SCALE_MIN, THUMB_SCALE_MAX))
         .clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH);
     let max_fit = avail.min(target_cap).max(MIN_TILE_WIDTH);
@@ -363,16 +363,16 @@ pub(crate) fn thumbnail_list(
         if !focused.get() {
             return;
         }
-        on_key("ctrl+=", move |_: &str| {
+        on_key("mod+=", move |_: &str| {
             step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), 1.0);
         });
-        on_key("ctrl++", move |_: &str| {
+        on_key("mod+plus", move |_: &str| {
             step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), 1.0);
         });
-        on_key("ctrl+-", move |_: &str| {
+        on_key("mod+-", move |_: &str| {
             step_thumbnail_scale(scale_sig, drawer_width, untracked(max_drawer_width), -1.0);
         });
-        on_key("ctrl+0", move |_: &str| {
+        on_key("mod+0", move |_: &str| {
             scale_sig.set(THUMB_SCALE_DEFAULT);
         });
     });

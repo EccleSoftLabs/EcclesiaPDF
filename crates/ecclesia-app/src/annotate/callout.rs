@@ -45,6 +45,10 @@ pub(crate) const MAX_MARGIN_ICON_SIZE: f32 = 96.0;
 /// Settings key toggling drop-cap wrapping of long callout text underneath the top-left icon.
 pub(crate) const CALLOUT_DROPCAP_WRAP: &str = "callout_dropcap_wrap";
 
+/// Settings key choosing whether comments display raw Markdown syntax (`true`) or formatted
+/// bold/italic output (`false`, default).
+pub(crate) const CALLOUT_SHOW_RAW_SYNTAX: &str = "callout_show_raw_syntax";
+
 /// Settings key selecting the comment callout icon pack (`"tango"`, `"tango_scroll"`, `"classic"`).
 pub(crate) const COMMENT_ICON_PACK: &str = "comment_icon_pack";
 
@@ -244,6 +248,13 @@ pub(crate) fn margin_icon_size(live: crate::settings::Live) -> f32 {
 /// (default `true`).
 pub(crate) fn dropcap_wrap_enabled(live: crate::settings::Live) -> bool {
     live.read(|s| s.flag(CALLOUT_DROPCAP_WRAP)).unwrap_or(true)
+}
+
+/// Reads whether comments display raw Markdown syntax instead of formatted bold/italic runs
+/// (default `false` = formatted output).
+pub(crate) fn show_raw_syntax(live: crate::settings::Live) -> bool {
+    live.read(|s| s.flag(CALLOUT_SHOW_RAW_SYNTAX))
+        .unwrap_or(false)
 }
 
 /// Nine colorful callout comment types.
@@ -467,17 +478,13 @@ fn push_run(out: &mut Vec<TextRun>, slice: &str, bold: bool, italic: bool) {
 }
 
 /// Finds the byte offset of a closing `delim` (`"***"` or `"**"`) on the same line, ensuring
-/// non-empty content whose last character is not whitespace.
+/// non-empty content with at least one non-whitespace character (tolerates trailing whitespace
+/// accidentally wrapped inside `**... **` while refusing empty/whitespace-only spans).
 fn find_closing_multi(line: &str, delim: &str) -> Option<usize> {
     let mut search_from = 0usize;
     while let Some(rel) = line[search_from..].find(delim) {
         let end = search_from + rel;
-        if end > 0
-            && line[..end]
-                .chars()
-                .next_back()
-                .is_some_and(|c| !c.is_whitespace())
-        {
+        if end > 0 && line[..end].chars().any(|c| !c.is_whitespace()) {
             return Some(end);
         }
         search_from = end + 1;
@@ -486,7 +493,8 @@ fn find_closing_multi(line: &str, delim: &str) -> Option<usize> {
 }
 
 /// Finds the byte offset of a standalone closing single `'*'` (not part of `**`) on the same line,
-/// ensuring non-empty content whose last character is not whitespace.
+/// ensuring non-empty content whose last character is not whitespace (so math like `2 * 3 * 4`
+/// never pairs with an earlier unclosed `*`).
 fn find_closing_single_star(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     for i in 1..bytes.len() {
@@ -779,9 +787,9 @@ fn split_runs_around_icon(
 }
 
 /// Renders the styled Callout Card body with inline Markdown (`***bold italic***`, `**bold**`,
-/// `*italic*`). When `dropcap_wrap` is `true`, the first lines sit beside the top-left icon and
-/// subsequent lines wrap flush-left underneath it; when `false`, all body text stays in a clean
-/// side column beside the icon.
+/// `*italic*`), or literal Markdown syntax when `raw_syntax` is `true`. When `dropcap_wrap` is
+/// `true`, the first lines sit beside the top-left icon and subsequent lines wrap flush-left
+/// underneath it; when `false`, all body text stays in a clean side column beside the icon.
 pub(crate) fn callout_text_body(
     kind: CommentKind,
     body_text: &str,
@@ -789,9 +797,23 @@ pub(crate) fn callout_text_body(
     card_inner_width: f32,
     dropcap_wrap: bool,
     pack: CommentIconPack,
+    raw_syntax: bool,
 ) -> View {
     let ink = Hsla::from(rgb(CALLOUT_TEXT_INK));
-    let all_runs = parse_inline_markdown(body_text.trim());
+    let trimmed = body_text.trim();
+    let all_runs = if raw_syntax {
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![TextRun {
+                text: trimmed.to_owned(),
+                bold: false,
+                italic: false,
+            }]
+        }
+    } else {
+        parse_inline_markdown(trimmed)
+    };
 
     if !dropcap_wrap {
         return view()
@@ -853,7 +875,7 @@ struct MarginIconSlot {
 }
 
 /// Screen-space bounding rectangle of one visible page.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct PageScreenRect {
     page: usize,
     left: f32,
@@ -885,10 +907,19 @@ fn page_screen_rect(page: usize, to_screen: ToScreen, page_w: f32, page_h: f32) 
     }
 }
 
+/// Clamps a comment icon's top-left screen position `(x, y)` so the full `btn_size × btn_size`
+/// badge stays strictly inside `rect`.
+fn clamp_icon_top_left_to_page(rect: PageScreenRect, x: f32, y: f32, btn_size: f32) -> (f32, f32) {
+    let max_x = (rect.right - btn_size).max(rect.left);
+    let max_y = (rect.bottom - btn_size).max(rect.top);
+    (x.clamp(rect.left, max_x), y.clamp(rect.top, max_y))
+}
+
 /// Pure placement + per-`(page, side)` collision-avoidance solver for margin comment icons.
 ///
+/// Every comment icon (auto-placed or user-dragged) is kept strictly inside its page rectangle.
 /// Annotations with an explicit `annotation.icon_pos` are projected directly to their chosen
-/// page location and bypass the automatic margin collision solver.
+/// page location (clamped to the page bounds) and bypass the automatic margin collision solver.
 fn compute_margin_icon_slots(
     maps: &[(usize, ToScreen, f32, f32)],
     annotations_by_page: &[(usize, Vec<Annotation>)],
@@ -903,10 +934,11 @@ fn compute_margin_icon_slots(
         .map(|&(page, to_screen, w, h)| page_screen_rect(page, to_screen, w, h))
         .collect();
 
-    let mut grouped: BTreeMap<(usize, bool), Vec<MarginIconSlot>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(usize, bool), (PageScreenRect, Vec<MarginIconSlot>)> =
+        BTreeMap::new();
     let mut custom_slots: Vec<MarginIconSlot> = Vec::new();
 
-    for &(page, to_screen, page_w, _) in maps {
+    for &(page, to_screen, _, _) in maps {
         let Some(page_rect) = rects.iter().find(|r| r.page == page).copied() else {
             continue;
         };
@@ -914,35 +946,22 @@ fn compute_margin_icon_slots(
             continue;
         };
 
-        let page_scale = ((page_rect.right - page_rect.left) / page_w.max(1.0)).max(0.0);
+        let page_width_px = (page_rect.right - page_rect.left).max(0.0);
+        let page_height_px = (page_rect.bottom - page_rect.top).max(0.0);
+        let [a, b, ..] = to_screen.m;
+        let page_scale = a.hypot(b);
         let edge_gap = (MARGIN_EDGE_PAGE_PT * page_scale).max(MARGIN_EDGE_MIN_SCREEN_PX);
 
-        let neighbor_pad = (btn_size + edge_gap + 14.0).max(56.0);
-        let has_left_neighbor = rects.iter().any(|other| {
-            other.page != page
-                && other.bottom > page_rect.top
-                && other.top < page_rect.bottom
-                && other.right <= page_rect.left + neighbor_pad
-                && other.right >= page_rect.left - neighbor_pad
-        });
-        let has_right_neighbor = rects.iter().any(|other| {
-            other.page != page
-                && other.bottom > page_rect.top
-                && other.top < page_rect.bottom
-                && other.left >= page_rect.right - neighbor_pad
-                && other.left <= page_rect.right + neighbor_pad
-        });
-
-        let left_x = if !has_left_neighbor && page_rect.left >= btn_size + edge_gap + 4.0 {
-            page_rect.left - btn_size - edge_gap
-        } else {
-            (page_rect.left + edge_gap).max(4.0)
-        };
-        let right_x = if !has_right_neighbor && page_rect.left >= btn_size + edge_gap + 4.0 {
-            page_rect.right + edge_gap
-        } else {
-            (page_rect.right - btn_size - edge_gap).max(4.0)
-        };
+        // Keep auto-placed icons strictly INSIDE the page's left/right margins (never in the
+        // outer grey gutter outside the page).
+        let max_x_inset = (page_width_px - btn_size).max(0.0) * 0.5;
+        let inner_x_gap = edge_gap.min(max_x_inset);
+        let left_x = page_rect.left + inner_x_gap;
+        let right_x = (page_rect.right - btn_size - inner_x_gap).max(page_rect.left);
+        let max_y_inset = (page_height_px - btn_size).max(0.0) * 0.5;
+        let inner_y_gap = 6.0_f32.min(max_y_inset);
+        let min_y = page_rect.top + inner_y_gap;
+        let max_y = (page_rect.bottom - btn_size - inner_y_gap).max(min_y);
         let page_mid_x = (page_rect.left + page_rect.right) * 0.5;
 
         for annotation in annots {
@@ -958,7 +977,13 @@ fn compute_margin_icon_slots(
 
             if let Some(custom_pt) = annotation.icon_pos {
                 let (sx, sy) = to_screen.apply(custom_pt);
-                if sy < -btn_size {
+                let (clamped_x, clamped_y) = clamp_icon_top_left_to_page(
+                    page_rect,
+                    sx - btn_size * 0.5,
+                    sy - btn_size * 0.5,
+                    btn_size,
+                );
+                if clamped_y + btn_size < 0.0 {
                     continue;
                 }
                 custom_slots.push(MarginIconSlot {
@@ -966,10 +991,10 @@ fn compute_margin_icon_slots(
                     page,
                     kind,
                     preview,
-                    is_left: sx <= page_mid_x,
+                    is_left: clamped_x + btn_size * 0.5 <= page_mid_x,
                     custom_positioned: true,
-                    x: (sx - btn_size * 0.5).max(2.0),
-                    y: (sy - btn_size * 0.5).max(2.0),
+                    x: clamped_x,
+                    y: clamped_y,
                 });
                 continue;
             }
@@ -981,15 +1006,16 @@ fn compute_margin_icon_slots(
             let cy = (bounds.y0 + bounds.y1) * 0.5;
             let (sx, sy) = to_screen.apply(PagePoint { x: cx, y: cy });
             let is_left = sx <= page_mid_x;
-            if sy < -btn_size {
+            let x = if is_left { left_x } else { right_x };
+            let y = (sy - btn_size * 0.5).clamp(min_y, max_y);
+            if y + btn_size < 0.0 {
                 continue;
             }
-            let x = if is_left { left_x } else { right_x };
-            let y = (sy - btn_size * 0.5).max(4.0);
 
             grouped
                 .entry((page, is_left))
-                .or_default()
+                .or_insert_with(|| (page_rect, Vec::new()))
+                .1
                 .push(MarginIconSlot {
                     target,
                     page,
@@ -1004,14 +1030,32 @@ fn compute_margin_icon_slots(
     }
 
     let mut out = Vec::new();
-    for mut slots in grouped.into_values() {
+    for (page_rect, mut slots) in grouped.into_values() {
+        let page_height_px = (page_rect.bottom - page_rect.top).max(0.0);
+        let inner_y_gap = 6.0_f32.min((page_height_px - btn_size).max(0.0) * 0.5);
+        let min_y = page_rect.top + inner_y_gap;
+        let max_y = (page_rect.bottom - btn_size - inner_y_gap).max(min_y);
+
         slots.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.target.id.cmp(&b.target.id)));
-        let mut next_min_y = f32::NEG_INFINITY;
+        // Forward pass: avoid vertical overlaps.
+        let mut next_min_y = min_y;
         for slot in &mut slots {
             if slot.y < next_min_y {
                 slot.y = next_min_y;
             }
             next_min_y = slot.y + min_spacing;
+        }
+        // Backward pass: if stacking pushed icons past the bottom of the page, pull the column
+        // upward so every icon stays strictly inside `[min_y, max_y]`.
+        if slots.last().is_some_and(|last| last.y > max_y) {
+            let mut prev_max_y = max_y;
+            for slot in slots.iter_mut().rev() {
+                if slot.y > prev_max_y {
+                    slot.y = prev_max_y;
+                }
+                slot.y = slot.y.clamp(min_y, max_y);
+                prev_max_y = (slot.y - min_spacing).max(min_y);
+            }
         }
         out.extend(slots);
     }
@@ -1019,18 +1063,20 @@ fn compute_margin_icon_slots(
     out
 }
 
-/// Active drag session for freely repositioning a margin comment icon anywhere on its page.
+/// Active drag metadata for freely repositioning a margin comment icon anywhere inside its page.
+///
+/// Mutated only on drag start, threshold crossing, and drag end; live pointer movement updates
+/// `drag_delta` separately so only the dragged icon's compositor transform updates per frame.
 #[derive(Debug, Clone, PartialEq)]
-struct DragIcon {
+struct ActiveDrag {
     target: Target,
     page: usize,
-    kind: CommentKind,
+    page_rect: PageScreenRect,
+    btn_size: f32,
     origin_x: f32,
     origin_y: f32,
     start_x: f32,
     start_y: f32,
-    cur_x: f32,
-    cur_y: f32,
     moved: bool,
 }
 
@@ -1099,26 +1145,53 @@ fn margin_icon_menu_row(
 /// - Dragging repositions the icon anywhere on the page and persists its page coordinate.
 /// - Right click exposes Edit, Reset position to margin, Open in sidebar, and Delete.
 pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl IntoElement {
-    let drag: Signal<Option<DragIcon>> = signal(None);
+    let active_drag: Signal<Option<ActiveDrag>> = signal(None);
+    let drag_delta: Signal<(f32, f32)> = signal((0.0, 0.0));
     let last_click: Signal<Option<(Target, Instant)>> = signal(None);
+    cleanup(move || {
+        active_drag.set(None);
+        drag_delta.set((0.0, 0.0));
+        last_click.set(None);
+    });
 
-    let finish_drag = move || {
-        let Some(active) = untracked(|| drag.get()) else {
+    let finish_drag = move |release_x: f32, release_y: f32| {
+        let Some(active) = untracked(|| active_drag.get()) else {
             return;
         };
-        drag.set(None);
-        if active.moved {
+        let dx = release_x - active.start_x;
+        let dy = release_y - active.start_y;
+        let moved = active.moved || dx.hypot(dy) > DRAG_THRESHOLD_PX;
+        if moved {
             let maps = untracked(|| annotate.page_maps_snapshot());
-            if let Some((_, to_screen, ..)) = maps.into_iter().find(|(p, ..)| *p == active.page) {
-                let btn_size = untracked(|| annotate.margin_icon_size()) + MARGIN_BTN_PADDING;
-                let center_x = active.cur_x + btn_size * 0.5;
-                let center_y = active.cur_y + btn_size * 0.5;
-                if let Some(pt) = invert_to_screen(to_screen, center_x, center_y) {
+            if let Some((_, to_screen, page_w, page_h)) =
+                maps.into_iter().find(|(p, ..)| *p == active.page)
+            {
+                let page_rect = page_screen_rect(active.page, to_screen, page_w, page_h);
+                let btn_size = active.btn_size;
+                let (clamped_x, clamped_y) = clamp_icon_top_left_to_page(
+                    page_rect,
+                    active.origin_x + dx,
+                    active.origin_y + dy,
+                    btn_size,
+                );
+                let center_x = clamped_x + btn_size * 0.5;
+                let center_y = clamped_y + btn_size * 0.5;
+                if let Some(mut pt) = invert_to_screen(to_screen, center_x, center_y) {
+                    pt.x = pt.x.clamp(0.0, page_w.max(0.0));
+                    pt.y = pt.y.clamp(0.0, page_h.max(0.0));
+                    // Persist before clearing `active_drag` so the badge never flashes back to its
+                    // old slot on release.
                     annotate.set_target_icon_pos(&active.target, Some(pt));
                 }
             }
+            last_click.set(None);
+            active_drag.set(None);
+            drag_delta.set((0.0, 0.0));
             return;
         }
+
+        active_drag.set(None);
+        drag_delta.set((0.0, 0.0));
 
         let now = Instant::now();
         let is_double = untracked(|| {
@@ -1142,6 +1215,12 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
         let _rev = annotate.edit_revision();
         let icon_size = annotate.margin_icon_size();
         let pack = annotate.comment_icon_pack();
+        // Any rebuild replaces the responder nodes underneath an active drag, so clear drag state
+        // before returning to prevent a permanently displaced icon stuck in grabbing state.
+        untracked(|| {
+            active_drag.set(None);
+            drag_delta.set((0.0, 0.0));
+        });
         if maps.is_empty() {
             return view().into_element();
         }
@@ -1179,12 +1258,26 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
 
             let target = slot.target;
             let target_drag = target.clone();
-            let target_vis = target.clone();
+            let target_tx = target.clone();
+            let target_ty = target.clone();
+            let target_z = target.clone();
+            let target_style = target.clone();
             let target_edit = target.clone();
             let target_reset = target.clone();
             let target_sidebar = target.clone();
             let target_delete = target;
             let slot_page = slot.page;
+            let slot_page_rect = maps
+                .iter()
+                .find(|&&(p, ..)| p == slot_page)
+                .map(|&(p, to_screen, w, h)| page_screen_rect(p, to_screen, w, h))
+                .unwrap_or(PageScreenRect {
+                    page: slot_page,
+                    left: slot.x,
+                    right: slot.x + btn_size,
+                    top: slot.y,
+                    bottom: slot.y + btn_size,
+                });
             let slot_kind = slot.kind;
             let slot_x = slot.x;
             let slot_y = slot.y;
@@ -1195,29 +1288,63 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
                 .label(tooltip_label.clone())
                 .cursor(Cursor::Grab)
                 .hover(|s| s.border_2().border_color(move || theme().ring))
-                .opacity(move || {
-                    let hidden_for_drag = drag.with(|d| {
-                        d.as_ref()
-                            .is_some_and(|active| active.moved && active.target == target_vis)
-                    });
-                    if hidden_for_drag { 0.0_f32 } else { 1.0 }
-                })
-                .on_press_down(move |ev: &PressEvent| {
-                    drag.set(Some(DragIcon {
+                .style_when(
+                    move || {
+                        active_drag.with(|d| {
+                            d.as_ref()
+                                .is_some_and(|a| a.moved && a.target == target_style)
+                        })
+                    },
+                    |s| s.cursor(Cursor::Grabbing).shadow_md().opacity(0.92),
+                )
+                .claim_touches(TouchClaim::on_start())
+                .keep_touches(true)
+                .on_responder_grant(move |ev: &ResponderEvent| {
+                    drag_delta.set((0.0, 0.0));
+                    active_drag.set(Some(ActiveDrag {
                         target: target_drag.clone(),
                         page: slot_page,
-                        kind: slot_kind,
+                        page_rect: slot_page_rect,
+                        btn_size,
                         origin_x: slot_x,
                         origin_y: slot_y,
-                        start_x: ev.page_position.x.0,
-                        start_y: ev.page_position.y.0,
-                        cur_x: slot_x,
-                        cur_y: slot_y,
+                        start_x: ev.page.x.0,
+                        start_y: ev.page.y.0,
                         moved: false,
                     }));
                 })
-                .on_press_up(move |_: &PressEvent| finish_drag())
-                .on_mouse_up(move |_: &MouseEvent| finish_drag());
+                .on_responder_move(move |ev: &ResponderEvent| {
+                    let Some(active) = untracked(|| active_drag.get()) else {
+                        return;
+                    };
+                    let raw_dx = ev.page.x.0 - active.start_x;
+                    let raw_dy = ev.page.y.0 - active.start_y;
+                    let (clamped_x, clamped_y) = clamp_icon_top_left_to_page(
+                        active.page_rect,
+                        active.origin_x + raw_dx,
+                        active.origin_y + raw_dy,
+                        active.btn_size,
+                    );
+                    let dx = clamped_x - active.origin_x;
+                    let dy = clamped_y - active.origin_y;
+                    if active.moved {
+                        drag_delta.set((dx, dy));
+                    } else if raw_dx.hypot(raw_dy) > DRAG_THRESHOLD_PX {
+                        drag_delta.set((dx, dy));
+                        active_drag.update(|slot| {
+                            if let Some(a) = slot.as_mut() {
+                                a.moved = true;
+                            }
+                        });
+                    }
+                })
+                .on_responder_release(move |ev: &ResponderEvent| {
+                    finish_drag(ev.page.x.0, ev.page.y.0);
+                })
+                .on_responder_terminate(move |_: &ResponderEvent| {
+                    active_drag.set(None);
+                    drag_delta.set((0.0, 0.0));
+                });
 
             let mut menu = context_menu()
                 .trigger(badge)
@@ -1257,6 +1384,21 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
                     .absolute()
                     .left(px(slot_x))
                     .top(px(slot_y))
+                    .translate_x(move || {
+                        let dragging = active_drag
+                            .with(|d| d.as_ref().is_some_and(|a| a.moved && a.target == target_tx));
+                        px(if dragging { drag_delta.get().0 } else { 0.0 })
+                    })
+                    .translate_y(move || {
+                        let dragging = active_drag
+                            .with(|d| d.as_ref().is_some_and(|a| a.moved && a.target == target_ty));
+                        px(if dragging { drag_delta.get().1 } else { 0.0 })
+                    })
+                    .z_index(move || {
+                        let dragging = active_drag
+                            .with(|d| d.as_ref().is_some_and(|a| a.moved && a.target == target_z));
+                        if dragging { 50 } else { 0 }
+                    })
                     .pointer_events(PointerEvents::Auto)
                     .tooltip(crate::toolbar_icons::placed_tooltip(
                         tooltip_label,
@@ -1268,75 +1410,11 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
         layer.into_element()
     });
 
-    let drag_overlay = when(
-        move || drag.with(Option::is_some),
-        move || {
-            let capture = view()
-                .absolute()
-                .inset_0()
-                .pointer_events(PointerEvents::Auto)
-                .cursor(Cursor::Grabbing)
-                .on_mouse_move(move |ev: &MouseEvent| {
-                    let Some(mut active) = untracked(|| drag.get()) else {
-                        return;
-                    };
-                    if ev.pressed_button.is_none() {
-                        finish_drag();
-                        return;
-                    }
-                    let dx = ev.page_position.x.0 - active.start_x;
-                    let dy = ev.page_position.y.0 - active.start_y;
-                    active.cur_x = (active.origin_x + dx).max(2.0);
-                    active.cur_y = (active.origin_y + dy).max(2.0);
-                    if dx.hypot(dy) > DRAG_THRESHOLD_PX {
-                        active.moved = true;
-                    }
-                    drag.set(Some(active));
-                })
-                .on_mouse_up(move |_: &MouseEvent| finish_drag())
-                .on_press_up(move |_: &PressEvent| finish_drag());
-
-            let floating = when(
-                move || drag.with(|d| d.as_ref().is_some_and(|active| active.moved)),
-                move || {
-                    let kind = untracked(|| {
-                        drag.with(|d| d.as_ref().map_or(CommentKind::Comment, |a| a.kind))
-                    });
-                    let icon_size = untracked(|| annotate.margin_icon_size());
-                    let pack = untracked(|| annotate.comment_icon_pack());
-                    let btn_size = icon_size + MARGIN_BTN_PADDING;
-                    view()
-                        .absolute()
-                        .left(move || {
-                            Length::from(px(drag.with(|d| d.as_ref().map_or(0.0, |a| a.cur_x))))
-                        })
-                        .top(move || {
-                            Length::from(px(drag.with(|d| d.as_ref().map_or(0.0, |a| a.cur_y))))
-                        })
-                        .pointer_events(PointerEvents::None)
-                        .child(
-                            margin_icon_badge(kind, pack, icon_size, btn_size)
-                                .shadow_md()
-                                .opacity(0.92),
-                        )
-                },
-            );
-
-            view()
-                .absolute()
-                .inset_0()
-                .pointer_events(PointerEvents::BoxNone)
-                .child(capture)
-                .child(floating)
-        },
-    );
-
     view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
         .child(base_layer)
-        .child(drag_overlay)
 }
 
 #[cfg(test)]
@@ -1504,6 +1582,34 @@ mod tests {
                 italic: false,
             }]
         );
+
+        // Trailing whitespace accidentally included before closing ** still renders bold, while
+        // properly trimmed *italic* renders italic without breaking `2 * 3 * 4` math asterisks.
+        assert_eq!(
+            parse_inline_markdown("**Review the write-up ** in this area and *adjust* it"),
+            vec![
+                TextRun {
+                    text: "Review the write-up ".to_owned(),
+                    bold: true,
+                    italic: false,
+                },
+                TextRun {
+                    text: " in this area and ".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+                TextRun {
+                    text: "adjust".to_owned(),
+                    bold: false,
+                    italic: true,
+                },
+                TextRun {
+                    text: " it".to_owned(),
+                    bold: false,
+                    italic: false,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1553,7 +1659,7 @@ mod tests {
             "Line two underneath.\nLine three underneath."
         );
 
-        // Both drop-cap ON and OFF modes construct cleanly with inline Markdown content.
+        // Both drop-cap ON/OFF and formatted/raw modes construct cleanly with inline Markdown.
         let _dropcap_on = callout_text_body(
             CommentKind::Note,
             long,
@@ -1561,6 +1667,7 @@ mod tests {
             300.0,
             true,
             CommentIconPack::Tango,
+            false,
         );
         let _dropcap_off = callout_text_body(
             CommentKind::Note,
@@ -1569,6 +1676,7 @@ mod tests {
             300.0,
             false,
             CommentIconPack::TangoScroll,
+            true,
         );
     }
 
@@ -1674,17 +1782,82 @@ mod tests {
 
         assert_eq!(auto_left.len(), 2);
         assert_eq!(auto_right.len(), 1);
+        // Auto-placed icons stay strictly INSIDE the page bounds (never in the outer gutter),
+        // inset >= 5mm from the left and right page edges.
         assert!(
-            100.0 - (auto_left[0].x + btn_size) >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
-            "left outer icon must be at least 5mm from left page edge (x={}, btn={btn_size})",
+            auto_left[0].x - 100.0 >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
+            "left icon must sit inside the page at least 5mm from left edge (x={})",
             auto_left[0].x
         );
         assert!(
-            auto_right[0].x - 700.0 >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
-            "right outer icon must be at least 5mm from right page edge (x={})",
+            700.0 - (auto_right[0].x + btn_size) >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
+            "right icon must sit inside the page at least 5mm from right edge (x={}, btn={btn_size})",
             auto_right[0].x
         );
+        for slot in &slots {
+            assert!(
+                slot.x >= 100.0 - 1e-3 && slot.x + btn_size <= 700.0 + 1e-3,
+                "slot {} escaped horizontal page bounds: x={}, btn={btn_size}",
+                slot.target.id,
+                slot.x
+            );
+            assert!(
+                slot.y >= 20.0 - 1e-3 && slot.y + btn_size <= 820.0 + 1e-3,
+                "slot {} escaped vertical page bounds: y={}, btn={btn_size}",
+                slot.target.id,
+                slot.y
+            );
+        }
         assert_eq!(auto_right[0].kind, CommentKind::Comment);
+
+        // Out-of-bounds custom icon_pos and bottom-stacked icons are strictly clamped inside page.
+        let mut outside_custom = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 100.0, 200.0, 114.0)]),
+            Style::default(),
+            "reader",
+        );
+        outside_custom.id = "oob".to_owned();
+        outside_custom.contents = "Clamped back into page".to_owned();
+        outside_custom.icon_pos = Some(PagePoint {
+            x: -120.0,
+            y: 950.0,
+        });
+        let mut bottom_a = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 780.0, 200.0, 795.0)]),
+            Style::default(),
+            "reader",
+        );
+        bottom_a.id = "ba".to_owned();
+        bottom_a.contents = "Near bottom 1".to_owned();
+        let mut bottom_b = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 785.0, 200.0, 798.0)]),
+            Style::default(),
+            "reader",
+        );
+        bottom_b.id = "bb".to_owned();
+        bottom_b.contents = "Near bottom 2".to_owned();
+        let clamped_slots = compute_margin_icon_slots(
+            &maps,
+            &[(0, vec![outside_custom, bottom_a, bottom_b])],
+            DEFAULT_MARGIN_ICON_SIZE,
+        );
+        for slot in &clamped_slots {
+            assert!(
+                slot.x >= 100.0 - 1e-3 && slot.x + btn_size <= 700.0 + 1e-3,
+                "clamped slot {} escaped horizontal page bounds: x={}",
+                slot.target.id,
+                slot.x
+            );
+            assert!(
+                slot.y >= 20.0 - 1e-3 && slot.y + btn_size <= 820.0 + 1e-3,
+                "clamped slot {} escaped vertical page bounds: y={}",
+                slot.target.id,
+                slot.y
+            );
+        }
 
         // When zoomed in (no outer gutter), both left and right inner icons stay >= 5mm from page edges.
         let zoomed_screen = ToScreen::through((12.0, 20.0), (14.0, 20.0), (12.0, 22.0));
@@ -1731,5 +1904,30 @@ mod tests {
         assert!(custom.custom_positioned);
         assert!((custom.x - (expected_sx - btn_size * 0.5)).abs() < 1e-3);
         assert!((custom.y - (expected_sy - btn_size * 0.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn margin_icon_slots_compute_scale_from_transform_on_rotated_page() {
+        // 90° rotated 400x800 page at scale 2.0: screen width is 1600px (from page_h * 2),
+        // screen height is 800px (from page_w * 2). `page_scale` must be 2.0, not 1600/400 = 4.0.
+        let rotated = ToScreen::through((1612.0, 20.0), (1612.0, 22.0), (1610.0, 20.0));
+        let maps = vec![(0, rotated, 400.0, 800.0)];
+        let mut ann = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(80.0, 680.0, 160.0, 720.0)]),
+            Style::default(),
+            "reader",
+        );
+        ann.id = "rot".to_owned();
+        ann.contents = "Rotated margin note".to_owned();
+        let slots = compute_margin_icon_slots(&maps, &[(0, vec![ann])], DEFAULT_MARGIN_ICON_SIZE);
+        assert_eq!(slots.len(), 1);
+        let expected_gap = MARGIN_EDGE_PAGE_PT * 2.0;
+        assert!(
+            (slots[0].x - (12.0 + expected_gap)).abs() < 1e-3,
+            "rotated page edge gap should use scale 2.0 (expected {}, got {})",
+            12.0 + expected_gap,
+            slots[0].x
+        );
     }
 }

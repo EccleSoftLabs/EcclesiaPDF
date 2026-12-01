@@ -166,11 +166,39 @@ impl Document {
     /// Opens the file at `path`, already known as `id`. A PDF logs its edits in `log_dir`; edits left there by an
     /// earlier run are found ([`Document::is_recoverable`]).
     pub(crate) fn open_as(id: FileId, path: &Path, log_dir: &Path) -> Result<Self> {
+        Self::open_as_with_style(id, path, log_dir, None, &ReflowStyle::default())
+    }
+
+    /// Opens the file at `path` with an initial `font_size` and `style` so Markdown renders ONCE
+    /// at the user's actual reading preferences instead of rendering twice on open.
+    pub(crate) fn open_as_with_style(
+        id: FileId,
+        path: &Path,
+        log_dir: &Path,
+        font_size: Option<f32>,
+        style: &ReflowStyle,
+    ) -> Result<Self> {
         let pdf = is_pdf_file(path)?;
-        let mupdf = open_mupdf(path, pdf)?;
+        let is_md = !pdf && crate::markdown_pdf::is_markdown_path(path);
+        let target_md_size = is_md.then(|| {
+            crate::markdown_pdf::clamp_markdown_font_size(
+                font_size.unwrap_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT),
+            )
+        });
+        let mupdf = open_mupdf_with_style(path, pdf, target_md_size, style)?;
         let log_path = pdf.then(|| log_dir.join(format!("{:016x}.oplog", id.path_key())));
         let recovery = log_path.as_deref().and_then(|log| recovery(log, &id));
         let log = log_path.clone().map(|log| Log::new(log, id.fingerprint()));
+        let initial_reflow = target_md_size.map(|sz| Reflow {
+            width: 0.0,
+            height: 0.0,
+            font_size: sz,
+        });
+        let initial_style = if is_md {
+            style.clone()
+        } else {
+            ReflowStyle::default()
+        };
         Ok(Self {
             path: path.to_owned(),
             log_path,
@@ -180,8 +208,8 @@ impl Document {
                 lists: HashMap::new(),
                 revisions: HashMap::new(),
                 layouts: 0,
-                reflow: None,
-                reflow_style: ReflowStyle::default(),
+                reflow: initial_reflow,
+                reflow_style: initial_style,
                 log,
                 recovery,
                 edits: 0,
@@ -720,11 +748,6 @@ fn is_pdf_file(path: &Path) -> io::Result<bool> {
     let mut head = Vec::with_capacity(1024);
     File::open(path)?.take(1024).read_to_end(&mut head)?;
     Ok(crate::formats::is_pdf(&head))
-}
-
-/// Opens the file at `path`: a PDF so it can be edited and saved over.
-fn open_mupdf(path: &Path, pdf: bool) -> Result<ecclesia_mupdf::Document> {
-    open_mupdf_with_style(path, pdf, None, &ReflowStyle::default())
 }
 
 /// Opens the file at `path`, applying `font_size` and `style` when rendering Markdown to A4 PDF.

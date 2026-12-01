@@ -39,6 +39,8 @@ pub(crate) const READING_PAPER: &str = "reading_paper";
 pub(crate) const REFLOW_FONT_SIZE: &str = "reflow_font_size";
 /// Settings key for the system font family name used for reflowable documents (`None` = built-in default).
 pub(crate) const REFLOW_FONT_FAMILY: &str = "reflow_font_family";
+/// Settings key for the system monospace font family used for code in Markdown/reflow documents (`None` = default).
+pub(crate) const REFLOW_MONO_FONT_FAMILY: &str = "reflow_mono_font_family";
 /// Settings key for whether reflowable documents apply their own embedded CSS (`true` by default).
 pub(crate) const REFLOW_USE_DOCUMENT_CSS: &str = "reflow_use_document_css";
 /// Settings key for an optional user `.css` stylesheet file path applied to reflowable documents.
@@ -49,6 +51,8 @@ pub(crate) const MARKDOWN_JUSTIFY_DOCUMENT: &str = "markdown_justify_document";
 pub(crate) const MARKDOWN_JUSTIFY_PARAGRAPHS: &str = "markdown_justify_paragraphs";
 /// Settings key for justifying table cells in Markdown/reflow documents.
 pub(crate) const MARKDOWN_JUSTIFY_TABLES: &str = "markdown_justify_tables";
+/// Settings key for enabling Typst-style Liang-Knuth automatic hyphenation in Markdown/reflow documents.
+pub(crate) const MARKDOWN_HYPHENATE: &str = "markdown_hyphenate";
 /// Settings key for rendering Markdown documents with wide tables in A4 Landscape (`false` by default).
 pub(crate) const MARKDOWN_LANDSCAPE_WIDE_TABLES: &str = "markdown_landscape_wide_tables";
 /// Settings key for the optional system font family used for Markdown LaTeX math (`None` = built-in serif).
@@ -142,6 +146,10 @@ impl Reading {
                 .text(REFLOW_FONT_FAMILY)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let mono_font_family = settings
+                .text(REFLOW_MONO_FONT_FAMILY)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let math_font_family = settings
                 .text(MARKDOWN_MATH_FONT_FAMILY)
                 .map(str::trim)
@@ -173,15 +181,20 @@ impl Reading {
             let justify_doc = settings.flag(MARKDOWN_JUSTIFY_DOCUMENT).unwrap_or(false);
             let justify_para = settings.flag(MARKDOWN_JUSTIFY_PARAGRAPHS).unwrap_or(false);
             let justify_tables = settings.flag(MARKDOWN_JUSTIFY_TABLES).unwrap_or(false);
-            let justify_css = build_markdown_justify_css(justify_doc, justify_para, justify_tables);
+            let hyphenate = settings.flag(MARKDOWN_HYPHENATE).unwrap_or(false);
+            let justify_css =
+                build_markdown_typography_css(justify_doc, justify_para, justify_tables, hyphenate);
             let combined_user_css = match (file_css.as_deref(), justify_css.as_deref()) {
                 (Some(file), Some(just)) => Some(format!("{file}\n{just}")),
                 (Some(file), None) => Some(file.to_owned()),
                 (None, Some(just)) => Some(just.to_owned()),
                 (None, None) => None,
             };
-            let user_css =
-                ecclesia_core::formats::build_reflow_css(font_family, combined_user_css.as_deref());
+            let user_css = ecclesia_core::formats::build_reflow_css_with_mono(
+                font_family,
+                mono_font_family,
+                combined_user_css.as_deref(),
+            );
             let landscape_wide = settings
                 .flag(MARKDOWN_LANDSCAPE_WIDE_TABLES)
                 .unwrap_or(false);
@@ -191,6 +204,9 @@ impl Reading {
                 "markdownLandscapeWideTables".into(),
                 JsonValue::Bool(landscape_wide),
             );
+            if let Some(font) = font_family {
+                obj.insert("fontFamily".into(), JsonValue::String(font.to_owned()));
+            }
             if let Some(css) = user_css {
                 obj.insert("userCss".into(), JsonValue::String(css));
             }
@@ -453,20 +469,36 @@ fn clamp_preview_max_width(pct: Option<f64>) -> f64 {
 }
 
 /// Builds CSS text-justification rules for Markdown/reflow documents from the user's toggles.
+#[cfg(test)]
 pub(crate) fn build_markdown_justify_css(
     whole_document: bool,
     paragraphs: bool,
     tables: bool,
 ) -> Option<String> {
-    if whole_document {
-        return Some("body, p, li, blockquote, td, th { text-align: justify; }".to_owned());
-    }
+    build_markdown_typography_css(whole_document, paragraphs, tables, false)
+}
+
+/// Builds CSS text-justification and Typst-style automatic hyphenation rules for Markdown/reflow documents.
+pub(crate) fn build_markdown_typography_css(
+    whole_document: bool,
+    paragraphs: bool,
+    tables: bool,
+    hyphenate: bool,
+) -> Option<String> {
     let mut rules = String::new();
-    if paragraphs {
-        rules.push_str("p, li, blockquote { text-align: justify; }\n");
+    if whole_document {
+        rules.push_str("body, p, li, blockquote, td, th { text-align: justify; }\n");
+    } else {
+        if paragraphs {
+            rules.push_str("p, li, blockquote { text-align: justify; }\n");
+        }
+        if tables {
+            rules.push_str("td, th { text-align: justify; }\n");
+        }
     }
-    if tables {
-        rules.push_str("td, th { text-align: justify; }\n");
+    if hyphenate {
+        rules.push_str("body, p, li, blockquote, td, th { hyphens: auto; }\n");
+        rules.push_str("code, pre, pre code, tt, kbd, samp { hyphens: none !important; }\n");
     }
     if rules.is_empty() { None } else { Some(rules) }
 }

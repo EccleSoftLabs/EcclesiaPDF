@@ -1,13 +1,33 @@
-//! The look of the app's quick dialogs: the command palette (K.16), the theme pickers (K.17) and the go-to box (R.6).
-//! One look for all, so they read as one family of tools: a popover card near the top of the window, its field on
-//! top, rows that show the highlight in the accent colour.
+//! The look of the app's quick dialogs: the command palette (K.16), the theme pickers (K.17), the
+//! go-to box (R.6), Sign Document, Forms, and all other non-dropdown popups.
+//!
+//! On desktop platforms every non-dropdown popup hosted via [`list_dialog`] opens as a movable
+//! standalone OS dialog window (`WindowKind::Dialog`, owned by the parent window, sized to its
+//! content) so the user can drag it anywhere across the app or onto another display. Anchored
+//! dropdowns (`dismissible_dialog` with `TopLeft`/`TopRight`) and headless tests keep the in-window
+//! overlay path.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use nsh_base::{CommandElement, dialog, theme};
+use nsh_core::desktop::{SizeToContent, WindowAttributes, WindowKind, WindowPosition};
+use nsh_core::element::desktop::{OpenChange, current_window};
 use nsh_core::prelude::*;
+
+thread_local! {
+    static NEXT_DIALOG_WINDOW_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Whether non-dropdown popups should open as standalone movable OS dialog windows.
+pub(crate) fn use_native_dialog_window() -> bool {
+    os().is_desktop() && idiom() != nsh_core::platform::Idiom::Terminal
+}
 
 /// `list` (a `command()` with its items and handlers) styled as the app's list.
 pub(crate) fn style(list: CommandElement) -> CommandElement {
-    list.search_bar_class("flex-row items-center h-12 px-4 border-b border-border")
+    let styled = list
+        .search_bar_class("flex-row items-center h-12 px-4 border-b border-border")
         .search_class("flex-1 text-base")
         .search_style(|s| {
             s.text_color(move || theme().popover_foreground)
@@ -21,11 +41,16 @@ pub(crate) fn style(list: CommandElement) -> CommandElement {
              focus:bg-accent focus:text-accent-foreground checked:font-medium",
         )
         .w(px(560.0))
-        .rounded(CARD_RADIUS)
-        .bg(move || theme().popover)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_lg()
+        .bg(move || theme().popover);
+    if use_native_dialog_window() {
+        styled
+    } else {
+        styled
+            .rounded(CARD_RADIUS)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_lg()
+    }
 }
 
 /// The quick dialogs' corner radius.
@@ -86,13 +111,15 @@ pub(crate) fn dialog_backdrop(cancel: impl Fn() + 'static) -> View {
 
 /// `content` on the card the lists are drawn on, for a quick dialog that isn't a list.
 pub(crate) fn card(content: View) -> View {
-    content
-        .rounded(CARD_RADIUS)
-        .overflow_hidden()
-        .bg(move || theme().popover)
-        .border_1()
-        .border_color(move || theme().border)
-        .shadow_lg()
+    let base = content.overflow_hidden().bg(move || theme().popover);
+    if use_native_dialog_window() {
+        base
+    } else {
+        base.rounded(CARD_RADIUS)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_lg()
+    }
 }
 
 /// A modal dialog holding `content` at `placement`, labelled `label` for screen readers. Escape or a
@@ -102,37 +129,147 @@ pub(crate) fn dismissible_dialog(
     placement: DialogPlacement,
     cancel: impl Fn() + Copy + 'static,
     content: impl IntoElement,
-) -> impl IntoElement {
+) -> AnyElement {
+    dismissible_dialog_inner(label, placement, Rc::new(cancel), content.into_element())
+}
+
+fn dismissible_dialog_inner(
+    label: String,
+    placement: DialogPlacement,
+    cancel: Rc<dyn Fn()>,
+    content: AnyElement,
+) -> AnyElement {
     // Since NSH 0.7 a focused text field keeps Escape from the dialog's own cancel: bind it in text fields too.
     let in_fields = KeyOptions {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
     };
-    on_key_with("escape", in_fields, move |_| cancel());
+    let cancel_key = Rc::clone(&cancel);
+    let cancel_dialog = Rc::clone(&cancel);
+    on_key_with("escape", in_fields, move |_| cancel_key());
     dialog()
         .label(label)
         .animation(ModalAnimation::Fade)
-        .on_cancel(cancel)
+        .on_cancel(move || cancel_dialog())
         .child(
             view()
                 .flex_1()
                 .relative()
-                .child(dialog_backdrop(cancel))
+                .child(dialog_backdrop(move || cancel()))
                 .child(placement.wrap(content)),
         )
+        .into_element()
 }
 
-/// A dialog holding `list` (or another card) near the top of the window, labelled `label` for screen readers. Escape
-/// or a press outside it calls `cancel`. It draws no scrim: what it changes (a theme) shows around it.
+/// A dialog holding `list` (or another card), labelled `label` for screen readers and window title.
+///
+/// On desktop platforms it opens as a movable native OS dialog window owned by the current window,
+/// so the user can drag it anywhere across the app or onto another display. On headless / non-desktop
+/// runtimes it falls back to the centred in-window dismissible overlay.
 pub(crate) fn list_dialog(
     label: String,
     cancel: impl Fn() + Copy + 'static,
     list: impl IntoElement,
-) -> impl IntoElement {
-    dismissible_dialog(
+) -> AnyElement {
+    let content_slot = Rc::new(RefCell::new(Some(list.into_element())));
+    list_dialog_lazy(label, cancel, move || {
+        content_slot
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| view().into_element())
+    })
+}
+
+/// Like [`list_dialog`], but builds the dialog's content lazily inside the dialog window's own
+/// render owner.
+///
+/// Use this when the dialog content registers window-scoped hooks (`on_key`, `on_key_with`,
+/// `current_window`) or should survive window remounts without rendering blank.
+pub(crate) fn list_dialog_lazy<E: IntoElement + 'static>(
+    label: String,
+    cancel: impl Fn() + Copy + 'static,
+    build: impl Fn() -> E + 'static,
+) -> AnyElement {
+    list_dialog_inner(
         label,
-        DialogPlacement::Centered { top: px(72.0) },
-        cancel,
-        list,
+        Rc::new(cancel),
+        Rc::new(move || build().into_element()),
     )
+}
+
+/// Non-generic core of [`list_dialog_lazy`] so all 90+ dialog callers share one compiled
+/// standalone OS window / modal fallback implementation instead of monomorphizing it per caller.
+fn list_dialog_inner(
+    label: String,
+    cancel: Rc<dyn Fn()>,
+    build: Rc<dyn Fn() -> AnyElement>,
+) -> AnyElement {
+    if !use_native_dialog_window() {
+        return dismissible_dialog_inner(
+            label,
+            DialogPlacement::Centered { top: px(72.0) },
+            cancel,
+            build(),
+        );
+    }
+
+    let win_id = NEXT_DIALOG_WINDOW_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        format!("dialog-{id}")
+    });
+    let parent_id = current_window().id().to_owned();
+    let live = use_context::<crate::shell::CanvasTools>().map(|t| t.live);
+    let dismissed = Rc::new(Cell::new(false));
+    let dismiss_close = {
+        let dismissed = Rc::clone(&dismissed);
+        let cancel = Rc::clone(&cancel);
+        move || {
+            if !dismissed.replace(true) {
+                cancel();
+            }
+        }
+    };
+    let dismiss_escape = {
+        let dismissed = Rc::clone(&dismissed);
+        move || {
+            if !dismissed.replace(true) {
+                cancel();
+            }
+        }
+    };
+
+    let mut attrs = WindowAttributes::default();
+    attrs.size_to_content = Some(SizeToContent::Both);
+    attrs.resizable = Some(false);
+    attrs.max_size = Some(Some(size(px(960.0), px(760.0))));
+
+    nsh_core::element::desktop::window()
+        .id(win_id)
+        .kind(WindowKind::Dialog)
+        .parent(parent_id)
+        .modal(false)
+        .title(label)
+        .default_size(size(px(540.0), px(420.0)))
+        .default_position(WindowPosition::ParentCenter)
+        .attributes(attrs)
+        .on_open_change(move |event: &OpenChange| {
+            if !event.open {
+                dismiss_close();
+            }
+        })
+        .content(move || {
+            let in_fields = KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..KeyOptions::default()
+            };
+            let dismiss_key = dismiss_escape.clone();
+            on_key_with("escape", in_fields, move |_| dismiss_key());
+            let mut root = view().bg(move || theme().popover).overflow_hidden();
+            if let Some(live) = live {
+                root = root.direction(move || live.read(crate::l10n::direction));
+            }
+            root.child(build())
+        })
+        .into_element()
 }

@@ -743,9 +743,11 @@ try {
     Add-Row Registry @('AppInstalled', -1, $regKey, 'InstallDir', '[INSTALLDIR]', 'App')
     Add-Row Registry @('AppUserModelId', -1, 'Software\Classes\Applications\ecclesiapdf.exe', 'AppUserModelID', 'com.ecclesiapdf.app', 'App')
     Add-Row Registry @('AppFriendlyName', -1, 'Software\Classes\Applications\ecclesiapdf.exe', 'FriendlyAppName', 'Ecclesia PDF', 'App')
-    Add-Row Registry @('AppDefaultIcon', -1, 'Software\Classes\Applications\ecclesiapdf.exe\DefaultIcon', $null, '[INSTALLDIR]ecclesiapdf.exe,0', 'App')
-    Add-Row Registry @('AppShellOpenIcon', -1, 'Software\Classes\Applications\ecclesiapdf.exe\shell\open', 'Icon', '[INSTALLDIR]ecclesiapdf.exe,0', 'App')
+    Add-Row Registry @('AppDefaultIcon', -1, 'Software\Classes\Applications\ecclesiapdf.exe\DefaultIcon', $null, '"[INSTALLDIR]ecclesiapdf.exe",0', 'App')
+    Add-Row Registry @('AppShellOpenIcon', -1, 'Software\Classes\Applications\ecclesiapdf.exe\shell\open', 'Icon', '"[INSTALLDIR]ecclesiapdf.exe",0', 'App')
     Add-Row Registry @('AppShellOpenCmd', -1, 'Software\Classes\Applications\ecclesiapdf.exe\shell\open\command', $null, '"[INSTALLDIR]ecclesiapdf.exe" "%1"', 'App')
+    Add-Row Registry @('AppPathsExe', -1, 'Software\Microsoft\Windows\CurrentVersion\App Paths\ecclesiapdf.exe', $null, '[INSTALLDIR]ecclesiapdf.exe', 'App')
+    Add-Row Registry @('AppPathsDir', -1, 'Software\Microsoft\Windows\CurrentVersion\App Paths\ecclesiapdf.exe', 'Path', '[INSTALLDIR]', 'App')
     Add-Row Registry @('ShortcutInstalled', -1, $regKey, 'StartMenuShortcut', '#1', 'StartMenu')
     Add-Row Registry @('InstallerKey', -1, $regKey, '-', $null, 'App')
 
@@ -754,42 +756,53 @@ try {
     Add-Row Registry @('FileAssocRegistered', -1, $regKey, 'FileAssociations', '#1', 'FileAssoc')
     Add-Row Registry @('ProgIdDesc', -1, 'Software\Classes\EcclesiaPDF.Document', $null, 'Ecclesia PDF Document', 'FileAssoc')
     Add-Row Registry @('ProgIdAppUserModelId', -1, 'Software\Classes\EcclesiaPDF.Document', 'AppUserModelID', 'com.ecclesiapdf.app', 'FileAssoc')
-    Add-Row Registry @('ProgIdIcon', -1, 'Software\Classes\EcclesiaPDF.Document\DefaultIcon', $null, '[INSTALLDIR]ecclesiapdf.exe,0', 'FileAssoc')
+    Add-Row Registry @('ProgIdIcon', -1, 'Software\Classes\EcclesiaPDF.Document\DefaultIcon', $null, '"[INSTALLDIR]ecclesiapdf.exe",0', 'FileAssoc')
     Add-Row Registry @('ProgIdOpenCmd', -1, 'Software\Classes\EcclesiaPDF.Document\shell\open\command', $null, '"[INSTALLDIR]ecclesiapdf.exe" "%1"', 'FileAssoc')
     Add-Row Registry @('CapAppName', -1, 'Software\EcclesiaPDF\Capabilities', 'ApplicationName', 'Ecclesia PDF', 'FileAssoc')
     Add-Row Registry @('CapAppDesc', -1, 'Software\EcclesiaPDF\Capabilities', 'ApplicationDescription', 'Fast PDF, e-book, and annotation reader', 'FileAssoc')
+    Add-Row Registry @('CapAppIcon', -1, 'Software\EcclesiaPDF\Capabilities', 'ApplicationIcon', '"[INSTALLDIR]ecclesiapdf.exe",0', 'FileAssoc')
     Add-Row Registry @('RegAppCap', -1, 'Software\RegisteredApplications', 'Ecclesia PDF', 'Software\EcclesiaPDF\Capabilities', 'FileAssoc')
     # Per-filetype ProgIDs with distinct T3 Tango-style icons embedded in ecclesiapdf.exe
-    # (RT_GROUP_ICON 2..16 = T3 default, 17..31 = G2 GNOME selectable in Settings).
+    # (RT_GROUP_ICON 2..16 = T3 default, 17..31 = G2, 32..46 = T1, 47..61 = T4, 62..76 = G1 selectable in Settings).
     # Must match FILETYPE_ICONS in crates/ecclesia-app/build.rs and crates/ecclesia-platform/src/associations.rs.
     $fileTypeSpecs = @(
-        @{ Ext = '.pdf';      ProgId = 'EcclesiaPDF.pdf';      Desc = 'Ecclesia PDF — PDF Document';            IconId = 2  }
-        @{ Ext = '.md';       ProgId = 'EcclesiaPDF.md';       Desc = 'Ecclesia PDF — Markdown Document';       IconId = 3  }
-        @{ Ext = '.markdown'; ProgId = 'EcclesiaPDF.markdown'; Desc = 'Ecclesia PDF — Markdown Document';       IconId = 3  }
-        @{ Ext = '.epub';     ProgId = 'EcclesiaPDF.epub';     Desc = 'Ecclesia PDF — EPUB E-Book';             IconId = 4  }
-        @{ Ext = '.djvu';     ProgId = 'EcclesiaPDF.djvu';     Desc = 'Ecclesia PDF — DjVu Document';           IconId = 5  }
-        @{ Ext = '.xps';      ProgId = 'EcclesiaPDF.xps';      Desc = 'Ecclesia PDF — XPS Document';            IconId = 6  }
-        @{ Ext = '.oxps';     ProgId = 'EcclesiaPDF.oxps';     Desc = 'Ecclesia PDF — OpenXPS Document';        IconId = 7  }
-        @{ Ext = '.cbz';      ProgId = 'EcclesiaPDF.cbz';      Desc = 'Ecclesia PDF — CBZ Comic Book';          IconId = 8  }
-        @{ Ext = '.cbr';      ProgId = 'EcclesiaPDF.cbr';      Desc = 'Ecclesia PDF — CBR Comic Book';          IconId = 9  }
-        @{ Ext = '.mobi';     ProgId = 'EcclesiaPDF.mobi';     Desc = 'Ecclesia PDF — Mobipocket E-Book';       IconId = 10 }
-        @{ Ext = '.prc';      ProgId = 'EcclesiaPDF.prc';      Desc = 'Ecclesia PDF — PRC E-Book';              IconId = 11 }
-        @{ Ext = '.fb2';      ProgId = 'EcclesiaPDF.fb2';      Desc = 'Ecclesia PDF — FictionBook E-Book';      IconId = 12 }
-        @{ Ext = '.svg';      ProgId = 'EcclesiaPDF.svg';      Desc = 'Ecclesia PDF — SVG Vector Graphic';      IconId = 13 }
-        @{ Ext = '.html';     ProgId = 'EcclesiaPDF.html';     Desc = 'Ecclesia PDF — HTML Document';           IconId = 14 }
-        @{ Ext = '.htm';      ProgId = 'EcclesiaPDF.htm';      Desc = 'Ecclesia PDF — HTML Document';           IconId = 14 }
-        @{ Ext = '.xhtml';    ProgId = 'EcclesiaPDF.xhtml';    Desc = 'Ecclesia PDF — XHTML Document';          IconId = 14 }
-        @{ Ext = '.expdf';    ProgId = 'EcclesiaPDF.expdf';    Desc = 'Ecclesia PDF — Annotated Package';       IconId = 15 }
+        @{ Ext = '.pdf';      ProgId = 'EcclesiaPDF.pdf';      Desc = 'Ecclesia PDF | PDF Document';            IconId = 2  }
+        @{ Ext = '.md';       ProgId = 'EcclesiaPDF.md';       Desc = 'Ecclesia PDF | Markdown Document';       IconId = 3  }
+        @{ Ext = '.markdown'; ProgId = 'EcclesiaPDF.markdown'; Desc = 'Ecclesia PDF | Markdown Document';       IconId = 3  }
+        @{ Ext = '.epub';     ProgId = 'EcclesiaPDF.epub';     Desc = 'Ecclesia PDF | EPUB E-Book';             IconId = 4  }
+        @{ Ext = '.djvu';     ProgId = 'EcclesiaPDF.djvu';     Desc = 'Ecclesia PDF | DjVu Document';           IconId = 5  }
+        @{ Ext = '.xps';      ProgId = 'EcclesiaPDF.xps';      Desc = 'Ecclesia PDF | XPS Document';            IconId = 6  }
+        @{ Ext = '.oxps';     ProgId = 'EcclesiaPDF.oxps';     Desc = 'Ecclesia PDF | OpenXPS Document';        IconId = 7  }
+        @{ Ext = '.cbz';      ProgId = 'EcclesiaPDF.cbz';      Desc = 'Ecclesia PDF | CBZ Comic Book';          IconId = 8  }
+        @{ Ext = '.cbr';      ProgId = 'EcclesiaPDF.cbr';      Desc = 'Ecclesia PDF | CBR Comic Book';          IconId = 9  }
+        @{ Ext = '.mobi';     ProgId = 'EcclesiaPDF.mobi';     Desc = 'Ecclesia PDF | Mobipocket E-Book';       IconId = 10 }
+        @{ Ext = '.prc';      ProgId = 'EcclesiaPDF.prc';      Desc = 'Ecclesia PDF | PRC E-Book';              IconId = 11 }
+        @{ Ext = '.fb2';      ProgId = 'EcclesiaPDF.fb2';      Desc = 'Ecclesia PDF | FictionBook E-Book';      IconId = 12 }
+        @{ Ext = '.svg';      ProgId = 'EcclesiaPDF.svg';      Desc = 'Ecclesia PDF | SVG Vector Graphic';      IconId = 13 }
+        @{ Ext = '.html';     ProgId = 'EcclesiaPDF.html';     Desc = 'Ecclesia PDF | HTML Document';           IconId = 14 }
+        @{ Ext = '.htm';      ProgId = 'EcclesiaPDF.htm';      Desc = 'Ecclesia PDF | HTML Document';           IconId = 14 }
+        @{ Ext = '.xhtml';    ProgId = 'EcclesiaPDF.xhtml';    Desc = 'Ecclesia PDF | XHTML Document';          IconId = 14 }
+        @{ Ext = '.expdf';    ProgId = 'EcclesiaPDF.expdf';    Desc = 'Ecclesia PDF | Annotated Package';       IconId = 15 }
     )
     foreach ($ft in $fileTypeSpecs) {
         $ext = $ft.Ext
         $extTag = $ext.TrimStart('.')
         $progId = $ft.ProgId
-        $iconRef = "[INSTALLDIR]ecclesiapdf.exe,-$($ft.IconId)"
+        $iconRef = "`"[INSTALLDIR]ecclesiapdf.exe`",-$($ft.IconId)"
+        $appIconRef = '"[INSTALLDIR]ecclesiapdf.exe",0'
         Add-Row Registry @("ProgDesc_$extTag", -1, "Software\Classes\$progId", $null, $ft.Desc, 'FileAssoc')
         Add-Row Registry @("ProgAumid_$extTag", -1, "Software\Classes\$progId", 'AppUserModelID', 'com.ecclesiapdf.app', 'FileAssoc')
+        Add-Row Registry @("ProgAppName_$extTag", -1, "Software\Classes\$progId\Application", 'ApplicationName', 'Ecclesia PDF', 'FileAssoc')
+        Add-Row Registry @("ProgAppCo_$extTag", -1, "Software\Classes\$progId\Application", 'ApplicationCompany', 'Ecclesia PDF', 'FileAssoc')
+        Add-Row Registry @("ProgAppDesc_$extTag", -1, "Software\Classes\$progId\Application", 'ApplicationDescription', $ft.Desc, 'FileAssoc')
+        Add-Row Registry @("ProgAppIcon_$extTag", -1, "Software\Classes\$progId\Application", 'ApplicationIcon', $appIconRef, 'FileAssoc')
         Add-Row Registry @("ProgIcon_$extTag", -1, "Software\Classes\$progId\DefaultIcon", $null, $iconRef, 'FileAssoc')
+        Add-Row Registry @("ProgOpenIcon_$extTag", -1, "Software\Classes\$progId\shell\open", 'Icon', $iconRef, 'FileAssoc')
+        Add-Row Registry @("ProgMultiSel_$extTag", -1, "Software\Classes\$progId\shell\open", 'MultiSelectModel', 'Player', 'FileAssoc')
         Add-Row Registry @("ProgCmd_$extTag", -1, "Software\Classes\$progId\shell\open\command", $null, '"[INSTALLDIR]ecclesiapdf.exe" "%1"', 'FileAssoc')
+        if ($ext -eq '.expdf') {
+            Add-Row Registry @("ExtDefault_$extTag", -1, "Software\Classes\$ext", $null, $progId, 'FileAssoc')
+        }
         Add-Row Registry @("OpenWith_$extTag", -1, "Software\Classes\$ext\OpenWithProgids", $progId, '', 'FileAssoc')
         Add-Row Registry @("Supported_$extTag", -1, 'Software\Classes\Applications\ecclesiapdf.exe\SupportedTypes', $ext, '', 'FileAssoc')
         Add-Row Registry @("CapExt_$extTag", -1, 'Software\EcclesiaPDF\Capabilities\FileAssociations', $ext, $progId, 'FileAssoc')
@@ -828,9 +841,13 @@ try {
     # (falling back to /F if stuck), preventing locked-file reboot prompts on install, upgrade, repair, or remove.
     $stopRunningCmd = '"[System64Folder]conhost.exe" --headless "[System64Folder]cmd.exe" /d /c "tasklist /NH | findstr /I /B ecclesiapdf.exe >nul && (taskkill /IM ecclesiapdf.exe /T >nul 2>&1 & ping -n 2 127.0.0.1 >nul & taskkill /F /IM ecclesiapdf.exe /T >nul 2>&1)"'
     Add-Row CustomAction @('StopRunningApp', 98, 'System64Folder', $stopRunningCmd)
+    # Type 98 = 34 (EXE in Directory) + 64 (sync, ignore exit): zero-flash Win32 GUI helper flags.
+    # RefreshShell flushes Windows Explorer's icon cache (SHChangeNotify SHCNE_ASSOCCHANGED | SHCNF_FLUSH).
+    Add-Row CustomAction @('RefreshShell', 98, 'INSTALLDIR', '"[INSTALLDIR]ecclesiapdf.exe" --refresh-shell')
     # Type 226 = 34 (EXE in Directory) + 192 (async, ignore exit code); invoked from ExitDialog (unelevated user session).
+    # OpenDefaultApps runs asynchronously so ExitDialog closes cleanly without freezing Setup.
+    Add-Row CustomAction @('OpenDefaultApps', 226, 'INSTALLDIR', '"[INSTALLDIR]ecclesiapdf.exe" --open-default-apps')
     Add-Row CustomAction @('LaunchApp', 226, 'INSTALLDIR', '"[INSTALLDIR]ecclesiapdf.exe"')
-    Add-Row CustomAction @('OpenDefaultApps', 226, 'System64Folder', '"[System64Folder]cmd.exe" /c start "" "ms-settings:defaultapps"')
 
     # --- Text Styles ---
     # Color is BGR (65536*B + 256*G + R); $null uses the Windows system text color (High Contrast friendly).
@@ -1142,7 +1159,7 @@ try {
     Add-Row Control @('ExitDialog', 'LaunchCheckBox', 'CheckBox', 124, 114, 224, 18, $CTL_BTN, 'LAUNCHAPP',
         '&Launch Ecclesia PDF', 'DefaultAppsCheckBox', $null)
     Add-Row Control @('ExitDialog', 'DefaultAppsCheckBox', 'CheckBox', 124, 138, 224, 28, $CTL_BTN, 'OPENDEFAULTAPPS',
-        '&Open Windows Default Apps settings to set Ecclesia PDF as default', 'Finish', $null)
+        '&Set Ecclesia PDF as default PDF viewer', 'Finish', $null)
     Add-Row Control @('ExitDialog', 'Finish', 'PushButton', 236, 243, 56, 17, $CTL_BTN, $null, '&Finish', 'LaunchCheckBox', $null)
     Add-Row CheckBox @('LAUNCHAPP', '1')
     Add-Row CheckBox @('OPENDEFAULTAPPS', '1')
@@ -1315,6 +1332,7 @@ try {
     Add-Row InstallExecuteSequence @('PublishFeatures',        $null, 6300)
     Add-Row InstallExecuteSequence @('PublishProduct',         $null, 6400)
     Add-Row InstallExecuteSequence @('InstallFinalize',        $null, 6600)
+    Add-Row InstallExecuteSequence @('RefreshShell',           'NOT REMOVE AND REGISTERFILETYPES = "1"', 6650)
 
     Add-Row InstallUISequence @('FatalErrorDialog',       $null, -3)
     Add-Row InstallUISequence @('UserExitDialog',         $null, -2)
