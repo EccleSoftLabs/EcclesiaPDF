@@ -12,11 +12,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use ecclesia_core::annot::{Annotation, BlockHighlightShape, Markup, Shape};
 use ecclesia_features::annotate::colors::{self as colors_model, Tool as ColorTool};
+use ecclesia_features::annotate::lasso as lasso_model;
 use ecclesia_features::annotate::notes::Target;
 use nsh_base::{button, context_menu, input, menu_item, menu_separator, theme};
 use nsh_core::JsonValue;
+use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 
+use super::callout::{self, CALLOUT_MUTED_INK, CALLOUT_TEXT_INK, CommentKind};
 use super::{AnnotateState, TargetColorSlot, colors};
 use crate::bookmarks::{BookmarkAction, BookmarkState, field};
 use crate::settings::{Live, Settings};
@@ -109,16 +112,30 @@ const GRID_TILE_YELLOW: u32 = 0xFB_C736;
 const GRID_TILE_GREEN: u32 = 0x34_C77B;
 const GRID_TILE_BLUE: u32 = 0x53_9BFF;
 
+/// Five crisp ink/shape recolor swatches for the Lasso selection floating pill (black, blue, red,
+/// green, amber).
+const LASSO_SWATCHES: [(u32, &str); 5] = [
+    (0x1F_2937, "annotate.lasso.color.black"),
+    (0x25_63EB, "annotate.popup.color.blue"),
+    (0xDC_2626, "annotate.popup.color.red"),
+    (0x16_A34A, "annotate.popup.color.green"),
+    (0xF5_9E0B, "annotate.lasso.color.amber"),
+];
+
 /// Floating pill height in logical DIPs.
 const PILL_HEIGHT: f32 = 44.0;
 /// Compact shape/fill/edge sub-pill height for clicked block highlights in logical DIPs.
 const SHAPE_BAR_HEIGHT: f32 = 34.0;
+/// Height of the 9-type colorful callout comment picker sub-pill in logical DIPs.
+const CALLOUT_PICKER_HEIGHT: f32 = 44.0;
+/// Estimated width of the 9-type colorful callout comment picker sub-pill in logical DIPs.
+const CALLOUT_PICKER_WIDTH: f32 = 360.0;
 /// Vertical gap between stacked floating popovers (pill, shape bar, comment card) in logical DIPs.
 const STACK_GAP: f32 = 6.0;
-/// Width of the inline quick-comment card below a clicked highlight in logical DIPs.
-const COMMENT_CARD_WIDTH: f32 = 320.0;
-/// Estimated height of the inline quick-comment card for viewport clamping in logical DIPs.
-const COMMENT_CARD_HEIGHT: f32 = 148.0;
+/// Width of the inline styled Callout Card below a clicked highlight in logical DIPs.
+const COMMENT_CARD_WIDTH: f32 = 344.0;
+/// Estimated height of the inline styled Callout Card for viewport clamping in logical DIPs.
+const COMMENT_CARD_HEIGHT: f32 = 176.0;
 /// Vertical clearance between the selected text and the floating pill in logical DIPs.
 const GAP: f32 = 10.0;
 /// Minimum edge inset inside the canvas viewport in logical DIPs.
@@ -350,8 +367,10 @@ pub(crate) struct SelectionPopupAnchor {
     pub(crate) editable: bool,
     /// Whether the anchor comes from a rectangular block selection rather than text selection.
     pub(crate) block: bool,
-    /// Clicked annotation target when the popup anchors to a single selected annotation on the canvas.
+    /// Clicked annotation target when the popup anchors to a selected annotation or lasso group.
     pub(crate) annotation: Option<Target>,
+    /// Number of selected annotations reported in `annotation.count` (default `1` when present, `0` otherwise).
+    pub(crate) annotation_count: usize,
 }
 
 impl SelectionPopupAnchor {
@@ -366,11 +385,20 @@ impl SelectionPopupAnchor {
                 .filter(|value| value.is_finite())
                 .map(|value| value as f32)
         };
-        let annotation = data.get("annotation").and_then(|annot| {
+        let (annotation, annotation_count) = match data.get("annotation").and_then(|annot| {
             let page = usize::try_from(annot.get("page")?.as_u64()?).ok()?;
             let id = annot.get("id")?.as_str()?.to_owned();
-            (!id.is_empty()).then_some(Target { page, id })
-        });
+            let count = annot
+                .get("count")
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(1);
+            (!id.is_empty()).then_some((Target { page, id }, count))
+        }) {
+            Some((target, count)) => (Some(target), count),
+            None => (None, 0),
+        };
         Some(Self {
             x: number("x")?,
             top_y: number("topY")?,
@@ -386,6 +414,7 @@ impl SelectionPopupAnchor {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             annotation,
+            annotation_count,
         })
     }
 
@@ -624,8 +653,8 @@ pub(crate) fn picker_icon_glyph(icon: ColorPickerIcon, size: f32) -> AnyElement 
     }
 }
 
-/// Absolute pass-through overlay hosting the floating selection and clicked-highlight popups above
-/// the page canvas.
+/// Absolute pass-through overlay hosting the floating selection, clicked-highlight, and lasso
+/// selection popups above the page canvas.
 pub(crate) fn selection_popup_overlay(
     annotate: AnnotateState,
     canvas: ElementRef,
@@ -634,7 +663,9 @@ pub(crate) fn selection_popup_overlay(
 ) -> impl IntoElement {
     let live = annotate.live_settings();
     let color_slot = signal(BlockColorSlot::Fill);
+    let comment_picker_open = signal(false);
     let last_target = stored(None::<Target>);
+    let last_text_anchor = stored(None::<(i32, i32, i32, bool)>);
     view()
         .absolute()
         .inset_0()
@@ -642,9 +673,17 @@ pub(crate) fn selection_popup_overlay(
         .child(dynamic(move || {
             let Some(anchor) = annotate.selection_popup_anchor() else {
                 last_target.with(|slot| *slot = None);
+                last_text_anchor.with(|slot| *slot = None);
+                if untracked(|| comment_picker_open.get()) {
+                    comment_picker_open.set(false);
+                }
                 return view().into_element();
             };
             if let Some(target) = anchor.annotation.clone() {
+                last_text_anchor.with(|slot| *slot = None);
+                if untracked(|| comment_picker_open.get()) {
+                    comment_picker_open.set(false);
+                }
                 let target_changed = last_target.with(|slot| {
                     let changed = slot.as_ref() != Some(&target);
                     if changed {
@@ -656,11 +695,14 @@ pub(crate) fn selection_popup_overlay(
                     color_slot.set(BlockColorSlot::Fill);
                 }
                 let _revision = annotate.edit_revision();
+                if target.id == lasso_model::GROUP || anchor.annotation_count > 1 {
+                    return lasso_selection_popup(annotate, &anchor, None);
+                }
                 let Some(annotation) = annotate.annotation_by_target(&target) else {
                     return view().into_element();
                 };
                 if !annotation.is_highlight_popup_target() {
-                    return view().into_element();
+                    return lasso_selection_popup(annotate, &anchor, Some((target, &annotation)));
                 }
                 let ctx = ClickedHighlightCtx {
                     annotate,
@@ -675,6 +717,22 @@ pub(crate) fn selection_popup_overlay(
                 return clicked_highlight_popup(ctx);
             }
             last_target.with(|slot| *slot = None);
+            let anchor_key = (
+                anchor.x.round() as i32,
+                anchor.top_y.round() as i32,
+                anchor.bottom_y.round() as i32,
+                anchor.block,
+            );
+            let anchor_changed = last_text_anchor.with(|slot| {
+                let changed = *slot != Some(anchor_key);
+                if changed {
+                    *slot = Some(anchor_key);
+                }
+                changed
+            });
+            if anchor_changed && untracked(|| comment_picker_open.get()) {
+                comment_picker_open.set(false);
+            }
             let visible_items: Vec<PopupItem> = live
                 .read(enabled_items)
                 .into_iter()
@@ -686,9 +744,23 @@ pub(crate) fn selection_popup_overlay(
             if !anchor.editable && visible_items.is_empty() {
                 return view().into_element();
             }
+            let picker_open = comment_picker_open.get() && anchor.editable;
             let picker_icon = live.read(selected_picker_icon);
-            let est_width = estimate_pill_width(anchor.editable, visible_items.len());
-            let (left, top) = popup_position_for_height(&anchor, est_width, PILL_HEIGHT);
+            let est_width =
+                estimate_pill_width(anchor.editable, visible_items.len()).max(if picker_open {
+                    CALLOUT_PICKER_WIDTH
+                } else {
+                    0.0
+                });
+            let total_height = if picker_open {
+                PILL_HEIGHT + STACK_GAP + CALLOUT_PICKER_HEIGHT
+            } else {
+                PILL_HEIGHT
+            };
+            let (left, mut top) = popup_position_for_height(&anchor, est_width, PILL_HEIGHT);
+            if picker_open {
+                top = top.min((anchor.view_h - total_height - MARGIN).max(MARGIN));
+            }
             let pill = build_pill(
                 annotate,
                 canvas,
@@ -696,17 +768,407 @@ pub(crate) fn selection_popup_overlay(
                 bookmarks,
                 &anchor,
                 picker_icon,
+                comment_picker_open,
                 &visible_items,
             );
             let with_menu = attach_customization_menu(live, pill);
-            view()
+            let mut stack = view()
                 .absolute()
                 .left(px(left))
                 .top(px(top))
-                .pointer_events(PointerEvents::Auto)
-                .child(with_menu)
-                .into_element()
+                .items_center()
+                .gap(px(STACK_GAP))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(view().pointer_events(PointerEvents::Auto).child(with_menu));
+            if picker_open {
+                stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
+                    build_callout_picker_pill(annotate, canvas, comment_picker_open),
+                ));
+            }
+            stack.into_element()
         }))
+}
+
+/// Floating sub-pill showing all 9 colorful callout comment types directly beneath the main
+/// text-selection pill when the user clicks the single Comment icon.
+fn build_callout_picker_pill(
+    annotate: AnnotateState,
+    canvas: ElementRef,
+    comment_picker_open: Signal<bool>,
+) -> View {
+    CommentKind::ALL.into_iter().fold(
+        view()
+            .flex_row()
+            .items_center()
+            .h(px(CALLOUT_PICKER_HEIGHT))
+            .px(px(10.0))
+            .gap(px(4.0))
+            .rounded_full()
+            .bg(move || theme().popover)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_lg()
+            .label(t!("annotate.callout.picker_label")),
+        |row, kind| {
+            let label = t!(kind.label_key());
+            let bg = kind.card_bg();
+            let border = kind.card_border();
+            let btn = button()
+                .accessibility_label(label.clone())
+                .on_press(move || {
+                    comment_picker_open.set(false);
+                    annotate.set_pending_callout_icon(Some(kind));
+                    canvas.command(
+                        "markWithColor",
+                        serde_json::json!({
+                            "kind": "highlight",
+                            "color": colors_model::hex(kind.highlight_hex()),
+                            "note": true,
+                            "icon": kind.pdf_name(),
+                        }),
+                    );
+                })
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded(px(8.0))
+                .items_center()
+                .justify_center()
+                .hover(move |s| {
+                    s.bg(Hsla::from(rgb(bg)))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(border)))
+                })
+                .active(|s| s.opacity(0.80))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(kind.icon_view(24.0));
+            row.child(crate::toolbar_icons::with_tooltip(label, btn))
+        },
+    )
+}
+
+/// Renders the floating action pill for a Lasso / Ink / Shape annotation selection: 5 crisp color
+/// swatches + custom color picker on the left, hairline divider, and Rotate (-15°, +15°, 90°),
+/// Thinner/Thicker (when strokes/borders have width), Duplicate, Copy, and Delete on the right.
+fn lasso_selection_popup(
+    annotate: AnnotateState,
+    anchor: &SelectionPopupAnchor,
+    single_target: Option<(Target, &Annotation)>,
+) -> AnyElement {
+    let live = annotate.live_settings();
+    let picker_icon = live.read(selected_picker_icon);
+    let (sel_count, can_rotate, has_width) = annotate.selected_annotations_info();
+    if sel_count == 0 && single_target.is_none() {
+        return view().into_element();
+    }
+    let can_edit = anchor.editable;
+    let comment_open = single_target.is_some() && annotate.popup_comment_open();
+
+    let mut action_count = 1usize; // Copy is always available.
+    if can_edit {
+        action_count += 5; // Rotate -15, +15, 90, Duplicate, Delete
+        if has_width {
+            action_count += 2; // Thinner, Thicker
+        }
+    }
+    let est_width = estimate_pill_width(can_edit, action_count).max(if comment_open {
+        COMMENT_CARD_WIDTH
+    } else {
+        0.0
+    });
+    let (left, mut top) = popup_position_for_height(anchor, est_width, PILL_HEIGHT);
+    if comment_open {
+        let total_height = PILL_HEIGHT + STACK_GAP + COMMENT_CARD_HEIGHT;
+        top = top.min((anchor.view_h - total_height - MARGIN).max(MARGIN));
+    }
+
+    let mut pill = view()
+        .pointer_events(PointerEvents::Auto)
+        .flex_row()
+        .items_center()
+        .h(px(PILL_HEIGHT))
+        .px(px(14.0))
+        .gap(px(10.0))
+        .rounded_full()
+        .bg(move || theme().popover)
+        .border_1()
+        .border_color(move || theme().border)
+        .shadow_lg();
+
+    if can_edit {
+        let mut swatches = view().flex_row().items_center().gap(px(8.0));
+        for (color, label_key) in LASSO_SWATCHES {
+            let label = t!(label_key);
+            let btn = button()
+                .accessibility_label(label.clone())
+                .on_press(move || annotate.recolor_selection_hex(color))
+                .w(px(SWATCH_SIZE))
+                .h(px(SWATCH_SIZE))
+                .rounded_full()
+                .bg(Hsla::from(rgb(color)))
+                .border_1()
+                .border_color(Hsla::from(rgba(0x0000_0026)))
+                .shadow_sm()
+                .hover(|s| s.border_2().border_color(move || theme().ring))
+                .active(|s| s.opacity(0.85))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring));
+            swatches = swatches.child(crate::toolbar_icons::with_tooltip(label, btn));
+        }
+        let custom_label = t!("annotate.popup.item.custom_color");
+        let custom_btn = button()
+            .accessibility_label(custom_label.clone())
+            .on_press(move || annotate.pick_for_selection())
+            .w(px(SWATCH_SIZE + 6.0))
+            .h(px(SWATCH_SIZE + 6.0))
+            .rounded(px(7.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.opacity(0.80))
+            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+            .child(picker_icon_glyph(picker_icon, PICKER_ICON_SIZE));
+        swatches = swatches.child(crate::toolbar_icons::with_tooltip(custom_label, custom_btn));
+        pill = pill
+            .child(swatches)
+            .child(view().w(px(1.0)).h(px(26.0)).bg(move || theme().border));
+    }
+
+    let mut actions = view().flex_row().items_center().gap(px(ACTION_GAP));
+    if can_edit {
+        actions = actions
+            .child(lasso_pill_action(
+                "annotate.lasso.rotate_left_15",
+                !can_rotate,
+                false,
+                move || annotate.rotate_selection(-15.0),
+                text("↺")
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+            ))
+            .child(lasso_pill_action(
+                "annotate.lasso.rotate_right_15",
+                !can_rotate,
+                false,
+                move || annotate.rotate_selection(15.0),
+                text("↻")
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+            ))
+            .child(lasso_pill_action(
+                "annotate.lasso.rotate_90",
+                !can_rotate,
+                false,
+                move || annotate.rotate_selection(90.0),
+                text("90°")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().popover_foreground),
+            ));
+        if has_width {
+            actions = actions
+                .child(lasso_pill_action(
+                    "command.thinner",
+                    false,
+                    false,
+                    move || annotate.scale_selection_width(lasso_model::THINNER),
+                    view()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(1.5))
+                                .rounded_full()
+                                .bg(move || theme().popover_foreground),
+                        ),
+                ))
+                .child(lasso_pill_action(
+                    "command.thicker",
+                    false,
+                    false,
+                    move || annotate.scale_selection_width(lasso_model::THICKER),
+                    view()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(4.5))
+                                .rounded_full()
+                                .bg(move || theme().popover_foreground),
+                        ),
+                ));
+        }
+        actions = actions.child(lasso_pill_action(
+            "command.duplicate_selection",
+            false,
+            false,
+            move || annotate.duplicate_selection(),
+            text("⧉")
+                .text_size(px(18.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        ));
+    }
+
+    actions = actions.child(lasso_pill_action(
+        "annotate.popup.item.copy",
+        false,
+        false,
+        move || {
+            annotate.copy_selected();
+        },
+        image(copy_icon_src())
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
+            .object_fit(ResizeMode::Contain)
+            .tint_color(move || theme().popover_foreground),
+    ));
+
+    if can_edit {
+        actions = actions.child(lasso_pill_action(
+            "command.delete_annotations",
+            false,
+            true,
+            move || {
+                annotate.delete_selected();
+                annotate.dismiss_selection_popup();
+            },
+            chrome_icon(ChromeIcon::Trash, POPUP_SVG_ICON_SIZE, move || {
+                theme().destructive
+            }),
+        ));
+    }
+
+    let pill = pill.child(actions);
+    let with_menu = attach_lasso_context_menu(annotate, can_edit, can_rotate, pill);
+
+    let mut stack = view()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .items_center()
+        .gap(px(STACK_GAP))
+        .pointer_events(PointerEvents::BoxNone)
+        .child(view().pointer_events(PointerEvents::Auto).child(with_menu));
+
+    if comment_open && let Some((target, annotation)) = single_target {
+        stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
+            build_inline_comment_card(annotate, target, annotation, can_edit && !annotation.locked),
+        ));
+    }
+
+    stack.into_element()
+}
+
+/// One crisp icon button with tooltip & disabled support inside the Lasso floating pill.
+fn lasso_pill_action(
+    label_key: &'static str,
+    disabled: bool,
+    destructive: bool,
+    on_press: impl Fn() + 'static,
+    glyph: impl IntoElement,
+) -> impl IntoElement {
+    let label = t!(label_key);
+    let base = button()
+        .accessibility_label(label.clone())
+        .disabled(disabled)
+        .on_press(on_press)
+        .w(px(ACTION_SIZE))
+        .h(px(ACTION_SIZE))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .active(|s| s.opacity(0.75))
+        .disabled_style(|s| s.opacity(0.35))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(glyph);
+    let styled = if destructive {
+        base.hover(|s| s.bg(Hsla::from(rgba(0xDC26_2622))))
+    } else {
+        base.hover(|s| s.bg(move || theme().accent))
+    };
+    crate::toolbar_icons::with_tooltip(label, styled)
+}
+
+/// Right-click context menu on the Lasso selection floating pill (Rotate -90°, +90°, 180°, Cut,
+/// Copy, Duplicate, Delete).
+fn attach_lasso_context_menu(
+    annotate: AnnotateState,
+    can_edit: bool,
+    can_rotate: bool,
+    pill: View,
+) -> impl IntoElement {
+    let mut menu = context_menu()
+        .trigger(pill)
+        .popup_class("w-56 p-1 rounded-lg border border-border bg-popover shadow-lg");
+    if can_edit && can_rotate {
+        menu = menu
+            .child(highlight_menu_row(
+                "annotate.lasso.rotate_left_90",
+                false,
+                move || annotate.rotate_selection(-90.0),
+            ))
+            .child(highlight_menu_row(
+                "annotate.lasso.rotate_right_90",
+                false,
+                move || annotate.rotate_selection(90.0),
+            ))
+            .child(highlight_menu_row(
+                "annotate.lasso.rotate_180",
+                false,
+                move || annotate.rotate_selection(180.0),
+            ))
+            .child(
+                menu_separator()
+                    .h(px(1.0))
+                    .my(px(4.0))
+                    .bg(move || theme().border),
+            );
+    }
+    if can_edit {
+        menu = menu.child(highlight_menu_row(
+            "command.cut_annotations",
+            false,
+            move || {
+                annotate.cut();
+                annotate.dismiss_selection_popup();
+            },
+        ));
+    }
+    menu = menu.child(highlight_menu_row(
+        "annotate.popup.item.copy",
+        false,
+        move || annotate.copy_selected(),
+    ));
+    if can_edit {
+        menu = menu
+            .child(highlight_menu_row(
+                "command.duplicate_selection",
+                false,
+                move || annotate.duplicate_selection(),
+            ))
+            .child(
+                menu_separator()
+                    .h(px(1.0))
+                    .my(px(4.0))
+                    .bg(move || theme().border),
+            )
+            .child(highlight_menu_row(
+                "command.delete_annotations",
+                false,
+                move || {
+                    annotate.delete_selected();
+                    annotate.dismiss_selection_popup();
+                },
+            ));
+    }
+    menu
 }
 
 /// Returns whether an annotation's RGB channel matches `swatch_hex` within floating-point tolerance.
@@ -827,7 +1289,7 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
 
     if comment_open {
         stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
-            build_inline_comment_card(ctx.annotate, ctx.target, &ctx.annotation.contents),
+            build_inline_comment_card(ctx.annotate, ctx.target, ctx.annotation, can_edit),
         ));
     }
 
@@ -948,19 +1410,24 @@ fn build_clicked_highlight_pill(
     }
 
     let has_comment = !annotation.contents.trim().is_empty();
+    let callout_kind = CommentKind::from_pdf_name(&annotation.icon);
+    let comment_glyph: AnyElement = if let Some(kind) = callout_kind {
+        kind.icon_view(24.0).into_element()
+    } else {
+        image(comment_icon_src())
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
+            .object_fit(ResizeMode::Contain)
+            .tint_color(move || theme().popover_foreground)
+            .into_element()
+    };
     let comment_icon = view()
         .relative()
         .w(px(POPUP_SVG_ICON_SIZE))
         .h(px(POPUP_SVG_ICON_SIZE))
         .items_center()
         .justify_center()
-        .child(
-            image(comment_icon_src())
-                .w(px(POPUP_SVG_ICON_SIZE))
-                .h(px(POPUP_SVG_ICON_SIZE))
-                .object_fit(ResizeMode::Contain)
-                .tint_color(move || theme().popover_foreground),
-        );
+        .child(comment_glyph);
     let comment_icon = if has_comment {
         comment_icon.child(
             view()
@@ -1294,8 +1761,16 @@ fn block_shape_glyph(shape: BlockHighlightShape) -> AnyElement {
     }
 }
 
-/// Inline quick-comment card docked directly below the clicked-highlight pill.
-fn build_inline_comment_card(annotate: AnnotateState, target: Target, initial_text: &str) -> View {
+/// Inline styled Callout Card docked directly below the clicked-highlight pill (or margin icon).
+/// Displays a 9-type colorful callout switcher in its header, crisp pastel callout surface + border,
+/// and the exact top-left icon + float-wrapped text Callout Card body (with instant toggle into
+/// clean multiline editing).
+fn build_inline_comment_card(
+    annotate: AnnotateState,
+    target: Target,
+    annotation: &Annotation,
+    can_edit: bool,
+) -> View {
     let in_fields = KeyOptions {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
@@ -1304,81 +1779,240 @@ fn build_inline_comment_card(annotate: AnnotateState, target: Target, initial_te
         annotate.set_popup_comment_open(false);
     });
 
-    let draft = signal(initial_text.to_owned());
-    let target_submit = target.clone();
-    let target_save = target.clone();
-    let target_sidebar = target;
+    let kind = CommentKind::from_pdf_name(&annotation.icon).unwrap_or(CommentKind::Comment);
+    let initial_text = annotation.contents.clone();
+    let editing = signal(initial_text.trim().is_empty() && can_edit);
+    let draft = signal(initial_text.clone());
+    let saved_text = signal(initial_text);
 
-    let text_field = field(input().value(move || draft.get()))
-        .on_change(move |value: &str| draft.set(value.to_owned()))
-        .on_submit(move |_: &str| {
-            let value = untracked(|| draft.get());
-            annotate.save_annotation_comment(&target_submit, &value);
-            annotate.set_popup_comment_open(false);
-        })
-        .placeholder(t!("annotate.popup.comment_placeholder"))
-        .label(t!("annotate.popup.comment_title"))
-        .auto_focus(true);
+    let bg = kind.card_bg();
+    let border = kind.card_border();
+
+    // Header: compact 9-icon quick callout type switcher + Open in Sidebar button.
+    let switcher = CommentKind::ALL.into_iter().fold(
+        view().flex_row().items_center().gap(px(2.0)),
+        |row, choice| {
+            let active = choice == kind;
+            let label = t!(choice.label_key());
+            let target_kind = target.clone();
+            let mut btn = button()
+                .accessibility_label(label.clone())
+                .disabled(!can_edit)
+                .on_press(move || annotate.set_target_comment_kind(&target_kind, choice))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
+                .active(|s| s.opacity(0.8))
+                .disabled_style(|s| s.opacity(0.6))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(choice.icon_view(19.0));
+            if active {
+                btn = btn
+                    .bg(Hsla::from(rgba(0xFFFF_FFEE)))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(border)))
+                    .shadow_xs();
+            }
+            row.child(crate::toolbar_icons::with_tooltip(label, btn))
+        },
+    );
+
+    let target_sidebar = target.clone();
+    let sidebar_label = t!("annotate.popup.action.open_sidebar");
+    let sidebar_btn = crate::toolbar_icons::with_tooltip(
+        sidebar_label.clone(),
+        button()
+            .accessibility_label(sidebar_label)
+            .on_press(move || annotate.open_in_sidebar(&target_sidebar))
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
+            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+            .child(chrome_icon(ChromeIcon::SidebarRight, 18.0, move || {
+                AdaptiveColor::from(Hsla::from(rgb(CALLOUT_MUTED_INK)))
+            })),
+    );
+
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(switcher)
+        .child(sidebar_btn);
+
+    let target_save = target.clone();
+    let target_submit = target;
+    let body = dynamic(move || {
+        if editing.get() && can_edit {
+            let target_submit = target_submit.clone();
+            let target_save = target_save.clone();
+            let text_field = field(input().value(move || draft.get()))
+                .multiline(true)
+                .min_h(px(68.0))
+                .py_2()
+                .bg(Hsla::from(rgba(0xFFFF_FFE8)))
+                .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
+                .on_change(move |value: &str| draft.set(value.to_owned()))
+                .on_submit(move |_: &str| {
+                    let value = untracked(|| draft.get());
+                    annotate.save_annotation_comment(&target_submit, &value);
+                    saved_text.set(value.clone());
+                    if value.trim().is_empty() {
+                        annotate.set_popup_comment_open(false);
+                    } else {
+                        editing.set(false);
+                    }
+                })
+                .placeholder(t!("annotate.popup.comment_placeholder"))
+                .label(t!("annotate.popup.comment_title"))
+                .auto_focus(true);
+
+            let editor_row = view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .child(kind.icon_view(32.0))
+                .child(view().flex_1().child(text_field));
+
+            view()
+                .w_full()
+                .gap_2()
+                .child(editor_row)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_action_button(
+                            "annotate.popup.comment_cancel",
+                            Tone::Plain,
+                            move || {
+                                let prev = untracked(|| saved_text.get());
+                                draft.set(prev.clone());
+                                if prev.trim().is_empty() {
+                                    annotate.set_popup_comment_open(false);
+                                } else {
+                                    editing.set(false);
+                                }
+                            },
+                        ))
+                        .child(crate::shell::primary_button(
+                            "annotate.popup.comment_save",
+                            move || {
+                                let value = untracked(|| draft.get());
+                                annotate.save_annotation_comment(&target_save, &value);
+                                saved_text.set(value.clone());
+                                if value.trim().is_empty() {
+                                    annotate.set_popup_comment_open(false);
+                                } else {
+                                    editing.set(false);
+                                }
+                            },
+                        )),
+                )
+                .into_element()
+        } else {
+            let current = saved_text.get();
+            let inner_width = COMMENT_CARD_WIDTH - 24.0;
+            let content = if current.trim().is_empty() {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(kind.icon_view(32.0))
+                    .child(
+                        text(move || t!("annotate.callout.empty_hint"))
+                            .flex_1()
+                            .text_size(px(13.0))
+                            .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
+                    )
+            } else {
+                callout::callout_text_body(kind, &current, 36.0, inner_width)
+            };
+
+            let preview_trigger = button()
+                .accessibility_label(t!("annotate.callout.edit"))
+                .disabled(!can_edit)
+                .on_press(move || editing.set(true))
+                .w_full()
+                .items_start()
+                .p(px(2.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FF66))))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(content);
+
+            let mut footer = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || t!(kind.label_key()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
+                );
+            if can_edit {
+                footer = footer.child(
+                    button()
+                        .accessibility_label(t!("annotate.callout.edit"))
+                        .on_press(move || editing.set(true))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(Hsla::from(rgba(0xFFFF_FFBB)))
+                        .border_1()
+                        .border_color(Hsla::from(rgb(border)))
+                        .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFFF))))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(
+                            text(move || t!("annotate.callout.edit"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK))),
+                        ),
+                );
+            }
+
+            view()
+                .w_full()
+                .gap(px(8.0))
+                .child(preview_trigger)
+                .child(footer)
+                .into_element()
+        }
+    });
 
     view()
         .w(px(COMMENT_CARD_WIDTH))
         .p_3()
         .gap_2()
         .rounded(px(10.0))
-        .bg(move || theme().popover)
+        .bg(Hsla::from(rgb(bg)))
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(Hsla::from(rgb(border)))
         .shadow_lg()
+        .child(header)
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    text(move || t!("annotate.popup.comment_title"))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(
-                    button()
-                        .accessibility_label(t!("annotate.popup.action.open_sidebar"))
-                        .on_press(move || annotate.open_in_sidebar(&target_sidebar))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(move || theme().accent))
-                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                        .child(
-                            text(move || t!("annotate.popup.action.open_sidebar"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().primary),
-                        ),
-                ),
+                .w_full()
+                .h(px(1.0))
+                .bg(Hsla::from(rgb(border)).alpha(0.45)),
         )
-        .child(text_field)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(dialog_action_button(
-                    "annotate.popup.comment_cancel",
-                    Tone::Plain,
-                    move || annotate.set_popup_comment_open(false),
-                ))
-                .child(crate::shell::primary_button(
-                    "annotate.popup.comment_save",
-                    move || {
-                        let value = untracked(|| draft.get());
-                        annotate.save_annotation_comment(&target_save, &value);
-                        annotate.set_popup_comment_open(false);
-                    },
-                )),
-        )
+        .child(body)
 }
 
 /// Wraps a clicked-highlight pill in a right-click menu exposing extra study tools (Cloze,
@@ -1513,6 +2147,10 @@ fn highlight_menu_row(
 
 /// Builds the floating pill container with five pastel color swatches, the 6th custom color picker
 /// button, a hairline divider, and customizable action buttons.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection pill forwards pane controllers and comment picker toggle cleanly"
+)]
 fn build_pill(
     annotate: AnnotateState,
     canvas: ElementRef,
@@ -1520,6 +2158,7 @@ fn build_pill(
     bookmarks: BookmarkState,
     anchor: &SelectionPopupAnchor,
     picker_icon: ColorPickerIcon,
+    comment_picker_open: Signal<bool>,
     items: &[PopupItem],
 ) -> View {
     let editable = anchor.editable;
@@ -1575,6 +2214,7 @@ fn build_pill(
                     bookmarks,
                     selection_kind,
                     picker_icon,
+                    comment_picker_open,
                     item,
                 ))
             },
@@ -1655,6 +2295,10 @@ fn custom_color_picker_button(
 }
 
 /// One action icon button on the right side of the floating pill.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "action button wires pane controllers and comment picker toggle"
+)]
 fn action_button(
     annotate: AnnotateState,
     canvas: ElementRef,
@@ -1662,6 +2306,7 @@ fn action_button(
     bookmarks: BookmarkState,
     selection_kind: SelectionKind,
     picker_icon: ColorPickerIcon,
+    comment_picker_open: Signal<bool>,
     item: PopupItem,
 ) -> impl IntoElement {
     let active_mode = match item {
@@ -1671,15 +2316,27 @@ fn action_button(
         PopupItem::StrikeOut => Some(ActiveMarkupTool::StrikeOut),
         _ => None,
     };
-    let is_active = move || match selection_kind {
-        SelectionKind::Block => active_mode == Some(ActiveMarkupTool::Highlight),
-        SelectionKind::Text => {
-            active_mode.is_some_and(|mode| annotate.active_markup_tool() == mode)
+    let is_active = move || {
+        if item == PopupItem::Comment {
+            return comment_picker_open.get();
+        }
+        match selection_kind {
+            SelectionKind::Block => active_mode == Some(ActiveMarkupTool::Highlight),
+            SelectionKind::Text => {
+                active_mode.is_some_and(|mode| annotate.active_markup_tool() == mode)
+            }
         }
     };
     button()
         .accessibility_label(t!(item.label_key()))
-        .on_press(move || run_item(annotate, canvas, study, bookmarks, selection_kind, item))
+        .on_press(move || {
+            if item == PopupItem::Comment {
+                comment_picker_open.update(|open| *open = !*open);
+                return;
+            }
+            comment_picker_open.set(false);
+            run_item(annotate, canvas, study, bookmarks, selection_kind, item);
+        })
         .w(px(ACTION_SIZE))
         .h(px(ACTION_SIZE))
         .rounded(px(6.0))
@@ -2169,6 +2826,7 @@ mod tests {
             editable: true,
             block: false,
             annotation: None,
+            annotation_count: 0,
         };
         let (left, top) = popup_position(centered, width);
         assert!((top - (220.0 - PILL_HEIGHT - GAP)).abs() < 0.01);
@@ -2183,6 +2841,7 @@ mod tests {
             editable: true,
             block: false,
             annotation: None,
+            annotation_count: 0,
         };
         let (clamped_left, flipped_top) = popup_position(near_top, width);
         assert!((flipped_top - (44.0 + GAP)).abs() < 0.01);
@@ -2209,6 +2868,27 @@ mod tests {
                 id: String::from("hl-42"),
             })
         );
+        assert_eq!(anchor.annotation_count, 1);
+
+        let group_anchor = SelectionPopupAnchor::parse(&serde_json::json!({
+            "visible": true,
+            "x": 300.0,
+            "topY": 160.0,
+            "bottomY": 210.0,
+            "viewW": 1000.0,
+            "viewH": 800.0,
+            "editable": true,
+            "annotation": { "page": 1, "id": "*selection*", "count": 4 },
+        }))
+        .expect("lasso group anchor parses");
+        assert_eq!(
+            group_anchor.annotation,
+            Some(Target {
+                page: 1,
+                id: String::from("*selection*"),
+            })
+        );
+        assert_eq!(group_anchor.annotation_count, 4);
 
         let empty_id = SelectionPopupAnchor::parse(&serde_json::json!({
             "visible": true,

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="todo-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.32"/>
+      <stop offset="70%" stop-color="#000000" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="todo-board" x1="15%" y1="10%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#fdba74"/>
+      <stop offset="45%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="todo-clip" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="50%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="todo-sheet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="24" cy="43.5" rx="14.5" ry="2.7" fill="url(#todo-shadow)"/>
+  <!-- Clipboard backing -->
+  <rect x="9.2" y="8.8" width="29.6" height="33.6" rx="4.2" fill="url(#todo-board)" stroke="#7c2d12" stroke-width="1.9"/>
+  <!-- Crisp paper sheet inside -->
+  <rect x="13.0" y="13.2" width="22.0" height="25.6" rx="1.8" fill="url(#todo-sheet)" stroke="#9a3412" stroke-width="1.0"/>
+  <!-- Metallic silver top clip -->
+  <path d="M18.2 7.8 C18.2 6.0 19.6 4.8 21.4 4.8 L26.6 4.8 C28.4 4.8 29.8 6.0 29.8 7.8 L31.2 7.8 C32.3 7.8 33.2 8.7 33.2 9.8 L33.2 12.6 C33.2 13.7 32.3 14.6 31.2 14.6 L16.8 14.6 C15.7 14.6 14.8 13.7 14.8 12.6 L14.8 9.8 C14.8 8.7 15.7 7.8 16.8 7.8 Z"
+        fill="url(#todo-clip)" stroke="#475569" stroke-width="1.4" stroke-linejoin="round"/>
+  <circle cx="24" cy="8.8" r="1.4" fill="#475569"/>
+  <!-- Row 1: Checked green box + task line -->
+  <rect x="15.8" y="18.2" width="5.2" height="5.2" rx="1.1" fill="#22c55e" stroke="#15803d" stroke-width="1.0"/>
+  <path d="M16.9 20.8 L18.1 22.1 L20.1 19.5" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="23.2" y1="20.8" x2="32.2" y2="20.8" stroke="#475569" stroke-width="1.9" stroke-linecap="round"/>
+  <!-- Row 2: Open checkbox + task line -->
+  <rect x="15.8" y="25.4" width="5.2" height="5.2" rx="1.1" fill="#ffffff" stroke="#ea580c" stroke-width="1.3"/>
+  <line x1="23.2" y1="28.0" x2="31.0" y2="28.0" stroke="#64748b" stroke-width="1.9" stroke-linecap="round"/>
+  <!-- Row 3: Open checkbox + short task line -->
+  <rect x="15.8" y="32.2" width="5.2" height="4.4" rx="1.0" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+  <line x1="23.2" y1="34.4" x2="29.0" y2="34.4" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round"/>
+</svg>

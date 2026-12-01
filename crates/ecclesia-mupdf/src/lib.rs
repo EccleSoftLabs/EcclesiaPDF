@@ -53,7 +53,7 @@ pub use edit::{
 };
 pub use error::{MuError, Result};
 pub use geometry::{DevicePoint, DeviceRect, Matrix, PageBox, PagePoint, PageRect, Quad};
-pub use html::html_to_pdf;
+pub use html::{A4_HEIGHT_PT, A4_WIDTH_PT, html_to_a4_pdf, html_to_pdf};
 pub use image::PageImage;
 pub use layer::Layer;
 pub use link::{Link, Target};

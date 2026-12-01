@@ -14,8 +14,8 @@ use super::{PageText, Rect, RectF};
 pub const DEFAULT_MAX_WIDTH_PCT: f32 = 90.0;
 /// Minimum configurable maximum popover width percentage.
 pub const MIN_MAX_WIDTH_PCT: f32 = 40.0;
-/// Maximum configurable maximum popover width percentage.
-pub const MAX_MAX_WIDTH_PCT: f32 = 100.0;
+/// Maximum configurable initial popover width percentage (never pops up wider than 90%).
+pub const MAX_MAX_WIDTH_PCT: f32 = 90.0;
 
 /// A two-dimensional pixel extent (`width` × `height`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -592,7 +592,7 @@ pub struct Room {
     pub pointer_y: f32,
     /// Device pixels per layout pixel.
     pub scale: f32,
-    /// Maximum popover width as a percentage of the page width (`40.0..=100.0`, default `90.0`).
+    /// Maximum initial popover width as a percentage of the page width (`40.0..=90.0`, default `90.0`).
     pub max_width_pct: f32,
 }
 
@@ -609,7 +609,7 @@ impl Default for Room {
 }
 
 impl Room {
-    /// Returns the clamped maximum width fraction in `0.40..=1.00`, falling back to
+    /// Returns the clamped maximum initial width fraction in `0.40..=0.90`, falling back to
     /// [`DEFAULT_MAX_WIDTH_PCT`] when `max_width_pct` is non-finite or non-positive.
     #[must_use]
     pub fn max_width_fraction(&self) -> f32 {
@@ -738,9 +738,9 @@ mod tests {
         assert!((Room::default().max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(90.0).max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(60.0).max_width_fraction() - 0.60).abs() < 1e-6);
-        assert!((with_pct(100.0).max_width_fraction() - 1.00).abs() < 1e-6);
+        assert!((with_pct(100.0).max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(15.0).max_width_fraction() - 0.40).abs() < 1e-6);
-        assert!((with_pct(180.0).max_width_fraction() - 1.00).abs() < 1e-6);
+        assert!((with_pct(180.0).max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(0.0).max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(-10.0).max_width_fraction() - 0.90).abs() < 1e-6);
         assert!((with_pct(f32::NAN).max_width_fraction() - 0.90).abs() < 1e-6);
@@ -774,12 +774,13 @@ mod tests {
         let z60 = zoom(&shown, 3.0, room_60);
         assert!((z60 - (900.0 * 0.60 - 8.0) / 400.0).abs() < 1e-4);
 
+        // Values above 90% are strictly capped at 90% on initial popup.
         let room_100 = Room {
             max_width_pct: 100.0,
             ..room_60
         };
         let z100 = zoom(&shown, 3.0, room_100);
-        assert!((z100 - (900.0 - 8.0) / 400.0).abs() < 1e-4);
+        assert!((z100 - (900.0 * 0.90 - 8.0) / 400.0).abs() < 1e-4);
 
         // When screen is narrower than page, screen_width * frac caps width too.
         let narrow_screen = Room {

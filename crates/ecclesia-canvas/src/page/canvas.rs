@@ -173,13 +173,17 @@ struct Opened {
     labels: Option<Vec<String>>,
     /// The pages a reflowable book was laid out on (R.28); `None` for fixed pages.
     reflow: Option<Reflow>,
-    /// The style (document CSS + user CSS/font) applied to a reflowable book.
+    /// The text size in points used when opening a reflowable or Markdown document.
+    reflow_font_size: f32,
+    /// The style (document CSS + user CSS/font) applied to a reflowable or Markdown document.
     reflow_style: ReflowStyle,
 }
 
-/// A book laid out again (R.28): its new pages, and the page that starts where the reader was.
+/// A book or Markdown document laid out again (R.28): its new pages, and the page that starts where the reader was.
 struct Reflowed {
-    reflow: Reflow,
+    /// New reflow dimensions for reflowable books; `None` for fixed-A4 Markdown PDFs.
+    reflow: Option<Reflow>,
+    font_size: f32,
     style: ReflowStyle,
     bounds: Vec<PageRect>,
     kept: Option<usize>,
@@ -190,6 +194,7 @@ struct Reloaded {
     bounds: Vec<PageRect>,
     labels: Option<Vec<String>>,
     reflow: Option<Reflow>,
+    reflow_font_size: f32,
     reflow_style: ReflowStyle,
     saved: Option<SavedView>,
 }
@@ -263,8 +268,8 @@ pub struct PageCanvas<H: Host> {
     over_text: bool,
     /// The left button's presses, for double and triple clicks.
     clicks: Clicks,
-    /// While the app shows its margin column (A.11): the pages last reported to it.
-    margin: Option<margin::Margin>,
+    /// The visible fixed-page transforms last reported to the app for margin cards and nearest-margin callouts (A.11).
+    margin: margin::Margin,
     /// A copy is waiting for the text of selected pages that aren't read yet.
     copy_pending: bool,
     /// The link under the mouse, as last reported.
@@ -282,11 +287,13 @@ pub struct PageCanvas<H: Host> {
     page_colors: Option<PageColors>,
     /// The reading ruler, focus mode and auto-scroll (R.19–R.21).
     reading: reading::Reading,
-    /// A reflowable book's text size, in points (R.28).
+    /// A reflowable book's or Markdown document's text size, in points (R.28).
     font_size: f32,
-    /// Desired styling (document CSS toggle + user CSS/font) for reflowable books.
+    /// Text size in points last applied to the currently open reflowable or Markdown document.
+    applied_font_size: f32,
+    /// Desired styling (document CSS toggle + user CSS/font) for reflowable books and Markdown documents.
     reflow_style: ReflowStyle,
-    /// Styling last applied to the currently open reflowable book.
+    /// Styling last applied to the currently open reflowable or Markdown document.
     applied_reflow_style: ReflowStyle,
     /// The pages the book shown is laid out on; `None` for fixed pages.
     reflow: Option<Reflow>,
@@ -414,7 +421,7 @@ impl<H: Host> PageCanvas<H> {
             selecting: false,
             over_text: false,
             clicks: Clicks::default(),
-            margin: None,
+            margin: margin::Margin::default(),
             copy_pending: false,
             hovered: None,
             pressed: None,
@@ -424,6 +431,7 @@ impl<H: Host> PageCanvas<H> {
             page_colors: None,
             reading: reading::Reading::default(),
             font_size: formats::DEFAULT_FONT_SIZE,
+            applied_font_size: formats::DEFAULT_FONT_SIZE,
             reflow_style: ReflowStyle::default(),
             applied_reflow_style: ReflowStyle::default(),
             reflow: None,
@@ -492,30 +500,50 @@ impl<H: Host> PageCanvas<H> {
         self.reflow();
     }
 
-    /// Lays the book shown out again for the window, text size, and stylesheet, on a background thread, keeping the
-    /// reader's place. Fixed pages, and a book already laid out so, are left alone; a change while a layout runs
-    /// waits for it.
+    /// Whether the currently open path is a Markdown document rendered onto fixed A4 PDF pages.
+    fn is_markdown(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+    }
+
+    /// Lays a reflowable book out again for the window, text size, and stylesheet, or re-renders an open fixed-A4
+    /// Markdown document when its font size or stylesheet changes, on a background thread, keeping the reader's
+    /// place. Fixed non-Markdown pages, and documents already laid out so, are left alone; a change while a layout
+    /// runs waits for it.
     fn reflow(&mut self) {
-        let (Some(document), Some(current)) = (self.document.clone(), self.reflow) else {
+        let Some(document) = self.document.clone() else {
             return;
         };
+        let is_markdown = self.reflow.is_none() && self.is_markdown();
+        if self.reflow.is_none() && !is_markdown {
+            return;
+        }
         if self.reflowing.is_some() {
             self.reflow_again = true;
             return;
         }
         let target = self.reflow_size();
         let target_style = self.reflow_style.clone();
-        if target == current && target_style == self.applied_reflow_style {
+        if let Some(current) = self.reflow {
+            if target == current && target_style == self.applied_reflow_style {
+                return;
+            }
+        } else if (self.font_size - self.applied_font_size).abs() <= f32::EPSILON
+            && target_style == self.applied_reflow_style
+        {
             return;
         }
         let keep = self.viewport.current_page(&self.layout);
         let page_box = self.view.page_box;
+        let next_reflow = (!is_markdown).then_some(target);
         self.reflowing = self.in_background("reflow", move || {
             let kept = document.reflow_with_style(target, &target_style, keep)?;
             let mupdf = document.mupdf()?;
             let bounds = page_boxes(&mupdf.lock().expect("document lock poisoned"), page_box)?;
             Ok(Reflowed {
-                reflow: target,
+                reflow: next_reflow,
+                font_size: target.font_size,
                 style: target_style,
                 bounds,
                 kept,
@@ -815,6 +843,8 @@ impl<H: Host> PageCanvas<H> {
     fn clear_text_selection(&mut self) {
         self.selecting = false;
         self.markbar.caret = None;
+        self.markbar.pending = None;
+        self.markbar.pending_icon = None;
         if self.selection.take().is_some() {
             self.clear_external_popup();
             self.host.selection_changed();
@@ -1058,6 +1088,8 @@ impl<H: Host> PageCanvas<H> {
             // Away from text, a drag draws a marquee round annotations (A.13); a short one is still a click.
             self.on_page = false;
             self.markbar.caret = None;
+            self.markbar.pending = None;
+            self.markbar.pending_icon = None;
             self.selection = None;
             if had {
                 self.invalidate();
@@ -1065,6 +1097,8 @@ impl<H: Host> PageCanvas<H> {
             return true;
         }
         self.markbar.caret = None;
+        self.markbar.pending = None;
+        self.markbar.pending_icon = None;
         self.selection = start.map(|at| Selection::new(at, granularity));
         self.selecting = start.is_some();
         if had || self.selecting {
@@ -1321,9 +1355,11 @@ impl<H: Host> PageCanvas<H> {
         self.over_text = false;
         self.copy_pending = false;
         self.markbar.pending = None;
+        self.markbar.pending_icon = None;
         self.markbar.caret = None;
         self.clear_block_selection();
         self.clear_external_popup();
+        self.clear_margin();
         self.hovered = None;
         self.pressed = None;
         self.on_page = false;
@@ -1969,6 +2005,7 @@ impl<H: Host> PageCanvas<H> {
             Ok(opened) => {
                 self.bounds = opened.bounds;
                 self.reflow = opened.reflow;
+                self.applied_font_size = opened.reflow_font_size;
                 self.applied_reflow_style = opened.reflow_style;
                 self.document = Some(opened.document);
                 self.view.history = Default::default();
@@ -2001,14 +2038,15 @@ impl<H: Host> PageCanvas<H> {
         true
     }
 
-    /// The book was laid out again, if it was: its new pages, at the reader's place.
+    /// The book or Markdown document was laid out again, if it was: its new pages, at the reader's place.
     fn take_reflowed(&mut self) -> bool {
         let Some(result) = take_sent(&mut self.reflowing, "reflow") else {
             return false;
         };
         match result {
             Ok(reflowed) => {
-                self.reflow = Some(reflowed.reflow);
+                self.reflow = reflowed.reflow;
+                self.applied_font_size = reflowed.font_size;
                 self.applied_reflow_style = reflowed.style;
                 self.bounds = reflowed.bounds;
                 self.forget_pages();
@@ -2016,8 +2054,11 @@ impl<H: Host> PageCanvas<H> {
                 self.view.history = Default::default();
                 self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
                 self.viewport.relayout(None, &self.layout);
-                self.viewport
-                    .scroll_to_page(reflowed.kept.unwrap_or(0), &self.layout);
+                if !self.layout.is_empty() {
+                    let max_page = self.layout.len().saturating_sub(1);
+                    let target_page = reflowed.kept.unwrap_or(0).min(max_page);
+                    self.viewport.scroll_to_page(target_page, &self.layout);
+                }
                 self.report_pages(None);
             }
             Err(err) => log::warn!("cannot lay the book out again: {err}"),
@@ -2464,6 +2505,7 @@ impl<H: Host> PageCanvas<H> {
         });
         let page_box = self.view.page_box;
         let reflow = self.reflow_size();
+        let self_font_size = reflow.font_size;
         let reflow_style = self.reflow_style.clone();
         self.reloading = self.in_background("reload-document", move || {
             document.reflow_with_style(reflow, &reflow_style, None)?;
@@ -2479,6 +2521,7 @@ impl<H: Host> PageCanvas<H> {
                 bounds,
                 labels,
                 reflow,
+                reflow_font_size: reflow.map_or(self_font_size, |r| r.font_size),
                 reflow_style,
                 saved,
             })
@@ -2494,6 +2537,7 @@ impl<H: Host> PageCanvas<H> {
             Ok(reloaded) => {
                 self.bounds = reloaded.bounds;
                 self.reflow = reloaded.reflow;
+                self.applied_font_size = reloaded.reflow_font_size;
                 self.applied_reflow_style = reloaded.reflow_style;
                 self.forget_pages();
                 if let Some(document) = &self.document {
@@ -2664,6 +2708,7 @@ fn open_document(
 ) -> document::Result<Opened> {
     let document = registry().open(path)?;
     document.reflow_with_style(reflow, &reflow_style, None)?;
+    let reflow_font_size = reflow.font_size;
     let (bounds, right_to_left, labels, reflow) = {
         let mupdf = document.mupdf()?;
         let mupdf = mupdf.lock().expect("document lock poisoned");
@@ -2685,6 +2730,7 @@ fn open_document(
         right_to_left,
         labels,
         reflow,
+        reflow_font_size,
         reflow_style,
     })
 }
@@ -3388,6 +3434,209 @@ mod tests {
         assert!(
             !canvas.host().polylines.is_empty(),
             "committed stroke must still paint while tiles refresh"
+        );
+    }
+
+    #[test]
+    fn selected_popup_bounds_handles_single_group_lasso_union_and_active_drags() {
+        use ecclesia_features::annotate::lasso::GROUP;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let doc = Arc::new(Document::open(&path).expect("corpus pdf opens"));
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        canvas.document = Some(doc);
+        canvas.set_external_markbar(true);
+
+        // Single selected annotation.
+        let single = serde_json::json!({
+            "page": 0,
+            "items": [
+                { "id": "a1", "bounds": [20.0, 30.0, 120.0, 80.0], "grips": [], "locked": false }
+            ]
+        });
+        canvas.set_selected(Some(&single));
+        let (page, id, count, rect) = canvas.selected_popup_bounds().expect("single bounds");
+        assert_eq!((page, id, count), (0, "a1", 1));
+        assert_eq!(
+            rect,
+            PageRect {
+                x0: 20.0,
+                y0: 30.0,
+                x1: 120.0,
+                y1: 80.0,
+            }
+        );
+
+        // Multi-item lasso selection with leading GROUP box item.
+        let grouped = serde_json::json!({
+            "page": 0,
+            "items": [
+                {
+                    "id": GROUP,
+                    "bounds": [10.0, 20.0, 220.0, 180.0],
+                    "grips": [["corner", 0, 10.0, 20.0], ["corner", 2, 220.0, 180.0]],
+                    "locked": false
+                },
+                { "id": "a1", "bounds": [10.0, 20.0, 100.0, 90.0], "grips": [], "locked": false },
+                { "id": "a2", "bounds": [120.0, 100.0, 220.0, 180.0], "grips": [], "locked": false }
+            ]
+        });
+        canvas.set_selected(Some(&grouped));
+        let (page, id, count, rect) = canvas.selected_popup_bounds().expect("group bounds");
+        assert_eq!((page, id, count), (0, GROUP, 2));
+        assert_eq!(
+            rect,
+            PageRect {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 220.0,
+                y1: 180.0,
+            }
+        );
+
+        // External popup emits `{page, id, count}` for the multi-annotation selection.
+        let _ = canvas.host().take_events();
+        canvas.update_external_popup();
+        let events = canvas.host().take_events();
+        let popup = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "selectionPopup")
+            .map(|(_, data)| data)
+            .expect("selectionPopup emitted for group");
+        assert_eq!(popup["visible"], true);
+        assert_eq!(popup["annotation"]["page"], 0);
+        assert_eq!(popup["annotation"]["id"], GROUP);
+        assert_eq!(popup["annotation"]["count"], 2);
+
+        // While dragging a grip on the selection, popup bounds must be suppressed.
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        assert!(canvas.select_down((page0.x0 + 10.0) as i32, (page0.y0 + 20.0) as i32));
+        assert!(
+            canvas.selected_popup_bounds().is_none(),
+            "popup bounds must be None while dragging"
+        );
+        canvas.select_cancel();
+        assert!(canvas.selected_popup_bounds().is_some());
+
+        // While drawing a lasso loop, popup bounds must be suppressed.
+        canvas.set_lasso(true);
+        assert!(canvas.marquee_down((page0.x0 + 300.0) as i32, (page0.y0 + 300.0) as i32));
+        assert!(
+            canvas.selected_popup_bounds().is_none(),
+            "popup bounds must be None while lasso looping"
+        );
+        canvas.select_cancel();
+        assert!(canvas.selected_popup_bounds().is_some());
+
+        // While drawing a marquee box, popup bounds must be suppressed.
+        canvas.set_lasso(false);
+        assert!(canvas.marquee_down((page0.x0 + 300.0) as i32, (page0.y0 + 300.0) as i32));
+        assert!(
+            canvas.selected_popup_bounds().is_none(),
+            "popup bounds must be None while marquee dragging"
+        );
+        canvas.select_cancel();
+
+        // Multi-item selection without a GROUP prefix unions all items' bounds.
+        let ungrouped = serde_json::json!({
+            "page": 0,
+            "items": [
+                { "id": "b1", "bounds": [15.0, 25.0, 60.0, 70.0], "grips": [], "locked": false },
+                { "id": "b2", "bounds": [40.0, 10.0, 150.0, 95.0], "grips": [], "locked": false }
+            ]
+        });
+        canvas.set_selected(Some(&ungrouped));
+        let (page, id, count, rect) = canvas.selected_popup_bounds().expect("union bounds");
+        assert_eq!((page, id, count), (0, "b1", 2));
+        assert_eq!(
+            rect,
+            PageRect {
+                x0: 15.0,
+                y0: 10.0,
+                x1: 150.0,
+                y1: 95.0,
+            }
+        );
+    }
+
+    #[test]
+    fn report_margin_always_tracks_visible_fixed_pages_deduplicates_skips_inking_and_clears() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let doc = Arc::new(Document::open(&path).expect("corpus pdf opens"));
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        canvas.document = Some(doc);
+        let _ = canvas.host().take_events();
+
+        // Even with the side margin column hidden (`margin` prop false), paint emits page maps with w/h.
+        canvas.paint();
+        let events = canvas.host().take_events();
+        let margins: Vec<_> = events.iter().filter(|(name, _)| name == "margin").collect();
+        assert_eq!(margins.len(), 1, "first paint emits visible margin maps");
+        let pages = margins[0].1["pages"].as_array().expect("pages array");
+        assert!(!pages.is_empty());
+        assert_eq!(pages[0]["page"], 0);
+        assert_eq!(pages[0]["w"], 600.0);
+        assert_eq!(pages[0]["h"], 800.0);
+        assert_eq!(pages[0]["m"].as_array().expect("matrix").len(), 6);
+
+        // Second paint without viewport movement emits zero duplicate margin events.
+        canvas.paint();
+        let events = canvas.host().take_events();
+        assert!(
+            !events.iter().any(|(name, _)| name == "margin"),
+            "unchanged viewport must not re-emit margin"
+        );
+
+        // Scrolling changes transforms -> emits exactly one updated margin event.
+        canvas.scroll_by(0.0, 120.0);
+        canvas.paint();
+        let events = canvas.host().take_events();
+        assert_eq!(
+            events.iter().filter(|(name, _)| name == "margin").count(),
+            1,
+            "scrolled viewport emits updated margin"
+        );
+
+        // During active pen drawing, paint skips report_margin completely (0-latency ink path).
+        canvas.set_write_mode(true);
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let limits = ClickLimits {
+            time: 500,
+            width: 4,
+            height: 4,
+        };
+        assert!(canvas.mouse_down_f32(page0.x0 + 50.0, page0.y0 + 50.0, 10, limits));
+        assert!(canvas.is_active_inking());
+        canvas.scroll_by(0.0, 20.0);
+        let _ = canvas.host().take_events();
+        canvas.paint();
+        let events = canvas.host().take_events();
+        assert!(
+            !events.iter().any(|(name, _)| name == "margin"),
+            "active inking paint must skip report_margin"
+        );
+        assert!(canvas.mouse_up_f32(page0.x0 + 60.0, page0.y0 + 60.0));
+        let _ = canvas.host().take_events();
+
+        // Closing the document clears cached maps and emits `{"pages": []}` once.
+        canvas.close();
+        let events = canvas.host().take_events();
+        let close_margins: Vec<_> = events.iter().filter(|(name, _)| name == "margin").collect();
+        assert_eq!(close_margins.len(), 1);
+        assert_eq!(close_margins[0].1["pages"], serde_json::json!([]));
+
+        // A second close / paint with no document does not emit spurious empty margin events.
+        canvas.close();
+        canvas.paint();
+        let events = canvas.host().take_events();
+        assert!(
+            !events.iter().any(|(name, _)| name == "margin"),
+            "already-empty margin must not re-emit on close or empty paint"
         );
     }
 }

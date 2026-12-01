@@ -54,12 +54,12 @@ pub(crate) const DEFAULT_PREVIEW_DELAY: f64 = 300.0;
 pub(crate) const MAX_PREVIEW_DELAY: f64 = 2000.0;
 /// Settings key for the maximum reference preview width as a percentage of the page width.
 pub(crate) const REF_PREVIEW_MAX_WIDTH: &str = "ref_preview_max_width";
-/// Default maximum reference preview width percentage (SumatraPDF Enhanced default).
+/// Default maximum initial reference preview width percentage (SumatraPDF Enhanced default).
 pub(crate) const DEFAULT_PREVIEW_MAX_WIDTH: f64 = 90.0;
-/// Minimum configurable reference preview width percentage.
+/// Minimum configurable initial reference preview width percentage.
 pub(crate) const MIN_PREVIEW_MAX_WIDTH: f64 = 40.0;
-/// Maximum configurable reference preview width percentage.
-pub(crate) const MAX_PREVIEW_MAX_WIDTH: f64 = 100.0;
+/// Maximum configurable initial reference preview width percentage (never pops up wider than 90%).
+pub(crate) const MAX_PREVIEW_MAX_WIDTH: f64 = 90.0;
 
 /// The reading aids' settings, followed while the app runs, and the reading theme shown for a moment while the reader
 /// moves through the reading-theme bar.
@@ -184,17 +184,11 @@ impl Reading {
         })
     }
 
-    /// The canvas's `hoverMaxWidthPct` prop: maximum reference preview width as a percentage of
-    /// the page width (`40..=100`, default `90`).
+    /// The canvas's `hoverMaxWidthPct` prop: maximum initial reference preview width as a
+    /// percentage of the page width (`40..=90`, default `90`).
     pub(crate) fn hover_max_width_pct_prop(self) -> JsonValue {
-        self.live.read(|settings| {
-            let pct = settings
-                .number(REF_PREVIEW_MAX_WIDTH)
-                .filter(|v| v.is_finite())
-                .unwrap_or(DEFAULT_PREVIEW_MAX_WIDTH);
-            pct.clamp(MIN_PREVIEW_MAX_WIDTH, MAX_PREVIEW_MAX_WIDTH)
-                .into()
-        })
+        self.live
+            .read(|settings| clamp_preview_max_width(settings.number(REF_PREVIEW_MAX_WIDTH)).into())
     }
 
     /// How the pages take the theme's colours now (R.14).
@@ -407,9 +401,31 @@ fn prop_name(key: &str) -> &str {
     key.strip_prefix("reading_ruler_").unwrap_or(key)
 }
 
+/// Clamps a configured initial reference preview width percentage into `40..=90`, falling back to
+/// [`DEFAULT_PREVIEW_MAX_WIDTH`] when missing or non-finite.
+fn clamp_preview_max_width(pct: Option<f64>) -> f64 {
+    pct.filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_PREVIEW_MAX_WIDTH)
+        .clamp(MIN_PREVIEW_MAX_WIDTH, MAX_PREVIEW_MAX_WIDTH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_max_width_never_exceeds_90_percent() {
+        assert_eq!(DEFAULT_PREVIEW_MAX_WIDTH, 90.0);
+        assert_eq!(MAX_PREVIEW_MAX_WIDTH, 90.0);
+        assert_eq!(clamp_preview_max_width(None), 90.0);
+        assert_eq!(clamp_preview_max_width(Some(90.0)), 90.0);
+        assert_eq!(clamp_preview_max_width(Some(95.0)), 90.0);
+        assert_eq!(clamp_preview_max_width(Some(100.0)), 90.0);
+        assert_eq!(clamp_preview_max_width(Some(150.0)), 90.0);
+        assert_eq!(clamp_preview_max_width(Some(65.0)), 65.0);
+        assert_eq!(clamp_preview_max_width(Some(10.0)), 40.0);
+        assert_eq!(clamp_preview_max_width(Some(f64::NAN)), 90.0);
+    }
 
     #[test]
     fn document_colours_round_trip_and_unknown_values_are_the_default() {

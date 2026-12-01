@@ -492,6 +492,11 @@ int ex_page_to_pdf(fz_context *ctx, fz_page *page, fz_buffer **out, ex_error *er
  * into a new buffer. */
 int ex_html_to_pdf(fz_context *ctx, const char *html, const char *css, float width, fz_buffer **out,
 	ex_error *err);
+/* R.28: lays `html` styled by `css` out across fixed-size pages (`page_w` x `page_h` points, e.g. A4) at `font_size`
+ * points with margins, optionally stamping centered `1/n` page footers, and returns the multi-page PDF buffer. */
+int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, float page_w, float page_h,
+	float margin_x, float margin_top, float margin_bottom, float font_size, int page_numbers,
+	fz_buffer **out, ex_error *err);
 void ex_buffer_data(fz_context *ctx, fz_buffer *buf, const unsigned char **data, size_t *len);
 void ex_drop_buffer(fz_context *ctx, fz_buffer *buf);
 

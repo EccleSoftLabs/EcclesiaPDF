@@ -216,8 +216,15 @@ impl Document {
         }
         // shortcut: a file changed on disk while hibernating is simply opened again; K.18 notices changes.
         let id = FileId::of(&self.path)?;
-        let mut document = open_mupdf(&self.path, self.log_path.is_some())?;
-        if let Some(reflow) = state.reflow {
+        let mut document = open_mupdf_with_style(
+            &self.path,
+            self.log_path.is_some(),
+            state.reflow.map(|r| r.font_size),
+            &state.reflow_style,
+        )?;
+        if let Some(reflow) = state.reflow
+            && document.is_reflowable()?
+        {
             document.set_reflow_style(&state.reflow_style)?;
             document.reflow(reflow, None)?;
         }
@@ -292,7 +299,8 @@ impl Document {
     }
 
     /// Lays a reflowable document out on `reflow`'s pages with `style` (document CSS + optional user CSS/font),
-    /// returning where the text page `keep` started with is now. Fixed-layout documents are left untouched.
+    /// returning where the text page `keep` started with is now. Markdown files stay fixed ISO A4 paper and
+    /// re-render when `reflow.font_size` or `style` changes. Other fixed-layout documents are left untouched.
     ///
     /// # Errors
     ///
@@ -303,6 +311,41 @@ impl Document {
         style: &ReflowStyle,
         keep: Option<usize>,
     ) -> Result<Option<usize>> {
+        if !self.is_editable() && crate::markdown_pdf::is_markdown_path(&self.path) {
+            let target_size = crate::markdown_pdf::clamp_markdown_font_size(reflow.font_size);
+            {
+                let state = self.lock();
+                let current_size = state
+                    .reflow
+                    .map_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT, |r| {
+                        crate::markdown_pdf::clamp_markdown_font_size(r.font_size)
+                    });
+                if (current_size - target_size).abs() < f32::EPSILON && state.reflow_style == *style
+                {
+                    return Ok(keep);
+                }
+            }
+            let markdown = fs::read_to_string(&self.path)?;
+            let pdf_bytes = crate::markdown_pdf::render_markdown_to_a4_pdf_with_style(
+                &markdown,
+                target_size,
+                style,
+            )?;
+            let reopened = ecclesia_mupdf::Document::from_bytes(&pdf_bytes, "markdown.pdf")?;
+            let pages = reopened.page_count()?;
+            let shared = self.mupdf()?;
+            let mut mupdf = shared.lock().expect("document lock poisoned");
+            *mupdf = reopened;
+            let mut state = self.lock();
+            state.reflow = Some(Reflow {
+                font_size: target_size,
+                ..reflow
+            });
+            state.reflow_style = style.clone();
+            state.all_pages_changed();
+            return Ok(keep.map(|page| page.min(pages.saturating_sub(1))));
+        }
+
         {
             let state = self.lock();
             if state.reflow == Some(reflow) && state.reflow_style == *style {
@@ -588,11 +631,16 @@ impl Document {
     pub fn reload_from_disk(&self) -> Result<()> {
         let new_id = FileId::of(&self.path)?;
         let pdf = is_pdf_file(&self.path)?;
-        let mut reopened = open_mupdf(&self.path, pdf)?;
-        let reflow = self.lock().reflow;
+        let (reflow, reflow_style) = {
+            let state = self.lock();
+            (state.reflow, state.reflow_style.clone())
+        };
+        let mut reopened =
+            open_mupdf_with_style(&self.path, pdf, reflow.map(|r| r.font_size), &reflow_style)?;
         if let Some(reflow) = reflow
             && reopened.is_reflowable()?
         {
+            reopened.set_reflow_style(&reflow_style)?;
             reopened.reflow(reflow, None)?;
         }
 
@@ -676,11 +724,30 @@ fn is_pdf_file(path: &Path) -> io::Result<bool> {
 
 /// Opens the file at `path`: a PDF so it can be edited and saved over.
 fn open_mupdf(path: &Path, pdf: bool) -> Result<ecclesia_mupdf::Document> {
-    Ok(if pdf {
-        ecclesia_mupdf::Document::open_pdf(path)?
+    open_mupdf_with_style(path, pdf, None, &ReflowStyle::default())
+}
+
+/// Opens the file at `path`, applying `font_size` and `style` when rendering Markdown to A4 PDF.
+fn open_mupdf_with_style(
+    path: &Path,
+    pdf: bool,
+    font_size: Option<f32>,
+    style: &ReflowStyle,
+) -> Result<ecclesia_mupdf::Document> {
+    if pdf {
+        Ok(ecclesia_mupdf::Document::open_pdf(path)?)
+    } else if crate::markdown_pdf::is_markdown_path(path) {
+        let markdown = fs::read_to_string(path)?;
+        let size = font_size.unwrap_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT);
+        let pdf_bytes =
+            crate::markdown_pdf::render_markdown_to_a4_pdf_with_style(&markdown, size, style)?;
+        Ok(ecclesia_mupdf::Document::from_bytes(
+            &pdf_bytes,
+            "markdown.pdf",
+        )?)
     } else {
-        ecclesia_mupdf::Document::open(path)?
-    })
+        Ok(ecclesia_mupdf::Document::open(path)?)
+    }
 }
 
 /// The unsaved edits the log at `log` holds for the file `id`. A log with nothing unsaved is removed; a log of
@@ -1129,5 +1196,132 @@ mod tests {
         let pdf = Document::open(&corpus("zlib-manual.pdf")).expect("open");
         assert_eq!(pdf.reflow(small, Some(1)).expect("reflow"), Some(1));
         assert_eq!(pdf.revision(1), 0);
+    }
+
+    #[test]
+    fn opening_markdown_file_renders_fixed_a4_pdf_with_footers_and_live_font_changes() {
+        use std::fmt::Write as _;
+
+        use ecclesia_mupdf::{A4_HEIGHT_PT, A4_WIDTH_PT, PageBox, build_reflow_css};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("ecclesia-core-md-a4-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(&dir.0).expect("temp dir");
+        let md_path = dir.0.join("notes.md");
+
+        let mut md = String::from("# Architecture Overview\n\n");
+        for idx in 1..=55 {
+            let _ = writeln!(
+                md,
+                "## Section {idx}\n\nParagraph {idx} exercises real disk `.md` rendering to fixed ISO A4 PDF pages with centered 1/N footers.\n"
+            );
+        }
+        fs::write(&md_path, &md).expect("write markdown");
+
+        let document = Document::open(&md_path).expect("open markdown");
+        assert!(!document.is_editable(), "markdown source is read-only");
+
+        let initial_pages = {
+            let shared = document.mupdf().expect("awake");
+            let mupdf = shared.lock().expect("lock");
+            assert!(
+                !mupdf.is_reflowable().expect("is_reflowable"),
+                "rendered Markdown PDF must be fixed-layout (not a skinny reflow strip)"
+            );
+            let total = mupdf.page_count().expect("page count");
+            assert!(total >= 2, "expected multi-page A4 document, got {total}");
+
+            for p in 0..total {
+                let rect = mupdf.page_box(p, PageBox::Crop).expect("page_box");
+                let w = rect.x1 - rect.x0;
+                let h = rect.y1 - rect.y0;
+                assert!(
+                    (w - A4_WIDTH_PT).abs() < 0.5 && (h - A4_HEIGHT_PT).abs() < 0.5,
+                    "page {p} must be A4 ({A4_WIDTH_PT}x{A4_HEIGHT_PT}), got {w}x{h}"
+                );
+            }
+
+            let first_text = mupdf
+                .load_page(0)
+                .expect("first page")
+                .text(None)
+                .expect("stext")
+                .text()
+                .expect("text");
+            let last_text = mupdf
+                .load_page(total - 1)
+                .expect("last page")
+                .text(None)
+                .expect("stext")
+                .text()
+                .expect("text");
+            assert!(
+                first_text.contains(&format!("1/{total}")),
+                "first page must have 1/{total} footer: {first_text:?}"
+            );
+            assert!(
+                last_text.contains(&format!("{total}/{total}")),
+                "last page must have {total}/{total} footer: {last_text:?}"
+            );
+            total
+        };
+
+        // Window resize alone (same default 12pt font and default style) must not re-render.
+        let resized = Reflow {
+            width: 300.0,
+            height: 400.0,
+            font_size: 12.0,
+        };
+        assert_eq!(
+            document
+                .reflow_with_style(resized, &ReflowStyle::default(), Some(1))
+                .expect("noop resize"),
+            Some(1)
+        );
+        assert_eq!(document.revision(0), 0);
+
+        // Changing font size and font family re-renders the A4 Markdown PDF and bumps revisions.
+        let large_reflow = Reflow {
+            width: 300.0,
+            height: 400.0,
+            font_size: 18.0,
+        };
+        let custom_style = ReflowStyle {
+            use_document_css: true,
+            user_css: build_reflow_css(Some("Georgia"), None),
+        };
+        let kept = document
+            .reflow_with_style(large_reflow, &custom_style, Some(999))
+            .expect("apply 18pt font + Georgia");
+        let large_pages = page_count(&document);
+        assert!(
+            large_pages > initial_pages,
+            "18pt ({large_pages} pages) should exceed 12pt ({initial_pages} pages)"
+        );
+        assert_eq!(kept, Some(large_pages - 1), "keep index should clamp");
+        assert!(document.revision(0) > 0, "pages must redraw");
+
+        // Survives hibernation + wake and reload_from_disk with the custom font size/style intact.
+        document.hibernate().expect("hibernate");
+        assert_eq!(
+            page_count(&document),
+            large_pages,
+            "waking from hibernation keeps the configured Markdown font size/style"
+        );
+        document.reload_from_disk().expect("reload");
+        assert_eq!(
+            page_count(&document),
+            large_pages,
+            "reloading from disk keeps the configured Markdown font size/style"
+        );
     }
 }

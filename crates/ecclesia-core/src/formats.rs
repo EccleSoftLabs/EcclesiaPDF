@@ -11,7 +11,7 @@ pub use ecclesia_mupdf::{ReflowStyle, build_reflow_css, system_font_families};
 /// The extensions of the files the app opens, as MuPDF reads them (plan D3). DjVu, CHM and CBR are R.29's.
 pub const EXTENSIONS: &[&str] = &[
     "pdf", "xps", "oxps", "epub", "fb2", "mobi", "prc", "cbz", "svg", "html", "htm", "xhtml", "md",
-    // Pictures, each a one-page document.
+    "markdown", // Pictures, each a one-page document.
     "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "tif", "tiff", "jp2", "j2k", "jpx", "jxr",
     "wdp", "hdp", "pnm", "pbm", "pgm", "ppm", "pam", "psd",
 ];
@@ -20,7 +20,7 @@ pub const EXTENSIONS: &[&str] = &[
 /// up to a kilobyte) is one the app opens. Judged by the file's signature, so a renamed file is still found and a
 /// file merely named `.pdf` is not; only Markdown, which has no signature, goes by its name (and must be text).
 pub fn is_document(head: &[u8], extension: Option<&str>) -> bool {
-    has_signature(head) || (extension == Some("md") && is_text(head))
+    has_signature(head) || (matches!(extension, Some("md" | "markdown")) && is_text(head))
 }
 
 /// Whether `head` (a file's first bytes, up to a kilobyte) starts a PDF. PDF allows junk before its header; MuPDF
