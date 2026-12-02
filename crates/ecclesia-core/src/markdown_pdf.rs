@@ -300,7 +300,7 @@ pub fn render_markdown_to_a4_pdf(markdown: &str) -> Result<Vec<u8>> {
 /// Returns an error if MuPDF fails to lay out or serialize the generated PDF.
 /// Cache format version: bump whenever math/typography/font-dedup rendering changes so stale disk
 /// PDFs invalidate cleanly.
-const MARKDOWN_DISK_CACHE_VERSION: u32 = 4;
+const MARKDOWN_DISK_CACHE_VERSION: u32 = 5;
 
 /// Target byte size for Chunk 0 (instant Stage-1 preview, ~2-4 A4 pages).
 const FIRST_CHUNK_BYTES: usize = 10 * 1024;
@@ -3165,5 +3165,57 @@ mod tests {
         let cached = try_cached_markdown_pdf(&md, DEFAULT_MARKDOWN_FONT_SIZE_PT, &style)
             .expect("disk/RAM cache hit");
         assert_eq!(cached.len(), full_pdf.len());
+    }
+
+    #[test]
+    fn windows_paths_in_markdown_tables_keep_drive_prefix_and_wrap_at_backslashes() {
+        let md = concat!(
+            "| Field | Enter |\n",
+            "| --- | --- |\n",
+            "| Files | `C:\\Users\\abelo\\Documents\\zenodo_upload\\paper1_data\\p1_superposition_exports.tar` (215 MB) and `README.txt` from the same folder |\n",
+            "| Archive | `C:\\Users\\abelo\\2026_data\\2025_archive\\superposition_exports_dataset.tar` |\n",
+            "| Network | `\\\\fileserver\\research_share\\zenodo_upload\\paper1_data\\p1_superposition_exports.tar` |\n",
+        );
+        let pdf = render_markdown_to_a4_pdf(md).expect("render Windows path table");
+        let doc = Document::from_bytes(&pdf, "application/pdf").expect("open path table pdf");
+        let page = doc.load_page(0).expect("page 0");
+        let extracted = page.text(None).expect("stext").text().expect("text");
+        let lines: Vec<&str> = extracted
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        // Must never strand `C:` alone on a line or break before `\Users`.
+        assert!(
+            !lines.contains(&"C:"),
+            "drive prefix 'C:' was stranded on its own line: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("\\Users")),
+            "path broke between 'C:' and '\\Users': {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("C:\\Users\\abelo\\Documents\\")),
+            "expected 'C:\\Users\\abelo\\Documents\\' to stay together on one line: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("C:\\Users\\abelo\\2026_data\\")),
+            "expected digit-prefixed path segment to keep prefix intact: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\\\\fileserver\\research_share\\")),
+            "expected UNC prefix '\\\\fileserver\\research_share\\' to stay intact: {lines:#?}"
+        );
+        assert!(
+            !extracted.contains('\u{200B}') && !extracted.contains('\u{2060}'),
+            "copied PDF text must not contain injected zero-width characters"
+        );
     }
 }

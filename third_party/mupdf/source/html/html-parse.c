@@ -493,6 +493,7 @@ generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const ch
 	const char *text = mark;
 	const char *prev;
 	int c;
+	int prev_c = 0;
 
 	while (text < end)
 	{
@@ -506,13 +507,22 @@ generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const ch
 				add_flow_shyphen(ctx, pool, flow, box);
 			mark = text;
 			g->last_brk_cls = UCDN_LINEBREAK_CLASS_WJ; /* don't add sbreaks after a soft hyphen */
+			prev_c = c;
 		}
 		else if (bsp) /* allow soft breaks */
 		{
-			int this_brk_cls = ucdn_get_resolved_linebreak_class(c);
+			/* EcclesiaPDF: treat backslash '\' like forward slash '/' (SY) instead of
+			 * UAX #14 PR so Windows paths keep drive prefixes (C:\) intact and wrap cleanly
+			 * after path separators rather than breaking between ':' and '\'. */
+			int this_brk_cls = (c == '\\') ? UCDN_LINEBREAK_CLASS_SY : ucdn_get_resolved_linebreak_class(c);
 			if (this_brk_cls <= UCDN_LINEBREAK_CLASS_ZWJ)
 			{
 				int brk = pairbrk[g->last_brk_cls][this_brk_cls];
+
+				/* Allow breaking after '\' before digits too (e.g. C:\Users\2026\file.md),
+				 * unlike '/' where SY+NU stays together for fractions like 1/2. */
+				if (prev_c == '\\' && this_brk_cls == UCDN_LINEBREAK_CLASS_NU)
+					brk = '_';
 
 				/* we handle spaces elsewhere, so ignore these classes */
 				if (brk == '@') brk = '^';
@@ -529,6 +539,11 @@ generate_text_run(fz_context *ctx, fz_html_box *box, fz_html_box *flow, const ch
 
 				g->last_brk_cls = this_brk_cls;
 			}
+			prev_c = c;
+		}
+		else
+		{
+			prev_c = c;
 		}
 	}
 	if (mark != text)
