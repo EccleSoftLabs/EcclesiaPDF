@@ -349,6 +349,19 @@ impl Host for WinHost {
         gfx::polyline_alpha(dc, factory, round, brush, points, rgb, alpha)
     }
 
+    fn smooth_polyline_alpha(
+        &mut self,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
+        let round = self.require_round()?;
+        let brush = self.require_brush()?;
+        gfx::smooth_polyline_alpha(dc, factory, round, brush, points, rgb, alpha)
+    }
+
     fn push_circle_clip(&mut self, cx: f32, cy: f32, radius: f32) -> windows::core::Result<bool> {
         let dc = self.require_dc()?;
         let factory = self.require_factory()?;

@@ -202,6 +202,14 @@ struct Reloaded {
     saved: Option<SavedView>,
 }
 
+/// A background progressive Markdown milestone or final full PDF ready to swap in seamlessly.
+struct Upgraded {
+    bounds: Vec<PageRect>,
+    labels: Option<Vec<String>>,
+    generation: u64,
+    done: bool,
+}
+
 /// A page's display list.
 enum List {
     /// Being recorded from the page at this revision.
@@ -219,6 +227,9 @@ pub struct PageCanvas<H: Host> {
     path: Option<PathBuf>,
     opening: Option<Receiver<document::Result<Opened>>>,
     reloading: Option<Receiver<document::Result<Reloaded>>>,
+    upgrading: Option<Receiver<document::Result<Option<Upgraded>>>>,
+    upgrade_gen: u64,
+    pending_upgrade_view: Option<SavedView>,
     document: Option<Arc<Document>>,
     /// Every page's box (the view's [`PageBox`]) in page points.
     bounds: Vec<PageRect>,
@@ -398,6 +409,9 @@ impl<H: Host> PageCanvas<H> {
             path: None,
             opening: None,
             reloading: None,
+            upgrading: None,
+            upgrade_gen: 0,
+            pending_upgrade_view: None,
             document: None,
             bounds: Vec::new(),
             measuring: None,
@@ -551,6 +565,9 @@ impl<H: Host> PageCanvas<H> {
         }
         self.measuring = None;
         self.bounds_approximate = false;
+        self.upgrading = None;
+        self.upgrade_gen = 0;
+        self.pending_upgrade_view = None;
         let keep = self.viewport.current_page(&self.layout);
         let page_box = self.view.page_box;
         let next_reflow = (!is_markdown).then_some(target);
@@ -638,6 +655,9 @@ impl<H: Host> PageCanvas<H> {
 
     /// Reports the view (the place, zoom, layout and rotation) when it changed, for the app to save with the tab.
     fn report_view(&mut self) {
+        if self.pending_upgrade_view.is_some() {
+            return;
+        }
         let Some(place) = self.place() else {
             return;
         };
@@ -683,9 +703,18 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_view(&mut self, saved: SavedView) {
         let page = saved.place.anchor.page;
         if page >= self.layout.len() {
+            if self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.is_markdown_upgrading())
+            {
+                self.pending_upgrade_view = Some(saved);
+                return;
+            }
             log::warn!("page canvas: no page {page} to show");
             return;
         }
+        self.pending_upgrade_view = None;
         if self.reflow.is_some() {
             self.viewport.scroll_to_page(page, &self.layout);
             self.invalidate();
@@ -703,6 +732,9 @@ impl<H: Host> PageCanvas<H> {
 
     /// Reports the reader's page when it changed.
     fn report_page(&mut self) {
+        if self.pending_upgrade_view.is_some() {
+            return;
+        }
         let page = self.viewport.current_page(&self.layout);
         if page != self.reported_page {
             self.reported_page = page;
@@ -735,9 +767,30 @@ impl<H: Host> PageCanvas<H> {
     /// Jumps to `target` (go to page, a link), remembering where the reader was (R.8).
     fn jump(&mut self, target: Target) {
         if target.page >= self.layout.len() {
+            if self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.is_markdown_upgrading())
+            {
+                self.pending_upgrade_view = Some(SavedView {
+                    place: Place {
+                        anchor: viewport::Anchor {
+                            page: target.page,
+                            across: 0.0,
+                            down: 0.0,
+                        },
+                        mode: self.viewport.zoom_mode(),
+                        zoom: self.viewport.zoom(),
+                    },
+                    spec: self.view.spec,
+                    rotation: self.view.rotation,
+                });
+                return;
+            }
             log::warn!("page canvas: no page {}", target.page);
             return;
         }
+        self.pending_upgrade_view = None;
         if let Some(here) = self.place() {
             self.view.history.jumped_from(here);
         }
@@ -1368,6 +1421,9 @@ impl<H: Host> PageCanvas<H> {
     fn close(&mut self) {
         self.opening = None;
         self.reloading = None;
+        self.upgrading = None;
+        self.upgrade_gen = 0;
+        self.pending_upgrade_view = None;
         self.measuring = None;
         self.reflowing = None;
         self.reflow_again = false;
@@ -1439,12 +1495,14 @@ impl<H: Host> PageCanvas<H> {
 
     /// Scrolls by device pixels.
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
+        self.pending_upgrade_view = None;
         self.viewport.scroll_by(dx, dy, &self.layout);
         self.invalidate();
     }
 
     /// Scrolls by a mouse wheel's device pixels: in the horizontal layout the plain wheel moves along the strip.
     pub fn scroll_wheel(&mut self, dx: f32, dy: f32) {
+        self.pending_upgrade_view = None;
         if dx == 0.0 && self.layout.axis() == Axis::Horizontal {
             self.viewport.scroll_forward(dy, &self.layout);
             self.invalidate();
@@ -1456,6 +1514,7 @@ impl<H: Host> PageCanvas<H> {
     /// The Left or Right arrow (R.3): a row of pages back or on by the reading direction, or sideways when the pages
     /// are wider than the screen.
     pub fn step_side(&mut self, side: Side) {
+        self.pending_upgrade_view = None;
         let pixels = self.viewport.width() * SIDE_STEP;
         self.viewport.step_side(side, pixels, &self.layout);
         self.invalidate();
@@ -1463,6 +1522,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Scrolls one screen toward the later pages (`direction` 1) or the earlier ones (-1), along the layout.
     pub fn scroll_screen(&mut self, direction: f32) {
+        self.pending_upgrade_view = None;
         let length = self.viewport.screen_length(&self.layout) * SCREEN_STEP;
         self.viewport
             .scroll_forward(direction * length, &self.layout);
@@ -1671,6 +1731,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Back to where the reader was before the last jump (R.8).
     pub fn history_back(&mut self) {
+        self.pending_upgrade_view = None;
         let Some(here) = self.place() else { return };
         if let Some(place) = self.view.history.back(here) {
             self.go_to_place(place);
@@ -1679,6 +1740,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Forward again to where back came from (R.8).
     pub fn history_forward(&mut self) {
+        self.pending_upgrade_view = None;
         let Some(here) = self.place() else { return };
         if let Some(place) = self.view.history.forward(here) {
             self.go_to_place(place);
@@ -1975,6 +2037,7 @@ impl<H: Host> PageCanvas<H> {
         self.waker.posted.store(false, Ordering::Release);
         let mut changed = self.take_opened();
         changed |= self.take_reloaded();
+        changed |= self.take_upgraded();
         changed |= self.take_measured();
         changed |= self.take_reflowed();
         self.find_again();
@@ -2089,6 +2152,9 @@ impl<H: Host> PageCanvas<H> {
                 }
                 self.viewport.scroll_to_page(0, &self.layout);
                 self.report_pages(opened.labels);
+                self.upgrade_gen = 0;
+                self.pending_upgrade_view = None;
+                self.start_markdown_upgrade_watcher();
                 // The window or the text size may have changed while it opened.
                 self.reflow();
             }
@@ -2128,6 +2194,8 @@ impl<H: Host> PageCanvas<H> {
                     self.viewport.scroll_to_page(target_page, &self.layout);
                 }
                 self.report_pages(None);
+                self.upgrade_gen = 0;
+                self.start_markdown_upgrade_watcher();
             }
             Err(err) => log::warn!("cannot lay the book out again: {err}"),
         }
@@ -2500,11 +2568,7 @@ impl<H: Host> PageCanvas<H> {
             }
             match with.blend {
                 Blend::Normal => {
-                    if with.opacity < 0.999 {
-                        host.polyline_alpha(&points, with.color, with.opacity)?;
-                    } else {
-                        host.polyline(&points, with.color)?;
-                    }
+                    host.smooth_polyline_alpha(&points, with.color, with.opacity)?;
                 }
                 // Darkest wins, as a highlight does: text under the stroke stays readable while it is drawn.
                 Blend::Multiply => host.highlight(&segment_quads(&points), with.color, wash)?,
@@ -2604,6 +2668,9 @@ impl<H: Host> PageCanvas<H> {
         };
         self.measuring = None;
         self.bounds_approximate = false;
+        self.upgrading = None;
+        self.upgrade_gen = 0;
+        self.pending_upgrade_view = None;
         let saved = self.place().map(|place| SavedView {
             place,
             spec: self.view.spec,
@@ -2632,6 +2699,86 @@ impl<H: Host> PageCanvas<H> {
                 saved,
             })
         });
+    }
+
+    /// Spawns a background watcher that wakes the canvas as soon as an in-progress Stage-2
+    /// Markdown upgrade publishes a milestone or completes full compilation.
+    fn start_markdown_upgrade_watcher(&mut self) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        if !document.is_markdown_upgrading() || self.upgrading.is_some() {
+            return;
+        }
+        let after_gen = self.upgrade_gen;
+        let page_box = self.view.page_box;
+        self.upgrading = self.in_background("upgrade-markdown", move || {
+            let Some((generation, done)) = document.wait_for_markdown_upgrade_step(after_gen)
+            else {
+                return Ok(None);
+            };
+            let mupdf = document.mupdf()?;
+            let mupdf = mupdf.lock().expect("document lock poisoned");
+            let (bounds, _) = page_boxes_initial(&mupdf, page_box, true, false)?;
+            let labels = mupdf.page_labels().unwrap_or(None);
+            Ok(Some(Upgraded {
+                bounds,
+                labels,
+                generation,
+                done,
+            }))
+        });
+    }
+
+    /// Seamlessly swaps in a completed Stage-2 progressive Markdown milestone or final PDF while
+    /// preserving the reader's exact page, scroll offset, zoom, and any deferred restore target.
+    fn take_upgraded(&mut self) -> bool {
+        let Some(result) = take_sent(&mut self.upgrading, "upgrade-markdown") else {
+            return false;
+        };
+        match result {
+            Ok(Some(upgraded)) => {
+                let current_saved = self.place().map(|place| SavedView {
+                    place,
+                    spec: self.view.spec,
+                    rotation: self.view.rotation,
+                });
+                self.upgrade_gen = upgraded.generation;
+                self.bounds = upgraded.bounds;
+                self.bounds_approximate = false;
+                self.forget_pages();
+                let (w, h) = self.viewport_size();
+                self.view.resized(w);
+                self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
+                self.viewport.resize(w, h, &self.layout);
+                self.report_pages(upgraded.labels);
+                if !self.layout.is_empty() {
+                    let target = if let Some(pending) = self.pending_upgrade_view.as_ref()
+                        && pending.place.anchor.page < self.layout.len()
+                    {
+                        self.pending_upgrade_view.take()
+                    } else if upgraded.done {
+                        self.pending_upgrade_view.take().or(current_saved)
+                    } else {
+                        current_saved
+                    };
+                    if let Some(mut saved) = target {
+                        let max_page = self.layout.len().saturating_sub(1);
+                        saved.place.anchor.page = saved.place.anchor.page.min(max_page);
+                        self.set_view(saved);
+                    }
+                }
+                if !upgraded.done {
+                    self.start_markdown_upgrade_watcher();
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                log::warn!("progressive markdown upgrade watcher failed: {err}");
+                false
+            }
+        }
     }
 
     /// Applies refreshed page bounds/labels from an external reload while preserving view state.
@@ -2853,7 +3000,8 @@ fn open_document(
     reflow: Reflow,
     reflow_style: ReflowStyle,
 ) -> document::Result<Opened> {
-    let document = registry().open_with_style(path, Some(reflow.font_size), &reflow_style)?;
+    let document =
+        registry().open_with_style_progressive(path, Some(reflow.font_size), &reflow_style)?;
     document.reflow_with_style(reflow, &reflow_style, None)?;
     let reflow_font_size = reflow.font_size;
     let is_pdf = document.is_editable();

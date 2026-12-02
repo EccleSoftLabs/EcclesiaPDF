@@ -137,6 +137,12 @@ const COMMENT_CARD_WIDTH: f32 = 344.0;
 const COMMENT_CARD_HEIGHT: f32 = 176.0;
 /// Maximum interval between two clicks on a Callout Card to open Edit Mode.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+/// Minimum pointer movement in logical DIPs before a press on a Callout Card becomes a drag.
+const COMMENT_DRAG_THRESHOLD_PX: f32 = 4.0;
+/// White-on-transparent outlined pushpin SVG for unpinned comment popups.
+const PIN_OUTLINE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"##;
+/// White-on-transparent filled pushpin SVG for pinned comment popups.
+const PIN_FILLED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#ffffff" d="M8 2a2 2 0 0 0 0 4 1 1 0 0 1 1 1v3.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h5v5a1 1 0 1 0 2 0v-5h5a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4z"/></svg>"##;
 /// Subtle shortcut hint shown beside Cancel/Save inside the Callout Card editor.
 const FORMAT_SHORTCUT_HINT: &str = if cfg!(target_os = "macos") {
     "⌘B bold · ⌘I italic"
@@ -603,6 +609,18 @@ fn picker_dropper_icon_src() -> String {
     SRC.get_or_init(|| svg_data_uri(PICKER_DROPPER_SVG)).clone()
 }
 
+fn pin_icon_src(pinned: bool) -> String {
+    if pinned {
+        static FILLED: OnceLock<String> = OnceLock::new();
+        FILLED.get_or_init(|| svg_data_uri(PIN_FILLED_SVG)).clone()
+    } else {
+        static OUTLINE: OnceLock<String> = OnceLock::new();
+        OUTLINE
+            .get_or_init(|| svg_data_uri(PIN_OUTLINE_SVG))
+            .clone()
+    }
+}
+
 /// Renders one of the four selectable custom color picker icons at `size` logical DIPs.
 pub(crate) fn picker_icon_glyph(icon: ColorPickerIcon, size: f32) -> AnyElement {
     match icon {
@@ -660,6 +678,312 @@ pub(crate) fn picker_icon_glyph(icon: ColorPickerIcon, size: f32) -> AnyElement 
     }
 }
 
+/// Live drag state shared between a positioned comment card wrapper and its drag handle surface.
+#[derive(Clone, Copy)]
+struct CommentDragHandle {
+    delta: Signal<(f32, f32)>,
+    dragging: Signal<bool>,
+    origin: (f32, f32),
+    viewport: (f32, f32),
+    card_size: (f32, f32),
+    pinned_mode: bool,
+}
+
+/// Configuration options for rendering one inline Callout Card.
+#[derive(Clone, Copy)]
+struct CommentCardOptions {
+    can_edit: bool,
+    pinned_mode: bool,
+    force_editing: bool,
+    origin: (f32, f32),
+    drag: Option<CommentDragHandle>,
+    pinned_editing_target: Signal<Option<Target>>,
+}
+
+/// Attaches smooth 60fps drag-to-move pointer handling to `el`, updating `drag.delta` live and
+/// persisting the moved position into page coordinates (and pinned screen coordinates) on release.
+fn attach_comment_drag(
+    el: View,
+    annotate: AnnotateState,
+    target: Target,
+    drag: CommentDragHandle,
+) -> View {
+    let start_pos = stored((0.0_f32, 0.0_f32));
+    let clamp_pos = move |raw_x: f32, raw_y: f32| -> (f32, f32) {
+        let max_x = (drag.viewport.0 - drag.card_size.0 - MARGIN).max(MARGIN);
+        let max_y = (drag.viewport.1 - drag.card_size.1 - MARGIN).max(MARGIN);
+        (raw_x.clamp(MARGIN, max_x), raw_y.clamp(MARGIN, max_y))
+    };
+    let target_release = target;
+    el.cursor(Cursor::Grab)
+        .style_when(move || drag.dragging.get(), |s| s.cursor(Cursor::Grabbing))
+        .claim_touches(TouchClaim::on_move().ask(move |req: &ClaimRequest| {
+            let d = req.event.gesture.delta;
+            if d.x.0.hypot(d.y.0) >= COMMENT_DRAG_THRESHOLD_PX {
+                req.claim();
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let sx = ev.page.x.0 - ev.gesture.delta.x.0;
+            let sy = ev.page.y.0 - ev.gesture.delta.y.0;
+            start_pos.with(|slot| *slot = (sx, sy));
+            let (cx, cy) = clamp_pos(
+                drag.origin.0 + (ev.page.x.0 - sx),
+                drag.origin.1 + (ev.page.y.0 - sy),
+            );
+            batch(|| {
+                drag.dragging.set(true);
+                drag.delta.set((cx - drag.origin.0, cy - drag.origin.1));
+            });
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            if !untracked(|| drag.dragging.get()) {
+                return;
+            }
+            let (sx, sy) = start_pos.with(|slot| *slot);
+            let (cx, cy) = clamp_pos(
+                drag.origin.0 + (ev.page.x.0 - sx),
+                drag.origin.1 + (ev.page.y.0 - sy),
+            );
+            drag.delta.set((cx - drag.origin.0, cy - drag.origin.1));
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            let was_dragging = untracked(|| drag.dragging.get());
+            if was_dragging {
+                let (sx, sy) = start_pos.with(|slot| *slot);
+                let (cx, cy) = clamp_pos(
+                    drag.origin.0 + (ev.page.x.0 - sx),
+                    drag.origin.1 + (ev.page.y.0 - sy),
+                );
+                if let Some(pt) = annotate.invert_comment_popup_pos(target_release.page, cx, cy) {
+                    annotate.set_comment_popup_pos(&target_release, Some(pt));
+                }
+                if drag.pinned_mode || untracked(|| annotate.is_comment_pinned(&target_release)) {
+                    annotate.set_pinned_comment_screen_pos(&target_release, (cx, cy));
+                }
+            }
+            batch(|| {
+                drag.dragging.set(false);
+                drag.delta.set((0.0, 0.0));
+            });
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            batch(|| {
+                drag.dragging.set(false);
+                drag.delta.set((0.0, 0.0));
+            });
+        })
+}
+
+/// Arguments for positioning a standalone (unpinned or pinned) draggable Callout Card.
+struct DraggableCommentHostArgs<'a> {
+    annotate: AnnotateState,
+    target: Target,
+    annotation: &'a Annotation,
+    metrics: callout::CommentPopupMetrics,
+    origin: (f32, f32),
+    viewport: (f32, f32),
+    can_edit: bool,
+    pinned_mode: bool,
+    force_editing: bool,
+    comment_draft_cache: Stored<Option<(Target, String)>>,
+    pinned_editing_target: Signal<Option<Target>>,
+}
+
+/// Positions a standalone (unpinned or pinned) Callout Card at `origin` with compositor-only
+/// translation during live dragging.
+fn draggable_comment_card_host(args: DraggableCommentHostArgs<'_>) -> View {
+    let delta = signal((0.0_f32, 0.0_f32));
+    let dragging = signal(false);
+    let card_w = if args.force_editing && args.can_edit {
+        args.metrics.edit_width
+    } else {
+        args.metrics.read_width
+    };
+    let drag = CommentDragHandle {
+        delta,
+        dragging,
+        origin: args.origin,
+        viewport: args.viewport,
+        card_size: (card_w, args.metrics.est_height),
+        pinned_mode: args.pinned_mode,
+    };
+    let opts = CommentCardOptions {
+        can_edit: args.can_edit,
+        pinned_mode: args.pinned_mode,
+        force_editing: args.force_editing,
+        origin: args.origin,
+        drag: Some(drag),
+        pinned_editing_target: args.pinned_editing_target,
+    };
+    let card = build_inline_comment_card(
+        args.annotate,
+        args.target,
+        args.annotation,
+        args.metrics,
+        opts,
+        args.comment_draft_cache,
+    );
+    view()
+        .absolute()
+        .left(px(args.origin.0))
+        .top(px(args.origin.1))
+        .translate_x(move || px(delta.get().0))
+        .translate_y(move || px(delta.get().1))
+        .style_when(move || dragging.get(), |s| s.z_index(40).opacity(0.96))
+        .pointer_events(PointerEvents::Auto)
+        .child(card)
+}
+
+/// Crisp pin / unpin toggle button rendered inside comment popups (both reading and edit modes).
+fn build_pin_button(
+    annotate: AnnotateState,
+    target: Target,
+    card_origin: (f32, f32),
+    pinned_editing_target: Signal<Option<Target>>,
+    currently_editing: Signal<bool>,
+    btn_size: f32,
+    icon_size: f32,
+) -> impl IntoElement {
+    let target_label = target.clone();
+    let target_icon = target.clone();
+    let target_bg = target.clone();
+    let target_border = target.clone();
+    let target_press = target;
+    let tooltip_label = if untracked(|| annotate.is_comment_pinned(&target_label)) {
+        t!("annotate.callout.unpin")
+    } else {
+        t!("annotate.callout.pin")
+    };
+    let btn = button()
+        .accessibility_label(tooltip_label.clone())
+        .on_press(move || {
+            let was_editing = untracked(|| currently_editing.get());
+            let now_pinned = annotate.toggle_pin_comment(&target_press, card_origin);
+            if now_pinned {
+                if was_editing {
+                    pinned_editing_target.set(Some(target_press.clone()));
+                    annotate.set_popup_comment_editing(true);
+                } else {
+                    annotate.set_popup_comment_open(false);
+                }
+            } else {
+                if untracked(|| pinned_editing_target.get().as_ref() == Some(&target_press)) {
+                    pinned_editing_target.set(None);
+                }
+                if was_editing {
+                    annotate.set_popup_comment_editing(false);
+                }
+            }
+        })
+        .w(px(btn_size))
+        .h(px(btn_size))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if annotate.is_comment_pinned(&target_bg) {
+                Hsla::from(rgba(0xFFFF_FFCC))
+            } else {
+                transparent_black()
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if annotate.is_comment_pinned(&target_border) {
+                Hsla::from(rgba(0x0000_0028))
+            } else {
+                transparent_black()
+            }
+        })
+        .hover(|s| s.bg(Hsla::from(rgba(0xFFFF_FFAA))))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(dynamic(move || {
+            let pinned = annotate.is_comment_pinned(&target_icon);
+            image(pin_icon_src(pinned))
+                .w(px(icon_size))
+                .h(px(icon_size))
+                .object_fit(ResizeMode::Contain)
+                .tint_color(if pinned {
+                    Hsla::from(rgb(CALLOUT_TEXT_INK))
+                } else {
+                    Hsla::from(rgb(CALLOUT_MUTED_INK))
+                })
+                .opacity(if pinned { 1.0 } else { 0.72 })
+                .into_element()
+        }));
+    crate::toolbar_icons::with_tooltip(tooltip_label, btn)
+}
+
+/// Persistent overlay layer rendering all comment popups pinned to stay on screen for the active
+/// document across scrolling, clicks elsewhere, and other popups.
+fn pinned_comments_layer(
+    annotate: AnnotateState,
+    comment_draft_cache: Stored<Option<(Target, String)>>,
+    pinned_editing_target: Signal<Option<Target>>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let pinned = annotate.pinned_comments_for_current_doc();
+        if pinned.is_empty() {
+            return view().into_element();
+        }
+        let _maps = annotate.page_maps_snapshot();
+        let _rev = annotate.edit_revision();
+        let (raw_w, raw_h) = annotate.viewport_size();
+        let view_w = raw_w.max(360.0);
+        let view_h = raw_h.max(240.0);
+        let can_edit_doc = annotate.can_edit_document();
+        let local_edit_target = pinned_editing_target.get();
+        let active_sel_edit_target = if annotate.popup_comment_editing() {
+            annotate
+                .selection_popup_anchor()
+                .and_then(|anchor| anchor.annotation)
+        } else {
+            None
+        };
+
+        let mut layer = view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::BoxNone);
+        for (target, saved_pos) in pinned {
+            let Some(annotation) = annotate.annotation_by_target(&target) else {
+                continue;
+            };
+            let can_edit = can_edit_doc && !annotation.locked;
+            let force_editing = can_edit
+                && (local_edit_target.as_ref() == Some(&target)
+                    || active_sel_edit_target.as_ref() == Some(&target));
+            let metrics = annotate.comment_popup_metrics(annotation.page, view_w);
+            let card_w = if force_editing {
+                metrics.edit_width
+            } else {
+                metrics.read_width
+            };
+            let max_left = (view_w - card_w - MARGIN).max(MARGIN);
+            let max_top = (view_h - metrics.est_height - MARGIN).max(MARGIN);
+            let left = saved_pos.0.clamp(MARGIN, max_left);
+            let top = saved_pos.1.clamp(MARGIN, max_top);
+            layer = layer.child(draggable_comment_card_host(DraggableCommentHostArgs {
+                annotate,
+                target,
+                annotation: &annotation,
+                metrics,
+                origin: (left, top),
+                viewport: (view_w, view_h),
+                can_edit,
+                pinned_mode: true,
+                force_editing,
+                comment_draft_cache,
+                pinned_editing_target,
+            }));
+        }
+        layer.into_element()
+    })
+}
+
 /// Absolute pass-through overlay hosting the floating selection, clicked-highlight, and lasso
 /// selection popups above the page canvas.
 pub(crate) fn selection_popup_overlay(
@@ -671,6 +995,7 @@ pub(crate) fn selection_popup_overlay(
     let live = annotate.live_settings();
     let color_slot = signal(BlockColorSlot::Fill);
     let comment_picker_open = signal(false);
+    let pinned_editing_target = signal(None::<Target>);
     let last_target = stored(None::<Target>);
     let last_text_anchor = stored(None::<(i32, i32, i32, bool)>);
     let comment_draft_cache = stored(None::<(Target, String)>);
@@ -678,11 +1003,18 @@ pub(crate) fn selection_popup_overlay(
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
+        .child(pinned_comments_layer(
+            annotate,
+            comment_draft_cache,
+            pinned_editing_target,
+        ))
         .child(dynamic(move || {
             let Some(anchor) = annotate.selection_popup_anchor() else {
                 last_target.with(|slot| *slot = None);
                 last_text_anchor.with(|slot| *slot = None);
-                comment_draft_cache.with(|slot| *slot = None);
+                if untracked(|| pinned_editing_target.get().is_none()) {
+                    comment_draft_cache.with(|slot| *slot = None);
+                }
                 if untracked(|| comment_picker_open.get()) {
                     comment_picker_open.set(false);
                 }
@@ -702,14 +1034,24 @@ pub(crate) fn selection_popup_overlay(
                 });
                 if target_changed {
                     color_slot.set(BlockColorSlot::Fill);
-                    comment_draft_cache.with(|slot| *slot = None);
+                    if untracked(|| pinned_editing_target.get().is_none()) {
+                        comment_draft_cache.with(|slot| *slot = None);
+                    }
                 }
-                if !untracked(|| annotate.popup_comment_open()) {
+                if !untracked(|| annotate.popup_comment_open())
+                    && untracked(|| pinned_editing_target.get().is_none())
+                {
                     comment_draft_cache.with(|slot| *slot = None);
                 }
                 let _revision = annotate.edit_revision();
                 if target.id == lasso_model::GROUP || anchor.annotation_count > 1 {
-                    return lasso_selection_popup(annotate, &anchor, None, comment_draft_cache);
+                    return lasso_selection_popup(
+                        annotate,
+                        &anchor,
+                        None,
+                        comment_draft_cache,
+                        pinned_editing_target,
+                    );
                 }
                 let Some(annotation) = annotate.annotation_by_target(&target) else {
                     return view().into_element();
@@ -720,6 +1062,7 @@ pub(crate) fn selection_popup_overlay(
                         &anchor,
                         Some((target, &annotation)),
                         comment_draft_cache,
+                        pinned_editing_target,
                     );
                 }
                 let ctx = ClickedHighlightCtx {
@@ -732,11 +1075,14 @@ pub(crate) fn selection_popup_overlay(
                     annotation: &annotation,
                     color_slot,
                     comment_draft_cache,
+                    pinned_editing_target,
                 };
                 return clicked_highlight_popup(ctx);
             }
             last_target.with(|slot| *slot = None);
-            comment_draft_cache.with(|slot| *slot = None);
+            if untracked(|| pinned_editing_target.get().is_none()) {
+                comment_draft_cache.with(|slot| *slot = None);
+            }
             let anchor_key = (
                 anchor.x.round() as i32,
                 anchor.top_y.round() as i32,
@@ -875,6 +1221,7 @@ fn lasso_selection_popup(
     anchor: &SelectionPopupAnchor,
     single_target: Option<(Target, &Annotation)>,
     comment_draft_cache: Stored<Option<(Target, String)>>,
+    pinned_editing_target: Signal<Option<Target>>,
 ) -> AnyElement {
     let live = annotate.live_settings();
     let picker_icon = live.read(selected_picker_icon);
@@ -883,36 +1230,52 @@ fn lasso_selection_popup(
         return view().into_element();
     }
     let can_edit = anchor.editable;
-    let comment_open = single_target.is_some() && annotate.popup_comment_open();
+    let target_pinned = single_target
+        .as_ref()
+        .is_some_and(|(t, _)| annotate.is_comment_pinned(t));
+    let comment_open = single_target.is_some() && annotate.popup_comment_open() && !target_pinned;
+    if single_target.is_some() && annotate.popup_comment_open() && target_pinned {
+        return view().into_element();
+    }
     if comment_open && let Some((ref target, annotation)) = single_target {
         let editable_annot = can_edit && !annotation.locked;
         let start_editing = (annotate.popup_comment_editing()
             || annotation.contents.trim().is_empty())
             && editable_annot;
         if !start_editing {
-            let (left, top) =
-                popup_position_for_height(anchor, COMMENT_CARD_WIDTH, COMMENT_CARD_HEIGHT);
-            return view()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .items_center()
-                .pointer_events(PointerEvents::BoxNone)
-                .child(
-                    view()
-                        .pointer_events(PointerEvents::Auto)
-                        .child(build_inline_comment_card(
-                            annotate,
-                            target.clone(),
-                            annotation,
-                            editable_annot,
-                            comment_draft_cache,
-                        )),
+            let live_anchor = annotate.live_anchor_for_annotation(annotation, anchor);
+            let metrics = annotate.comment_popup_metrics(annotation.page, live_anchor.view_w);
+            let (left, top) = annotate
+                .dragged_screen_pos_for_comment(
+                    target,
+                    metrics.read_width,
+                    metrics.est_height,
+                    live_anchor.view_w,
+                    live_anchor.view_h,
                 )
-                .into_element();
+                .unwrap_or_else(|| {
+                    popup_position_for_height(&live_anchor, metrics.read_width, metrics.est_height)
+                });
+            return draggable_comment_card_host(DraggableCommentHostArgs {
+                annotate,
+                target: target.clone(),
+                annotation,
+                metrics,
+                origin: (left, top),
+                viewport: (live_anchor.view_w, live_anchor.view_h),
+                can_edit: editable_annot,
+                pinned_mode: false,
+                force_editing: false,
+                comment_draft_cache,
+                pinned_editing_target,
+            })
+            .into_element();
         }
     }
 
+    let comment_metrics = single_target
+        .as_ref()
+        .map(|(_, annotation)| annotate.comment_popup_metrics(annotation.page, anchor.view_w));
     let mut action_count = 1usize; // Copy is always available.
     if can_edit {
         action_count += 5; // Rotate -15, +15, 90, Duplicate, Delete
@@ -920,14 +1283,13 @@ fn lasso_selection_popup(
             action_count += 2; // Thinner, Thicker
         }
     }
-    let est_width = estimate_pill_width(can_edit, action_count).max(if comment_open {
-        COMMENT_CARD_WIDTH
-    } else {
-        0.0
-    });
+    let card_w = comment_metrics.map_or(COMMENT_CARD_WIDTH, |m| m.edit_width);
+    let card_h = comment_metrics.map_or(COMMENT_CARD_HEIGHT, |m| m.est_height);
+    let est_width =
+        estimate_pill_width(can_edit, action_count).max(if comment_open { card_w } else { 0.0 });
     let (left, mut top) = popup_position_for_height(anchor, est_width, PILL_HEIGHT);
     if comment_open {
-        let total_height = PILL_HEIGHT + STACK_GAP + COMMENT_CARD_HEIGHT;
+        let total_height = PILL_HEIGHT + STACK_GAP + card_h;
         top = top.min((anchor.view_h - total_height - MARGIN).max(MARGIN));
     }
 
@@ -1108,12 +1470,24 @@ fn lasso_selection_popup(
         .child(view().pointer_events(PointerEvents::Auto).child(with_menu));
 
     if comment_open && let Some((target, annotation)) = single_target {
+        let metrics = comment_metrics
+            .unwrap_or_else(|| annotate.comment_popup_metrics(annotation.page, anchor.view_w));
+        let card_origin = (left, top + PILL_HEIGHT + STACK_GAP);
+        let opts = CommentCardOptions {
+            can_edit: can_edit && !annotation.locked,
+            pinned_mode: false,
+            force_editing: false,
+            origin: card_origin,
+            drag: None,
+            pinned_editing_target,
+        };
         stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
             build_inline_comment_card(
                 annotate,
                 target,
                 annotation,
-                can_edit && !annotation.locked,
+                metrics,
+                opts,
                 comment_draft_cache,
             ),
         ));
@@ -1249,6 +1623,7 @@ struct ClickedHighlightCtx<'a> {
     annotation: &'a Annotation,
     color_slot: Signal<BlockColorSlot>,
     comment_draft_cache: Stored<Option<(Target, String)>>,
+    pinned_editing_target: Signal<Option<Target>>,
 }
 
 /// Derived state for one render of a clicked-highlight floating pill.
@@ -1271,30 +1646,55 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
     let block_shape = ctx.annotation.block_highlight;
     let is_block = block_shape.is_some();
     let can_edit = ctx.anchor.editable && !ctx.annotation.locked;
-    let comment_open = ctx.annotate.popup_comment_open();
+    let target_pinned = ctx.annotate.is_comment_pinned(&ctx.target);
+    let raw_comment_open = ctx.annotate.popup_comment_open();
+    let comment_open = raw_comment_open && !target_pinned;
     let comment_editing = ctx.annotate.popup_comment_editing();
     let start_editing = (comment_editing || ctx.annotation.contents.trim().is_empty()) && can_edit;
+    let live_anchor = if comment_open {
+        ctx.annotate
+            .live_anchor_for_annotation(ctx.annotation, ctx.anchor)
+    } else {
+        ctx.anchor.clone()
+    };
+    let comment_metrics = ctx
+        .annotate
+        .comment_popup_metrics(ctx.annotation.page, live_anchor.view_w);
+    if raw_comment_open && target_pinned && !start_editing {
+        // Already displayed on screen by `pinned_comments_layer` (avoid duplicate reading card).
+        return view().into_element();
+    }
     if comment_open && !start_editing {
-        let (left, top) =
-            popup_position_for_height(ctx.anchor, COMMENT_CARD_WIDTH, COMMENT_CARD_HEIGHT);
-        return view()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .items_center()
-            .pointer_events(PointerEvents::BoxNone)
-            .child(
-                view()
-                    .pointer_events(PointerEvents::Auto)
-                    .child(build_inline_comment_card(
-                        ctx.annotate,
-                        ctx.target,
-                        ctx.annotation,
-                        can_edit,
-                        ctx.comment_draft_cache,
-                    )),
+        let (left, top) = ctx
+            .annotate
+            .dragged_screen_pos_for_comment(
+                &ctx.target,
+                comment_metrics.read_width,
+                comment_metrics.est_height,
+                live_anchor.view_w,
+                live_anchor.view_h,
             )
-            .into_element();
+            .unwrap_or_else(|| {
+                popup_position_for_height(
+                    &live_anchor,
+                    comment_metrics.read_width,
+                    comment_metrics.est_height,
+                )
+            });
+        return draggable_comment_card_host(DraggableCommentHostArgs {
+            annotate: ctx.annotate,
+            target: ctx.target,
+            annotation: ctx.annotation,
+            metrics: comment_metrics,
+            origin: (left, top),
+            viewport: (live_anchor.view_w, live_anchor.view_h),
+            can_edit,
+            pinned_mode: false,
+            force_editing: false,
+            comment_draft_cache: ctx.comment_draft_cache,
+            pinned_editing_target: ctx.pinned_editing_target,
+        })
+        .into_element();
     }
     let slot = if is_block {
         ctx.color_slot.get()
@@ -1326,7 +1726,7 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
 
     let action_count = if can_edit { 7 } else { 6 };
     let est_width = estimate_pill_width(can_edit, action_count).max(if comment_open {
-        COMMENT_CARD_WIDTH
+        comment_metrics.edit_width
     } else {
         0.0
     });
@@ -1335,10 +1735,10 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
     } else {
         PILL_HEIGHT
     };
-    let (left, mut top) = popup_position_for_height(ctx.anchor, est_width, base_height);
+    let (left, mut top) = popup_position_for_height(&live_anchor, est_width, base_height);
     if comment_open {
-        let total_height = base_height + STACK_GAP + COMMENT_CARD_HEIGHT;
-        top = top.min((ctx.anchor.view_h - total_height - MARGIN).max(MARGIN));
+        let total_height = base_height + STACK_GAP + comment_metrics.est_height;
+        top = top.min((live_anchor.view_h - total_height - MARGIN).max(MARGIN));
     }
 
     let pill = build_clicked_highlight_pill(&ctx, &state);
@@ -1369,12 +1769,22 @@ fn clicked_highlight_popup(ctx: ClickedHighlightCtx<'_>) -> AnyElement {
     }
 
     if comment_open {
+        let card_origin = (left, top + base_height + STACK_GAP);
+        let opts = CommentCardOptions {
+            can_edit,
+            pinned_mode: false,
+            force_editing: false,
+            origin: card_origin,
+            drag: None,
+            pinned_editing_target: ctx.pinned_editing_target,
+        };
         stack = stack.child(view().pointer_events(PointerEvents::Auto).child(
             build_inline_comment_card(
                 ctx.annotate,
                 ctx.target,
                 ctx.annotation,
-                can_edit,
+                comment_metrics,
+                opts,
                 ctx.comment_draft_cache,
             ),
         ));
@@ -1598,7 +2008,7 @@ fn build_clicked_highlight_pill(
                 bookmarks.run(BookmarkAction::Add, canvas);
                 dismiss_soon(annotate);
             },
-            chrome_icon(ChromeIcon::RailBookmarks, POPUP_SVG_ICON_SIZE, move || {
+            chrome_icon(ChromeIcon::RailFavorites, POPUP_SVG_ICON_SIZE, move || {
                 theme().popover_foreground
             }),
         ))
@@ -2025,9 +2435,13 @@ fn build_inline_comment_card(
     annotate: AnnotateState,
     target: Target,
     annotation: &Annotation,
-    can_edit: bool,
+    metrics: callout::CommentPopupMetrics,
+    opts: CommentCardOptions,
     draft_cache: Stored<Option<(Target, String)>>,
 ) -> View {
+    let can_edit = opts.can_edit;
+    let pinned_mode = opts.pinned_mode;
+    let pinned_editing_target = opts.pinned_editing_target;
     let initial_kind = CommentKind::from_pdf_name(&annotation.icon).unwrap_or(CommentKind::Comment);
     let initial_saved = annotation.contents.clone();
     let cached_draft = draft_cache.with(|slot| {
@@ -2035,8 +2449,11 @@ fn build_inline_comment_card(
             .and_then(|(cached_target, text)| (cached_target == &target).then(|| text.clone()))
     });
     let initial_draft = cached_draft.unwrap_or_else(|| initial_saved.clone());
-    let start_editing =
-        (annotate.popup_comment_editing() || initial_saved.trim().is_empty()) && can_edit;
+    let start_editing = if pinned_mode {
+        opts.force_editing && can_edit
+    } else {
+        (annotate.popup_comment_editing() || initial_saved.trim().is_empty()) && can_edit
+    };
 
     let active_kind = signal(initial_kind);
     let editing = signal(start_editing);
@@ -2047,24 +2464,38 @@ fn build_inline_comment_card(
     let selection = stored((initial_u16_end, initial_u16_end));
     let forced_selection = signal((initial_u16_end, initial_u16_end));
 
-    effect(move || {
-        if annotate.popup_comment_editing() && can_edit && !untracked(|| editing.get()) {
-            editing.set(true);
-        }
-    });
+    if !pinned_mode {
+        effect(move || {
+            if annotate.popup_comment_editing() && can_edit && !untracked(|| editing.get()) {
+                editing.set(true);
+            }
+        });
+    }
 
     let in_fields = KeyOptions {
         when: nsh_core::keymap::When::Always,
         ..KeyOptions::default()
     };
+    let target_esc = target.clone();
     on_key_with("escape", in_fields, move |_| {
         let was_editing = untracked(|| editing.get());
+        if pinned_mode && !was_editing {
+            return;
+        }
         draft_cache.with(|slot| *slot = None);
         batch(|| {
+            if untracked(|| pinned_editing_target.get().as_ref() == Some(&target_esc)) {
+                pinned_editing_target.set(None);
+            }
             annotate.set_popup_comment_editing(false);
             if was_editing {
                 editing.set(false);
-                annotate.set_popup_comment_open(false);
+                if pinned_mode {
+                    let prev = untracked(|| saved_text.get());
+                    draft.set(prev);
+                } else {
+                    annotate.set_popup_comment_open(false);
+                }
             } else {
                 annotate.dismiss_selection_popup();
             }
@@ -2150,6 +2581,16 @@ fn build_inline_comment_card(
                 },
             );
 
+            let pin_btn = build_pin_button(
+                annotate,
+                target.clone(),
+                opts.origin,
+                pinned_editing_target,
+                editing,
+                26.0,
+                16.0,
+            );
+
             let target_sidebar = target.clone();
             let sidebar_label = t!("annotate.popup.action.open_sidebar");
             let sidebar_btn = crate::toolbar_icons::with_tooltip(
@@ -2158,6 +2599,11 @@ fn build_inline_comment_card(
                     .accessibility_label(sidebar_label)
                     .on_press(move || {
                         draft_cache.with(|slot| *slot = None);
+                        if untracked(|| {
+                            pinned_editing_target.get().as_ref() == Some(&target_sidebar)
+                        }) {
+                            pinned_editing_target.set(None);
+                        }
                         annotate.set_popup_comment_editing(false);
                         annotate.open_in_sidebar(&target_sidebar);
                     })
@@ -2173,6 +2619,13 @@ fn build_inline_comment_card(
                     })),
             );
 
+            let header_actions = view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .child(pin_btn)
+                .child(sidebar_btn);
+
             let header = view()
                 .w_full()
                 .flex_row()
@@ -2180,23 +2633,45 @@ fn build_inline_comment_card(
                 .justify_between()
                 .gap(px(6.0))
                 .child(switcher)
-                .child(sidebar_btn);
+                .child(header_actions);
+            let header = if let Some(drag) = opts.drag {
+                attach_comment_drag(header, annotate, target.clone(), drag)
+            } else {
+                header
+            };
 
+            let saving = stored(false);
             let finish_save = move |target_for_save: &Target| {
-                let value = untracked(|| draft.get());
-                draft_cache.with(|slot| *slot = None);
-                // Transition out of edit mode BEFORE saving so `edit_revision` does not rebuild
-                // a throwaway RichEdit `input()` mid-save.
-                batch(|| {
-                    saved_text.set(value.clone());
-                    annotate.set_popup_comment_editing(false);
-                    if value.trim().is_empty() {
-                        annotate.set_popup_comment_open(false);
-                    } else {
-                        editing.set(false);
-                    }
-                    annotate.save_annotation_comment(target_for_save, &value);
+                let already = saving.with(|flag| {
+                    let prev = *flag;
+                    *flag = true;
+                    prev
                 });
+                if already {
+                    return;
+                }
+                let value = untracked(|| draft.get());
+                let target_owned = target_for_save.clone();
+                draft_cache.with(|slot| *slot = None);
+                // Defer teardown + save by one tick so clicking Save finishes its press dispatch
+                // cleanly before the edit card shrinks/unmounts (preventing mid-click fallthrough
+                // to the canvas) while still leaving edit mode before `edit_revision` bumps.
+                drop(set_timeout(Duration::ZERO, move || {
+                    batch(|| {
+                        saved_text.set(value.clone());
+                        if untracked(|| pinned_editing_target.get().as_ref() == Some(&target_owned))
+                        {
+                            pinned_editing_target.set(None);
+                        }
+                        annotate.set_popup_comment_editing(false);
+                        if !pinned_mode && value.trim().is_empty() {
+                            annotate.set_popup_comment_open(false);
+                        } else {
+                            editing.set(false);
+                        }
+                        annotate.save_annotation_comment(&target_owned, &value);
+                    });
+                }));
             };
 
             let target_change = target.clone();
@@ -2207,15 +2682,15 @@ fn build_inline_comment_card(
                 .value(move || draft.get())
                 .multiline(true)
                 .auto_correct(false)
-                .min_h(px(68.0))
+                .min_h(px(metrics.editor_min_h))
                 .px_3()
                 .py_2()
-                .rounded(px(8.0))
+                .rounded(px((metrics.radius_px * 0.8).clamp(5.0, 12.0)))
                 .bg(Hsla::from(rgb(0xFF_FFFF)))
                 .border_1()
                 .border_color(move || Hsla::from(rgb(active_kind.get().card_border())))
                 .focus(|s| s.border_color(move || theme().ring))
-                .text_size(px(13.5))
+                .text_size(px(metrics.font_px))
                 .text_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
                 .placeholder_color(Hsla::from(rgb(CALLOUT_MUTED_INK)))
                 .caret_color(Hsla::from(rgb(CALLOUT_TEXT_INK)))
@@ -2237,21 +2712,30 @@ fn build_inline_comment_card(
                 .w_full()
                 .flex_row()
                 .items_start()
-                .gap(px(10.0))
+                .gap(px((10.0 * metrics.zoom).clamp(6.0, 14.0)))
                 .child(dynamic(move || {
-                    active_kind.get().icon_view_for(pack, 32.0).into_element()
+                    active_kind
+                        .get()
+                        .icon_view_for(pack, metrics.edit_icon_px)
+                        .into_element()
                 }))
                 .child(view().flex_1().child(text_field));
 
+            let target_cancel = target.clone();
             let cancel_btn = button()
                 .accessibility_label(t!("annotate.popup.comment_cancel"))
                 .on_press(move || {
                     draft_cache.with(|slot| *slot = None);
                     let prev = untracked(|| saved_text.get());
                     batch(|| {
+                        if untracked(|| {
+                            pinned_editing_target.get().as_ref() == Some(&target_cancel)
+                        }) {
+                            pinned_editing_target.set(None);
+                        }
                         annotate.set_popup_comment_editing(false);
                         editing.set(false);
-                        if prev.trim().is_empty() {
+                        if !pinned_mode && prev.trim().is_empty() {
                             annotate.set_popup_comment_open(false);
                         }
                         draft.set(prev);
@@ -2314,36 +2798,65 @@ fn build_inline_comment_card(
             let current = saved_text.get();
             let dropcap_wrap = annotate.dropcap_wrap_enabled();
             let raw_syntax = annotate.callout_show_raw_syntax();
-            let inner_width = COMMENT_CARD_WIDTH - 24.0;
+            let pin_btn_size = (22.0 * metrics.zoom).clamp(18.0, 32.0);
+            let pin_icon_size = (14.0 * metrics.zoom).clamp(11.0, 22.0);
+            let pin_gap = (4.0 * metrics.zoom).clamp(3.0, 8.0);
+            let inner_width =
+                (metrics.read_width - metrics.pad_px * 2.0 - pin_btn_size - pin_gap).max(80.0);
             let content: AnyElement = if current.trim().is_empty() {
                 view()
                     .w_full()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(cur_kind.icon_view_for(pack, 32.0))
+                    .gap(px((10.0 * metrics.zoom).clamp(5.0, 16.0)))
+                    .child(cur_kind.icon_view_for(pack, metrics.read_icon_px))
                     .child(
                         text(move || t!("annotate.callout.empty_hint"))
                             .flex_1()
-                            .text_size(px(13.0))
+                            .text_size(px(metrics.font_px))
+                            .line_height(px(metrics.line_height))
                             .text_color(Hsla::from(rgb(CALLOUT_MUTED_INK))),
                     )
                     .into_element()
             } else {
-                callout::callout_text_body(
+                callout::callout_text_body_scaled(
                     cur_kind,
                     &current,
-                    36.0,
+                    metrics.read_icon_px,
                     inner_width,
                     dropcap_wrap,
                     pack,
                     raw_syntax,
+                    metrics.font_px,
+                    metrics.line_height,
                 )
                 .into_element()
             };
 
-            let card_body = view().w_full().px_3().py_3().child(content);
+            let pin_btn = build_pin_button(
+                annotate,
+                target.clone(),
+                opts.origin,
+                pinned_editing_target,
+                editing,
+                pin_btn_size,
+                pin_icon_size,
+            );
+
+            let card_row = view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(pin_gap))
+                .child(view().flex_1().min_w(px(0.0)).child(content))
+                .child(pin_btn);
+
+            let mut card_body = view().w_full().p(px(metrics.pad_px)).child(card_row);
+            if let Some(drag) = opts.drag {
+                card_body = attach_comment_drag(card_body, annotate, target.clone(), drag);
+            }
             if can_edit {
+                let target_dbl = target.clone();
                 card_body
                     .label(t!("annotate.callout.edit"))
                     .on_press(move || {
@@ -2353,6 +2866,10 @@ fn build_inline_comment_card(
                         if is_double_click {
                             last_card_click.set(None);
                             editing.set(true);
+                            if pinned_mode || untracked(|| annotate.is_comment_pinned(&target_dbl))
+                            {
+                                pinned_editing_target.set(Some(target_dbl.clone()));
+                            }
                             annotate.set_popup_comment_editing(true);
                         } else {
                             last_card_click.set(Some(now));
@@ -2366,8 +2883,14 @@ fn build_inline_comment_card(
     });
 
     view()
-        .w(px(COMMENT_CARD_WIDTH))
-        .rounded(px(10.0))
+        .w(move || {
+            px(if editing.get() && can_edit {
+                metrics.edit_width
+            } else {
+                metrics.read_width
+            })
+        })
+        .rounded(px(metrics.radius_px))
         .bg(move || Hsla::from(rgb(active_kind.get().card_bg())))
         .border_1()
         .border_color(move || Hsla::from(rgb(active_kind.get().card_border())))

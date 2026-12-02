@@ -28,7 +28,7 @@ pub struct Reflow {
 }
 
 /// Custom styling applied to a reflowable document (EPUB, FB2, MOBI, HTML, Markdown).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReflowStyle {
     /// Whether to apply the document's own CSS stylesheets (`true` by default).
     pub use_document_css: bool,

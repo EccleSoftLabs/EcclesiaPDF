@@ -631,6 +631,7 @@ fn workspace_dropdown_row(
             ws_menu_item(t!("workspace.menu.delete"), move || {
                 workspaces.set_dialog(Some(Dialog::Delete(ws_id)));
             })
+            .destructive(true)
             .disabled(move || !can_delete()),
         )
 }

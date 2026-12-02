@@ -27,6 +27,7 @@ const SIDEBAR_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-righ
 const RAIL_PAGES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-pages.svg");
 const RAIL_OUTLINE_SVG: &[u8] = include_bytes!("../../assets/icons/rail-outline.svg");
 const RAIL_BOOKMARKS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-bookmarks.svg");
+const RAIL_FAVORITES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-favorites.svg");
 const RAIL_ANNOTATIONS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-annotations.svg");
 const SEARCH_SVG: &[u8] = include_bytes!("../../assets/icons/search.svg");
 const BOOK_SVG: &[u8] = include_bytes!("../../assets/icons/book.svg");
@@ -45,10 +46,12 @@ pub(crate) enum ChromeIcon {
     SidebarRight,
     /// Left rail icon for page thumbnails.
     RailPages,
-    /// Left rail icon for the document outline.
+    /// Left rail icon for the document outline / PDF bookmarks list.
     RailOutline,
-    /// Left rail icon for user bookmarks.
+    /// Left rail icon for PDF bookmarks (classic bookmark ribbon).
     RailBookmarks,
+    /// Left rail icon for personal favorites / saved places (star).
+    RailFavorites,
     /// Left rail icon for annotations.
     RailAnnotations,
     /// Left rail icon for search results.
@@ -69,7 +72,8 @@ pub(crate) enum ChromeIcon {
 
 impl ChromeIcon {
     fn uri(self) -> String {
-        static CACHE: [OnceLock<String>; 13] = [
+        static CACHE: [OnceLock<String>; 14] = [
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -98,6 +102,7 @@ impl ChromeIcon {
             Self::Trash => (10, TRASH_SVG),
             Self::ThemeSun => (11, THEME_SUN_SVG),
             Self::ThemeMoon => (12, THEME_MOON_SVG),
+            Self::RailFavorites => (13, RAIL_FAVORITES_SVG),
         };
         CACHE[slot]
             .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", bytes))
@@ -541,6 +546,7 @@ mod tests {
             ChromeIcon::RailPages.uri(),
             ChromeIcon::RailOutline.uri(),
             ChromeIcon::RailBookmarks.uri(),
+            ChromeIcon::RailFavorites.uri(),
             ChromeIcon::RailAnnotations.uri(),
             ChromeIcon::RailSearch.uri(),
             ChromeIcon::RailLibrary.uri(),

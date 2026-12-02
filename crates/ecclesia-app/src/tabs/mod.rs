@@ -254,6 +254,9 @@ pub(crate) struct TabState {
     settled_rev: Signal<u64>,
     /// The shown tab's view, as the canvas last reported it since it went there.
     shown_view: Stored<Option<String>>,
+    /// Bumped whenever `shown_view` changes so effects tracking [`Self::shown_reading_state`] react
+    /// to scroll, zoom, layout, and rotation updates.
+    shown_view_rev: Signal<u64>,
     /// The group whose edit dialog is open.
     editing: Signal<Option<GroupId>>,
     /// Whether any tab's right-click context menu is currently open.
@@ -262,6 +265,8 @@ pub(crate) struct TabState {
     properties_for: Signal<Option<TabId>>,
     pages: PageState,
     pub(crate) live: Live,
+    /// The window's recent list, used to save and restore per-document reading positions.
+    recent: crate::recent::RecentState,
 }
 
 impl std::fmt::Debug for TabState {
@@ -273,7 +278,12 @@ impl std::fmt::Debug for TabState {
 impl TabState {
     /// A pane's tabs (V.1), starting as `tabs`: the last session's, with the files the app was started with
     /// ([`crate::panes`] routes them). `pages` is the pane's canvas's.
-    pub(crate) fn new(tabs: Tabs, pages: PageState, live: Live) -> Self {
+    pub(crate) fn new(
+        tabs: Tabs,
+        pages: PageState,
+        live: Live,
+        recent: crate::recent::RecentState,
+    ) -> Self {
         // The shown tab's view comes back once its file is open.
         let restore = tabs.active().map(Restore::of);
         Self {
@@ -281,11 +291,13 @@ impl TabState {
             restore: stored(restore),
             settled_rev: signal(0),
             shown_view: stored(None),
+            shown_view_rev: signal(0),
             editing: signal(None),
             menu_open: signal(false),
             properties_for: signal(None),
             pages,
             live,
+            recent,
         }
     }
 
@@ -341,10 +353,14 @@ impl TabState {
         })
     }
 
-    /// Like [`Self::shown_place`], along with the document's total page count when known.
-    pub(crate) fn shown_place_with_total(self) -> Option<(PathBuf, usize, usize)> {
+    /// Like [`Self::shown_place`], along with the document's total page count and last reported
+    /// view JSON (reacting to page, scroll, zoom, layout, and rotation updates).
+    pub(crate) fn shown_reading_state(self) -> Option<(PathBuf, usize, usize, Option<String>)> {
+        let _ = self.shown_view_rev.get();
         let (path, page) = self.shown_place()?;
-        Some((path, page, self.pages.count()))
+        let total = self.pages.count();
+        let view = self.shown_view.with(|v| v.clone());
+        Some((path, page, total, view))
     }
 
     /// Whether any tab is open.
@@ -727,7 +743,7 @@ impl TabState {
         });
     }
 
-    /// Opens `paths`, each in a new tab, and shows the last.
+    /// Opens `paths`, each in a new tab at its remembered reading position when enabled, and shows the last.
     pub(crate) fn open_paths(self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -735,7 +751,14 @@ impl TabState {
         self.leave_shown();
         self.tabs.update(|tabs| {
             for path in paths {
-                tabs.open(path, 0);
+                match self.recent.remembered_position(self.live, &path) {
+                    Some((page, view)) => {
+                        tabs.open_with_view(path, page, view);
+                    }
+                    None => {
+                        tabs.open(path, 0);
+                    }
+                }
             }
         });
         self.arrive();
@@ -746,8 +769,11 @@ impl TabState {
     pub(crate) fn launch(self, launch: &Launch) -> bool {
         let before = self.tabs.with(|tabs| tabs.active().map(|tab| tab.id));
         self.leave_shown();
-        self.tabs
-            .update(|tabs| tabs.launch(&launch.files, launch.page));
+        self.tabs.update(|tabs| {
+            tabs.launch(&launch.files, launch.page, |path| {
+                self.recent.remembered_position(self.live, path)
+            });
+        });
         let after = self.tabs.with(|tabs| tabs.active().map(|tab| tab.id));
         self.arrive();
         if before == after && launch.page.is_some() {
@@ -757,7 +783,28 @@ impl TabState {
         false
     }
 
-    /// Shows `path` at `page` (from the recent list): its tab if it has one, else a new one.
+    /// Shows `path` from the recent list (or a closed-tab fallback): activates its existing tab if
+    /// open, otherwise opens a new tab at its remembered reading position (or page 0 when disabled).
+    pub(crate) fn open_recent(self, path: PathBuf) {
+        match self.tabs.with(|tabs| tabs.find(&path)) {
+            Some(id) => self.show(id),
+            None => {
+                let remembered = self.recent.remembered_position(self.live, &path);
+                self.leave_shown();
+                self.tabs.update(|tabs| match remembered {
+                    Some((page, view)) => {
+                        tabs.open_with_view(path, page, view);
+                    }
+                    None => {
+                        tabs.open(path, 0);
+                    }
+                });
+                self.arrive();
+            }
+        }
+    }
+
+    /// Shows `path` at `page` (explicit page target): its tab if it has one, else a new one.
     pub(crate) fn open_at(self, path: PathBuf, page: usize) {
         match self.tabs.with(|tabs| tabs.find(&path)) {
             Some(id) => self.show(id),
@@ -1074,7 +1121,17 @@ impl TabState {
             // Until the shown tab's view has come back, the views reported are the last file's.
             "view" if self.restore.with(|restore| restore.is_none()) => {
                 let view = event.data.to_string();
-                self.shown_view.with(|shown| *shown = Some(view));
+                let changed = self.shown_view.with(|shown| {
+                    if shown.as_deref() == Some(view.as_str()) {
+                        false
+                    } else {
+                        *shown = Some(view);
+                        true
+                    }
+                });
+                if changed {
+                    self.shown_view_rev.update(|rev| *rev = rev.wrapping_add(1));
+                }
             }
             _ => {}
         }
@@ -1083,10 +1140,10 @@ impl TabState {
     /// Takes the shown tab back to where it was left, now that its file is open, then sends the command waiting for
     /// it (V.9).
     fn come_back(self, canvas: ElementRef) {
-        self.shown_view.with(Option::take);
         let Some(Restore { page, view, then }) = self.restore.with(Option::take) else {
             return;
         };
+        self.shown_view.with(Option::take);
         self.settled_rev.update(|rev| *rev = rev.wrapping_add(1));
         match view {
             Some(view) => canvas.command("setView", view),
@@ -1129,14 +1186,24 @@ impl TabState {
             return;
         }
         let page = untracked(|| self.pages.current());
+        let total = untracked(|| self.pages.count());
+        let mut leaving: Option<PathBuf> = None;
         self.tabs.update(|tabs| {
-            if let Some(id) = tabs.active().map(|tab| tab.id) {
+            if let Some((id, path)) = tabs
+                .active()
+                .map(|tab| (tab.id, (!tab.missing).then(|| tab.path.clone())))
+            {
+                leaving = path;
                 tabs.set_page(id, page);
-                if let Some(view) = view {
-                    tabs.set_view(id, view);
+                if let Some(ref view) = view {
+                    tabs.set_view(id, view.clone());
                 }
             }
         });
+        if let Some(path) = leaving {
+            self.recent
+                .save_position_now(self.live, path, page, total, view);
+        }
     }
 
     /// A tab is shown now: its page is to come back, and if its file has gone it says so.

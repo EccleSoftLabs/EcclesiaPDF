@@ -3545,7 +3545,7 @@ fn window_key_options(id: CommandId) -> KeyOptions {
     } else {
         nsh_core::keymap::When::Auto
     };
-    let over_focused = matches!(
+    let over_focused = if matches!(
         id,
         CommandId::Tab(TabAction::Cycle(_) | TabAction::Move(_))
             | CommandId::Workspace(WorkspaceAction::Cycle(_))
@@ -3555,7 +3555,11 @@ fn window_key_options(id: CommandId) -> KeyOptions {
             | CommandId::Find(FindAction::Next | FindAction::Previous)
             | CommandId::OpenPalette
             | CommandId::ToggleFullScreen
-    );
+    ) {
+        nsh_core::keymap::OverFocused::Always
+    } else {
+        nsh_core::keymap::OverFocused::Never
+    };
     KeyOptions {
         when,
         repeat,
@@ -3604,7 +3608,7 @@ fn page_key_options(id: CommandId) -> KeyOptions {
         repeat,
         pass_through: false,
         for_focus: true,
-        over_focused: true,
+        over_focused: nsh_core::keymap::OverFocused::Always,
         ..KeyOptions::default()
     }
 }
@@ -3765,12 +3769,12 @@ mod tests {
 
     #[test]
     fn window_key_options_cover_repeat_always_and_over_focused() {
-        use nsh_core::keymap::When;
+        use nsh_core::keymap::{OverFocused, When};
 
         let zoom = window_key_options(CommandId::Canvas("zoomIn"));
         assert!(zoom.repeat);
         assert_eq!(zoom.when, When::Auto);
-        assert!(!zoom.over_focused);
+        assert_eq!(zoom.over_focused, OverFocused::Never);
 
         let page_down = window_key_options(CommandId::Canvas("screenDown"));
         assert!(page_down.repeat);
@@ -3781,31 +3785,31 @@ mod tests {
         let history_back = window_key_options(CommandId::Canvas("historyBack"));
         assert!(history_back.repeat);
         assert_eq!(history_back.when, When::Always);
-        assert!(history_back.over_focused);
+        assert_eq!(history_back.over_focused, OverFocused::Always);
 
         let tab_cycle = window_key_options(CommandId::Tab(TabAction::Cycle(Step::Next)));
         assert!(tab_cycle.repeat);
         assert_eq!(tab_cycle.when, When::Always);
-        assert!(tab_cycle.over_focused);
+        assert_eq!(tab_cycle.over_focused, OverFocused::Always);
 
         let tab_move = window_key_options(CommandId::Tab(TabAction::Move(Step::Next)));
         assert!(!tab_move.repeat);
         assert_eq!(tab_move.when, When::Always);
-        assert!(tab_move.over_focused);
+        assert_eq!(tab_move.over_focused, OverFocused::Always);
 
         let palette = window_key_options(CommandId::OpenPalette);
         assert_eq!(palette.when, When::Always);
-        assert!(palette.over_focused);
+        assert_eq!(palette.over_focused, OverFocused::Always);
 
         let copy = window_key_options(CommandId::Canvas("copy"));
         assert!(!copy.repeat);
         assert_eq!(copy.when, When::Auto);
-        assert!(!copy.over_focused);
+        assert_eq!(copy.over_focused, OverFocused::Never);
     }
 
     #[test]
     fn page_key_options_consume_keys_for_focus_and_repeat_only_navigation() {
-        use nsh_core::keymap::When;
+        use nsh_core::keymap::{OverFocused, When};
 
         for id in [
             CommandId::Canvas("lineDown"),
@@ -3822,8 +3826,9 @@ mod tests {
                 opts.for_focus,
                 "{id:?} must win over residual control focus"
             );
-            assert!(
+            assert_eq!(
                 opts.over_focused,
+                OverFocused::Always,
                 "{id:?} must win over roving toolbar/tab keys"
             );
             assert!(opts.repeat, "{id:?} should repeat while held");
@@ -3843,7 +3848,7 @@ mod tests {
             let opts = page_key_options(id);
             assert!(!opts.pass_through, "{id:?}");
             assert!(opts.for_focus, "{id:?}");
-            assert!(opts.over_focused, "{id:?}");
+            assert_eq!(opts.over_focused, OverFocused::Always, "{id:?}");
             assert!(!opts.repeat, "{id:?} must not flicker when held");
             assert_eq!(opts.when, When::Auto, "{id:?}");
         }
@@ -3851,7 +3856,7 @@ mod tests {
         let leave = page_key_options(CommandId::LeaveModes);
         assert!(!leave.pass_through);
         assert!(leave.for_focus);
-        assert!(leave.over_focused);
+        assert_eq!(leave.over_focused, OverFocused::Always);
         assert!(!leave.repeat);
         assert_eq!(leave.when, When::Always);
     }

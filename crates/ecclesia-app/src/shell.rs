@@ -190,12 +190,84 @@ enum Panel {
     Annotations,
 }
 
+/// Settings key selecting the display label for the personal saved-places sidebar panel
+/// (`favorites` [default], `saved_places`, or `starred`).
+pub(crate) const SIDEBAR_FAVORITES_LABEL: &str = "sidebar_favorites_label";
+
+/// Configurable display label for the personal saved-places panel on the left sidebar (the PDF's
+/// embedded outline/TOC is shown as **Bookmarks**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FavoritesLabelStyle {
+    /// Option 1 (default): "Favorites" (matches SumatraPDF, Acrobat, and Foxit).
+    #[default]
+    Favorites,
+    /// Option 2: "Saved Places" (distinguishes saved pages inside a document from favorite files).
+    SavedPlaces,
+    /// Option 2 concise variant: "Starred" (matches the star icon directly).
+    Starred,
+}
+
+impl FavoritesLabelStyle {
+    /// All selectable label styles in Settings display order.
+    pub(crate) const ALL: [Self; 3] = [Self::Favorites, Self::SavedPlaces, Self::Starred];
+
+    /// Parses a persisted setting string into a [`FavoritesLabelStyle`], defaulting to [`Self::Favorites`].
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("saved_places") => Self::SavedPlaces,
+            Some("starred") => Self::Starred,
+            _ => Self::Favorites,
+        }
+    }
+
+    /// Value stored in `settings.toml`, or `None` for the default (`Favorites`).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::Favorites => None,
+            Self::SavedPlaces => Some("saved_places"),
+            Self::Starred => Some("starred"),
+        }
+    }
+
+    /// Reads the active [`FavoritesLabelStyle`] from `settings`.
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self::parse(settings.text(SIDEBAR_FAVORITES_LABEL))
+    }
+
+    /// Localization key for this option inside Settings.
+    pub(crate) const fn settings_option_key(self) -> &'static str {
+        match self {
+            Self::Favorites => "settings.sidebar_favorites_label.favorites",
+            Self::SavedPlaces => "settings.sidebar_favorites_label.saved_places",
+            Self::Starred => "settings.sidebar_favorites_label.starred",
+        }
+    }
+
+    /// Localization key for the sidebar rail tooltip, drawer header, and empty-state heading.
+    pub(crate) const fn panel_title_key(self) -> &'static str {
+        match self {
+            Self::Favorites => "panel.bookmarks",
+            Self::SavedPlaces => "panel.bookmarks.saved_places",
+            Self::Starred => "panel.bookmarks.starred",
+        }
+    }
+
+    /// Localization key for the empty-state hint when no document is open.
+    pub(crate) const fn empty_hint_key(self) -> &'static str {
+        match self {
+            Self::Favorites => "bookmark.empty",
+            Self::SavedPlaces => "bookmark.empty.saved_places",
+            Self::Starred => "bookmark.empty.starred",
+        }
+    }
+}
+
+/// Pinned panels on the thin vertical left icon rail, top to bottom.
 impl Panel {
-    /// Pinned panels on the thin vertical left icon rail, top to bottom.
     const LEFT_RAIL: [Self; 5] = [
-        Self::Bookmarks,
-        Self::Pages,
         Self::Outline,
+        Self::Pages,
+        Self::Bookmarks,
         Self::Annotations,
         Self::Results,
     ];
@@ -204,11 +276,13 @@ impl Panel {
     const RIGHT_TABS: [Self; 3] = [Self::Inspector, Self::Annotations, Self::Results];
 
     /// Its rail / header label.
-    fn title(self) -> String {
+    fn title(self, live: settings::Live) -> String {
         match self {
             Self::Pages => t!("panel.pages"),
             Self::Outline => t!("panel.outline"),
-            Self::Bookmarks => t!("panel.bookmarks"),
+            Self::Bookmarks => t!(live
+                .read(FavoritesLabelStyle::from_settings)
+                .panel_title_key()),
             Self::Results => t!("panel.results"),
             Self::Inspector => t!("panel.inspector"),
             Self::Annotations => t!("panel.annotations"),
@@ -218,25 +292,27 @@ impl Panel {
     /// The monochrome chrome icon representing this panel on the thin left rail.
     fn rail_icon(self) -> ChromeIcon {
         match self {
-            Self::Bookmarks => ChromeIcon::RailBookmarks,
+            Self::Outline => ChromeIcon::RailBookmarks,
             Self::Pages => ChromeIcon::RailPages,
-            Self::Outline => ChromeIcon::RailOutline,
+            Self::Bookmarks => ChromeIcon::RailFavorites,
             Self::Annotations | Self::Inspector => ChromeIcon::RailAnnotations,
             Self::Results => ChromeIcon::RailSearch,
         }
     }
 
     /// The heading of its empty state.
-    fn heading(self) -> String {
-        self.title()
+    fn heading(self, live: settings::Live) -> String {
+        self.title(live)
     }
 
     /// The line under the heading: the one next step it teaches (plan §10.3).
-    fn hint(self) -> String {
+    fn hint(self, live: settings::Live) -> String {
         match self {
             Self::Pages => t!("pages.empty"),
             Self::Outline => t!("outline.empty"),
-            Self::Bookmarks => t!("bookmark.empty"),
+            Self::Bookmarks => t!(live
+                .read(FavoritesLabelStyle::from_settings)
+                .empty_hint_key()),
             Self::Results => t!("find.no_document"),
             Self::Inspector => t!("inspector.empty"),
             Self::Annotations => t!("annotations.no_document"),
@@ -606,7 +682,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || reading_theme_open.get()
             || pane.find.is_open()
             || zoom_editing.get()
-            || forms_sign_ui.is_inline_editing();
+            || forms_sign_ui.is_inline_editing()
+            || pane.annotate.popup_comment_open()
+            || pane.annotate.popup_comment_editing()
+            || pane.annotate.is_margin_noting();
         if shown && !blocked && !untracked(sidebar_focused) {
             let focus = pane.focus;
             drop(set_timeout(std::time::Duration::ZERO, move || {
@@ -616,6 +695,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(|| pane.find.is_open())
                     && !untracked(|| zoom_editing.get())
                     && !untracked(|| forms_sign_ui.is_inline_editing())
+                    && !untracked(|| pane.annotate.popup_comment_open())
+                    && !untracked(|| pane.annotate.popup_comment_editing())
+                    && !untracked(|| pane.annotate.is_margin_noting())
                 {
                     focus.focus();
                 }
@@ -623,16 +705,19 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         }
     });
     // Reactive page-shortcut mode: mounts page bindings only while a document is shown outside
-    // dialogs, popovers, inline toolbar inputs, and focused sidebar lists (or Escape-only while full screen on Home).
+    // dialogs, popovers, inline toolbar/comment inputs, and focused sidebar lists (or Escape-only while full screen on Home).
     let page_key_state = computed(move || {
+        let pane = panes.slots()[panes.active_cell()];
         if dialog_open()
             || reading_theme_open.get()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
+            || pane.annotate.popup_comment_open()
+            || pane.annotate.popup_comment_editing()
+            || pane.annotate.is_margin_noting()
         {
             return commands::PageKeyState::Inactive;
         }
-        let pane = panes.slots()[panes.active_cell()];
         let showing_doc = pane.tabs.has_shown() && !pane.home_open.get();
         if showing_doc && !sidebar_focused() {
             commands::PageKeyState::Active
@@ -2334,6 +2419,7 @@ fn left_icon_rail(
     let custom_h = move || live.read(configured_sidebar_height);
     dynamic(move || {
         let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
+        let _favorites_label = live.read(FavoritesLabelStyle::from_settings);
         let btn_side = (icon_px + 10.0).max(30.0);
         let row_h = btn_side + 2.0;
         let rail_w = (btn_side + 8.0).max(LEFT_RAIL_WIDTH);
@@ -2375,9 +2461,10 @@ fn left_icon_rail(
                             }
                         }))
                         .child(crate::toolbar_icons::with_right_tooltip(
-                            panel.title(),
+                            panel.title(live),
                             button()
-                                .accessibility_label(panel.title())
+                                .accessibility_label(panel.title(live))
+                                .expanded(move || Some(active()))
                                 .on_press(move || {
                                     expanded.update(|current| {
                                         if *current == Some(panel) {
@@ -2552,7 +2639,7 @@ fn left_drawer(
                 state
                     .left_expanded
                     .get()
-                    .map(Panel::title)
+                    .map(|p| p.title(live))
                     .unwrap_or_default()
             })
             .flex_1()
@@ -2574,10 +2661,10 @@ fn left_drawer(
             of_active(panes, move |pane| {
                 side_panel(
                     panel,
+                    live,
                     pane,
                     panes,
-                    Some(state.left_drawer_width),
-                    Some(state.left_thumb_scale),
+                    Some((state.left_drawer_width, state.left_thumb_scale)),
                     max_w,
                     run,
                 )
@@ -2690,7 +2777,7 @@ fn right_sidebar(
         let active = move || right_panel.get() == panel;
         header = header.child(
             button()
-                .accessibility_label(panel.title())
+                .accessibility_label(panel.title(live))
                 .on_press(move || right_panel.set(panel))
                 .h(px(26.0))
                 .px_2()
@@ -2702,7 +2789,7 @@ fn right_sidebar(
                 .active(|s| s.opacity(0.75))
                 .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                 .child(
-                    text(move || panel.title())
+                    text(move || panel.title(live))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
@@ -2726,9 +2813,9 @@ fn right_sidebar(
             of_active(panes, move |pane| {
                 side_panel(
                     panel,
+                    live,
                     pane,
                     panes,
-                    None,
                     None,
                     move || RIGHT_SIDEBAR_WIDTH,
                     run,
@@ -2790,16 +2877,20 @@ pub(crate) fn primary_button(key: &'static str, on_press: impl Fn() + 'static) -
 /// it will show.
 fn side_panel(
     panel: Panel,
+    live: settings::Live,
     pane: Pane,
     panes: Panes,
-    drawer_width: Option<Signal<f32>>,
-    thumb_scale: Option<Signal<f32>>,
+    drawer_layout: Option<(Signal<f32>, Signal<f32>)>,
     max_drawer_width: impl Fn() -> f32 + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let shown = move || pane.tabs.has_shown();
     let go = move |index: usize| pane.go_to(index);
     let elsewhere = move |place: Place| panes.open_elsewhere(pane.cell, place);
+    let (drawer_width, thumb_scale) = match drawer_layout {
+        Some((w, s)) => (Some(w), Some(s)),
+        None => (None, None),
+    };
     when(shown, move || match panel {
         Panel::Pages => thumbnails::thumbnail_list(
             pane.thumbs,
@@ -2814,7 +2905,8 @@ fn side_panel(
             outline::outline_panel(pane.outline, go, run, elsewhere, pane.focus).into_element()
         }
         Panel::Bookmarks => {
-            bookmarks::bookmark_panel(pane.bookmarks, pane.canvas, run, pane.focus).into_element()
+            bookmarks::bookmark_panel(pane.bookmarks, live, pane.canvas, run, pane.focus)
+                .into_element()
         }
         Panel::Results => {
             crate::find::results_panel(pane.find, pane.pages, elsewhere).into_element()
@@ -2824,14 +2916,14 @@ fn side_panel(
             crate::annotate::annotation_list(pane.annotate, pane.pages, go).into_element()
         }
     })
-    .otherwise(move || empty_state(Some(panel)))
+    .otherwise(move || empty_state(Some(panel), live))
 }
 
 /// What a panel shows until its feature fills it: a heading and the next step.
-fn empty_state(panel: Option<Panel>) -> impl IntoElement {
+fn empty_state(panel: Option<Panel>, live: settings::Live) -> impl IntoElement {
     empty_message(
-        move || panel.map(Panel::heading).unwrap_or_default(),
-        move || panel.map(Panel::hint).unwrap_or_default(),
+        move || panel.map(|p| p.heading(live)).unwrap_or_default(),
+        move || panel.map(|p| p.hint(live)).unwrap_or_default(),
     )
 }
 

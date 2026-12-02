@@ -14,6 +14,7 @@ use ecclesia_store::workspaces;
 use nsh_core::element::desktop::on_app_quit;
 use nsh_core::prelude::*;
 
+use crate::settings::Live;
 use crate::tabs::TabState;
 
 /// How long the shown page must stay put before it is saved: the reader is turning pages meanwhile.
@@ -167,14 +168,52 @@ impl RecentState {
         }
     }
 
-    /// Notes that `path` is shown at `page` of `total_pages`.
-    fn visit(self, path: PathBuf, page: usize, total_pages: usize) {
+    /// Returns the remembered `(page, view_json)` for `path` when the setting is enabled and a
+    /// reading position has been recorded.
+    pub(crate) fn remembered_position(
+        self,
+        live: Live,
+        path: &Path,
+    ) -> Option<(usize, Option<String>)> {
+        if !untracked(|| live.read(crate::reading::remember_reading_position)) {
+            return None;
+        }
+        if let Some(found) = self.files.with_untracked(|files| {
+            files.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|file| same_path(&file.path, path))
+                    .map(|file| (file.page, file.view.clone()))
+            })
+        }) {
+            return Some(found);
+        }
+        crate::library::store()?
+            .read(|conn| recent::load_position(conn, path))
+            .ok()
+            .flatten()
+    }
+
+    /// Immediately updates the in-memory recent list and persists `path`'s reading position to
+    /// SQLite without incrementing `open_count`. When remembering reading position is disabled,
+    /// still updates `seen` and `total_pages` for Home recents without overwriting stored `view`.
+    pub(crate) fn save_position_now(
+        self,
+        live: Live,
+        path: PathBuf,
+        page: usize,
+        total: usize,
+        view: Option<String>,
+    ) {
+        let remember = untracked(|| live.read(crate::reading::remember_reading_position));
+        let view = remember.then_some(view).flatten();
         self.dismissed.with(|set| {
             set.remove(&path_key(&path));
         });
         let seen = now();
-        self.change(|files| visit(files, &path, page, total_pages, seen));
-        save(move |tx| recent::visit_with_pages(tx, &path, page, total_pages, seen));
+        self.change(|files| {
+            visit(files, &path, page, total, view.clone(), seen, false);
+        });
+        save(move |tx| recent::save_position(tx, &path, page, total, view.as_deref(), seen, false));
     }
 
     /// Changes the list in the window, if it has been read (otherwise the library has the change when it is).
@@ -189,34 +228,43 @@ impl RecentState {
 
 /// Keeps the list as tabs are opened and shown: any file opened in any pane or workspace is seeded
 /// immediately so background/multi-file/cross-workspace tabs always appear on Home, and the shown
-/// file's exact page and total page count are saved a second after they last change (and on quit).
-pub(crate) fn keep(state: RecentState, tabs: TabState) {
+/// file's exact page, total page count, and view state are saved a second after they last change
+/// (and flushed on quit).
+pub(crate) fn keep(state: RecentState, tabs: TabState, live: Live) {
     effect(move || {
         let places = tabs.open_places();
         state.note_opened(&places);
     });
     let pending = stored(None::<Spawned<()>>);
-    let latest = stored(None::<(PathBuf, usize, usize)>);
+    let latest = stored(None::<(PathBuf, usize, usize, Option<String>)>);
     effect(move || {
-        let Some((path, page, total)) = tabs.shown_place_with_total() else {
+        let Some((path, page, total, view)) = tabs.shown_reading_state() else {
+            if let Some(task) = pending.replace(None) {
+                task.cancel();
+            }
+            latest.replace(None);
             return;
         };
-        latest.replace(Some((path.clone(), page, total)));
+        latest.replace(Some((path.clone(), page, total, view.clone())));
         if let Some(task) = pending.replace(None) {
             task.cancel();
         }
         pending.replace(Some(set_timeout(SAVE_DELAY, move || {
             latest.replace(None);
-            state.visit(path, page, total);
+            state.save_position_now(live, path, page, total, view);
         })));
     });
     on_app_quit(move || {
         if let Some(task) = pending.replace(None) {
             task.cancel();
         }
-        if let Some((path, page, total)) = latest.replace(None) {
+        if let Some((path, page, total, view)) = latest.replace(None) {
+            let remember = untracked(|| live.read(crate::reading::remember_reading_position));
+            let view = remember.then_some(view).flatten();
             let seen = now();
-            save(move |tx| recent::visit_with_pages(tx, &path, page, total, seen));
+            save(move |tx| {
+                recent::save_position(tx, &path, page, total, view.as_deref(), seen, false)
+            });
         }
         if let Some(Err(err)) = crate::library::store().map(ecclesia_store::Store::flush) {
             log::warn!("recent: the list wasn't saved: {err}");
@@ -290,6 +338,7 @@ fn merge_missing_workspace_tabs(
                 total_pages: 0,
                 open_count: 1,
                 completed: false,
+                view: None,
             });
             seeded.push((path.clone(), *page, seen));
         }
@@ -298,21 +347,37 @@ fn merge_missing_workspace_tabs(
         sort(files);
         let mut unpinned = 0;
         files.retain(|file| {
-            unpinned += usize::from(!file.pinned);
-            file.pinned || unpinned <= RECENT_KEPT
+            let protected = file.pinned || file.completed;
+            unpinned += usize::from(!protected);
+            protected || unpinned <= RECENT_KEPT
         });
     }
     seeded
 }
 
-/// `files` with `path` shown at `seen` and left at `page` of `total_pages`: the library's
-/// [`recent::visit_with_pages`], in the window.
-fn visit(files: &mut Vec<RecentFile>, path: &Path, page: usize, total_pages: usize, seen: i64) {
+/// `files` with `path` shown at `seen` and left at `page` of `total_pages` with optional `view`:
+/// the library's [`recent::save_position`], in the window.
+fn visit(
+    files: &mut Vec<RecentFile>,
+    path: &Path,
+    page: usize,
+    total_pages: usize,
+    view: Option<String>,
+    seen: i64,
+    bump_open_count: bool,
+) {
     let existing = files.iter().find(|file| same_path(&file.path, path));
     let pinned = existing.is_some_and(|file| file.pinned);
     let prev_total = existing.map_or(0, |file| file.total_pages);
-    let open_count = existing.map_or(1, |file| file.open_count.saturating_add(1));
+    let open_count = existing.map_or(1, |file| {
+        if bump_open_count {
+            file.open_count.saturating_add(1)
+        } else {
+            file.open_count
+        }
+    });
     let completed = existing.is_some_and(|file| file.completed);
+    let view = view.or_else(|| existing.and_then(|file| file.view.clone()));
     let total_pages = if total_pages > 0 {
         total_pages
     } else {
@@ -327,12 +392,14 @@ fn visit(files: &mut Vec<RecentFile>, path: &Path, page: usize, total_pages: usi
         total_pages,
         open_count,
         completed,
+        view,
     });
     sort(files);
     let mut unpinned = 0;
     files.retain(|file| {
-        unpinned += usize::from(!file.pinned);
-        file.pinned || unpinned <= RECENT_KEPT
+        let protected = file.pinned || file.completed;
+        unpinned += usize::from(!protected);
+        protected || unpinned <= RECENT_KEPT
     });
 }
 
@@ -362,6 +429,7 @@ mod tests {
             total_pages: 0,
             open_count: 1,
             completed: false,
+            view: None,
         }
     }
 
@@ -381,11 +449,21 @@ mod tests {
     #[test]
     fn the_window_keeps_the_list_in_the_library_order() {
         let mut files = vec![file("p", 1, true), file("b", 5, false), file("a", 3, false)];
-        visit(&mut files, Path::new("a.pdf"), 9, 0, 10);
+        visit(
+            &mut files,
+            Path::new("a.pdf"),
+            9,
+            0,
+            Some(r#"{"page":9}"#.to_owned()),
+            10,
+            false,
+        );
         assert_eq!(names(&files), "p a b");
         assert_eq!(files[1].page, 9);
+        assert_eq!(files[1].view.as_deref(), Some(r#"{"page":9}"#));
+        assert_eq!(files[1].open_count, 1);
         // A pinned file shown again stays pinned.
-        visit(&mut files, Path::new("p.pdf"), 2, 120, 11);
+        visit(&mut files, Path::new("p.pdf"), 2, 120, None, 11, false);
         assert!(files[0].pinned);
         assert_eq!(files[0].total_pages, 120);
         pin(&mut files, Path::new("b.pdf"), true);
@@ -403,7 +481,9 @@ mod tests {
                 Path::new(&n.to_string()),
                 0,
                 0,
+                None,
                 i64::try_from(n).expect("small"),
+                false,
             );
         }
         assert_eq!(files.len(), RECENT_KEPT);

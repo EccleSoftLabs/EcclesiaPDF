@@ -1954,10 +1954,19 @@ svg_math_italic_codepoint(int ucs, int bold)
 			return 0x210E;
 		if (ucs >= 'a' && ucs <= 'z')
 			return 0x1D44E + (ucs - 'a');
+		if (ucs >= 0x0391 && ucs <= 0x03A1)
+			return 0x1D6E2 + (ucs - 0x0391);
+		if (ucs >= 0x03A3 && ucs <= 0x03A9)
+			return 0x1D6F4 + (ucs - 0x03A3);
 		if (ucs >= 0x03B1 && ucs <= 0x03C9)
 			return 0x1D6FC + (ucs - 0x03B1);
 		switch (ucs)
 		{
+		case 0x0131: return 0x1D6A4; /* dotless i (\imath) */
+		case 0x0237: return 0x1D6A5; /* dotless j (\jmath) */
+		case 0x03F4: return 0x1D6F3; /* capital theta symbol */
+		case 0x2207: return 0x1D6FB; /* nabla */
+		case 0x2202: return 0x1D715; /* partial differential (\partial) */
 		case 0x03F5: return 0x1D716;
 		case 0x03D1: return 0x1D717;
 		case 0x03F0: return 0x1D718;
@@ -1973,10 +1982,19 @@ svg_math_italic_codepoint(int ucs, int bold)
 			return 0x1D468 + (ucs - 'A');
 		if (ucs >= 'a' && ucs <= 'z')
 			return 0x1D482 + (ucs - 'a');
+		if (ucs >= 0x0391 && ucs <= 0x03A1)
+			return 0x1D71C + (ucs - 0x0391);
+		if (ucs >= 0x03A3 && ucs <= 0x03A9)
+			return 0x1D72E + (ucs - 0x03A3);
 		if (ucs >= 0x03B1 && ucs <= 0x03C9)
 			return 0x1D736 + (ucs - 0x03B1);
 		switch (ucs)
 		{
+		case 0x0131: return 0x1D6A4;
+		case 0x0237: return 0x1D6A5;
+		case 0x03F4: return 0x1D72D;
+		case 0x2207: return 0x1D735;
+		case 0x2202: return 0x1D74F;
 		case 0x03F5: return 0x1D750;
 		case 0x03D1: return 0x1D751;
 		case 0x03F0: return 0x1D752;

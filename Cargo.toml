@@ -19,16 +19,16 @@ unreachable_pub = "deny"
 cc = { version = "1.2", features = ["parallel"] }
 bindgen = "0.73"
 
-# UI: NSH, pinned to the installed CLI's version (AGENTS D2). No default features: we use NSH's Rust components
+# UI: NSH (semver range matching the installed CLI, AGENTS D2). No default features: we use NSH's Rust components
 # only (plus `svg` for native vector icon rasterization), so neither QuickJS nor the optional components
 # (editor, plots, terminal, ...) are built in.
-nsh-core = { version = "=0.7.0", features = ["svg"] }
-nsh-base = { version = "=0.7.0", default-features = false }
-nsh-platform-windows = { version = "=0.7.0", default-features = false, features = ["svg"] }
-nsh-platform-macos = { version = "=0.7.0", default-features = false, features = ["svg"] }
-nsh-platform-linux = { version = "=0.7.0", default-features = false, features = ["svg"] }
-nsh-engine = { version = "=0.7.0", default-features = false }
-nsh-testing = { version = "=0.7.0", default-features = false }
+nsh-core = { version = "0.8", features = ["svg"] }
+nsh-base = { version = "0.8", default-features = false }
+nsh-platform-windows = { version = "0.8", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.8", default-features = false, features = ["svg"] }
+nsh-platform-linux = { version = "0.8", default-features = false, features = ["svg"] }
+nsh-engine = { version = "0.8", default-features = false }
+nsh-testing = { version = "0.8", default-features = false }
 # The macOS page canvas (K.9): the AppKit, Core Graphics and dispatch crates NSH's macOS backend already uses, at
 # its versions, with the parts the canvas calls.
 objc2 = "0.6.5"
@@ -82,7 +82,7 @@ toml = "1"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 # Property tests (plan K.6). No default features: no forking test runner.
 proptest = { version = "1", default-features = false, features = ["std"] }
-# Win32 for the page canvas (D5): the version NSH 0.7.0 uses, so one copy is built.
+# Win32 for the page canvas (D5): the version NSH uses, so one copy is built.
 windows = { version = "0.62", features = [
     "std",
     "Wdk_System_SystemServices",
@@ -143,18 +143,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates compact (<= 15 MB MSI budget).
+# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates at workspace opt-level = "z" (<= 15 MB MSI budget).
 [profile.release.package.ecclesia-mupdf-sys]
 opt-level = 3
-
-[profile.release.package.ecclesia-mupdf]
-opt-level = "s"
-
-[profile.release.package.ecclesia-canvas]
-opt-level = "s"
-
-[profile.release.package.ecclesia-canvas-win]
-opt-level = "s"
 
 [profile.release.package.ecclesia-ink]
 opt-level = 3

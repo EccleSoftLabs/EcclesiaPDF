@@ -148,9 +148,28 @@ impl Tabs {
         self.insert(index, path, page, false)
     }
 
-    /// Shows `files` (a launch, R.11): each in its tab if it has one, else in a new one, at `page` when given; the
-    /// last is shown.
-    pub(crate) fn launch(&mut self, files: &[PathBuf], page: Option<usize>) {
+    /// Opens `path` in a new tab at the end of the strip, restoring `page` and optional saved `view`, and shows it.
+    pub(crate) fn open_with_view(
+        &mut self,
+        path: PathBuf,
+        page: usize,
+        view: Option<String>,
+    ) -> TabId {
+        let id = self.open(path, page);
+        if let Some(view) = view {
+            self.set_view(id, view);
+        }
+        id
+    }
+
+    /// Shows `files` (a launch, R.11): each in its tab if it has one, else in a new one, at `page` when given
+    /// or at its remembered reading position; the last is shown.
+    pub(crate) fn launch(
+        &mut self,
+        files: &[PathBuf],
+        page: Option<usize>,
+        remembered: impl Fn(&Path) -> Option<(usize, Option<String>)>,
+    ) {
         for path in files {
             match self.find(path) {
                 Some(id) => {
@@ -159,9 +178,19 @@ impl Tabs {
                     }
                     self.activate(id);
                 }
-                None => {
-                    self.open(path.clone(), page.unwrap_or(0));
-                }
+                None => match page {
+                    Some(p) => {
+                        self.open_with_view(path.clone(), p, None);
+                    }
+                    None => match remembered(path) {
+                        Some((p, v)) => {
+                            self.open_with_view(path.clone(), p, v);
+                        }
+                        None => {
+                            self.open(path.clone(), 0);
+                        }
+                    },
+                },
             }
         }
     }
@@ -878,9 +907,13 @@ mod tests {
         let mut tabs = Tabs::default();
         let a = tabs.open(PathBuf::from("a.pdf"), 5);
         tabs.open(PathBuf::from("b.pdf"), 0);
-        tabs.launch(&[PathBuf::from("a.pdf")], None);
+        tabs.launch(&[PathBuf::from("a.pdf")], None, |_| None);
         assert_eq!(tabs.active().map(|tab| (tab.id, tab.page)), Some((a, 5)));
-        tabs.launch(&[PathBuf::from("c.pdf"), PathBuf::from("a.pdf")], Some(2));
+        tabs.launch(
+            &[PathBuf::from("c.pdf"), PathBuf::from("a.pdf")],
+            Some(2),
+            |_| None,
+        );
         assert_eq!(tabs.all().len(), 3);
         assert_eq!(tabs.active().map(|tab| (tab.id, tab.page)), Some((a, 2)));
         assert_eq!(
@@ -888,6 +921,31 @@ mod tests {
                 .map(|tab| tab.page),
             Some(2)
         );
+    }
+
+    #[test]
+    fn a_launch_restores_remembered_position_unless_explicit_page_overrides() {
+        let mut tabs = Tabs::default();
+        let saved_view = r#"{"page":14,"across":0.0,"down":0.5,"fit":"width","zoom":1.25,"layout":"single","paged":false,"rtl":false,"rotation":0}"#;
+        let lookup = |p: &Path| {
+            if p == Path::new("book.pdf") || p == Path::new("manual.pdf") {
+                Some((14, Some(saved_view.to_owned())))
+            } else {
+                None
+            }
+        };
+
+        // Without explicit --page, launch restores remembered page and full SavedView JSON.
+        tabs.launch(&[PathBuf::from("book.pdf")], None, lookup);
+        let book = tabs.active().expect("book tab");
+        assert_eq!(book.page, 14);
+        assert_eq!(book.view.as_deref(), Some(saved_view));
+
+        // With explicit --page, launch overrides remembered position and starts without stale view.
+        tabs.launch(&[PathBuf::from("manual.pdf")], Some(3), lookup);
+        let manual = tabs.active().expect("manual tab");
+        assert_eq!(manual.page, 3);
+        assert_eq!(manual.view, None);
     }
 
     #[test]

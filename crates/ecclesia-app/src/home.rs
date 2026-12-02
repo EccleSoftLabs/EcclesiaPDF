@@ -707,12 +707,12 @@ pub(crate) fn home_page(
         });
         if let Some(file) = first {
             home_open.set(false);
-            tabs.open_at(file.path, file.page);
+            tabs.open_recent(file.path);
         }
     };
-    let open_recent_file = move |path: PathBuf, page: usize| {
+    let open_recent_file = move |path: PathBuf, _page: usize| {
         home_open.set(false);
-        tabs.open_at(path, page);
+        tabs.open_recent(path);
     };
     on_key("enter", move |_| {
         if let Some(sel) = selected_path.get_untracked()
@@ -2379,6 +2379,7 @@ mod tests {
             total_pages: 42,
             open_count,
             completed,
+            view: None,
         }
     }
 

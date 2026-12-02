@@ -89,10 +89,12 @@ fn chrome_navigation_and_dialog_shortcuts_all_work() {
     app.wait_for("label:Pages")
         .expect("left rail restores on F12");
 
-    app.press_key("shift+f12").expect("Shift+F12 opens Outline");
-    app.wait_for("text:Outline").expect("Outline drawer opens");
     app.press_key("shift+f12")
-        .expect("Shift+F12 closes Outline");
+        .expect("Shift+F12 opens Bookmarks");
+    app.wait_for("text:Bookmarks")
+        .expect("Bookmarks drawer opens");
+    app.press_key("shift+f12")
+        .expect("Shift+F12 closes Bookmarks");
 
     app.press_key("mod+alt+b")
         .expect("Ctrl+Alt+B opens Inspector");
@@ -303,7 +305,7 @@ fn present_annotate_write_study_and_pro_pdf_shortcuts_all_work() {
         ("mod+alt+shift+p", "Planner"),
         ("mod+alt+shift+a", "Assignments"),
         ("mod+alt+shift+h", "Handwriting search"),
-        ("mod+alt+shift+k", "Generate outline"),
+        ("mod+alt+shift+k", "Generate bookmarks"),
         ("alt+shift+r", "Ink restyle"),
         ("alt+shift+f", "Ink fill"),
         ("alt+shift+p", "Ink palettes"),

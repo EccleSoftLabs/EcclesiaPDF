@@ -200,7 +200,7 @@ impl<H: Host> PageCanvas<H> {
         let base = a.y0 + a.height() * 0.7;
         host.polyline(&[(a.x0, base, 1.0), (a.x1, base, 1.0)], 0xd7dde5)?;
         for (stroke, color) in &shapes.strokes {
-            host.polyline(stroke, *color)?;
+            host.smooth_polyline_alpha(stroke, *color, 1.0)?;
         }
         Ok(())
     }

@@ -748,7 +748,14 @@ fn swatch_entry(
 
 /// A menu item for command `id`: its label and its shortcut, as the palette shows them.
 pub(crate) fn menu_entry(id: CommandId, select: impl Fn() + 'static) -> MenuItemElement {
+    let destructive = matches!(
+        id,
+        CommandId::Outline(OutlineAction::Delete)
+            | CommandId::Bookmark(crate::bookmarks::BookmarkAction::Delete)
+            | CommandId::Canvas("deleteAnnotations")
+    );
     menu_item()
+        .destructive(destructive)
         .on_select(select)
         .accessibility_label(commands::label_with_shortcut(id))
         .flex_row()
@@ -763,7 +770,13 @@ pub(crate) fn menu_entry(id: CommandId, select: impl Fn() + 'static) -> MenuItem
             text(commands::label(id))
                 .flex_1()
                 .text_size(px(13.0))
-                .text_color(move || theme().popover_foreground),
+                .text_color(move || {
+                    if destructive {
+                        theme().destructive
+                    } else {
+                        theme().popover_foreground
+                    }
+                }),
         )
         .child(
             text(commands::shortcut_label(id))

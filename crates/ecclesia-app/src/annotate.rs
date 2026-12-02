@@ -112,6 +112,18 @@ fn same_placing_tool(a: Placing, b: Placing) -> bool {
     }
 }
 
+/// One pinned comment popup entry scoped to a document path and screen `(left, top)` position.
+#[derive(Debug, Clone, PartialEq)]
+struct PinnedComment {
+    doc_path: std::path::PathBuf,
+    target: Target,
+    screen_pos: (f32, f32),
+}
+
+/// Pinned comment popups that stay visible on screen across scrolling, clicks, and other popups
+/// until unpinned.
+type PinnedCommentsList = Vec<PinnedComment>;
+
 /// Which color channel of a clicked highlight, block highlight, or lasso selection the custom color dialog edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetColorSlot {
@@ -216,6 +228,11 @@ pub(crate) struct AnnotateState {
     popup_comment_open: Signal<bool>,
     /// Whether the inline quick-comment card below the clicked-highlight popup is in edit mode.
     popup_comment_editing: Signal<bool>,
+    /// Pinned comment popups that stay visible on screen across scrolling, clicks, and other popups
+    /// until unpinned.
+    pinned_comments: Signal<PinnedCommentsList>,
+    /// User-dragged page-space top-left positions `(doc_path, target, page_point)` for comment popups.
+    comment_popup_positions: Signal<Vec<(std::path::PathBuf, Target, PagePoint)>>,
 }
 
 impl AnnotateState {
@@ -267,6 +284,8 @@ impl AnnotateState {
             active_markup_tool: signal(selection_popup::ActiveMarkupTool::default()),
             popup_comment_open: signal(false),
             popup_comment_editing: signal(false),
+            pinned_comments: signal(Vec::new()),
+            comment_popup_positions: signal(Vec::new()),
         }
     }
 
@@ -281,6 +300,153 @@ impl AnnotateState {
         self.popup_comment_open.set(false);
         self.popup_comment_editing.set(false);
         self.selection_popup.set(None);
+    }
+
+    /// Current document path key for scoping pinned and dragged comment popups.
+    fn current_doc_path(self) -> Option<std::path::PathBuf> {
+        self.editing.document().map(|doc| doc.path().to_path_buf())
+    }
+
+    /// Most recently observed canvas viewport `(width, height)` in logical pixels (tracked).
+    pub(crate) fn viewport_size(self) -> (f32, f32) {
+        self.last_viewport.get()
+    }
+
+    /// Whether `target` is pinned to stay visible on screen for the current document (tracked).
+    pub(crate) fn is_comment_pinned(self, target: &Target) -> bool {
+        let Some(doc_path) = self.current_doc_path() else {
+            return false;
+        };
+        self.pinned_comments.with(|list| {
+            list.iter()
+                .any(|entry| entry.doc_path == doc_path && &entry.target == target)
+        })
+    }
+
+    /// Pins or unpins `target` on screen for the current document at `screen_pos`. Returns the new pinned state.
+    pub(crate) fn toggle_pin_comment(self, target: &Target, screen_pos: (f32, f32)) -> bool {
+        let Some(doc_path) = self.current_doc_path() else {
+            return false;
+        };
+        let mut now_pinned = false;
+        self.pinned_comments.update(|list| {
+            if let Some(idx) = list
+                .iter()
+                .position(|entry| entry.doc_path == doc_path && &entry.target == target)
+            {
+                list.remove(idx);
+                now_pinned = false;
+            } else {
+                list.push(PinnedComment {
+                    doc_path: doc_path.clone(),
+                    target: target.clone(),
+                    screen_pos,
+                });
+                now_pinned = true;
+            }
+        });
+        now_pinned
+    }
+
+    /// Updates the saved screen `(left, top)` position of an already-pinned comment popup.
+    pub(crate) fn set_pinned_comment_screen_pos(self, target: &Target, screen_pos: (f32, f32)) {
+        let Some(doc_path) = self.current_doc_path() else {
+            return;
+        };
+        self.pinned_comments.update(|list| {
+            if let Some(entry) = list
+                .iter_mut()
+                .find(|entry| entry.doc_path == doc_path && &entry.target == target)
+            {
+                entry.screen_pos = screen_pos;
+            }
+        });
+    }
+
+    /// Returns all pinned comment targets and their screen `(left, top)` positions for the active document (tracked).
+    pub(crate) fn pinned_comments_for_current_doc(self) -> Vec<(Target, (f32, f32))> {
+        let Some(doc_path) = self.current_doc_path() else {
+            return Vec::new();
+        };
+        self.pinned_comments.with(|list| {
+            list.iter()
+                .filter(|entry| entry.doc_path == doc_path)
+                .map(|entry| (entry.target.clone(), entry.screen_pos))
+                .collect()
+        })
+    }
+
+    /// Returns the user-dragged page-space top-left position for `target`'s comment popup (tracked).
+    pub(crate) fn comment_popup_pos(self, target: &Target) -> Option<PagePoint> {
+        let doc_path = self.current_doc_path()?;
+        self.comment_popup_positions.with(|list| {
+            list.iter()
+                .find(|(path, item, _)| *path == doc_path && item == target)
+                .map(|(_, _, pt)| *pt)
+        })
+    }
+
+    /// Saves or clears a user-dragged page-space top-left position for `target`'s comment popup.
+    pub(crate) fn set_comment_popup_pos(self, target: &Target, pos: Option<PagePoint>) {
+        let Some(doc_path) = self.current_doc_path() else {
+            return;
+        };
+        self.comment_popup_positions.update(|list| {
+            list.retain(|(path, item, _)| !(*path == doc_path && item == target));
+            if let Some(pt) = pos {
+                list.push((doc_path.clone(), target.clone(), pt));
+            }
+        });
+    }
+
+    /// Maps `target`'s saved dragged position (if any) into clamped logical viewport `(left, top)`.
+    pub(crate) fn dragged_screen_pos_for_comment(
+        self,
+        target: &Target,
+        width: f32,
+        est_height: f32,
+        view_w: f32,
+        view_h: f32,
+    ) -> Option<(f32, f32)> {
+        let pt = self.comment_popup_pos(target)?;
+        let (_, to_screen, _, _) = self
+            .page_maps
+            .with(|maps| maps.iter().find(|(p, ..)| *p == target.page).copied())?;
+        let (sx, sy) = to_screen.apply(pt);
+        let margin = 8.0_f32;
+        let max_left = (view_w - width - margin).max(margin);
+        let max_top = (view_h - est_height - margin).max(margin);
+        Some((sx.clamp(margin, max_left), sy.clamp(margin, max_top)))
+    }
+
+    /// Converts a logical viewport top-left `(screen_x, screen_y)` back into PDF page points on `page`.
+    pub(crate) fn invert_comment_popup_pos(
+        self,
+        page: usize,
+        screen_x: f32,
+        screen_y: f32,
+    ) -> Option<PagePoint> {
+        let (_, to_screen, _, _) = self
+            .page_maps
+            .with_untracked(|maps| maps.iter().find(|(p, ..)| *p == page).copied())?;
+        callout::invert_to_screen(to_screen, screen_x, screen_y)
+    }
+
+    /// Removes any pinned state and dragged position recorded for `target` on the current document.
+    pub(crate) fn prune_comment_popup_state(self, target: &Target) {
+        let Some(doc_path) = self.current_doc_path() else {
+            return;
+        };
+        self.pinned_comments.update(|list| {
+            list.retain(|entry| !(entry.doc_path == doc_path && &entry.target == target));
+        });
+        self.comment_popup_positions
+            .update(|list| list.retain(|(path, item, _)| !(*path == doc_path && item == target)));
+    }
+
+    /// Whether the current document is editable (tracked via edit revision).
+    pub(crate) fn can_edit_document(self) -> bool {
+        self.editing.can_edit()
     }
 
     /// Snapshot of currently visible page transforms `(page, to_screen, page_w, page_h)` (tracked).
@@ -372,6 +538,9 @@ impl AnnotateState {
         if let Some(anchor) = anchor {
             self.selection_popup.set(Some(anchor));
         }
+        // Disarm any active placement tool so saving or dismissing the card never places a stray
+        // note/textbox or opens the right Inspector sidebar unexpectedly.
+        self.placing.set(None);
         self.popup_comment_editing.set(edit_mode);
         self.popup_comment_open.set(true);
     }
@@ -395,7 +564,9 @@ impl AnnotateState {
 
     /// Opens or closes the inline quick-comment card below the clicked-highlight popup.
     pub(crate) fn set_popup_comment_open(self, open: bool) {
-        if !open {
+        if open {
+            self.placing.set(None);
+        } else {
             self.popup_comment_editing.set(false);
         }
         self.popup_comment_open.set(open);
@@ -406,6 +577,11 @@ impl AnnotateState {
         self.popup_comment_editing.get()
     }
 
+    /// Whether an inline note editor is open in the page margin column (tracked).
+    pub(crate) fn is_margin_noting(self) -> bool {
+        self.margin_shown() && self.noting.with(Option::is_some)
+    }
+
     /// Switches the inline quick-comment card between clean reading mode (`false`) and edit mode (`true`).
     pub(crate) fn set_popup_comment_editing(self, editing: bool) {
         self.popup_comment_editing.set(editing);
@@ -414,6 +590,93 @@ impl AnnotateState {
     /// Configured margin comment icon size in logical DIPs (tracked).
     pub(crate) fn margin_icon_size(self) -> f32 {
         callout::margin_icon_size(self.live)
+    }
+
+    /// Configured maximum zoom multiplier for comment icons and comment popups (tracked, default `2.0x`).
+    pub(crate) fn comment_max_zoom_scale(self) -> f32 {
+        callout::comment_max_zoom_scale(self.live)
+    }
+
+    /// Returns the live `ToScreen` scale (logical UI pixels per PDF point) for `page` when visible,
+    /// falling back to the first visible page's scale when `page` is scrolled out of view (tracked).
+    pub(crate) fn page_scale_for(self, page: usize) -> Option<f32> {
+        self.page_maps.with(|maps| {
+            maps.iter()
+                .find(|(p, ..)| *p == page)
+                .or_else(|| maps.first())
+                .map(|&(_, to_screen, ..)| {
+                    let [a, b, ..] = to_screen.m;
+                    a.hypot(b)
+                })
+        })
+    }
+
+    /// Computes live zoom-scaled inline comment popup geometry for `page` inside a `view_w` viewport (tracked).
+    pub(crate) fn comment_popup_metrics(
+        self,
+        page: usize,
+        view_w: f32,
+    ) -> callout::CommentPopupMetrics {
+        callout::compute_comment_popup_metrics(
+            callout::comment_popup_font_pt(self.live),
+            callout::comment_popup_width(self.live),
+            callout::comment_popup_scale_with_zoom(self.live),
+            callout::comment_max_zoom_scale(self.live),
+            self.page_scale_for(page),
+            view_w,
+        )
+    }
+
+    /// Recomputes a live screen anchor for `annotation` from current `page_maps` so open comment
+    /// popups follow the highlight/icon cleanly as the user zooms or scrolls (tracked).
+    pub(crate) fn live_anchor_for_annotation(
+        self,
+        annotation: &Annotation,
+        fallback: &selection_popup::SelectionPopupAnchor,
+    ) -> selection_popup::SelectionPopupAnchor {
+        let Some((_, to_screen, _, _)) = self
+            .page_maps
+            .with(|maps| maps.iter().find(|(p, ..)| *p == annotation.page).copied())
+        else {
+            return fallback.clone();
+        };
+        let Some(bounds) = edit::bounds(annotation) else {
+            return fallback.clone();
+        };
+        let (x, top_y, bottom_y) = if let Some(custom) = annotation.icon_pos {
+            let (sx, sy) = to_screen.apply(custom);
+            (sx, sy - 16.0, sy + 16.0)
+        } else {
+            let corners = [
+                to_screen.apply(PagePoint {
+                    x: bounds.x0,
+                    y: bounds.y0,
+                }),
+                to_screen.apply(PagePoint {
+                    x: bounds.x1,
+                    y: bounds.y0,
+                }),
+                to_screen.apply(PagePoint {
+                    x: bounds.x0,
+                    y: bounds.y1,
+                }),
+                to_screen.apply(PagePoint {
+                    x: bounds.x1,
+                    y: bounds.y1,
+                }),
+            ];
+            let left = corners.iter().map(|p| p.0).reduce(f32::min).unwrap_or(0.0);
+            let right = corners.iter().map(|p| p.0).reduce(f32::max).unwrap_or(0.0);
+            let top = corners.iter().map(|p| p.1).reduce(f32::min).unwrap_or(0.0);
+            let bottom = corners.iter().map(|p| p.1).reduce(f32::max).unwrap_or(0.0);
+            ((left + right) * 0.5, top, bottom)
+        };
+        selection_popup::SelectionPopupAnchor {
+            x,
+            top_y,
+            bottom_y,
+            ..fallback.clone()
+        }
     }
 
     /// Configured comment icon pack (tracked; defaults to [`callout::CommentIconPack::Tango`]).
@@ -1023,6 +1286,7 @@ impl AnnotateState {
 
     /// Writes `comment` into `target`'s note contents as one undoable edit.
     pub(crate) fn save_annotation_comment(self, target: &Target, comment: &str) {
+        self.placing.set(None);
         self.change_target(target, t!("note.edit"), |annotation| {
             notes::write(annotation, comment)
         });
@@ -1129,6 +1393,7 @@ impl AnnotateState {
             if untracked(|| self.noting.get()).is_some_and(|noting| noting.target == *target) {
                 self.noting.set(None);
             }
+            self.prune_comment_popup_state(target);
             self.clear_selection();
             self.dismiss_selection_popup();
         }

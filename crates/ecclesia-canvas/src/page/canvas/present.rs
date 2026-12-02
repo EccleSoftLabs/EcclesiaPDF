@@ -562,7 +562,7 @@ impl<H: Host> PageCanvas<H> {
                 })
                 .collect();
             for (pts, rgb, alpha) in &strokes {
-                self.host.polyline_alpha(pts, *rgb, *alpha)?;
+                self.host.smooth_polyline_alpha(pts, *rgb, *alpha)?;
             }
         }
 
@@ -651,7 +651,7 @@ impl<H: Host> PageCanvas<H> {
             })
             .collect();
         for (pts, rgb) in &strokes {
-            self.host.polyline(pts, *rgb)?;
+            self.host.smooth_polyline_alpha(pts, *rgb, 1.0)?;
         }
         Ok(())
     }
@@ -841,7 +841,9 @@ impl<H: Host> PageCanvas<H> {
                         })
                         .collect();
                     match with.blend {
-                        Blend::Normal => self.host.polyline(&points, with.color)?,
+                        Blend::Normal => {
+                            self.host.smooth_polyline_alpha(&points, with.color, 1.0)?
+                        }
                         Blend::Multiply => {
                             self.host
                                 .highlight(&segment_quads(&points), with.color, wash)?;

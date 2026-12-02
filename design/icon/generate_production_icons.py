@@ -9,22 +9,185 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
 import io
+import os
 import struct
 import sys
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+import cairocffi
 import cairosvg
+import cairosvg.parser
+import cairosvg.surface
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import zopfli.zlib as _zopfli_zlib
+except ImportError:  # pragma: no cover - optional extra compression
+    _zopfli_zlib = None
 
 REPO = Path(r"C:\dev\EcclesiaPDF")
 sys.path.insert(0, str(REPO / "design" / "icon"))
 from render_svg_explorations import (  # noqa: E402
     app_svg_gnome_unione_stack,
     app_svg_tango_unione,
-    inscribed_name_card_svg,
 )
+
+
+class _VectorTextContext(cairocffi.Context):
+    """Converts SVG <text> fills to true vector glyph outlines so Cairo renders crisp grayscale
+    anti-aliasing instead of Windows GDI ClearType RGB subpixel fringes."""
+
+    def show_text(self, text: str) -> None:
+        self.text_path(text)
+        self.fill()
+
+
+class _CrispPNGSurface(cairosvg.surface.PNGSurface):
+    def set_context_size(self, width, height, viewbox, tree) -> None:
+        self.context = _VectorTextContext(self.cairo)
+        self.context.scale(self.device_units_per_user_units, self.device_units_per_user_units)
+        self.context.set_antialias(cairocffi.ANTIALIAS_BEST)
+        super().set_context_size(width, height, viewbox, tree)
+
+
+def render_crisp_svg(svg_text: str, size: int) -> Image.Image:
+    """Renders SVG at exact pixel size with vector-path text and ANTIALIAS_BEST (zero ClearType fringes)."""
+    tree = cairosvg.parser.Tree(bytestring=svg_text.encode("utf-8"))
+    out = io.BytesIO()
+    surf = _CrispPNGSurface(tree, out, dpi=96, output_width=size, output_height=size)
+    surf.finish()
+    return Image.open(io.BytesIO(out.getvalue())).convert("RGBA")
+
+
+def _png_chunk(ctype: bytes, cdata: bytes) -> bytes:
+    return struct.pack(">I", len(cdata)) + ctype + cdata + struct.pack(">I", zlib.crc32(ctype + cdata) & 0xFFFFFFFF)
+
+
+def _zopfli_recompress_png(png_bytes: bytes, iterations: int = 5) -> bytes:
+    """Losslessly recompresses a PNG's IDAT stream with zopfli if available."""
+    if _zopfli_zlib is None or iterations <= 0 or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return png_bytes
+    pos = 8
+    kept_before: list[bytes] = []
+    idat_parts: list[bytes] = []
+    kept_after: list[bytes] = []
+    seen_idat = False
+    while pos < len(png_bytes):
+        length = struct.unpack_from(">I", png_bytes, pos)[0]
+        ctype = png_bytes[pos + 4 : pos + 8]
+        cdata = png_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IDAT":
+            seen_idat = True
+            idat_parts.append(cdata)
+        elif ctype in (b"IHDR", b"PLTE", b"tRNS", b"IEND"):
+            ch = _png_chunk(ctype, cdata)
+            (kept_after if seen_idat else kept_before).append(ch)
+    orig_idat = b"".join(idat_parts)
+    raw_scanlines = zlib.decompress(orig_idat)
+    z_idat = _zopfli_zlib.compress(raw_scanlines, numiterations=iterations)
+    best_idat = z_idat if len(z_idat) < len(orig_idat) else orig_idat
+    out = b"\x89PNG\r\n\x1a\n" + b"".join(kept_before) + _png_chunk(b"IDAT", best_idat) + b"".join(kept_after)
+    return out if len(out) < len(png_bytes) else png_bytes
+
+
+def _optimize_palette_png(q_im: Image.Image, zopfli_iters: int = 0) -> bytes:
+    """Writes a pixel-exact indexed PNG stripping unused PLTE slots, sorting translucent entries
+    first to minimize tRNS, testing PNG scanline filters (None/Sub/Up), and optionally using zopfli."""
+    arr = np.array(q_im, dtype=np.uint8)
+    h, w = arr.shape
+    raw_pal = q_im.getpalette(rawmode="RGBA")
+    if raw_pal is None:
+        rgb_pal = q_im.getpalette() or []
+        rgba_pal = [(rgb_pal[i], rgb_pal[i + 1], rgb_pal[i + 2], 255) for i in range(0, len(rgb_pal), 3)]
+        trns = q_im.info.get("transparency")
+        if isinstance(trns, bytes):
+            for i, a in enumerate(trns):
+                if i < len(rgba_pal):
+                    r, g, b, _ = rgba_pal[i]
+                    rgba_pal[i] = (r, g, b, a)
+    else:
+        rgba_pal = [(raw_pal[i], raw_pal[i + 1], raw_pal[i + 2], raw_pal[i + 3]) for i in range(0, len(raw_pal), 4)]
+
+    used_list = list(np.unique(arr))
+    used_list.sort(
+        key=lambda idx: (
+            0 if rgba_pal[idx][3] < 255 else 1,
+            rgba_pal[idx][3],
+            0.299 * rgba_pal[idx][0] + 0.587 * rgba_pal[idx][1] + 0.114 * rgba_pal[idx][2],
+        )
+    )
+
+    remap = np.zeros(256, dtype=np.uint8)
+    new_pal: list[tuple[int, int, int, int]] = []
+    for new_i, old_i in enumerate(used_list):
+        remap[old_i] = new_i
+        new_pal.append(rgba_pal[old_i])
+    remapped = remap[arr]
+
+    bit_depth = 4 if len(new_pal) <= 16 else 8
+    if bit_depth == 4:
+        w_pad = (w + 1) // 2
+        out_m = np.zeros((h, w_pad + 1), dtype=np.uint8)
+        m2 = np.pad(remapped, ((0, 0), (0, 1))) if (w % 2 == 1) else remapped
+        out_m[:, 1:] = (m2[:, 0::2] << 4) | m2[:, 1::2]
+        candidates_raw = [out_m.tobytes()]
+    else:
+        none_m = np.zeros((h, w + 1), dtype=np.uint8)
+        none_m[:, 1:] = remapped
+        sub_m = np.zeros((h, w + 1), dtype=np.uint8)
+        sub_m[:, 0] = 1
+        sub_m[:, 1] = remapped[:, 0]
+        sub_m[:, 2:] = (remapped[:, 1:].astype(np.int16) - remapped[:, :-1].astype(np.int16)) & 0xFF
+        up_m = np.zeros((h, w + 1), dtype=np.uint8)
+        up_m[:, 0] = 2
+        up_m[0, 1:] = remapped[0]
+        up_m[1:, 1:] = (remapped[1:].astype(np.int16) - remapped[:-1].astype(np.int16)) & 0xFF
+        candidates_raw = [none_m.tobytes(), sub_m.tobytes(), up_m.tobytes()]
+
+    best_raw = min(candidates_raw, key=lambda r: len(zlib.compress(r, 9)))
+    idat_std = zlib.compress(best_raw, 9)
+    if _zopfli_zlib is not None and zopfli_iters > 0:
+        idat_z = _zopfli_zlib.compress(best_raw, numiterations=zopfli_iters)
+        idat_data = idat_z if len(idat_z) < len(idat_std) else idat_std
+    else:
+        idat_data = idat_std
+
+    ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, 3, 0, 0, 0)
+    plte = bytes(c for r, g, b, _ in new_pal for c in (r, g, b))
+    alphas = [a for _, _, _, a in new_pal]
+    while alphas and alphas[-1] == 255:
+        alphas.pop()
+
+    parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr), _png_chunk(b"PLTE", plte)]
+    if alphas:
+        parts.append(_png_chunk(b"tRNS", bytes(alphas)))
+    parts.append(_png_chunk(b"IDAT", idat_data))
+    parts.append(_png_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def encode_optimized_png(im: Image.Image, quantize_colors: int | None = 128, zopfli_iters: int = 5) -> bytes:
+    """Encodes an RGBA image as the smallest crisp PNG (palette-optimized when smaller than lossless RGBA)."""
+    buf_rgba = io.BytesIO()
+    im.save(buf_rgba, format="PNG", compress_level=9, optimize=True)
+    rgba_std = buf_rgba.getvalue()
+    if quantize_colors is not None:
+        q = im.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+        pal_std = _optimize_palette_png(q, zopfli_iters=0)
+        if len(pal_std) < len(rgba_std):
+            if zopfli_iters > 0:
+                pal_z = _optimize_palette_png(q, zopfli_iters=zopfli_iters)
+                return pal_z if len(pal_z) < len(pal_std) else pal_std
+            return pal_std
+    if zopfli_iters > 0:
+        return _zopfli_recompress_png(rgba_std, iterations=zopfli_iters)
+    return rgba_std
 
 
 @dataclass(frozen=True)
@@ -162,6 +325,35 @@ def center_glyph_svg(kind: str, cx: float, cy: float, s: float, shadow: str) -> 
     )
 
 
+def inscribed_name_card_vector_svg(style: str, accent: str) -> str:
+    """Pure-vector inscribed 'Ecclesia PDF' header nameplate with layered vector drop shadow
+    (zero <feDropShadow> filters so rendering is 100% crisp vector math at every DPI)."""
+    if style == "gnome":
+        return f"""
+        <g>
+          <rect x="14.5" y="9.2" width="77" height="19.5" rx="5.2" fill="#141820" opacity="0.10"/>
+          <rect x="15.0" y="8.4" width="76" height="19" rx="4.7" fill="#141820" opacity="0.16"/>
+          <rect x="15" y="7" width="76" height="19" rx="4.5" fill="#ffffff" stroke="#5e5c64" stroke-width="2.1"/>
+          <rect x="16.7" y="8.7" width="72.6" height="15.6" rx="3.0" fill="url(#card-sheen)"/>
+          <circle cx="23.5" cy="16.5" r="3.9" fill="{accent}"/>
+          <path d="M23.5,13.7 L25.2,16.8 L23.5,19.3 L21.8,16.8 Z" fill="#ffffff"/>
+          <text x="30.2" y="20.3" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="9.9" fill="#1c1f24" letter-spacing="-0.25">Ecclesia PDF</text>
+        </g>
+        """
+    return f"""
+    <g>
+      <rect x="14.0" y="9.3" width="77.5" height="20.5" rx="5.8" fill="#141820" opacity="0.11"/>
+      <rect x="14.5" y="8.5" width="76.5" height="20" rx="5.2" fill="#141820" opacity="0.18"/>
+      <rect x="14.5" y="7" width="76.5" height="20" rx="5" fill="#ffffff" stroke="#555753" stroke-width="2.3"/>
+      <rect x="16.4" y="8.9" width="72.7" height="16.2" rx="3.2" fill="url(#card-sheen)"/>
+      <path d="M16.4,12 C16.4,9.5 18.4,8.9 20.4,8.9 L85.1,8.9 C87.1,8.9 89.1,9.5 89.1,12 L89.1,16.5 C69,14 39,19 16.4,17 Z" fill="#ffffff" opacity="0.62"/>
+      <circle cx="23.5" cy="17" r="4.2" fill="{accent}" stroke="#2e3436" stroke-width="0.9"/>
+      <path d="M23.5,14.0 L25.3,17.2 L23.5,19.8 L21.7,17.2 Z" fill="#ffffff"/>
+      <text x="30.4" y="20.7" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="10.0" fill="#111418" letter-spacing="-0.25">Ecclesia PDF</text>
+    </g>
+    """
+
+
 def make_prod_filetype_svg(spec: ProdFtSpec, style: str) -> str:
     """Generates pure vector SVG (viewBox 0 0 128 128) for T3, T1, T4, G1, or G2 with tightened 'Ecclesia PDF' card."""
     is_gnome = style.startswith("g")
@@ -185,15 +377,14 @@ def make_prod_filetype_svg(spec: ProdFtSpec, style: str) -> str:
     accent = spec.g_footer if is_gnome else spec.t_footer
     defs = f"""
     <defs>
-      <filter id="soft-sh" x="-15%" y="-15%" width="130%" height="135%">
-        <feDropShadow dx="0" dy="2.5" stdDeviation="2.5" flood-color="#141820" flood-opacity="0.28"/>
-      </filter>
-      <filter id="orb-sh" x="-20%" y="-20%" width="140%" height="145%">
-        <feDropShadow dx="0.5" dy="2.5" stdDeviation="2.2" flood-color="#101624" flood-opacity="0.32"/>
-      </filter>
       <radialGradient id="gnd-sh" cx="50%" cy="50%" r="50%">
         <stop offset="0%" stop-color="#12161e" stop-opacity="0.38"/>
         <stop offset="100%" stop-color="#12161e" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="orb-sh-grad" cx="50%" cy="50%" r="50%">
+        <stop offset="66%" stop-color="#101624" stop-opacity="0.34"/>
+        <stop offset="85%" stop-color="#101624" stop-opacity="0.14"/>
+        <stop offset="100%" stop-color="#101624" stop-opacity="0"/>
       </radialGradient>
       <linearGradient id="paper-tango" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="#ffffff"/>
@@ -236,16 +427,18 @@ def make_prod_filetype_svg(spec: ProdFtSpec, style: str) -> str:
         parts.append('<ellipse cx="64" cy="118.5" rx="48" ry="6.5" fill="url(#gnd-sh)"/>')
         parts.append(f'<path d="{paper_path}" fill="url(#paper-tango)" stroke="{spec.t_dark}" stroke-width="2.4" stroke-linejoin="round"/>')
         parts.append(f'<path d="{inner_path}" fill="none" stroke="#ffffff" stroke-width="1.6" opacity="0.9"/>')
-        parts.append('<g opacity="0.22" stroke="#6c737c" stroke-width="2.2" stroke-linecap="round">')
+        parts.append('<g opacity="0.28" stroke="#6c737c" stroke-width="2.2" stroke-linecap="round">')
         for y_ln in (34, 43, 52, 61, 70):
             parts.append(f'<line x1="31" y1="{y_ln}" x2="{84 if y_ln == 34 else 97}" y2="{y_ln}"/>')
         parts.append('</g>')
         parts.append(f'<polygon points="{px1-fold},{py0+fold+3.5} {px1},{py0+fold+3.5} {px1-fold},{py0+4}" fill="#1a202c" opacity="0.16"/>')
         parts.append(f'<polygon points="{px1-fold},{py0} {px1},{py0+fold} {px1-fold},{py0+fold}" fill="#eceee9" stroke="{spec.t_dark}" stroke-width="2.0" stroke-linejoin="round"/>')
     else:
-        parts.append(f'<path d="{paper_path}" transform="translate(0,4.5)" fill="#b8b6b0" filter="url(#soft-sh)"/>')
+        parts.append('<ellipse cx="64" cy="119.5" rx="46" ry="5.5" fill="url(#gnd-sh)" opacity="0.72"/>')
+        parts.append(f'<path d="{paper_path}" transform="translate(0,5.6)" fill="#141820" opacity="0.13"/>')
+        parts.append(f'<path d="{paper_path}" transform="translate(0,4.2)" fill="#b8b6b0"/>')
         parts.append(f'<path d="{paper_path}" fill="url(#paper-gnome)" stroke="#8e8c86" stroke-width="1.8" stroke-linejoin="round"/>')
-        parts.append('<g fill="#d5d3cd">')
+        parts.append('<g fill="#cbc9c2">')
         for i, y_ln in enumerate((30, 39, 48, 57, 66, 75)):
             rw = 52 if i == 0 else 68
             parts.append(f'<rect x="31" y="{y_ln}" width="{rw}" height="3.2" rx="1.6"/>')
@@ -257,21 +450,20 @@ def make_prod_filetype_svg(spec: ProdFtSpec, style: str) -> str:
     orb_cy = 57.5
     if not is_gnome:
         orb_r = 24.5 if is_t4 else 23.0
-        parts.append('<g filter="url(#orb-sh)">')
+        parts.append(f'<circle cx="64.6" cy="{orb_cy + 2.6}" r="{orb_r + 3.8}" fill="url(#orb-sh-grad)"/>')
         parts.append(f'<circle cx="64" cy="{orb_cy}" r="{orb_r}" fill="url(#orb-grad)" stroke="{spec.t_dark}" stroke-width="2.0"/>')
         parts.append(f'<circle cx="64" cy="{orb_cy}" r="{orb_r - 2.0}" fill="none" stroke="#ffffff" stroke-width="1.2" opacity="0.55"/>')
         parts.append(f'<ellipse cx="64" cy="{orb_cy - 8.2}" rx="{orb_r * 0.72:.1f}" ry="{orb_r * 0.44:.1f}" fill="url(#orb-gloss)"/>')
-        parts.append('</g>')
         parts.append(center_glyph_svg(spec.glyph, 64.0, orb_cy + 0.5, 1.02 if is_t4 else 0.96, spec.t_dark))
     elif is_g1:
         r_g = 22.0
-        parts.append(f'<circle cx="64" cy="{orb_cy + 1.5}" r="{r_g}" fill="#000000" opacity="0.14"/>')
+        parts.append(f'<circle cx="64" cy="{orb_cy + 1.8}" r="{r_g}" fill="#000000" opacity="0.16"/>')
         parts.append(f'<circle cx="64" cy="{orb_cy}" r="{r_g}" fill="url(#g-disc)"/>')
         parts.append(center_glyph_svg(spec.glyph, 64.0, orb_cy + 0.5, 0.94, spec.g_footer))
     else:  # g2: GNOME rounded-square tile emblem + flush matte footer band
         box = 41.0
         bx, by = 64.0 - box / 2.0, orb_cy - box / 2.0
-        parts.append(f'<rect x="{bx:.1f}" y="{by + 1.5:.1f}" width="{box:.1f}" height="{box:.1f}" rx="8.5" fill="#000000" opacity="0.14"/>')
+        parts.append(f'<rect x="{bx:.1f}" y="{by + 1.8:.1f}" width="{box:.1f}" height="{box:.1f}" rx="8.5" fill="#000000" opacity="0.16"/>')
         parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{box:.1f}" height="{box:.1f}" rx="8.5" fill="url(#g-disc)"/>')
         parts.append(center_glyph_svg(spec.glyph, 64.0, orb_cy + 0.5, 0.94, spec.g_footer))
 
@@ -303,8 +495,8 @@ def make_prod_filetype_svg(spec: ProdFtSpec, style: str) -> str:
         parts.append(f'<path d="{paper_path}" fill="none" stroke="{border_col}" stroke-width="{border_w}" stroke-linejoin="round"/>')
         parts.append(f'<text x="64" y="{band_y + 20.8:.1f}" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="{fs:.1f}" fill="#ffffff" letter-spacing="0.4">{spec.label}</text>')
 
-    # 4. Tightened "Ecclesia PDF" inscribed header card (Version B)
-    parts.append(inscribed_name_card_svg("gnome" if is_gnome else "tango", accent))
+    # 4. Tightened "Ecclesia PDF" inscribed header card (pure vector drop shadow)
+    parts.append(inscribed_name_card_vector_svg("gnome" if is_gnome else "tango", accent))
     parts.append("</svg>")
     return "".join(parts)
 
@@ -314,23 +506,42 @@ def write_png_ico(
     out_ico: Path,
     sizes: tuple[int, ...],
     quantize_colors: int | None = 40,
+    crisp_vector_text: bool = False,
+    optimize_palette: bool = False,
+    zopfli_iters: int = 0,
 ) -> int:
     """Writes a multi-resolution Windows .ico with crisp PNG-compressed entries (supported by Windows Vista+ and Explorer).
     Returns file size in bytes."""
     entries: list[tuple[int, bytes]] = []
     for sz in sizes:
-        png_bytes = cairosvg.svg2png(bytestring=svg_text.encode("utf-8"), output_width=sz, output_height=sz)
-        im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-        buf_rgba = io.BytesIO()
-        im.save(buf_rgba, format="PNG", compress_level=9, optimize=True)
-        best = buf_rgba.getvalue() if len(buf_rgba.getvalue()) < len(png_bytes) else png_bytes
-        if quantize_colors is not None:
-            q = im.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-            buf_q = io.BytesIO()
-            q.save(buf_q, format="PNG", compress_level=9, optimize=True)
-            cand = buf_q.getvalue()
-            if len(cand) < len(best):
-                best = cand
+        if crisp_vector_text:
+            im = render_crisp_svg(svg_text, sz)
+            if optimize_palette:
+                best = encode_optimized_png(im, quantize_colors=quantize_colors, zopfli_iters=zopfli_iters)
+            else:
+                buf_rgba = io.BytesIO()
+                im.save(buf_rgba, format="PNG", compress_level=9, optimize=True)
+                best = buf_rgba.getvalue()
+                if quantize_colors is not None:
+                    q = im.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                    buf_q = io.BytesIO()
+                    q.save(buf_q, format="PNG", compress_level=9, optimize=True)
+                    cand = buf_q.getvalue()
+                    if len(cand) < len(best):
+                        best = cand
+        else:
+            png_bytes = cairosvg.svg2png(bytestring=svg_text.encode("utf-8"), output_width=sz, output_height=sz)
+            im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+            buf_rgba = io.BytesIO()
+            im.save(buf_rgba, format="PNG", compress_level=9, optimize=True)
+            best = buf_rgba.getvalue() if len(buf_rgba.getvalue()) < len(png_bytes) else png_bytes
+            if quantize_colors is not None:
+                q = im.quantize(colors=quantize_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                buf_q = io.BytesIO()
+                q.save(buf_q, format="PNG", compress_level=9, optimize=True)
+                cand = buf_q.getvalue()
+                if len(cand) < len(best):
+                    best = cand
         entries.append((sz, best))
 
     # Build ICONDIR + ICONDIRENTRY[] + PNG payloads
@@ -349,6 +560,41 @@ def write_png_ico(
     if not out_ico.exists() or out_ico.read_bytes() != data:
         out_ico.write_bytes(data)
     return len(data)
+
+
+def _generate_filetype_task(args: tuple[str, int, str, str]) -> tuple[str, str, int, bytes]:
+    """Worker for parallel generation of one filetype .ico (+ optional 48x48 UI PNG and 96px QA image)."""
+    style, spec_idx, ft_root_s, preview_dir_s = args
+    spec = SPECS[spec_idx]
+    ft_root = Path(ft_root_s)
+    preview_dir = Path(preview_dir_s)
+    svg = make_prod_filetype_svg(spec, style)
+    ico_path = ft_root / style / f"{spec.id}.ico"
+    # Full Windows HiDPI frame set: 16, 24, 32, 48, 64, 256 (crisp at 100%/125%/150%/175%/200% DPI).
+    # 128-color FASTOCTREE + minimal PLTE/tRNS + zopfli keeps all 75 icons ~532 KB in LZX:21 CAB.
+    sz_b = write_png_ico(
+        svg,
+        ico_path,
+        (16, 24, 32, 48, 64, 256),
+        quantize_colors=128,
+        crisp_vector_text=True,
+        optimize_palette=True,
+        zopfli_iters=5,
+    )
+
+    # Save Settings UI 48x48 preview PNGs for PDF, MD, DJVU across all 5 packs
+    if spec.id in ("pdf", "md", "djvu"):
+        p48 = preview_dir / f"{style}-{spec.id}.png"
+        im48 = render_crisp_svg(svg, 48)
+        data48 = encode_optimized_png(im48, quantize_colors=128, zopfli_iters=5)
+        if not p48.exists() or p48.read_bytes() != data48:
+            p48.write_bytes(data48)
+
+    # Render crisp 96px copy for visual QA sheet
+    im96 = render_crisp_svg(svg, 96)
+    buf96 = io.BytesIO()
+    im96.save(buf96, format="PNG")
+    return style, spec.id, sz_b, buf96.getvalue()
 
 
 def main() -> None:
@@ -479,34 +725,21 @@ def main() -> None:
     preview_dir = REPO / "crates" / "ecclesia-app" / "assets" / "icons" / "filetypes"
     preview_dir.mkdir(parents=True, exist_ok=True)
 
-    totals: dict[str, int] = {}
+    totals: dict[str, int] = {s: 0 for s in ("t3", "t1", "t4", "g1", "g2")}
     rendered_imgs: dict[tuple[str, str], Image.Image] = {}
     all_styles = ("t3", "t1", "t4", "g1", "g2")
+    tasks = [
+        (style, idx, str(ft_root), str(preview_dir))
+        for style in all_styles
+        for idx in range(len(SPECS))
+    ]
+    workers = min(len(tasks), max(1, (os.cpu_count() or 4) // 2))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+        for style, spec_id, sz_b, png96 in ex.map(_generate_filetype_task, tasks):
+            totals[style] += sz_b
+            rendered_imgs[(style, spec_id)] = Image.open(io.BytesIO(png96)).convert("RGBA")
     for style in all_styles:
-        total_b = 0
-        for spec in SPECS:
-            svg = make_prod_filetype_svg(spec, style)
-            ico_path = ft_root / style / f"{spec.id}.ico"
-            # Crisp sizes for Explorer including Jumbo 256x256: 16, 32, 48, 256 (Windows scales 256 down to 128 cleanly; 32-color quantized RGBA PNGs keep all 75 icons compact for <= 15 MB MSI)
-            sz_b = write_png_ico(svg, ico_path, (16, 32, 48, 256), quantize_colors=32)
-            total_b += sz_b
-
-            # Save Settings UI 48x48 preview PNGs for PDF, MD, DJVU across all 5 packs
-            if spec.id in ("pdf", "md", "djvu"):
-                p48 = preview_dir / f"{style}-{spec.id}.png"
-                raw48 = cairosvg.svg2png(bytestring=svg.encode("utf-8"), output_width=48, output_height=48)
-                im48 = Image.open(io.BytesIO(raw48)).convert("RGBA")
-                q48 = im48.quantize(colors=64, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-                buf48 = io.BytesIO()
-                q48.save(buf48, format="PNG", compress_level=9, optimize=True)
-                data48 = buf48.getvalue()
-                if not p48.exists() or p48.read_bytes() != data48:
-                    p48.write_bytes(data48)
-
-            # Render 96px copy for visual QA sheet
-            raw96 = cairosvg.svg2png(bytestring=svg.encode("utf-8"), output_width=96, output_height=96)
-            rendered_imgs[(style, spec.id)] = Image.open(io.BytesIO(raw96)).convert("RGBA")
-        totals[style] = total_b
+        total_b = totals[style]
         print(f"WROTE 15 {style.upper()} icons -> {ft_root / style} ({total_b / 1024:.1f} KB / {total_b} bytes)")
     ft_total = sum(totals.values())
     print(f"Filetype packs total (75 icons: T3 + T1 + T4 + G1 + G2): {ft_total / 1024:.1f} KB ({ft_total} bytes)")

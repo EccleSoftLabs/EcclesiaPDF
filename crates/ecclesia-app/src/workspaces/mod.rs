@@ -485,10 +485,10 @@ impl Workspaces {
         match slots.iter().position(|pane| pane.tabs.has_file(&path)) {
             Some(cell) => {
                 panes.focus(cell);
-                slots[cell].tabs.open_at(path, 0);
+                slots[cell].tabs.open_recent(path);
             }
-            // Closed since it was saved: it opens again.
-            None => panes.active().tabs.open_at(path, 0),
+            // Closed since it was saved: it opens again at its remembered reading position.
+            None => panes.active().tabs.open_recent(path),
         }
     }
 

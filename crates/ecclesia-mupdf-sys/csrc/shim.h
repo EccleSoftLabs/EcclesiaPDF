@@ -494,10 +494,17 @@ int ex_html_to_pdf(fz_context *ctx, const char *html, const char *css, float wid
 	ex_error *err);
 /* R.28: lays `html` styled by `css` out across fixed-size pages (`page_w` x `page_h` points, e.g. A4) at `font_size`
  * points with margins, optionally stamping centered `1/n` page footers (styled with `footer_font_family` when
- * non-NULL and non-empty), and returns the multi-page PDF buffer. */
+ * non-NULL and non-empty), and returns the multi-page PDF buffer.
+ * `page_numbers > 0`: buffer pages and stamp `i/n` footers; `page_numbers == 0`: stream uncompressed pages without
+ * footers; `page_numbers < 0`: stream compressed pages without footers (for parallel chunk compilation). */
 int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, float page_w, float page_h,
 	float margin_x, float margin_top, float margin_bottom, float font_size, int page_numbers,
 	const char *footer_font_family, fz_buffer **out, ex_error *err);
+/* Merges an ordered array of in-memory PDF chunks into a single PDF, optionally stamping centered `1/n` footers on
+ * every page (with the footer font embedded once). */
+int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const *chunks, const size_t *chunk_lens,
+	size_t chunk_count, float margin_bottom, int page_numbers, const char *footer_font_family, fz_buffer **out,
+	ex_error *err);
 void ex_buffer_data(fz_context *ctx, fz_buffer *buf, const unsigned char **data, size_t *len);
 void ex_drop_buffer(fz_context *ctx, fz_buffer *buf);
 
