@@ -197,7 +197,7 @@ try {
             Assert-True ($binaries.ContainsKey($b)) "Binary stream '$b' missing"
         }
 
-        # Validate 24-bit BMP Binary streams (BannerSide 164x312, TopBanner 493x58)
+        # Validate BMP Binary streams (BannerSide 164x312, TopBanner 493x58; 8bpp RLE8/indexed or 24bpp RGB)
         function Read-BinaryBytes([string] $binName) {
             $v = Invoke-Com $db 'OpenView' @("SELECT ``Data`` FROM ``Binary`` WHERE ``Name`` = '$binName'")
             [void] (Invoke-Com $v 'Execute')
@@ -216,7 +216,9 @@ try {
             $bw = if ($bmOk) { [BitConverter]::ToInt32($bmp, 18) } else { 0 }
             $bh = if ($bmOk) { [BitConverter]::ToInt32($bmp, 22) } else { 0 }
             $bbpp = if ($bmOk) { [BitConverter]::ToUInt16($bmp, 28) } else { 0 }
-            Assert-True ($bmOk -and $bw -eq $expW -and $bh -eq $expH -and $bbpp -eq 24) "Binary '$bn' must be ${expW}x${expH} 24-bit BMP (got ${bw}x${bh} ${bbpp}bpp)"
+            $bcomp = if ($bmOk) { [BitConverter]::ToInt32($bmp, 30) } else { -1 }
+            $fmtOk = (($bbpp -eq 24 -and $bcomp -eq 0) -or ($bbpp -eq 8 -and ($bcomp -eq 0 -or $bcomp -eq 1)))
+            Assert-True ($bmOk -and $bw -eq $expW -and $bh -eq $expH -and $fmtOk) "Binary '$bn' must be ${expW}x${expH} 8bpp/24bpp BMP (got ${bw}x${bh} ${bbpp}bpp comp=${bcomp})"
         }
 
         # TextStyle, CheckBox, RadioButton, UIText, ActionText, Error
@@ -311,6 +313,7 @@ try {
         foreach ($r in (Read-Table 'CustomAction' @('Action', 'Type'))) { $customActions[$r.Action] = [int]$r.Type }
         Assert-True ($customActions.ContainsKey('RefreshShell') -and $customActions['RefreshShell'] -eq 98) "CustomAction RefreshShell missing or not Type 98"
         Assert-True ($customActions.ContainsKey('OpenDefaultApps') -and $customActions['OpenDefaultApps'] -eq 226) "CustomAction OpenDefaultApps missing or not Type 226 (async, ignore exit)"
+        Assert-True ($customActions.ContainsKey('UncheckDefaultApps') -and $customActions['UncheckDefaultApps'] -eq 51) "CustomAction UncheckDefaultApps missing or not Type 51"
         Assert-True ($customActions.ContainsKey('StopRunningApp') -and $customActions['StopRunningApp'] -eq 98) "CustomAction StopRunningApp missing or not Type 98 (sync, ignore exit)"
         $execSeq = @{}
         foreach ($r in (Read-Table 'InstallExecuteSequence' @('Action', 'Sequence'))) { $execSeq[$r.Action] = [int]$r.Sequence }
@@ -351,7 +354,7 @@ try {
 
         # Verify InstallUISequence dialog and custom action references
         $standardActions = @(
-            'FindRelatedProducts', 'LaunchConditions', 'ValidateProductID', 'CostInitialize',
+            'FindRelatedProducts', 'AppSearch', 'LaunchConditions', 'ValidateProductID', 'CostInitialize',
             'FileCost', 'CostFinalize', 'ExecuteAction'
         )
         $uiSeq = @{}
@@ -370,6 +373,25 @@ try {
     finally {
         [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($db)
         [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    }
+
+    # 2b. Live read-only MSI session test: prove AppSearch + FindRelatedProducts + CostInitialize run with zero 2228/schema errors.
+    $sessionInstaller = New-Object -ComObject WindowsInstaller.Installer
+    $session = Invoke-Com $sessionInstaller 'OpenPackage' @($msiPath, 1) # msiOpenPackageFlagsIgnoreMachineState = 1
+    try {
+        foreach ($act in @('FindRelatedProducts', 'AppSearch', 'CostInitialize', 'FileCost', 'CostFinalize')) {
+            $rc = [int](Invoke-Com $session 'DoAction' @($act))
+            Assert-True ($rc -eq 1) "Live MSI DoAction('$act') returned $rc (expected 1 = msiDoActionStatusSuccess)"
+        }
+        $pdfChoice = [string](Get-ComProperty $session 'Property' @('PDFUSERCHOICE'))
+        $pdfChoiceLatest = [string](Get-ComProperty $session 'Property' @('PDFUSERCHOICELATEST'))
+        Write-Host "Live AppSearch verified (PDFUSERCHOICE='$pdfChoice', PDFUSERCHOICELATEST='$pdfChoiceLatest')."
+    }
+    finally {
+        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($session)
+        [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($sessionInstaller)
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
     }

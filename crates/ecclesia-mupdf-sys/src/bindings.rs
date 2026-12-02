@@ -1311,6 +1311,19 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
+    pub fn ex_merge_pdf_chunks_with_footers(
+        ctx: *mut fz_context,
+        chunks: *const *const ::core::ffi::c_uchar,
+        chunk_lens: *const usize,
+        chunk_count: usize,
+        margin_bottom: f32,
+        page_numbers: ::core::ffi::c_int,
+        footer_font_family: *const ::core::ffi::c_char,
+        out: *mut *mut fz_buffer,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
     pub fn ex_buffer_data(
         ctx: *mut fz_context,
         buf: *mut fz_buffer,

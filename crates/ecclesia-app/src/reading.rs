@@ -68,12 +68,19 @@ pub(crate) const DEFAULT_PREVIEW_DELAY: f64 = 300.0;
 pub(crate) const MAX_PREVIEW_DELAY: f64 = 2000.0;
 /// Settings key for the maximum reference preview width as a percentage of the page width.
 pub(crate) const REF_PREVIEW_MAX_WIDTH: &str = "ref_preview_max_width";
+/// Settings key for reopening documents at their last remembered reading position (`true` by default).
+pub(crate) const REMEMBER_READING_POSITION: &str = "remember_reading_position";
 /// Default maximum initial reference preview width percentage (SumatraPDF Enhanced default).
 pub(crate) const DEFAULT_PREVIEW_MAX_WIDTH: f64 = 90.0;
 /// Minimum configurable initial reference preview width percentage.
 pub(crate) const MIN_PREVIEW_MAX_WIDTH: f64 = 40.0;
 /// Maximum configurable initial reference preview width percentage (never pops up wider than 90%).
 pub(crate) const MAX_PREVIEW_MAX_WIDTH: f64 = 90.0;
+
+/// Whether opening a document restores its last remembered page, scroll position, zoom, layout, and rotation.
+pub(crate) fn remember_reading_position(settings: &crate::settings::Settings) -> bool {
+    settings.flag(REMEMBER_READING_POSITION).unwrap_or(true)
+}
 
 /// The reading aids' settings, followed while the app runs, and the reading theme shown for a moment while the reader
 /// moves through the reading-theme bar.

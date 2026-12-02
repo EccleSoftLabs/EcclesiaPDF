@@ -16,7 +16,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use ecclesia_mupdf::{DisplayList, MuError, Reflow, ReflowStyle, Save, UndoState};
 
@@ -81,6 +82,75 @@ impl From<MuError> for Error {
 /// The result of a document operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Default)]
+struct UpgradeProgress {
+    generation: u64,
+    done: bool,
+}
+
+/// Coordinates a background multi-core Markdown-to-PDF upgrade after an instant Stage-1 preview.
+struct MarkdownUpgrade {
+    cancel: AtomicBool,
+    progress: Mutex<UpgradeProgress>,
+    cv: Condvar,
+}
+
+impl MarkdownUpgrade {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancel: AtomicBool::new(false),
+            progress: Mutex::new(UpgradeProgress::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let mut p = self.progress.lock().expect("upgrade lock poisoned");
+        p.done = true;
+        self.cv.notify_all();
+    }
+
+    fn is_running(&self) -> bool {
+        let p = self.progress.lock().expect("upgrade lock poisoned");
+        !p.done && !self.cancel.load(Ordering::Acquire)
+    }
+
+    fn bump(&self, done: bool) {
+        let mut p = self.progress.lock().expect("upgrade lock poisoned");
+        p.generation = p.generation.wrapping_add(1);
+        if done {
+            p.done = true;
+        }
+        self.cv.notify_all();
+    }
+
+    fn finish_without_bump(&self) {
+        let mut p = self.progress.lock().expect("upgrade lock poisoned");
+        p.done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_step(&self, after_gen: u64) -> Option<(u64, bool)> {
+        let mut p = self.progress.lock().expect("upgrade lock poisoned");
+        while p.generation <= after_gen && !p.done && !self.cancel.load(Ordering::Acquire) {
+            p = self.cv.wait(p).expect("upgrade condvar poisoned");
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((p.generation, p.done))
+    }
+}
+
+struct PendingMarkdownUpgrade {
+    markdown: String,
+    font_size: f32,
+    style: ReflowStyle,
+    chunk0_raw_pdf: Vec<u8>,
+    upgrade: Arc<MarkdownUpgrade>,
+}
+
 /// One open file, shared by its views.
 pub struct Document {
     /// The path it was opened by, to open it again after hibernating and to save over.
@@ -90,13 +160,58 @@ pub struct Document {
     state: Mutex<State>,
 }
 
+/// Maximum number of per-page MuPDF [`DisplayList`]s retained on [`Document`] at once.
+///
+/// Bounding this shared LRU cache prevents scrolling through 500+ math-heavy pages from pinning
+/// every visited page's vector paths, text runs, and FreeType font references in RAM forever.
+const MAX_CACHED_DISPLAY_LISTS: usize = 32;
+
+/// Small bounded LRU cache of finished per-page display lists (most recently used at the back).
+#[derive(Default)]
+struct DisplayListCache {
+    entries: Vec<(usize, Arc<DisplayList>)>,
+}
+
+impl DisplayListCache {
+    fn get(&mut self, page: usize) -> Option<Arc<DisplayList>> {
+        let pos = self.entries.iter().position(|(p, _)| *p == page)?;
+        let entry = self.entries.remove(pos);
+        let list = Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(list)
+    }
+
+    fn insert(&mut self, page: usize, list: Arc<DisplayList>) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| *p == page) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= MAX_CACHED_DISPLAY_LISTS {
+            self.entries.remove(0);
+        }
+        self.entries.push((page, list));
+    }
+
+    fn remove(&mut self, page: usize) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| *p == page) {
+            self.entries.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct State {
     /// Which version of the file it is; a save makes a new one.
     id: FileId,
     /// `None` while hibernating.
     mupdf: Option<SharedMupdf>,
-    /// Finished display lists by page, each recorded at the page's current revision.
-    lists: HashMap<usize, Arc<DisplayList>>,
+    /// Bounded LRU of finished display lists by page, each recorded at the page's current revision.
+    lists: DisplayListCache,
     /// Each changed page's revision; a page never changed is at 0.
     revisions: HashMap<usize, u64>,
     /// Goes up with every layout of a reflowable document, which changes every page: it adds to each page's
@@ -114,6 +229,15 @@ struct State {
     edits: u64,
     /// The ids of the annotations the views leave out (A.19's "show only matching"); empty for none.
     hidden: Arc<[String]>,
+    /// Self weak reference attached by [`crate::registry::Registry`] so progressive Markdown
+    /// upgrades can run without extending the document's lifetime.
+    self_weak: Weak<Document>,
+    /// Active background progressive Markdown upgrade handle, if any.
+    markdown_upgrade: Option<Arc<MarkdownUpgrade>>,
+    /// Pending Stage-2 job queued during `open_as_with_style_inner(..., progressive = true)`.
+    pending_upgrade: Option<PendingMarkdownUpgrade>,
+    /// Whether this Markdown document was opened in interactive progressive mode.
+    progressive_markdown: bool,
 }
 
 impl State {
@@ -125,7 +249,7 @@ impl State {
     /// Page `page` changed: its revision goes up and its display list goes.
     fn page_changed(&mut self, page: usize) {
         *self.revisions.entry(page).or_insert(0) += 1;
-        self.lists.remove(&page);
+        self.lists.remove(page);
     }
 
     fn all_pages_changed(&mut self) {
@@ -178,6 +302,19 @@ impl Document {
         font_size: Option<f32>,
         style: &ReflowStyle,
     ) -> Result<Self> {
+        Self::open_as_with_style_inner(id, path, log_dir, font_size, style, false)
+    }
+
+    /// Opens the file at `path`, optionally using instant Stage-1 preview + parallel background
+    /// full-document compilation for large/math-heavy uncached Markdown files.
+    pub(crate) fn open_as_with_style_inner(
+        id: FileId,
+        path: &Path,
+        log_dir: &Path,
+        font_size: Option<f32>,
+        style: &ReflowStyle,
+        progressive: bool,
+    ) -> Result<Self> {
         let pdf = is_pdf_file(path)?;
         let is_md = !pdf && crate::markdown_pdf::is_markdown_path(path);
         let target_md_size = is_md.then(|| {
@@ -185,7 +322,44 @@ impl Document {
                 font_size.unwrap_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT),
             )
         });
-        let mupdf = open_mupdf_with_style(path, pdf, target_md_size, style)?;
+        let (mupdf, pending_upgrade, markdown_upgrade) = if is_md && progressive {
+            let markdown = fs::read_to_string(path)?;
+            let size = target_md_size.unwrap_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT);
+            if let Some(cached) =
+                crate::markdown_pdf::try_cached_markdown_pdf_source(&markdown, size, style)
+            {
+                (cached.open_mupdf()?, None, None)
+            } else if crate::markdown_pdf::should_use_progressive_preview(&markdown) {
+                let preview = crate::markdown_pdf::render_markdown_preview_with_style(
+                    &markdown, size, style,
+                )?;
+                let doc =
+                    ecclesia_mupdf::Document::from_bytes(&preview.preview_pdf, "markdown.pdf")?;
+                if preview.chunks_count > 1 {
+                    let upgrade = MarkdownUpgrade::new();
+                    let pending = PendingMarkdownUpgrade {
+                        markdown,
+                        font_size: size,
+                        style: style.clone(),
+                        chunk0_raw_pdf: preview.chunk0_raw_pdf,
+                        upgrade: Arc::clone(&upgrade),
+                    };
+                    (doc, Some(pending), Some(upgrade))
+                } else {
+                    (doc, None, None)
+                }
+            } else {
+                let source =
+                    crate::markdown_pdf::render_markdown_source_with_style(&markdown, size, style)?;
+                (source.open_mupdf()?, None, None)
+            }
+        } else {
+            (
+                open_mupdf_with_style(path, pdf, target_md_size, style)?,
+                None,
+                None,
+            )
+        };
         let log_path = pdf.then(|| log_dir.join(format!("{:016x}.oplog", id.path_key())));
         let recovery = log_path.as_deref().and_then(|log| recovery(log, &id));
         let log = log_path.clone().map(|log| Log::new(log, id.fingerprint()));
@@ -205,7 +379,7 @@ impl Document {
             state: Mutex::new(State {
                 id,
                 mupdf: Some(Arc::new(Mutex::new(mupdf))),
-                lists: HashMap::new(),
+                lists: DisplayListCache::default(),
                 revisions: HashMap::new(),
                 layouts: 0,
                 reflow: initial_reflow,
@@ -214,8 +388,43 @@ impl Document {
                 recovery,
                 edits: 0,
                 hidden: Arc::from([]),
+                self_weak: Weak::new(),
+                markdown_upgrade,
+                pending_upgrade,
+                progressive_markdown: is_md && progressive,
             }),
         })
+    }
+
+    /// Attaches a weak self-reference and launches any pending progressive Stage-2 Markdown
+    /// background build.
+    pub(crate) fn attach_and_start_markdown_upgrade(self: &Arc<Self>) {
+        let pending = {
+            let mut state = self.lock();
+            state.self_weak = Arc::downgrade(self);
+            state.pending_upgrade.take()
+        };
+        if let Some(pending) = pending {
+            spawn_markdown_upgrade(Arc::downgrade(self), pending);
+        }
+    }
+
+    /// Returns whether this Markdown document is currently upgrading in the background from an
+    /// instant Stage-1 preview to the full compiled PDF.
+    #[must_use]
+    pub fn is_markdown_upgrading(&self) -> bool {
+        self.lock()
+            .markdown_upgrade
+            .as_ref()
+            .is_some_and(|u| u.is_running())
+    }
+
+    /// Blocks until the active progressive Markdown upgrade publishes a new milestone beyond
+    /// `after_gen` or finishes, returning `Some((generation, done))`, or `None` if cancelled /
+    /// no upgrade is active.
+    pub fn wait_for_markdown_upgrade_step(&self, after_gen: u64) -> Option<(u64, bool)> {
+        let upgrade = self.lock().markdown_upgrade.clone()?;
+        upgrade.wait_step(after_gen)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -293,7 +502,7 @@ impl Document {
 
     /// Page `page`'s display list, if a view recorded one at its current revision.
     pub fn display_list(&self, page: usize) -> Option<Arc<DisplayList>> {
-        self.lock().lists.get(&page).cloned()
+        self.lock().lists.get(page)
     }
 
     /// Keeps `list`, recorded from page `page` at `revision`, for every view; a list from an older revision is
@@ -341,8 +550,8 @@ impl Document {
     ) -> Result<Option<usize>> {
         if !self.is_editable() && crate::markdown_pdf::is_markdown_path(&self.path) {
             let target_size = crate::markdown_pdf::clamp_markdown_font_size(reflow.font_size);
-            {
-                let state = self.lock();
+            let (progressive, self_weak) = {
+                let mut state = self.lock();
                 let current_size = state
                     .reflow
                     .map_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT, |r| {
@@ -352,25 +561,67 @@ impl Document {
                 {
                     return Ok(keep);
                 }
-            }
+                if let Some(prev) = state.markdown_upgrade.take() {
+                    prev.cancel();
+                }
+                state.pending_upgrade = None;
+                (state.progressive_markdown, state.self_weak.clone())
+            };
             let markdown = fs::read_to_string(&self.path)?;
-            let pdf_bytes = crate::markdown_pdf::render_markdown_to_a4_pdf_with_style(
-                &markdown,
-                target_size,
-                style,
-            )?;
-            let reopened = ecclesia_mupdf::Document::from_bytes(&pdf_bytes, "markdown.pdf")?;
+            let (reopened, pending_upgrade, next_upgrade) = if let Some(cached) =
+                crate::markdown_pdf::try_cached_markdown_pdf_source(&markdown, target_size, style)
+            {
+                (cached.open_mupdf()?, None, None)
+            } else if progressive
+                && self_weak.strong_count() > 0
+                && crate::markdown_pdf::should_use_progressive_preview(&markdown)
+            {
+                let preview = crate::markdown_pdf::render_markdown_preview_with_style(
+                    &markdown,
+                    target_size,
+                    style,
+                )?;
+                let doc =
+                    ecclesia_mupdf::Document::from_bytes(&preview.preview_pdf, "markdown.pdf")?;
+                if preview.chunks_count > 1 {
+                    let upgrade = MarkdownUpgrade::new();
+                    let pending = PendingMarkdownUpgrade {
+                        markdown,
+                        font_size: target_size,
+                        style: style.clone(),
+                        chunk0_raw_pdf: preview.chunk0_raw_pdf,
+                        upgrade: Arc::clone(&upgrade),
+                    };
+                    (doc, Some(pending), Some(upgrade))
+                } else {
+                    (doc, None, None)
+                }
+            } else {
+                let source = crate::markdown_pdf::render_markdown_source_with_style(
+                    &markdown,
+                    target_size,
+                    style,
+                )?;
+                (source.open_mupdf()?, None, None)
+            };
             let pages = reopened.page_count()?;
             let shared = self.mupdf()?;
             let mut mupdf = shared.lock().expect("document lock poisoned");
             *mupdf = reopened;
-            let mut state = self.lock();
-            state.reflow = Some(Reflow {
-                font_size: target_size,
-                ..reflow
-            });
-            state.reflow_style = style.clone();
-            state.all_pages_changed();
+            drop(mupdf);
+            {
+                let mut state = self.lock();
+                state.reflow = Some(Reflow {
+                    font_size: target_size,
+                    ..reflow
+                });
+                state.reflow_style = style.clone();
+                state.markdown_upgrade = next_upgrade;
+                state.all_pages_changed();
+            }
+            if let Some(pending) = pending_upgrade {
+                spawn_markdown_upgrade(self_weak, pending);
+            }
             return Ok(keep.map(|page| page.min(pages.saturating_sub(1))));
         }
 
@@ -726,12 +977,16 @@ impl Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
-        // A log with nothing unsaved has nothing to recover.
-        if let Ok(state) = self.state.get_mut()
-            && !state.unsaved()
-            && let Some(log) = state.log.as_mut()
-        {
-            log.remove();
+        if let Ok(state) = self.state.get_mut() {
+            if let Some(upgrade) = state.markdown_upgrade.take() {
+                upgrade.cancel();
+            }
+            // A log with nothing unsaved has nothing to recover.
+            if !state.unsaved()
+                && let Some(log) = state.log.as_mut()
+            {
+                log.remove();
+            }
         }
     }
 }
@@ -750,6 +1005,104 @@ fn is_pdf_file(path: &Path) -> io::Result<bool> {
     Ok(crate::formats::is_pdf(&head))
 }
 
+/// Runs the Stage-2 parallel chunked Markdown compilation on a dedicated background thread and
+/// swaps milestone / final PDFs into `doc_weak` without keeping the document alive after close.
+fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgrade) {
+    fn apply_pdf(
+        doc_weak: &Weak<Document>,
+        upgrade: &Arc<MarkdownUpgrade>,
+        font_size: f32,
+        style: &ReflowStyle,
+        pdf_source: crate::markdown_pdf::CachedMarkdownPdf,
+        is_final: bool,
+    ) -> bool {
+        if upgrade.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(doc) = doc_weak.upgrade() else {
+            upgrade.cancel();
+            return false;
+        };
+        let Ok(reopened) = pdf_source.open_mupdf() else {
+            return false;
+        };
+        drop(pdf_source);
+        let shared = {
+            let state = doc.lock();
+            let active_same = state
+                .markdown_upgrade
+                .as_ref()
+                .is_some_and(|u| Arc::ptr_eq(u, upgrade));
+            let current_size = state
+                .reflow
+                .map_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT, |r| {
+                    crate::markdown_pdf::clamp_markdown_font_size(r.font_size)
+                });
+            if !active_same
+                || (current_size - font_size).abs() >= f32::EPSILON
+                || state.reflow_style != *style
+            {
+                return false;
+            }
+            state.mupdf.clone()
+        };
+        let Some(shared) = shared else {
+            return false;
+        };
+        {
+            let mut mupdf = shared.lock().expect("document lock poisoned");
+            *mupdf = reopened;
+        }
+        {
+            let mut state = doc.lock();
+            state.all_pages_changed();
+        }
+        upgrade.bump(is_final);
+        true
+    }
+
+    let PendingMarkdownUpgrade {
+        markdown,
+        font_size,
+        style,
+        chunk0_raw_pdf,
+        upgrade,
+    } = pending;
+    let upgrade_for_err = Arc::clone(&upgrade);
+    let spawned = std::thread::Builder::new()
+        .name("markdown-upgrade".to_owned())
+        .spawn(move || {
+            let result = crate::markdown_pdf::render_markdown_full_progressive_source_with_style(
+                &markdown,
+                font_size,
+                &style,
+                Some(chunk0_raw_pdf),
+                &upgrade.cancel,
+                |milestone_pdf| {
+                    let _ = apply_pdf(&doc_weak, &upgrade, font_size, &style, milestone_pdf, false);
+                },
+            );
+            match result {
+                Ok(Some(full_pdf)) => {
+                    if !apply_pdf(&doc_weak, &upgrade, font_size, &style, full_pdf, true) {
+                        upgrade.finish_without_bump();
+                    }
+                }
+                Ok(None) => {
+                    upgrade.finish_without_bump();
+                }
+                Err(err) => {
+                    log::warn!("markdown background upgrade failed: {err}");
+                    upgrade.finish_without_bump();
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("cannot spawn markdown-upgrade thread: {err}");
+        upgrade_for_err.finish_without_bump();
+    }
+}
+
 /// Opens the file at `path`, applying `font_size` and `style` when rendering Markdown to A4 PDF.
 fn open_mupdf_with_style(
     path: &Path,
@@ -762,12 +1115,9 @@ fn open_mupdf_with_style(
     } else if crate::markdown_pdf::is_markdown_path(path) {
         let markdown = fs::read_to_string(path)?;
         let size = font_size.unwrap_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT);
-        let pdf_bytes =
-            crate::markdown_pdf::render_markdown_to_a4_pdf_with_style(&markdown, size, style)?;
-        Ok(ecclesia_mupdf::Document::from_bytes(
-            &pdf_bytes,
-            "markdown.pdf",
-        )?)
+        let source =
+            crate::markdown_pdf::render_markdown_source_with_style(&markdown, size, style)?;
+        Ok(source.open_mupdf()?)
     } else {
         Ok(ecclesia_mupdf::Document::open(path)?)
     }

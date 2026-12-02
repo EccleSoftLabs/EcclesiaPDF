@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use ecclesia_core::annot::Annotation;
+use ecclesia_core::annot::{Annotation, Shape};
 use ecclesia_core::edit::{Change, Operation};
 use ecclesia_features::annotate::edit::{self, Clip, Drag, Grip, Marquee};
 use ecclesia_features::annotate::notes::Target;
@@ -44,11 +44,23 @@ impl AnnotateState {
                     .filter(|_| own_grips)
                     .map(|(grip, at)| serde_json::json!([grip.name(), grip.index(), at.x, at.y]))
                     .collect();
+                let quads: Vec<JsonValue> = match &annotation.shape {
+                    Shape::Markup(_, qs) => qs
+                        .iter()
+                        .map(|q| {
+                            serde_json::json!([
+                                q.ul.x, q.ul.y, q.ur.x, q.ur.y, q.lr.x, q.lr.y, q.ll.x, q.ll.y
+                            ])
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 Some(serde_json::json!({
                     "id": annotation.id,
                     "bounds": [bounds.x0, bounds.y0, bounds.x1, bounds.y1],
                     "grips": grips,
                     "locked": !edit::can_move(annotation),
+                    "quads": quads,
                 }))
             });
         let items: Vec<JsonValue> = group.into_iter().chain(each).collect();
@@ -202,8 +214,15 @@ impl AnnotateState {
     }
 
     fn delete_selected_named(self, name: String) {
-        let changes = edit::delete(&self.selection());
+        let selected = self.selection();
+        let changes = edit::delete(&selected);
         if !changes.is_empty() {
+            for a in &selected {
+                self.prune_comment_popup_state(&Target {
+                    page: a.page,
+                    id: a.id.clone(),
+                });
+            }
             self.close_note();
             self.apply(name, changes);
             self.selected.set(Vec::new());

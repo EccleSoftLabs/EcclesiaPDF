@@ -949,11 +949,14 @@ fn tab_view(
                     state.show(id);
                     editing.save_as_copy();
                 }))
-                .child(tab_menu_item(t!("tabs.menu.discard_changes"), move || {
-                    home_open.set(false);
-                    state.show(id);
-                    editing.discard_unsaved();
-                }))
+                .child(
+                    tab_menu_item(t!("tabs.menu.discard_changes"), move || {
+                        home_open.set(false);
+                        state.show(id);
+                        editing.discard_unsaved();
+                    })
+                    .destructive(true),
+                )
                 .child(tab_menu_separator())
         }))
         .child(tab_menu_item(t!("tabs.menu.properties"), move || {

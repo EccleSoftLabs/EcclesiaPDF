@@ -56,14 +56,16 @@ use crate::reading::{
     MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK,
     READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY,
     REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH,
-    RULER_COLOR, RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex,
+    REMEMBER_READING_POSITION, RULER_COLOR, RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading,
+    hex, parse_hex, remember_reading_position,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ChromeIcon, check_mark, chrome_icon, dropdown_arrow};
 use crate::shell::{
-    LEFT_DRAWER_DEFAULT_MAX_PCT, LEFT_DRAWER_MAX_MAX_PCT, LEFT_DRAWER_MIN_MAX_PCT,
-    SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX, SIDEBAR_MAX_WIDTH_PCT, SIDEBAR_MIN_HEIGHT_PX,
+    FavoritesLabelStyle, LEFT_DRAWER_DEFAULT_MAX_PCT, LEFT_DRAWER_MAX_MAX_PCT,
+    LEFT_DRAWER_MIN_MAX_PCT, SIDEBAR_FAVORITES_LABEL, SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX,
+    SIDEBAR_MAX_WIDTH_PCT, SIDEBAR_MIN_HEIGHT_PX,
 };
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
@@ -250,6 +252,10 @@ impl SettingsSection {
                 ),
                 ("settings.sidebar_width", "settings.sidebar_width_hint"),
                 ("settings.sidebar_height", "settings.sidebar_height_hint"),
+                (
+                    "settings.sidebar_favorites_label",
+                    "settings.sidebar_favorites_label_hint",
+                ),
                 ("settings.app_icon", "settings.app_icon_hint"),
                 ("settings.file_type_icons", "settings.file_type_icons_hint"),
                 ("settings.default_viewer", "settings.default_viewer_hint"),
@@ -308,6 +314,10 @@ impl SettingsSection {
                 (
                     "settings.auto_scroll_speed",
                     "settings.auto_scroll_speed_hint",
+                ),
+                (
+                    "settings.remember_reading_position",
+                    "settings.remember_reading_position_hint",
                 ),
                 ("settings.auto_reload", "settings.auto_reload_hint"),
             ],
@@ -369,6 +379,22 @@ impl SettingsSection {
                 (
                     "settings.comment_margin_icon_size",
                     "settings.comment_margin_icon_size_hint",
+                ),
+                (
+                    "settings.comment_popup_font_pt",
+                    "settings.comment_popup_font_pt_hint",
+                ),
+                (
+                    "settings.comment_popup_width",
+                    "settings.comment_popup_width_hint",
+                ),
+                (
+                    "settings.comment_popup_scale_with_zoom",
+                    "settings.comment_popup_scale_with_zoom_hint",
+                ),
+                (
+                    "settings.comment_max_zoom_scale",
+                    "settings.comment_max_zoom_scale_hint",
                 ),
                 (
                     "settings.callout_dropcap_wrap",
@@ -1517,6 +1543,23 @@ fn appearance_cards(
             ),
         ),
         RowItem::new(
+            "settings.sidebar_favorites_label",
+            "settings.sidebar_favorites_label_hint",
+            FavoritesLabelStyle::ALL
+                .into_iter()
+                .fold(segmented(), |bar, choice| {
+                    bar.child(segment(
+                        choice.settings_option_key(),
+                        move || live.read(FavoritesLabelStyle::from_settings) == choice,
+                        move || {
+                            live.change(|s| {
+                                s.set_text(SIDEBAR_FAVORITES_LABEL, choice.setting_value());
+                            });
+                        },
+                    ))
+                }),
+        ),
+        RowItem::new(
             "settings.app_icon",
             "settings.app_icon_hint",
             app_icon_picker(live),
@@ -1990,6 +2033,19 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     (f64::from(SPEEDS[0]), f64::from(SPEEDS[SPEEDS.len() - 1])),
                     4.0,
                     "settings.unit.pixels_a_second",
+                ),
+            ),
+            RowItem::new(
+                "settings.remember_reading_position",
+                "settings.remember_reading_position_hint",
+                on_off(
+                    "settings.remember_reading_position",
+                    move || live.read(remember_reading_position),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(REMEMBER_READING_POSITION, (!on).then_some(false))
+                        });
+                    },
                 ),
             ),
             RowItem::new(
@@ -2931,7 +2987,12 @@ fn home_cards(live: Live, query: Option<&str>) -> Vec<View> {
 fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
     use crate::annotate::callout::{
         CALLOUT_DROPCAP_WRAP, CALLOUT_SHOW_RAW_SYNTAX, COMMENT_MARGIN_ICON_SIZE,
-        DEFAULT_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE, MIN_MARGIN_ICON_SIZE,
+        COMMENT_MAX_ZOOM_SCALE, COMMENT_POPUP_FONT_PT, COMMENT_POPUP_SCALE_WITH_ZOOM,
+        COMMENT_POPUP_WIDTH, DEFAULT_COMMENT_MAX_ZOOM_PCT, DEFAULT_COMMENT_POPUP_FONT_PT,
+        DEFAULT_COMMENT_POPUP_WIDTH, DEFAULT_MARGIN_ICON_SIZE, MAX_COMMENT_MAX_ZOOM_PCT,
+        MAX_COMMENT_POPUP_FONT_PT, MAX_COMMENT_POPUP_WIDTH, MAX_MARGIN_ICON_SIZE,
+        MIN_COMMENT_MAX_ZOOM_PCT, MIN_COMMENT_POPUP_FONT_PT, MIN_COMMENT_POPUP_WIDTH,
+        MIN_MARGIN_ICON_SIZE,
     };
     use crate::annotate::margin::MARGIN_NOTES;
     use crate::annotate::{POLYGON_SIDES, STAR_POINTS, colors};
@@ -3013,6 +3074,67 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     ),
                     4.0,
                     "settings.unit.pixels",
+                ),
+            ),
+            RowItem::new(
+                "settings.comment_popup_font_pt",
+                "settings.comment_popup_font_pt_hint",
+                number_field(
+                    live,
+                    "settings.comment_popup_font_pt",
+                    COMMENT_POPUP_FONT_PT,
+                    f64::from(DEFAULT_COMMENT_POPUP_FONT_PT),
+                    (
+                        f64::from(MIN_COMMENT_POPUP_FONT_PT),
+                        f64::from(MAX_COMMENT_POPUP_FONT_PT),
+                    ),
+                    1.0,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
+                "settings.comment_popup_width",
+                "settings.comment_popup_width_hint",
+                number_field(
+                    live,
+                    "settings.comment_popup_width",
+                    COMMENT_POPUP_WIDTH,
+                    f64::from(DEFAULT_COMMENT_POPUP_WIDTH),
+                    (
+                        f64::from(MIN_COMMENT_POPUP_WIDTH),
+                        f64::from(MAX_COMMENT_POPUP_WIDTH),
+                    ),
+                    20.0,
+                    "settings.unit.pixels",
+                ),
+            ),
+            RowItem::new(
+                "settings.comment_popup_scale_with_zoom",
+                "settings.comment_popup_scale_with_zoom_hint",
+                on_off(
+                    "settings.comment_popup_scale_with_zoom",
+                    move || live.read(|s| s.flag(COMMENT_POPUP_SCALE_WITH_ZOOM).unwrap_or(true)),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(COMMENT_POPUP_SCALE_WITH_ZOOM, (!on).then_some(false));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.comment_max_zoom_scale",
+                "settings.comment_max_zoom_scale_hint",
+                number_field(
+                    live,
+                    "settings.comment_max_zoom_scale",
+                    COMMENT_MAX_ZOOM_SCALE,
+                    f64::from(DEFAULT_COMMENT_MAX_ZOOM_PCT),
+                    (
+                        f64::from(MIN_COMMENT_MAX_ZOOM_PCT),
+                        f64::from(MAX_COMMENT_MAX_ZOOM_PCT),
+                    ),
+                    25.0,
+                    "settings.unit.percent",
                 ),
             ),
             RowItem::new(

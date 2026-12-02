@@ -88,6 +88,32 @@ impl Registry {
         font_size: Option<f32>,
         style: &ReflowStyle,
     ) -> document::Result<Arc<Document>> {
+        self.open_with_style_inner(path, font_size, style, false)
+    }
+
+    /// Like [`Self::open_with_style`], but for large or math-heavy uncached Markdown documents
+    /// opens an instant Stage-1 preview (~2-4 A4 pages) in milliseconds and upgrades to the full
+    /// multi-core compiled PDF in the background.
+    ///
+    /// # Errors
+    ///
+    /// The file can't be read, or MuPDF can't open it.
+    pub fn open_with_style_progressive(
+        &self,
+        path: &Path,
+        font_size: Option<f32>,
+        style: &ReflowStyle,
+    ) -> document::Result<Arc<Document>> {
+        self.open_with_style_inner(path, font_size, style, true)
+    }
+
+    fn open_with_style_inner(
+        &self,
+        path: &Path,
+        font_size: Option<f32>,
+        style: &ReflowStyle,
+        progressive: bool,
+    ) -> document::Result<Arc<Document>> {
         let id = FileId::of(path)?;
         loop {
             {
@@ -154,12 +180,13 @@ impl Registry {
 
             // Parse outside the registry mutex so opening one large file never blocks another tab or
             // thread checking already-open documents.
-            let parsed = Arc::new(Document::open_as_with_style(
+            let parsed = Arc::new(Document::open_as_with_style_inner(
                 id.clone(),
                 path,
                 &self.log_dir,
                 font_size,
                 style,
+                progressive,
             )?);
             let mut open = self.open.lock().expect("registry lock poisoned");
             if let Some(existing) = open.get(&id).and_then(Weak::upgrade) {
@@ -167,6 +194,8 @@ impl Registry {
             }
             open.retain(|_, held| held.strong_count() > 0);
             open.insert(id, Arc::downgrade(&parsed));
+            drop(open);
+            parsed.attach_and_start_markdown_upgrade();
             return Ok(parsed);
         }
     }

@@ -373,10 +373,11 @@ fn now() -> i64 {
         })
 }
 
-/// The Bookmarks tab. `canvas` shows a bookmark's place; `run` runs a command; `pages_focus` holds the keyboard focus
-/// for the pages.
+/// The Favorites / Saved Places tab. `canvas` shows a saved place; `run` runs a command; `pages_focus` holds the
+/// keyboard focus for the pages.
 pub(crate) fn bookmark_panel(
     state: BookmarkState,
+    live: crate::settings::Live,
     canvas: ElementRef,
     run: impl Fn(CommandId) + Copy + 'static,
     pages_focus: ElementRef,
@@ -402,7 +403,7 @@ pub(crate) fn bookmark_panel(
                 .child(search_field(state))
                 .child(bookmark_list(state, canvas, run))
         })
-        .otherwise(move || no_bookmarks(state, run)),
+        .otherwise(move || no_bookmarks(state, live, run)),
     )
 }
 
@@ -563,14 +564,19 @@ fn bookmark_row(
         .child(item(BookmarkAction::Delete))
 }
 
-/// A file without bookmarks: what they are, and the first one to add.
+/// A file without personal favorites: what they are, and the first one to add.
 fn no_bookmarks(
     state: BookmarkState,
+    live: crate::settings::Live,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let add = CommandId::Bookmark(BookmarkAction::Add);
     crate::shell::empty_message(
-        || t!("panel.bookmarks"),
+        move || {
+            t!(live
+                .read(crate::shell::FavoritesLabelStyle::from_settings)
+                .panel_title_key())
+        },
         move || t!("bookmark.none", keys = commands::shortcut_label(add)),
     )
     .child(when(

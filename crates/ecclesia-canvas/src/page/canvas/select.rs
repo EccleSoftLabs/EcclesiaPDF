@@ -37,6 +37,9 @@ struct Item {
     grips: Vec<(Grip, PagePoint)>,
     /// A locked one is outlined but can't be dragged.
     locked: bool,
+    /// Optional per-line quads for text markups (Highlight, Underline, StrikeOut, Squiggly),
+    /// outlined individually so selection never draws a box across un-highlighted prose.
+    quads: Vec<[PagePoint; 4]>,
 }
 
 /// The selection, and a drag on it or a marquee under way.
@@ -461,7 +464,13 @@ impl<H: Host> PageCanvas<H> {
                 Some(drag) if drag.grip == Grip::Move && !item.locked => dragged_bounds(item, drag),
                 _ => item.bounds,
             };
-            self.outline(page, bounds)?;
+            if !item.quads.is_empty() && drag.is_none() {
+                for quad in &item.quads {
+                    self.outline_quad(page, *quad)?;
+                }
+            } else {
+                self.outline(page, bounds)?;
+            }
             if item.locked || drag.is_some() {
                 continue;
             }
@@ -511,6 +520,29 @@ impl<H: Host> PageCanvas<H> {
             screen(rect.x0, rect.y0),
         ];
         self.host.polyline(&ring, OUTLINE)
+    }
+
+    /// Outlines one text-markup quad cleanly with crisp straight edges hugging only the marked run.
+    fn outline_quad(&mut self, page: usize, quad: [PagePoint; 4]) -> Result<(), H::Error> {
+        let Some(placement) =
+            Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page)
+        else {
+            return Ok(());
+        };
+        let width = (1.1 * self.dpi_scale().max(1.0)).max(1.0);
+        let screen = |pt: PagePoint| {
+            let (lx, ly) = placement.to_layout(pt);
+            let (sx, sy) = self.viewport.to_screen_point(lx, ly);
+            (sx, sy, width)
+        };
+        let ring: Vec<InkPixel> = vec![
+            screen(quad[0]),
+            screen(quad[1]),
+            screen(quad[2]),
+            screen(quad[3]),
+            screen(quad[0]),
+        ];
+        self.host.polyline_alpha(&ring, OUTLINE, 0.72)
     }
 
     /// A grip at `point` on page `page`: a crisp white square ringed in the outline's colour, scaled for DPI.
@@ -690,11 +722,28 @@ fn parse(value: &Value) -> Option<(usize, Vec<Item>)> {
                     ))
                 })
                 .collect();
+            let quads = item
+                .get("quads")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|quad| {
+                    let coords: Vec<f32> = quad.as_array()?.iter().filter_map(number).collect();
+                    let [x0, y0, x1, y1, x2, y2, x3, y3] = <[f32; 8]>::try_from(coords).ok()?;
+                    Some([
+                        PagePoint { x: x0, y: y0 },
+                        PagePoint { x: x1, y: y1 },
+                        PagePoint { x: x2, y: y2 },
+                        PagePoint { x: x3, y: y3 },
+                    ])
+                })
+                .collect();
             Some(Item {
                 id: item.get("id")?.as_str()?.to_owned(),
                 bounds: PageRect { x0, y0, x1, y1 },
                 grips,
                 locked: item.get("locked").and_then(Value::as_bool).unwrap_or(false),
+                quads,
             })
         })
         .collect();
@@ -710,7 +759,13 @@ mod tests {
         let value = serde_json::json!({
             "page": 3,
             "items": [
-                {"id": "a", "bounds": [1, 2, 3, 4], "grips": [["corner", 2, 3, 4], ["bad", 0, 0, 0]], "locked": false},
+                {
+                    "id": "a",
+                    "bounds": [1, 2, 3, 4],
+                    "grips": [["corner", 2, 3, 4], ["bad", 0, 0, 0]],
+                    "locked": false,
+                    "quads": [[1, 2, 3, 2, 3, 4, 1, 4], [0, 1]]
+                },
                 {"id": "b", "bounds": [1, 2]},
             ],
         });
@@ -721,6 +776,8 @@ mod tests {
             items[0].grips,
             vec![(Grip::Corner(2), PagePoint { x: 3.0, y: 4.0 })]
         );
+        assert_eq!(items[0].quads.len(), 1);
+        assert_eq!(items[0].quads[0][2], PagePoint { x: 3.0, y: 4.0 });
     }
 
     #[test]
@@ -738,6 +795,7 @@ mod tests {
                 (Grip::Corner(2), PagePoint { x: 10.0, y: 10.0 }),
             ],
             locked: false,
+            quads: Vec::new(),
         };
         let drag = |grip, to| Drag {
             item: 0,

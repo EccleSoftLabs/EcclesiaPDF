@@ -23,7 +23,7 @@ fn starts_with_the_document_between_pages_and_inspector() {
         "the compact home icon button shows"
     );
     assert!(screen.shows("Ecclesia PDF"), "the home page shows");
-    for panel in ["Bookmarks", "Pages", "Outline", "Annotations", "Results"] {
+    for panel in ["Bookmarks", "Pages", "Favorites", "Annotations", "Results"] {
         assert!(
             screen
                 .matches(&format!("label:{panel}"))
@@ -634,13 +634,13 @@ fn sumatrapdf_shortcuts_and_page_keys_work_end_to_end() {
     app.wait_for("label:Customize toolbar…")
         .expect("mode toolbar reappears on F8");
 
-    // Shift+F12 opens and closes the Outline (TOC) drawer.
+    // Shift+F12 opens and closes the Bookmarks (PDF outline/TOC) drawer.
     app.press_key("shift+f12")
-        .expect("Shift+F12 opens Outline drawer");
-    app.wait_for("text:Outline")
-        .expect("Outline drawer opens on Shift+F12");
+        .expect("Shift+F12 opens Bookmarks drawer");
+    app.wait_for("text:Bookmarks")
+        .expect("Bookmarks drawer opens on Shift+F12");
     app.press_key("shift+f12")
-        .expect("Shift+F12 closes Outline drawer");
-    app.wait_for_gone("text:Outline", wait)
-        .expect("Outline drawer closes on Shift+F12");
+        .expect("Shift+F12 closes Bookmarks drawer");
+    app.wait_for_gone("text:Bookmarks", wait)
+        .expect("Bookmarks drawer closes on Shift+F12");
 }

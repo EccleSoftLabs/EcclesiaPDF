@@ -347,7 +347,7 @@ pub(crate) fn lookup_symbol(cmd: &str) -> Option<SymbolInfo> {
         // Miscellaneous symbols, logic, geometry, dots, and escaped punctuation
         // ---------------------------------------------------------------------
         "infty" => sym("∞", AtomKind::Ord, false),
-        "partial" => sym("∂", AtomKind::Ord, false),
+        "partial" => sym("∂", AtomKind::Ord, true),
         "nabla" => sym("∇", AtomKind::Ord, false),
         "forall" => sym("∀", AtomKind::Ord, false),
         "exists" => sym("∃", AtomKind::Ord, false),
@@ -627,6 +627,14 @@ mod tests {
         let var_omega = lookup_symbol("varOmega").expect("varOmega");
         assert_eq!(var_omega.glyph, "Ω");
         assert!(var_omega.italic);
+
+        let partial = lookup_symbol("partial").expect("partial");
+        assert_eq!(partial.glyph, "∂");
+        assert!(partial.italic);
+
+        let nabla = lookup_symbol("nabla").expect("nabla");
+        assert_eq!(nabla.glyph, "∇");
+        assert!(!nabla.italic);
     }
 
     #[test]

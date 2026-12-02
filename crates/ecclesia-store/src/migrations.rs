@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_annotation_filters.sql"),
     include_str!("migrations/0008_library_fts_notes.sql"),
     include_str!("migrations/0009_recent_progress.sql"),
+    include_str!("migrations/0010_recent_view.sql"),
 ];
 
 /// The newest version this build knows.

@@ -113,13 +113,119 @@ function Write-IndexedBmp([string] $path, [int] $width, [int] $height, [object[]
     [IO.File]::WriteAllBytes($path, $buf)
 }
 
-# Writes an uncompressed 24-bit BGR bottom-up BMP (universally supported by MSI's GDI Bitmap control).
-# $rgb is top-down [byte[]] of length $width * $height * 3 stored as RGB triples.
-function Write-Rgb24Bmp([string] $path, [int] $width, [int] $height, [byte[]] $rgb) {
-    $stride = ($width * 3 + 3) -band (-bnot 3)
-    $imageSize = $stride * $height
-    $headerSize = 14 + 40
-    $fileSize = $headerSize + $imageSize
+# Writes an RLE8-compressed 8-bit paletted bottom-up BMP (universally supported by MSI's native GDI Bitmap control).
+# Quantizes top-down RGB24 input to <= 256 colors (preserving the most frequent colors exactly, e.g. solid ivory/navy
+# background rows and rules, and mapping rare edge anti-aliasing colors to their nearest RGB palette match) so banner
+# and sidebar art stays crisp while shrinking ~240 KB of uncompressed RGB24 BMPs to ~20-35 KB.
+function Write-Rle8BmpFromRgb24([string] $path, [int] $width, [int] $height, [byte[]] $rgb) {
+    $pixelCount = $width * $height
+    # Bucket colors at 6-bit-per-channel precision (exact enough for smooth gradients while coalescing rare AA shades).
+    $counts = New-Object 'System.Collections.Generic.Dictionary[int, int]'
+    $sumR = New-Object 'System.Collections.Generic.Dictionary[int, long]'
+    $sumG = New-Object 'System.Collections.Generic.Dictionary[int, long]'
+    $sumB = New-Object 'System.Collections.Generic.Dictionary[int, long]'
+    for ($i = 0; $i -lt $pixelCount; $i++) {
+        $off = $i * 3
+        $r = [int]$rgb[$off]; $g = [int]$rgb[$off + 1]; $b = [int]$rgb[$off + 2]
+        $key = (($r -shr 2) -shl 12) -bor (($g -shr 2) -shl 6) -bor ($b -shr 2)
+        $c = 0
+        if ($counts.TryGetValue($key, [ref]$c)) {
+            $counts[$key] = $c + 1
+            $sumR[$key] += $r; $sumG[$key] += $g; $sumB[$key] += $b
+        } else {
+            $counts[$key] = 1
+            $sumR[$key] = [long]$r; $sumG[$key] = [long]$g; $sumB[$key] = [long]$b
+        }
+    }
+
+    # Select top 256 buckets by frequency and compute their exact centroid RGB values.
+    $topKeys = $counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 256
+    $palR = New-Object int[] 256
+    $palG = New-Object int[] 256
+    $palB = New-Object int[] 256
+    $palCount = 0
+    $keyToIdx = New-Object 'System.Collections.Generic.Dictionary[int, byte]'
+    foreach ($entry in $topKeys) {
+        $k = $entry.Key; $c = [double]$entry.Value
+        $palR[$palCount] = [int][math]::Round($sumR[$k] / $c)
+        $palG[$palCount] = [int][math]::Round($sumG[$k] / $c)
+        $palB[$palCount] = [int][math]::Round($sumB[$k] / $c)
+        $keyToIdx[$k] = [byte]$palCount
+        $palCount++
+    }
+
+    # Map each pixel to its palette index (O(1) for top-256 buckets, cached nearest-neighbor for rare shades).
+    $indices = New-Object byte[] $pixelCount
+    for ($i = 0; $i -lt $pixelCount; $i++) {
+        $off = $i * 3
+        $r = [int]$rgb[$off]; $g = [int]$rgb[$off + 1]; $b = [int]$rgb[$off + 2]
+        $key = (($r -shr 2) -shl 12) -bor (($g -shr 2) -shl 6) -bor ($b -shr 2)
+        [byte]$idx = 0
+        if (-not $keyToIdx.TryGetValue($key, [ref]$idx)) {
+            $bestDist = [int]::MaxValue
+            $bestIdx = 0
+            for ($p = 0; $p -lt $palCount; $p++) {
+                $dr = $r - $palR[$p]; $dg = $g - $palG[$p]; $db = $b - $palB[$p]
+                $dist = $dr * $dr + $dg * $dg + $db * $db
+                if ($dist -lt $bestDist) {
+                    $bestDist = $dist; $bestIdx = $p
+                    if ($dist -eq 0) { break }
+                }
+            }
+            $idx = [byte]$bestIdx
+            $keyToIdx[$key] = $idx
+        }
+        $indices[$i] = $idx
+    }
+
+    # Encode bottom-up scanlines using standard Win32 BI_RLE8.
+    $rle = New-Object System.IO.MemoryStream
+    for ($y = $height - 1; $y -ge 0; $y--) {
+        $rowStart = $y * $width
+        $x = 0
+        while ($x -lt $width) {
+            $val = $indices[$rowStart + $x]
+            $run = 1
+            while (($x + $run) -lt $width -and $run -lt 255 -and $indices[$rowStart + $x + $run] -eq $val) {
+                $run++
+            }
+            if ($run -ge 2) {
+                $rle.WriteByte([byte]$run)
+                $rle.WriteByte($val)
+                $x += $run
+            } else {
+                # Collect literal pixels until a run of >= 3 identical pixels or end of row.
+                $litStart = $x
+                $litLen = 1
+                while (($litStart + $litLen) -lt $width -and $litLen -lt 255) {
+                    $cx = $litStart + $litLen
+                    if (($cx + 2) -lt $width -and $indices[$rowStart + $cx] -eq $indices[$rowStart + $cx + 1] -and $indices[$rowStart + $cx] -eq $indices[$rowStart + $cx + 2]) {
+                        break
+                    }
+                    $litLen++
+                }
+                if ($litLen -ge 3) {
+                    $rle.WriteByte(0)
+                    $rle.WriteByte([byte]$litLen)
+                    $rle.Write($indices, $rowStart + $litStart, $litLen)
+                    if (($litLen -band 1) -eq 1) { $rle.WriteByte(0) } # word alignment padding
+                } else {
+                    for ($k = 0; $k -lt $litLen; $k++) {
+                        $rle.WriteByte(1)
+                        $rle.WriteByte($indices[$rowStart + $litStart + $k])
+                    }
+                }
+                $x = $litStart + $litLen
+            }
+        }
+        $rle.WriteByte(0); $rle.WriteByte(0) # End of line
+    }
+    $rle.WriteByte(0); $rle.WriteByte(1) # End of bitmap
+    $rleBytes = $rle.ToArray()
+    $rle.Dispose()
+
+    $headerSize = 14 + 40 + ($palCount * 4)
+    $fileSize = $headerSize + $rleBytes.Length
     $buf = New-Object byte[] $fileSize
 
     # BITMAPFILEHEADER (14 bytes)
@@ -132,23 +238,22 @@ function Write-Rgb24Bmp([string] $path, [int] $width, [int] $height, [byte[]] $r
     Write-Int32LE $buf 18 $width
     Write-Int32LE $buf 22 $height # positive = bottom-up DIB
     Write-UInt16LE $buf 26 1     # planes
-    Write-UInt16LE $buf 28 24    # 24 bpp BGR
-    Write-Int32LE $buf 34 $imageSize
+    Write-UInt16LE $buf 28 8     # 8 bpp indexed
+    Write-Int32LE $buf 30 1      # BI_RLE8
+    Write-Int32LE $buf 34 $rleBytes.Length
     Write-Int32LE $buf 38 3780   # 96 DPI X
     Write-Int32LE $buf 42 3780   # 96 DPI Y
+    Write-Int32LE $buf 46 $palCount
+    Write-Int32LE $buf 50 $palCount
 
-    for ($y = 0; $y -lt $height; $y++) {
-        $srcRow = ($height - 1 - $y) * $width * 3
-        $dstRow = $headerSize + ($y * $stride)
-        for ($x = 0; $x -lt $width; $x++) {
-            $s = $srcRow + ($x * 3)
-            $d = $dstRow + ($x * 3)
-            $buf[$d] = $rgb[$s + 2]     # B
-            $buf[$d + 1] = $rgb[$s + 1] # G
-            $buf[$d + 2] = $rgb[$s]     # R
-        }
+    for ($p = 0; $p -lt $palCount; $p++) {
+        $off = 54 + ($p * 4)
+        $buf[$off] = [byte]$palB[$p]
+        $buf[$off + 1] = [byte]$palG[$p]
+        $buf[$off + 2] = [byte]$palR[$p]
+        $buf[$off + 3] = 0
     }
-
+    [Array]::Copy($rleBytes, 0, $buf, $headerSize, $rleBytes.Length)
     [IO.File]::WriteAllBytes($path, $buf)
 }
 
@@ -345,7 +450,7 @@ function New-BannerSideBmp([string] $path, [hashtable] $icon256) {
     if ($null -ne $icon256) {
         Draw-ScaledIconOverRgb24 $rgb $w $h $icon256 19 72 124 $true
     }
-    Write-Rgb24Bmp $path $w $h $rgb
+    Write-Rle8BmpFromRgb24 $path $w $h $rgb
 }
 
 # Branded Interior top banner (493x58): warm ivory header + Classic Indigo left bar + satin brass hairline + 44x44 Nib & Leaf emblem.
@@ -369,7 +474,7 @@ function New-TopBannerBmp([string] $path, [hashtable] $icon256) {
     if ($null -ne $icon256) {
         Draw-ScaledIconOverRgb24 $rgb $w $h $icon256 436 7 44 $false
     }
-    Write-Rgb24Bmp $path $w $h $rgb
+    Write-Rle8BmpFromRgb24 $path $w $h $rgb
 }
 
 # Writes a 16x16 32-bit BGRA ICO from a 16-row ASCII art grid + color map (char -> @(R,G,B,A)).
@@ -631,6 +736,12 @@ try {
         Shortcut               = '`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72) PRIMARY KEY `Shortcut`'
         MsiShortcutProperty    = '`MsiShortcutProperty` CHAR(72) NOT NULL, `Shortcut_` CHAR(72) NOT NULL, `PropertyKey` CHAR(255) NOT NULL, `PropVariantValue` CHAR(255) NOT NULL PRIMARY KEY `MsiShortcutProperty`'
         Upgrade                = '`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`'
+        AppSearch              = '`Property` CHAR(72) NOT NULL, `Signature_` CHAR(72) NOT NULL PRIMARY KEY `Property`, `Signature_`'
+        RegLocator             = '`Signature_` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL, `Name` CHAR(255), `Type` SHORT PRIMARY KEY `Signature_`'
+        Signature              = '`Signature` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `MinVersion` CHAR(20), `MaxVersion` CHAR(20), `MinSize` LONG, `MaxSize` LONG, `MinDate` LONG, `MaxDate` LONG, `Languages` CHAR(255) PRIMARY KEY `Signature`'
+        CompLocator            = '`Signature_` CHAR(72) NOT NULL, `ComponentId` CHAR(38) NOT NULL, `Type` SHORT PRIMARY KEY `Signature_`'
+        DrLocator              = '`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`'
+        IniLocator             = '`Signature_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `Section` CHAR(96) NOT NULL, `Key` CHAR(128) NOT NULL, `Field` SHORT, `Type` SHORT PRIMARY KEY `Signature_`'
         LaunchCondition        = '`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`'
         CustomAction           = '`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`'
         InstallExecuteSequence = '`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`'
@@ -702,7 +813,7 @@ try {
         DefaultUIFont          = 'DlgFont8'
         ErrorDialog            = 'ErrorDialog'
         # Forward user-selected scope, destination directory, and file association choices across the UAC elevation boundary.
-        SecureCustomProperties = 'OLDERFOUND;NEWERFOUND;INSTALLDIR;ALLUSERS;MSIINSTALLPERUSER;INSTALLSCOPE;LAUNCHAPP;REGISTERFILETYPES;OPENDEFAULTAPPS;MACHINEINSTALLDIR;USERINSTALLDIR;USERCUSTOMDIR;MAINTMODE'
+        SecureCustomProperties = 'OLDERFOUND;NEWERFOUND;INSTALLDIR;ALLUSERS;MSIINSTALLPERUSER;INSTALLSCOPE;LAUNCHAPP;REGISTERFILETYPES;OPENDEFAULTAPPS;PDFUSERCHOICE;PDFUSERCHOICELATEST;MACHINEINSTALLDIR;USERINSTALLDIR;USERCUSTOMDIR;MAINTMODE'
     }
     foreach ($key in $properties.Keys) { Add-Row Property @($key, $properties[$key]) }
 
@@ -818,10 +929,15 @@ try {
     # to the Windows taskbar never creates a duplicate taskbar button on relaunch.
     Add-Row MsiShortcutProperty @('StartMenuAppUserModelID', 'StartMenu', 'System.AppUserModel.ID', 'com.ecclesiapdf.app')
 
-    # --- Upgrades and Launch Conditions ---
+    # --- Upgrades, AppSearch, and Launch Conditions ---
     # Same or older builds are replaced (512: up to this version inclusive); a newer one stops the install (2: detect only).
     Add-Row Upgrade @($UpgradeCode, $null, $version, $null, 512, $null, 'OLDERFOUND')
     Add-Row Upgrade @($UpgradeCode, $version, $null, $null, 2, $null, 'NEWERFOUND')
+    # Detect whether Ecclesia PDF is already the user's default .pdf handler (Windows 10/11 UserChoice + Win11 24H2 UserChoiceLatest).
+    Add-Row RegLocator @('PdfUserChoiceSig', 1, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice', 'ProgId', 2)
+    Add-Row RegLocator @('PdfUserChoiceLatestSig', 1, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoiceLatest\ProgId', 'ProgId', 2)
+    Add-Row AppSearch @('PDFUSERCHOICE', 'PdfUserChoiceSig')
+    Add-Row AppSearch @('PDFUSERCHOICELATEST', 'PdfUserChoiceLatestSig')
     Add-Row LaunchCondition @('NOT NEWERFOUND', 'A newer version of Ecclesia PDF is already installed.')
 
     # --- Custom Actions ---
@@ -829,6 +945,7 @@ try {
     # Note: [%ProgramW6432] always holds the true 64-bit Program Files path even when MSIINSTALLPERUSER=1 redirects
     # ProgramFiles64Folder to %LOCALAPPDATA%\Programs in Windows Installer 5.0.
     Add-Row CustomAction @('MarkCustomDir', 51, 'USERCUSTOMDIR', '1')
+    Add-Row CustomAction @('UncheckDefaultApps', 51, 'OPENDEFAULTAPPS', '')
     Add-Row CustomAction @('InitUserDir', 51, 'USERINSTALLDIR', '[LocalAppDataFolder]Programs\EcclesiaPDF\')
     Add-Row CustomAction @('InitMachineDir', 51, 'MACHINEINSTALLDIR', '[%ProgramW6432]\EcclesiaPDF\')
     Add-Row CustomAction @('InitMachineDirFallback', 51, 'MACHINEINSTALLDIR', '[ProgramFiles64Folder]EcclesiaPDF\')
@@ -1170,10 +1287,10 @@ try {
     Add-Row ControlCondition @('ExitDialog', 'BodyMaint', 'Hide', 'NOT Installed')
     Add-Row ControlCondition @('ExitDialog', 'LaunchCheckBox', 'Show', 'NOT Installed')
     Add-Row ControlCondition @('ExitDialog', 'LaunchCheckBox', 'Hide', 'Installed')
-    Add-Row ControlCondition @('ExitDialog', 'DefaultAppsCheckBox', 'Show', 'NOT Installed AND REGISTERFILETYPES = "1"')
-    Add-Row ControlCondition @('ExitDialog', 'DefaultAppsCheckBox', 'Hide', 'Installed OR REGISTERFILETYPES <> "1"')
+    Add-Row ControlCondition @('ExitDialog', 'DefaultAppsCheckBox', 'Show', 'NOT Installed AND REGISTERFILETYPES = "1" AND PDFUSERCHOICE <> "EcclesiaPDF.pdf" AND PDFUSERCHOICELATEST <> "EcclesiaPDF.pdf"')
+    Add-Row ControlCondition @('ExitDialog', 'DefaultAppsCheckBox', 'Hide', 'Installed OR REGISTERFILETYPES <> "1" OR PDFUSERCHOICE = "EcclesiaPDF.pdf" OR PDFUSERCHOICELATEST = "EcclesiaPDF.pdf"')
 
-    Add-Row ControlEvent @('ExitDialog', 'Finish', 'DoAction', 'OpenDefaultApps', 'OPENDEFAULTAPPS = "1" AND REGISTERFILETYPES = "1" AND NOT Installed', 1)
+    Add-Row ControlEvent @('ExitDialog', 'Finish', 'DoAction', 'OpenDefaultApps', 'OPENDEFAULTAPPS = "1" AND REGISTERFILETYPES = "1" AND NOT Installed AND PDFUSERCHOICE <> "EcclesiaPDF.pdf" AND PDFUSERCHOICELATEST <> "EcclesiaPDF.pdf"', 1)
     Add-Row ControlEvent @('ExitDialog', 'Finish', 'DoAction', 'LaunchApp', 'LAUNCHAPP = "1" AND NOT Installed', 2)
     Add-Row ControlEvent @('ExitDialog', 'Finish', 'EndDialog', 'Return', '1', 3)
 
@@ -1338,7 +1455,9 @@ try {
     Add-Row InstallUISequence @('UserExitDialog',         $null, -2)
     Add-Row InstallUISequence @('ExitDialog',             $null, -1)
     Add-Row InstallUISequence @('FindRelatedProducts',    $null, 25)
+    Add-Row InstallUISequence @('AppSearch',              $null, 40)
     Add-Row InstallUISequence @('MarkCustomDir',          'INSTALLDIR', 50)
+    Add-Row InstallUISequence @('UncheckDefaultApps',     'OLDERFOUND OR PDFUSERCHOICE = "EcclesiaPDF.pdf" OR PDFUSERCHOICELATEST = "EcclesiaPDF.pdf"', 60)
     Add-Row InstallUISequence @('LaunchConditions',       $null, 100)
     Add-Row InstallUISequence @('PrepareDialog',          $null, 140)
     Add-Row InstallUISequence @('ValidateProductID',      $null, 700)

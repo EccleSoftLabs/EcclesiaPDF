@@ -577,9 +577,16 @@ fn build_libarchive(tree: &Tree) {
         .compile("a-libarchive");
 }
 
+fn optimize_cold_size(build: &mut cc::Build) {
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        build.opt_level_str("s");
+    }
+}
+
 fn build_leptonica(tree: &Tree) {
     let dir = tree.lib("leptonica/src");
     let mut build = library(tree.target);
+    optimize_cold_size(&mut build);
     // As MuPDF builds it: no image codecs, memory through MuPDF's allocator (leptonica-wrap.c).
     build
         .include(&dir)
@@ -646,6 +653,7 @@ fn build_tesseract(tree: &Tree) {
     // GCC and Clang build each x86 kernel with its own instruction-set flag; ARM builds none of them.
     let separate_kernels = !(target.is_x86() && target.msvc);
     let mut build = cpp_library(target, "c++20");
+    optimize_cold_size(&mut build);
     configure(&mut build);
     for sub in fs::read_dir(dir.join("src")).expect("tesseract/src exists") {
         let sub = sub.expect("readable directory entry").path();
@@ -691,6 +699,7 @@ fn build_zxing(tree: &Tree) {
 
     // zxing-cpp reads barcodes (C++); zint writes them (C).
     let mut cpp = cpp_library(target, "c++20");
+    optimize_cold_size(&mut cpp);
     configure(&mut cpp);
     for dir in ZXING_DIRS {
         // ECI.cpp is built as zxing-eci.cpp: zint's eci.c would otherwise make a second eci object.
@@ -701,6 +710,7 @@ fn build_zxing(tree: &Tree) {
         .compile("zxing");
 
     let mut c = library(target);
+    optimize_cold_size(&mut c);
     configure(&mut c);
     c.file(core.join("libzueci/zueci.c"))
         .files(sources(&tree.lib("zint/backend"), ".c", &[]))

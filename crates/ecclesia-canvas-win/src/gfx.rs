@@ -362,13 +362,93 @@ fn quad_bezier(a: (f32, f32), ctrl: (f32, f32), b: (f32, f32), t: f32) -> (f32, 
     )
 }
 
-/// Draws an antialiased stroke through `points` (`x, y, width` in pixels) in `rgb` at `alpha` opacity (`0.0..=1.0`),
-/// with smooth midpoint quadratic Bézier curves, round caps, and round joins.
+/// Draws a crisp straight-segmented antialiased polyline through `points` (`x, y, width` in pixels)
+/// in `rgb` at `alpha` opacity (`0.0..=1.0`), with round caps and joins.
+///
+/// Used for geometric overlays (selection outlines, marquees, shape previews, ruler labels, UI
+/// glyphs) where exact vertices must never be curved into ovals.
+pub(crate) fn polyline_alpha(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    points: &[(f32, f32, f32)],
+    rgb: u32,
+    alpha: f32,
+) -> Result<()> {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if points.is_empty() || alpha <= 0.0 {
+        return Ok(());
+    }
+    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; brush, factory, and stroke style live for the calls.
+    unsafe {
+        brush.SetColor(&rgba);
+        brush.SetOpacity(1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        match points {
+            [] => {}
+            [only] => {
+                let r = (only.2 * 0.5).max(0.5);
+                let ellipse = D2D1_ELLIPSE {
+                    point: at(only.0, only.1),
+                    radiusX: r,
+                    radiusY: r,
+                };
+                dc.FillEllipse(&ellipse, brush);
+            }
+            [a, b] => {
+                dc.DrawLine(
+                    at(a.0, a.1),
+                    at(b.0, b.1),
+                    brush,
+                    ((a.2 + b.2) * 0.5).max(0.5),
+                    round,
+                );
+            }
+            _ => {
+                let first_w = points[0].2;
+                let uniform_width = points.iter().all(|p| (p.2 - first_w).abs() <= 0.25);
+                if uniform_width {
+                    let geometry = factory.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(at(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for p in &points[1..] {
+                        sink.AddLine(at(p.0, p.1));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    dc.DrawGeometry(&geometry, brush, first_w.max(0.5), round);
+                } else {
+                    for pair in points.windows(2) {
+                        let (a, b) = (pair[0], pair[1]);
+                        dc.DrawLine(
+                            at(a.0, a.1),
+                            at(b.0, b.1),
+                            brush,
+                            ((a.2 + b.2) * 0.5).max(0.5),
+                            round,
+                        );
+                    }
+                }
+            }
+        }
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    Ok(())
+}
+
+/// Draws a smooth freehand ink stroke through `points` (`x, y, width` in pixels) in `rgb` at
+/// `alpha` opacity (`0.0..=1.0`), using midpoint quadratic Bézier curves with round caps and joins.
 ///
 /// Uniform-width strokes render in a single GPU `ID2D1PathGeometry` call (zero polygonal corners
 /// and zero alpha double-darkening at vertices). Variable-width strokes (pressure/calligraphy/speed)
 /// subdivide each midpoint quadratic Bézier smoothly with interpolated widths.
-pub(crate) fn polyline_alpha(
+pub(crate) fn smooth_polyline_alpha(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
     round: &ID2D1StrokeStyle1,

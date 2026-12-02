@@ -309,6 +309,22 @@ pub trait Host {
         self.polyline(points, rgb)
     }
 
+    /// Draws a smooth freehand ink stroke through `points` in `rgb` at `alpha` opacity (`0.0..=1.0`).
+    /// Hosts that implement midpoint curve smoothing override this for pen/stylus ink while keeping
+    /// [`Host::polyline`] strictly straight-segmented for geometric outlines and shapes.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn smooth_polyline_alpha(
+        &mut self,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+    ) -> Result<(), Self::Error> {
+        self.polyline_alpha(points, rgb, alpha)
+    }
+
     /// Pushes a circular clip mask centered at `(cx, cy)` with `radius` pixels.
     /// Returns `true` when the clip was pushed (caller must pair with [`Host::pop_clip`]).
     ///

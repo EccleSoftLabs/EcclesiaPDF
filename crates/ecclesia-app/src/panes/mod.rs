@@ -178,8 +178,8 @@ impl Pane {
         revision: Signal<u64>,
     ) -> Self {
         let pages = PageState::new();
-        let tabs = TabState::new(tabs, pages, live);
-        crate::recent::keep(recent, tabs);
+        let tabs = TabState::new(tabs, pages, live, recent);
+        crate::recent::keep(recent, tabs, live);
         let editing = Editing::new(tabs, revision);
         let home_open = signal(false);
         let prev_shown = stored(untracked(|| tabs.shown_path()));
@@ -279,7 +279,9 @@ impl Panes {
             mut tabs,
         } = restored;
         if let Some(launch) = crate::open::startup() {
-            route(&mut layout, &mut tabs, launch);
+            route(&mut layout, &mut tabs, launch, |path| {
+                recent.remembered_position(live, path)
+            });
         }
         let revision = signal(0);
         let mut tabs = tabs.into_iter();
@@ -878,7 +880,12 @@ fn split_groups(launch: &Launch) -> Vec<Vec<PathBuf>> {
 
 /// Puts the launch the app started with into the restored panes (V.13): its files in the active pane, a split's
 /// others each in a new pane on the right of the last; past the fourth pane they open as its tabs.
-fn route(layout: &mut Layout, tabs: &mut [Tabs; CELLS], launch: &Launch) {
+fn route(
+    layout: &mut Layout,
+    tabs: &mut [Tabs; CELLS],
+    launch: &Launch,
+    remembered: impl Fn(&std::path::Path) -> Option<(usize, Option<String>)>,
+) {
     for (n, files) in split_groups(launch).into_iter().enumerate() {
         if n > 0
             && let Some(split) = layout.plan_split(Side::Right)
@@ -888,7 +895,7 @@ fn route(layout: &mut Layout, tabs: &mut [Tabs; CELLS], launch: &Launch) {
             }
             layout.apply(split);
         }
-        tabs[layout.active()].launch(&files, launch.page);
+        tabs[layout.active()].launch(&files, launch.page, &remembered);
     }
 }
 
@@ -992,7 +999,7 @@ mod tests {
     fn a_plain_launch_opens_its_files_in_the_active_pane() {
         let mut layout = Layout::default();
         let mut tabs: [Tabs; CELLS] = Default::default();
-        route(&mut layout, &mut tabs, &launch(&["a", "b"], None));
+        route(&mut layout, &mut tabs, &launch(&["a", "b"], None), |_| None);
         assert!(!layout.is_split());
         assert_eq!(tabs[0].all().len(), 2);
         assert_eq!(shown(&tabs[0]), Some(path("b")));
@@ -1007,6 +1014,7 @@ mod tests {
             &mut layout,
             &mut tabs,
             &launch(&files, Some(LaunchSplit::Files)),
+            |_| None,
         );
         assert_eq!(layout.count(), 4);
         let shown: Vec<_> = tabs.iter().map(shown).collect();
@@ -1034,6 +1042,7 @@ mod tests {
             &mut layout,
             &mut tabs,
             &launch(&["a"], Some(LaunchSplit::Same)),
+            |_| None,
         );
         assert_eq!(layout.panes().collect::<Vec<_>>(), [0, 1]);
         assert_eq!(shown(&tabs[0]), shown(&tabs[1]));

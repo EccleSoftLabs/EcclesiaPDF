@@ -33,14 +33,54 @@ pub(crate) const CALLOUT_LINE_HEIGHT: f32 = 18.0;
 /// Settings key for the margin comment icon size in logical pixels.
 pub(crate) const COMMENT_MARGIN_ICON_SIZE: &str = "comment_margin_icon_size";
 
-/// Default margin comment icon size in logical pixels.
-pub(crate) const DEFAULT_MARGIN_ICON_SIZE: f32 = 56.0;
+/// Default margin comment icon size in logical pixels at 100% document zoom.
+pub(crate) const DEFAULT_MARGIN_ICON_SIZE: f32 = 36.0;
 
 /// Minimum customizable margin comment icon size in logical pixels.
-pub(crate) const MIN_MARGIN_ICON_SIZE: f32 = 24.0;
+pub(crate) const MIN_MARGIN_ICON_SIZE: f32 = 16.0;
 
 /// Maximum customizable margin comment icon size in logical pixels.
 pub(crate) const MAX_MARGIN_ICON_SIZE: f32 = 96.0;
+
+/// Settings key for the inline comment popup base font size in points at 100% document zoom.
+pub(crate) const COMMENT_POPUP_FONT_PT: &str = "comment_popup_font_pt";
+
+/// Default comment popup font size in points (`11 pt` at 100% document zoom).
+pub(crate) const DEFAULT_COMMENT_POPUP_FONT_PT: f32 = 11.0;
+
+/// Minimum customizable comment popup font size in points.
+pub(crate) const MIN_COMMENT_POPUP_FONT_PT: f32 = 8.0;
+
+/// Maximum customizable comment popup font size in points.
+pub(crate) const MAX_COMMENT_POPUP_FONT_PT: f32 = 24.0;
+
+/// Settings key for the inline comment popup base width in logical pixels at 100% document zoom.
+pub(crate) const COMMENT_POPUP_WIDTH: &str = "comment_popup_width";
+
+/// Default inline comment popup width in logical pixels at 100% document zoom.
+pub(crate) const DEFAULT_COMMENT_POPUP_WIDTH: f32 = 320.0;
+
+/// Minimum customizable inline comment popup width in logical pixels.
+pub(crate) const MIN_COMMENT_POPUP_WIDTH: f32 = 200.0;
+
+/// Maximum customizable inline comment popup width in logical pixels.
+pub(crate) const MAX_COMMENT_POPUP_WIDTH: f32 = 520.0;
+
+/// Settings key toggling whether inline comment popups scale proportionally with document zoom.
+pub(crate) const COMMENT_POPUP_SCALE_WITH_ZOOM: &str = "comment_popup_scale_with_zoom";
+
+/// Settings key for the maximum zoom scaling percentage (`100`..=`300`, default `200` = `2.0x`)
+/// applied to margin comment icons and comment popups when zooming in.
+pub(crate) const COMMENT_MAX_ZOOM_SCALE: &str = "comment_max_zoom_scale";
+
+/// Default maximum comment zoom scale in percent (`200%` = `2.0x`).
+pub(crate) const DEFAULT_COMMENT_MAX_ZOOM_PCT: f32 = 200.0;
+
+/// Minimum customizable maximum comment zoom scale in percent (`100%` = `1.0x`).
+pub(crate) const MIN_COMMENT_MAX_ZOOM_PCT: f32 = 100.0;
+
+/// Maximum customizable maximum comment zoom scale in percent (`300%` = `3.0x`).
+pub(crate) const MAX_COMMENT_MAX_ZOOM_PCT: f32 = 300.0;
 
 /// Settings key toggling drop-cap wrapping of long callout text underneath the top-left icon.
 pub(crate) const CALLOUT_DROPCAP_WRAP: &str = "callout_dropcap_wrap";
@@ -52,8 +92,8 @@ pub(crate) const CALLOUT_SHOW_RAW_SYNTAX: &str = "callout_show_raw_syntax";
 /// Settings key selecting the comment callout icon pack (`"tango"`, `"tango_scroll"`, `"classic"`).
 pub(crate) const COMMENT_ICON_PACK: &str = "comment_icon_pack";
 
-/// Approximate average character advance for 13 px proportional UI text in logical DIPs.
-const AVG_CHAR_WIDTH_PX: f32 = 7.2;
+/// Approximate average character advance for 13 px proportional Segoe UI text in logical DIPs.
+const AVG_CHAR_WIDTH_PX: f32 = 6.4;
 
 /// Horizontal gap between the top-left callout icon and the text sitting beside it.
 const ICON_TEXT_GAP_PX: f32 = 10.0;
@@ -64,12 +104,122 @@ const MARGIN_BTN_PADDING: f32 = 6.0;
 /// Extra vertical clearance between stacked auto-positioned margin comment icons.
 const MARGIN_SLOT_GAP: f32 = 4.0;
 
+/// Logical UI pixels per PDF point (`1 pt = 1/72 in`) at 100% document zoom.
+const UI_PX_PER_PT_AT_100: f32 = if cfg!(target_os = "macos") {
+    1.0
+} else {
+    96.0 / 72.0
+};
+
+/// Minimum rendered margin comment icon size (logical px) when zoomed far out so badges stay clickable.
+const MIN_SCALED_MARGIN_ICON_SIZE: f32 = 12.0;
+
 /// Minimum clearance between an auto-placed margin comment icon and the left or right edge of the
-/// page: `5 mm` in both physical screen pixels (`5 / 25.4 * 96 ≈ 18.90 px`) and PDF page space
-/// (`5 / 25.4 * 72 ≈ 14.17 pt`).
+/// page in PDF points (`5 mm = 5 / 25.4 * 72 ≈ 14.17 pt`), scaled proportionally with zoom.
 const MARGIN_EDGE_CLEARANCE_MM: f32 = 5.0;
-const MARGIN_EDGE_MIN_SCREEN_PX: f32 = MARGIN_EDGE_CLEARANCE_MM * 96.0 / 25.4;
 const MARGIN_EDGE_PAGE_PT: f32 = MARGIN_EDGE_CLEARANCE_MM * 72.0 / 25.4;
+const MARGIN_EDGE_FLOOR_PX: f32 = 4.0;
+
+/// Scales the user's configured margin comment icon size, badge padding, and stack spacing
+/// proportionally with the page's zoom factor (`page_scale / UI_PX_PER_PT_AT_100`), clamped to
+/// `[0.25, max_zoom]` so icons shrink cleanly at low zoom without becoming unclickable or oversized.
+fn scaled_margin_icon_metrics(
+    base_icon_size: f32,
+    page_scale: f32,
+    max_zoom: f32,
+) -> (f32, f32, f32) {
+    let base = base_icon_size.clamp(MIN_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE);
+    let max_z = max_zoom.clamp(1.0, 3.0);
+    let zoom = if page_scale.is_finite() && page_scale > 0.0 {
+        (page_scale / UI_PX_PER_PT_AT_100).clamp(0.25, max_z)
+    } else {
+        1.0
+    };
+    let icon_size = (base * zoom).clamp(MIN_SCALED_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE * max_z);
+    let pad = (MARGIN_BTN_PADDING * zoom).clamp(2.0, MARGIN_BTN_PADDING * 1.5);
+    let slot_gap = (MARGIN_SLOT_GAP * zoom).clamp(2.0, MARGIN_SLOT_GAP * 1.5);
+    (icon_size, icon_size + pad, slot_gap)
+}
+
+/// Zoom-scaled dimensions for the inline Callout Card popup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CommentPopupMetrics {
+    /// Effective zoom multiplier applied to the popup (`0.35..=max_zoom`, or `1.0` when disabled).
+    pub(crate) zoom: f32,
+    /// Card width in reading mode (logical pixels), clamped inside the viewport.
+    pub(crate) read_width: f32,
+    /// Card width in edit mode (logical pixels), wide enough for the 9-type switcher and buttons.
+    pub(crate) edit_width: f32,
+    /// Estimated card height for viewport placement clamping.
+    pub(crate) est_height: f32,
+    /// Body font size in logical pixels (`base_font_pt * UI_PX_PER_PT_AT_100 * zoom`).
+    pub(crate) font_px: f32,
+    /// Line height in logical pixels.
+    pub(crate) line_height: f32,
+    /// Callout icon size in reading mode (logical pixels).
+    pub(crate) read_icon_px: f32,
+    /// Callout icon size in edit mode (logical pixels).
+    pub(crate) edit_icon_px: f32,
+    /// Card interior padding (logical pixels).
+    pub(crate) pad_px: f32,
+    /// Corner radius (logical pixels).
+    pub(crate) radius_px: f32,
+    /// Multiline editor minimum height (logical pixels).
+    pub(crate) editor_min_h: f32,
+}
+
+/// Computes zoom-scaled inline comment popup geometry from user settings and the target page's
+/// `ToScreen` scale (`page_scale` logical UI pixels per PDF point).
+pub(crate) fn compute_comment_popup_metrics(
+    base_font_pt: f32,
+    base_width: f32,
+    scale_with_zoom: bool,
+    max_zoom: f32,
+    page_scale: Option<f32>,
+    view_w: f32,
+) -> CommentPopupMetrics {
+    let font_pt = base_font_pt.clamp(MIN_COMMENT_POPUP_FONT_PT, MAX_COMMENT_POPUP_FONT_PT);
+    let width_100 = base_width.clamp(MIN_COMMENT_POPUP_WIDTH, MAX_COMMENT_POPUP_WIDTH);
+    let max_z = max_zoom.clamp(1.0, 3.0);
+    let zoom = if scale_with_zoom {
+        match page_scale {
+            Some(s) if s.is_finite() && s > 0.0 => (s / UI_PX_PER_PT_AT_100).clamp(0.35, max_z),
+            _ => 1.0,
+        }
+    } else {
+        1.0
+    };
+    let max_view_w = if view_w.is_finite() && view_w > 180.0 {
+        (view_w - 16.0).max(160.0)
+    } else {
+        f32::INFINITY
+    };
+    let read_width = (width_100 * zoom).clamp(136.0, 680.0).min(max_view_w);
+    let edit_width = (width_100 * zoom).clamp(288.0, 680.0).min(max_view_w);
+    let font_px = (font_pt * UI_PX_PER_PT_AT_100 * zoom).clamp(8.5, 48.0);
+    let line_height = (font_px * 1.38).max(font_px + 3.0);
+    // Size the reading-mode callout icon to span ~2 text lines so drop-cap wrapping places 2 full
+    // lines beside the icon before flowing underneath on line 3 at every font size and zoom level.
+    let read_icon_px = (line_height * 2.05).clamp(18.0, 68.0);
+    let edit_icon_px = (30.0 * zoom).clamp(22.0, 56.0);
+    let pad_px = (12.0 * zoom).clamp(6.0, 20.0);
+    let radius_px = (10.0 * zoom).clamp(6.0, 16.0);
+    let editor_min_h = (68.0 * zoom).clamp(52.0, 140.0);
+    let est_height = (176.0 * zoom).clamp(84.0, 340.0);
+    CommentPopupMetrics {
+        zoom,
+        read_width,
+        edit_width,
+        est_height,
+        font_px,
+        line_height,
+        read_icon_px,
+        edit_icon_px,
+        pad_px,
+        radius_px,
+        editor_min_h,
+    }
+}
 
 /// Pointer movement distance (logical DIPs) before a press on a margin icon becomes a drag.
 const DRAG_THRESHOLD_PX: f32 = 4.0;
@@ -242,6 +392,41 @@ pub(crate) fn margin_icon_size(live: crate::settings::Live) -> f32 {
         .map_or(DEFAULT_MARGIN_ICON_SIZE, |n| {
             (n as f32).clamp(MIN_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE)
         })
+}
+
+/// Reads the configured comment popup base font size in points at 100% zoom (default `11 pt`).
+pub(crate) fn comment_popup_font_pt(live: crate::settings::Live) -> f32 {
+    live.read(|s| s.number(COMMENT_POPUP_FONT_PT))
+        .filter(|n| n.is_finite())
+        .map_or(DEFAULT_COMMENT_POPUP_FONT_PT, |n| {
+            (n as f32).clamp(MIN_COMMENT_POPUP_FONT_PT, MAX_COMMENT_POPUP_FONT_PT)
+        })
+}
+
+/// Reads the configured comment popup base width in logical pixels at 100% zoom (default `320 px`).
+pub(crate) fn comment_popup_width(live: crate::settings::Live) -> f32 {
+    live.read(|s| s.number(COMMENT_POPUP_WIDTH))
+        .filter(|n| n.is_finite())
+        .map_or(DEFAULT_COMMENT_POPUP_WIDTH, |n| {
+            (n as f32).clamp(MIN_COMMENT_POPUP_WIDTH, MAX_COMMENT_POPUP_WIDTH)
+        })
+}
+
+/// Reads whether inline comment popups scale proportionally with document zoom (default `true`).
+pub(crate) fn comment_popup_scale_with_zoom(live: crate::settings::Live) -> bool {
+    live.read(|s| s.flag(COMMENT_POPUP_SCALE_WITH_ZOOM))
+        .unwrap_or(true)
+}
+
+/// Reads the maximum zoom multiplier for margin comment icons and comment popups (default `2.0x`).
+pub(crate) fn comment_max_zoom_scale(live: crate::settings::Live) -> f32 {
+    let pct = live
+        .read(|s| s.number(COMMENT_MAX_ZOOM_SCALE))
+        .filter(|n| n.is_finite())
+        .map_or(DEFAULT_COMMENT_MAX_ZOOM_PCT, |n| {
+            (n as f32).clamp(MIN_COMMENT_MAX_ZOOM_PCT, MAX_COMMENT_MAX_ZOOM_PCT)
+        });
+    (pct / 100.0).clamp(1.0, 3.0)
 }
 
 /// Reads whether long callout card text should wrap flush-left underneath the top-left icon
@@ -577,31 +762,31 @@ fn parse_inline_markdown(input: &str) -> Vec<TextRun> {
 }
 
 /// Renders a slice of parsed [`TextRun`]s into an NSH [`Text`] element with bold and italic spans.
-fn render_runs(runs: &[TextRun], text_color: Hsla) -> Text {
+fn render_runs(runs: &[TextRun], text_color: Hsla, font_px: f32, line_height: f32) -> Text {
     if runs.is_empty() {
         return text("")
-            .text_size(px(13.0))
-            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_size(px(font_px))
+            .line_height(px(line_height))
             .text_color(text_color);
     }
     if runs.len() == 1 && !runs[0].bold && !runs[0].italic {
         return text(runs[0].text.clone())
-            .text_size(px(13.0))
-            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_size(px(font_px))
+            .line_height(px(line_height))
             .text_color(text_color);
     }
 
     let mut root = text("")
-        .text_size(px(13.0))
-        .line_height(px(CALLOUT_LINE_HEIGHT))
+        .text_size(px(font_px))
+        .line_height(px(line_height))
         .text_color(text_color);
     for run in runs {
         if run.text.is_empty() {
             continue;
         }
         let mut span = text(run.text.clone())
-            .text_size(px(13.0))
-            .line_height(px(CALLOUT_LINE_HEIGHT))
+            .text_size(px(font_px))
+            .line_height(px(line_height))
             .text_color(text_color);
         if run.bold {
             span = span.font_weight(FontWeight::BOLD);
@@ -698,21 +883,25 @@ fn flatten_lines_to_runs(lines: Vec<Vec<StyledWord>>) -> Vec<TextRun> {
 }
 
 /// Splits parsed `runs` into `(beside_runs, below_runs)` at word boundaries so the first
-/// `(icon_px / CALLOUT_LINE_HEIGHT).floor().clamp(1, 3)` lines sit beside the top-left icon and
+/// `(icon_px / line_height).floor().clamp(1, 3)` lines sit beside the top-left icon and
 /// all subsequent text flows flush-left directly beneath the icon while preserving bold/italic
 /// styling across the split.
 fn split_runs_around_icon(
     runs: &[TextRun],
     icon_px: f32,
     card_inner_width: f32,
+    font_px: f32,
+    line_height: f32,
+    gap_px: f32,
 ) -> (Vec<TextRun>, Vec<TextRun>) {
     if runs.iter().all(|r| r.text.trim().is_empty()) {
         return (Vec::new(), Vec::new());
     }
 
-    let beside_line_cap = (icon_px / CALLOUT_LINE_HEIGHT).floor().clamp(1.0, 3.0) as usize;
-    let beside_width = (card_inner_width - icon_px - ICON_TEXT_GAP_PX).max(48.0);
-    let max_chars = (beside_width / AVG_CHAR_WIDTH_PX).floor().max(8.0) as usize;
+    let beside_line_cap = (icon_px / line_height.max(8.0)).floor().clamp(1.0, 3.0) as usize;
+    let beside_width = (card_inner_width - icon_px - gap_px).max(40.0);
+    let char_w = (AVG_CHAR_WIDTH_PX * (font_px / 13.0)).max(4.0);
+    let max_chars = (beside_width / char_w).floor().max(8.0) as usize;
 
     let paragraphs = runs_to_paragraphs(runs);
     let mut beside_lines: Vec<Vec<StyledWord>> = Vec::with_capacity(beside_line_cap);
@@ -787,9 +976,7 @@ fn split_runs_around_icon(
 }
 
 /// Renders the styled Callout Card body with inline Markdown (`***bold italic***`, `**bold**`,
-/// `*italic*`), or literal Markdown syntax when `raw_syntax` is `true`. When `dropcap_wrap` is
-/// `true`, the first lines sit beside the top-left icon and subsequent lines wrap flush-left
-/// underneath it; when `false`, all body text stays in a clean side column beside the icon.
+/// `*italic*`), or literal Markdown syntax when `raw_syntax` is `true`, at standard `13 px` UI size.
 pub(crate) fn callout_text_body(
     kind: CommentKind,
     body_text: &str,
@@ -799,7 +986,37 @@ pub(crate) fn callout_text_body(
     pack: CommentIconPack,
     raw_syntax: bool,
 ) -> View {
+    callout_text_body_scaled(
+        kind,
+        body_text,
+        icon_px,
+        card_inner_width,
+        dropcap_wrap,
+        pack,
+        raw_syntax,
+        13.0,
+        CALLOUT_LINE_HEIGHT,
+    )
+}
+
+/// Renders the styled Callout Card body at an explicit zoom-scaled `(font_px, line_height)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders callout body with explicit zoom-scaled font and layout metrics"
+)]
+pub(crate) fn callout_text_body_scaled(
+    kind: CommentKind,
+    body_text: &str,
+    icon_px: f32,
+    card_inner_width: f32,
+    dropcap_wrap: bool,
+    pack: CommentIconPack,
+    raw_syntax: bool,
+    font_px: f32,
+    line_height: f32,
+) -> View {
     let ink = Hsla::from(rgb(CALLOUT_TEXT_INK));
+    let gap_px = (ICON_TEXT_GAP_PX * (font_px / 13.0)).clamp(5.0, 18.0);
     let trimmed = body_text.trim();
     let all_runs = if raw_syntax {
         if trimmed.is_empty() {
@@ -820,35 +1037,46 @@ pub(crate) fn callout_text_body(
             .w_full()
             .flex_row()
             .items_start()
-            .gap(px(ICON_TEXT_GAP_PX))
+            .gap(px(gap_px))
             .child(kind.icon_view_for(pack, icon_px))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(render_runs(&all_runs, ink)),
-            );
+            .child(view().flex_1().min_w(px(0.0)).child(render_runs(
+                &all_runs,
+                ink,
+                font_px,
+                line_height,
+            )));
     }
 
-    let (beside_runs, below_runs) = split_runs_around_icon(&all_runs, icon_px, card_inner_width);
+    let (beside_runs, below_runs) = split_runs_around_icon(
+        &all_runs,
+        icon_px,
+        card_inner_width,
+        font_px,
+        line_height,
+        gap_px,
+    );
     let top_row = view()
         .w_full()
         .flex_row()
         .items_start()
-        .gap(px(ICON_TEXT_GAP_PX))
+        .gap(px(gap_px))
         .child(kind.icon_view_for(pack, icon_px))
-        .child(render_runs(&beside_runs, ink).flex_1().min_w(px(0.0)));
+        .child(
+            render_runs(&beside_runs, ink, font_px, line_height)
+                .flex_1()
+                .min_w(px(0.0)),
+        );
 
     let mut container = view().w_full().gap(px(2.0)).child(top_row);
     if !below_runs.is_empty() {
-        container = container.child(render_runs(&below_runs, ink).w_full());
+        container = container.child(render_runs(&below_runs, ink, font_px, line_height).w_full());
     }
     container
 }
 
 /// Exact affine inverse of [`ToScreen::apply`]: maps screen coordinates `(sx, sy)` back into PDF
 /// page points, returning `None` for singular or non-finite transforms.
-fn invert_to_screen(to_screen: ToScreen, sx: f32, sy: f32) -> Option<PagePoint> {
+pub(crate) fn invert_to_screen(to_screen: ToScreen, sx: f32, sy: f32) -> Option<PagePoint> {
     let [a, b, c, d, e, f] = to_screen.m;
     let det = a * d - b * c;
     if !det.is_finite() || det.abs() < 1e-6 {
@@ -872,6 +1100,10 @@ struct MarginIconSlot {
     custom_positioned: bool,
     x: f32,
     y: f32,
+    /// Zoom-scaled icon glyph size in logical pixels.
+    icon_size: f32,
+    /// Zoom-scaled interactive badge box size in logical pixels.
+    btn_size: f32,
 }
 
 /// Screen-space bounding rectangle of one visible page.
@@ -923,19 +1155,22 @@ fn clamp_icon_top_left_to_page(rect: PageScreenRect, x: f32, y: f32, btn_size: f
 fn compute_margin_icon_slots(
     maps: &[(usize, ToScreen, f32, f32)],
     annotations_by_page: &[(usize, Vec<Annotation>)],
-    icon_size: f32,
+    base_icon_size: f32,
+    max_zoom: f32,
 ) -> Vec<MarginIconSlot> {
-    let icon_size = icon_size.clamp(MIN_MARGIN_ICON_SIZE, MAX_MARGIN_ICON_SIZE);
-    let btn_size = icon_size + MARGIN_BTN_PADDING;
-    let min_spacing = btn_size + MARGIN_SLOT_GAP;
-
     let rects: Vec<PageScreenRect> = maps
         .iter()
         .map(|&(page, to_screen, w, h)| page_screen_rect(page, to_screen, w, h))
         .collect();
 
-    let mut grouped: BTreeMap<(usize, bool), (PageScreenRect, Vec<MarginIconSlot>)> =
-        BTreeMap::new();
+    struct MarginColumn {
+        page_rect: PageScreenRect,
+        btn_size: f32,
+        min_spacing: f32,
+        slots: Vec<MarginIconSlot>,
+    }
+
+    let mut grouped: BTreeMap<(usize, bool), MarginColumn> = BTreeMap::new();
     let mut custom_slots: Vec<MarginIconSlot> = Vec::new();
 
     for &(page, to_screen, _, _) in maps {
@@ -950,7 +1185,10 @@ fn compute_margin_icon_slots(
         let page_height_px = (page_rect.bottom - page_rect.top).max(0.0);
         let [a, b, ..] = to_screen.m;
         let page_scale = a.hypot(b);
-        let edge_gap = (MARGIN_EDGE_PAGE_PT * page_scale).max(MARGIN_EDGE_MIN_SCREEN_PX);
+        let (icon_size, btn_size, slot_gap) =
+            scaled_margin_icon_metrics(base_icon_size, page_scale, max_zoom);
+        let min_spacing = btn_size + slot_gap;
+        let edge_gap = (MARGIN_EDGE_PAGE_PT * page_scale).max(MARGIN_EDGE_FLOOR_PX);
 
         // Keep auto-placed icons strictly INSIDE the page's left/right margins (never in the
         // outer grey gutter outside the page).
@@ -959,7 +1197,8 @@ fn compute_margin_icon_slots(
         let left_x = page_rect.left + inner_x_gap;
         let right_x = (page_rect.right - btn_size - inner_x_gap).max(page_rect.left);
         let max_y_inset = (page_height_px - btn_size).max(0.0) * 0.5;
-        let inner_y_gap = 6.0_f32.min(max_y_inset);
+        let inner_y_gap =
+            (6.0_f32 * (page_scale / UI_PX_PER_PT_AT_100).clamp(0.4, 1.5)).min(max_y_inset);
         let min_y = page_rect.top + inner_y_gap;
         let max_y = (page_rect.bottom - btn_size - inner_y_gap).max(min_y);
         let page_mid_x = (page_rect.left + page_rect.right) * 0.5;
@@ -995,6 +1234,8 @@ fn compute_margin_icon_slots(
                     custom_positioned: true,
                     x: clamped_x,
                     y: clamped_y,
+                    icon_size,
+                    btn_size,
                 });
                 continue;
             }
@@ -1014,8 +1255,13 @@ fn compute_margin_icon_slots(
 
             grouped
                 .entry((page, is_left))
-                .or_insert_with(|| (page_rect, Vec::new()))
-                .1
+                .or_insert_with(|| MarginColumn {
+                    page_rect,
+                    btn_size,
+                    min_spacing,
+                    slots: Vec::new(),
+                })
+                .slots
                 .push(MarginIconSlot {
                     target,
                     page,
@@ -1025,12 +1271,20 @@ fn compute_margin_icon_slots(
                     custom_positioned: false,
                     x,
                     y,
+                    icon_size,
+                    btn_size,
                 });
         }
     }
 
     let mut out = Vec::new();
-    for (page_rect, mut slots) in grouped.into_values() {
+    for MarginColumn {
+        page_rect,
+        btn_size,
+        min_spacing,
+        mut slots,
+    } in grouped.into_values()
+    {
         let page_height_px = (page_rect.bottom - page_rect.top).max(0.0);
         let inner_y_gap = 6.0_f32.min((page_height_px - btn_size).max(0.0) * 0.5);
         let min_y = page_rect.top + inner_y_gap;
@@ -1092,7 +1346,7 @@ fn margin_icon_badge(
     icon_size: f32,
     btn_size: f32,
 ) -> View {
-    let radius = (btn_size * 0.22).clamp(8.0, 14.0);
+    let radius = (btn_size * 0.22).clamp(4.0, 14.0);
     view()
         .w(px(btn_size))
         .h(px(btn_size))
@@ -1112,6 +1366,7 @@ fn margin_icon_menu_row(
     on_select: impl Fn() + 'static,
 ) -> impl IntoElement {
     menu_item()
+        .destructive(destructive)
         .accessibility_label(t!(label_key))
         .on_select(on_select)
         .flex_row()
@@ -1214,6 +1469,7 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
         let maps = annotate.page_maps_snapshot();
         let _rev = annotate.edit_revision();
         let icon_size = annotate.margin_icon_size();
+        let max_zoom = annotate.comment_max_zoom_scale();
         let pack = annotate.comment_icon_pack();
         // Any rebuild replaces the responder nodes underneath an active drag, so clear drag state
         // before returning to prevent a permanently displaced icon stuck in grabbing state.
@@ -1228,18 +1484,19 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
             .iter()
             .map(|&(page, ..)| (page, untracked(|| annotate.page(page))))
             .collect();
-        let slots = compute_margin_icon_slots(&maps, &annotations_by_page, icon_size);
+        let slots = compute_margin_icon_slots(&maps, &annotations_by_page, icon_size, max_zoom);
         if slots.is_empty() {
             return view().into_element();
         }
 
-        let btn_size = icon_size + MARGIN_BTN_PADDING;
         let mut layer = view()
             .absolute()
             .inset_0()
             .pointer_events(PointerEvents::BoxNone);
 
         for slot in slots {
+            let slot_icon_size = slot.icon_size;
+            let btn_size = slot.btn_size;
             let kind_name = t!(slot.kind.label_key());
             let tooltip_label = if slot.preview.is_empty() {
                 kind_name
@@ -1283,7 +1540,7 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
             let slot_y = slot.y;
             let custom_positioned = slot.custom_positioned;
 
-            let badge = margin_icon_badge(slot_kind, pack, icon_size, btn_size)
+            let badge = margin_icon_badge(slot_kind, pack, slot_icon_size, btn_size)
                 .role(AccessibilityRole::Button)
                 .label(tooltip_label.clone())
                 .cursor(Cursor::Grab)
@@ -1616,13 +1873,27 @@ mod tests {
     fn dropcap_split_calibrates_lines_beside_icon_and_preserves_markdown_across_wrap() {
         let empty = parse_inline_markdown("   \n ");
         assert_eq!(
-            split_runs_around_icon(&empty, 36.0, 300.0),
+            split_runs_around_icon(
+                &empty,
+                36.0,
+                300.0,
+                13.0,
+                CALLOUT_LINE_HEIGHT,
+                ICON_TEXT_GAP_PX
+            ),
             (Vec::new(), Vec::new())
         );
 
         // Short text stays entirely beside the icon.
         let short = parse_inline_markdown("Verify **this** citation.");
-        let (beside_s, below_s) = split_runs_around_icon(&short, 36.0, 300.0);
+        let (beside_s, below_s) = split_runs_around_icon(
+            &short,
+            36.0,
+            300.0,
+            13.0,
+            CALLOUT_LINE_HEIGHT,
+            ICON_TEXT_GAP_PX,
+        );
         assert_eq!(plain_text(&beside_s), "Verify this citation.");
         assert!(beside_s.iter().any(|r| r.bold && r.text == "this"));
         assert!(below_s.is_empty());
@@ -1631,7 +1902,14 @@ mod tests {
         // flows immediately flush-left underneath while keeping bold styling across the split.
         let long = "This detailed scholarly note begins directly beside the callout icon and **continues with a long bold phrase that spans across line two onto line three cleanly** without wasting space.";
         let parsed = parse_inline_markdown(long);
-        let (beside_36, below_36) = split_runs_around_icon(&parsed, 36.0, 300.0);
+        let (beside_36, below_36) = split_runs_around_icon(
+            &parsed,
+            36.0,
+            300.0,
+            13.0,
+            CALLOUT_LINE_HEIGHT,
+            ICON_TEXT_GAP_PX,
+        );
         assert_eq!(plain_text(&beside_36).lines().count(), 2);
         assert!(!below_36.is_empty());
         assert!(
@@ -1652,7 +1930,14 @@ mod tests {
         // Smaller 28px icon yields floor(28/18) = 1 line beside the icon.
         let multi = "Line one.\nLine two underneath.\nLine three underneath.";
         let parsed_multi = parse_inline_markdown(multi);
-        let (beside_p, below_p) = split_runs_around_icon(&parsed_multi, 28.0, 300.0);
+        let (beside_p, below_p) = split_runs_around_icon(
+            &parsed_multi,
+            28.0,
+            300.0,
+            13.0,
+            CALLOUT_LINE_HEIGHT,
+            ICON_TEXT_GAP_PX,
+        );
         assert_eq!(plain_text(&beside_p), "Line one.");
         assert_eq!(
             plain_text(&below_p),
@@ -1761,11 +2046,14 @@ mod tests {
             &maps,
             &[(0, vec![left_a, left_b, right_c, custom_d])],
             DEFAULT_MARGIN_ICON_SIZE,
+            2.0,
         );
         assert_eq!(slots.len(), 4);
 
-        let btn_size = DEFAULT_MARGIN_ICON_SIZE + MARGIN_BTN_PADDING;
-        let expected_min_spacing = btn_size + MARGIN_SLOT_GAP;
+        let (_, btn_size, slot_gap) =
+            scaled_margin_icon_metrics(DEFAULT_MARGIN_ICON_SIZE, 1.0, 2.0);
+        let expected_min_spacing = btn_size + slot_gap;
+        let expected_edge_gap = (MARGIN_EDGE_PAGE_PT * 1.0).max(MARGIN_EDGE_FLOOR_PX);
 
         let auto_left: Vec<&MarginIconSlot> = slots
             .iter()
@@ -1783,15 +2071,15 @@ mod tests {
         assert_eq!(auto_left.len(), 2);
         assert_eq!(auto_right.len(), 1);
         // Auto-placed icons stay strictly INSIDE the page bounds (never in the outer gutter),
-        // inset >= 5mm from the left and right page edges.
+        // inset proportionally from the left and right page edges.
         assert!(
-            auto_left[0].x - 100.0 >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
-            "left icon must sit inside the page at least 5mm from left edge (x={})",
+            auto_left[0].x - 100.0 >= expected_edge_gap - 1e-3,
+            "left icon must sit inside the page at least 5mm in page space (x={})",
             auto_left[0].x
         );
         assert!(
-            700.0 - (auto_right[0].x + btn_size) >= MARGIN_EDGE_MIN_SCREEN_PX - 1e-3,
-            "right icon must sit inside the page at least 5mm from right edge (x={}, btn={btn_size})",
+            700.0 - (auto_right[0].x + btn_size) >= expected_edge_gap - 1e-3,
+            "right icon must sit inside the page at least 5mm in page space (x={}, btn={btn_size})",
             auto_right[0].x
         );
         for slot in &slots {
@@ -1843,6 +2131,7 @@ mod tests {
             &maps,
             &[(0, vec![outside_custom, bottom_a, bottom_b])],
             DEFAULT_MARGIN_ICON_SIZE,
+            2.0,
         );
         for slot in &clamped_slots {
             assert!(
@@ -1882,21 +2171,22 @@ mod tests {
             &zoomed_maps,
             &[(0, vec![z_left, z_right])],
             DEFAULT_MARGIN_ICON_SIZE,
+            2.0,
         );
         let z_left_slot = zoomed_slots.iter().find(|s| s.target.id == "zl").unwrap();
         let z_right_slot = zoomed_slots.iter().find(|s| s.target.id == "zr").unwrap();
-        let expected_zoomed_gap = MARGIN_EDGE_PAGE_PT * 2.0; // scale = 2.0 (> 18.90 px)
+        let expected_zoomed_gap = MARGIN_EDGE_PAGE_PT * 2.0;
         assert!(
             z_left_slot.x - 12.0 >= expected_zoomed_gap - 1e-3,
             "left inner icon must be at least 5mm from left page edge"
         );
         assert!(
-            1212.0 - (z_right_slot.x + btn_size) >= expected_zoomed_gap - 1e-3,
+            1212.0 - (z_right_slot.x + z_right_slot.btn_size) >= expected_zoomed_gap - 1e-3,
             "right inner icon must be at least 5mm from right page edge"
         );
         assert!(
             auto_left[1].y - auto_left[0].y >= expected_min_spacing - 1e-3,
-            "nearby icons on the same side stack using scaled 56px spacing"
+            "nearby icons on the same side stack using scaled spacing"
         );
 
         // Custom-positioned icon stays exactly where placed (not snapped to page edge).
@@ -1904,6 +2194,124 @@ mod tests {
         assert!(custom.custom_positioned);
         assert!((custom.x - (expected_sx - btn_size * 0.5)).abs() < 1e-3);
         assert!((custom.y - (expected_sy - btn_size * 0.5)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn margin_icons_scale_proportionally_with_document_zoom() {
+        let mut ann = Annotation::new(
+            0,
+            Shape::Markup(Markup::Highlight, vec![quad(60.0, 120.0, 220.0, 134.0)]),
+            Style::default(),
+            "reader",
+        );
+        ann.id = "z1".to_owned();
+        ann.contents = "Zoom test".to_owned();
+
+        let slot_at_zoom = |zoom: f32| {
+            let s = UI_PX_PER_PT_AT_100 * zoom;
+            let to_screen = ToScreen::through((40.0, 20.0), (40.0 + s, 20.0), (40.0, 20.0 + s));
+            compute_margin_icon_slots(
+                &[(0, to_screen, 600.0, 800.0)],
+                &[(0, vec![ann.clone()])],
+                DEFAULT_MARGIN_ICON_SIZE,
+                2.0,
+            )
+            .into_iter()
+            .next()
+            .expect("slot present")
+        };
+
+        let at_60 = slot_at_zoom(0.6);
+        let at_100 = slot_at_zoom(1.0);
+        let at_150 = slot_at_zoom(1.5);
+        let at_300 = slot_at_zoom(3.0);
+
+        assert!((DEFAULT_MARGIN_ICON_SIZE - 36.0).abs() < 1e-3);
+        assert!((at_100.icon_size - DEFAULT_MARGIN_ICON_SIZE).abs() < 1e-3);
+        assert!((at_60.icon_size - DEFAULT_MARGIN_ICON_SIZE * 0.6).abs() < 1e-3);
+        assert!((at_150.icon_size - DEFAULT_MARGIN_ICON_SIZE * 1.5).abs() < 1e-3);
+        assert!((at_300.icon_size - DEFAULT_MARGIN_ICON_SIZE * 2.0).abs() < 1e-3);
+        assert!(at_60.btn_size < at_100.btn_size && at_100.btn_size < at_150.btn_size);
+    }
+
+    #[test]
+    fn comment_popup_metrics_scale_with_zoom_and_respect_settings() {
+        let m_100 = compute_comment_popup_metrics(
+            DEFAULT_COMMENT_POPUP_FONT_PT,
+            DEFAULT_COMMENT_POPUP_WIDTH,
+            true,
+            2.0,
+            Some(UI_PX_PER_PT_AT_100),
+            1280.0,
+        );
+        assert!((m_100.zoom - 1.0).abs() < 1e-3);
+        assert!((m_100.font_px - 11.0 * UI_PX_PER_PT_AT_100).abs() < 1e-3);
+        assert!((m_100.read_width - DEFAULT_COMMENT_POPUP_WIDTH).abs() < 1e-3);
+
+        let m_50 = compute_comment_popup_metrics(
+            DEFAULT_COMMENT_POPUP_FONT_PT,
+            DEFAULT_COMMENT_POPUP_WIDTH,
+            true,
+            2.0,
+            Some(UI_PX_PER_PT_AT_100 * 0.5),
+            1280.0,
+        );
+        assert!((m_50.zoom - 0.5).abs() < 1e-3);
+        assert!(m_50.read_width < m_100.read_width);
+        assert!(m_50.font_px < m_100.font_px);
+        assert!(m_50.font_px >= 8.5);
+
+        let m_250 = compute_comment_popup_metrics(
+            DEFAULT_COMMENT_POPUP_FONT_PT,
+            DEFAULT_COMMENT_POPUP_WIDTH,
+            true,
+            2.0,
+            Some(UI_PX_PER_PT_AT_100 * 2.5),
+            1280.0,
+        );
+        assert!((m_250.zoom - 2.0).abs() < 1e-3, "capped at 2.0x max zoom");
+        assert!((m_250.font_px - (11.0 * UI_PX_PER_PT_AT_100 * 2.0)).abs() < 1e-3);
+
+        let m_fixed = compute_comment_popup_metrics(
+            14.0,
+            300.0,
+            false,
+            2.0,
+            Some(UI_PX_PER_PT_AT_100 * 0.5),
+            1280.0,
+        );
+        assert!((m_fixed.zoom - 1.0).abs() < 1e-3);
+        assert!((m_fixed.font_px - 14.0 * UI_PX_PER_PT_AT_100).abs() < 1e-3);
+
+        // At default 11 pt / 100% zoom, a two-line comment stays beside the icon (2 lines beside,
+        // 0 lines below), and only line 3 crosses flush-left underneath the icon.
+        let inner_w = m_100.read_width - m_100.pad_px * 2.0;
+        let gap = (ICON_TEXT_GAP_PX * (m_100.font_px / 13.0)).clamp(5.0, 18.0);
+        let two_line = parse_inline_markdown("clarity is needed here in this sentence");
+        let (b2, u2) = split_runs_around_icon(
+            &two_line,
+            m_100.read_icon_px,
+            inner_w,
+            m_100.font_px,
+            m_100.line_height,
+            gap,
+        );
+        assert!(u2.is_empty(), "two-line comment must stay beside the icon");
+        assert!(plain_text(&b2).lines().count() <= 2);
+
+        let three_line = parse_inline_markdown(
+            "clarity is needed here in this sentence because the third line should wrap cleanly underneath the callout icon",
+        );
+        let (b3, u3) = split_runs_around_icon(
+            &three_line,
+            m_100.read_icon_px,
+            inner_w,
+            m_100.font_px,
+            m_100.line_height,
+            gap,
+        );
+        assert_eq!(plain_text(&b3).lines().count(), 2);
+        assert!(!u3.is_empty());
     }
 
     #[test]
@@ -1920,7 +2328,8 @@ mod tests {
         );
         ann.id = "rot".to_owned();
         ann.contents = "Rotated margin note".to_owned();
-        let slots = compute_margin_icon_slots(&maps, &[(0, vec![ann])], DEFAULT_MARGIN_ICON_SIZE);
+        let slots =
+            compute_margin_icon_slots(&maps, &[(0, vec![ann])], DEFAULT_MARGIN_ICON_SIZE, 2.0);
         assert_eq!(slots.len(), 1);
         let expected_gap = MARGIN_EDGE_PAGE_PT * 2.0;
         assert!(
