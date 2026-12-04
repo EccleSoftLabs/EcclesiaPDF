@@ -1022,30 +1022,33 @@ fn forms_fill_body(ui: FormsSignUiState, state: FormsSignInner, panes: Panes) ->
                 .child(pill_button(t!("forms.reset"), false, reset_all)),
         )
         .child(active_editor)
-        .child(scroll().max_h(px(230.0)).child(dynamic(move || {
-            let _rev = state.form_rev.get();
-            let Some(session) = state.form_session.with(|s| s.clone()) else {
-                return status_caption(move || t!("forms.none")).into_element();
-            };
-            let active = session.active_field().map(str::to_owned);
-            let mut list = view().gap_1();
-            for f in session.form().tab_ordered_fields() {
-                let fname = f.name.clone();
-                let is_active = active.as_deref() == Some(fname.as_str());
-                let val_for_pick = field_value_display(f);
-                let label = field_list_label(f);
-                list = list.child(pill_button(label, is_active, move || {
-                    state.form_session.with(|opt| {
-                        if let Some(s) = opt {
-                            s.focus_field(&fname);
-                        }
-                    });
-                    state.field_value_draft.set(val_for_pick.clone());
-                    state.form_rev.update(|r| *r = r.wrapping_add(1));
-                }));
-            }
-            list.into_element()
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _rev = state.form_rev.get();
+                let Some(session) = state.form_session.with(|s| s.clone()) else {
+                    return status_caption(move || t!("forms.none")).into_element();
+                };
+                let active = session.active_field().map(str::to_owned);
+                let mut list = view().gap_1();
+                for f in session.form().tab_ordered_fields() {
+                    let fname = f.name.clone();
+                    let is_active = active.as_deref() == Some(fname.as_str());
+                    let val_for_pick = field_value_display(f);
+                    let label = field_list_label(f);
+                    list = list.child(pill_button(label, is_active, move || {
+                        state.form_session.with(|opt| {
+                            if let Some(s) = opt {
+                                s.focus_field(&fname);
+                            }
+                        });
+                        state.field_value_draft.set(val_for_pick.clone());
+                        state.form_rev.update(|r| *r = r.wrapping_add(1));
+                    }));
+                }
+                list.into_element()
+            }))
+            .max_h(px(230.0)),
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -1222,44 +1225,47 @@ fn forms_exchange_body(state: FormsSignInner) -> impl IntoElement {
                 ))
                 .child(pill_button(t!("forms.profile.save"), false, save_profile)),
         )
-        .child(scroll().max_h(px(170.0)).child(dynamic(move || {
-            let _rev = state.form_rev.get();
-            let profiles = state.saved_profiles.with(|v| v.clone());
-            if profiles.is_empty() {
-                return status_caption(move || t!("forms.profile.empty")).into_element();
-            }
-            let mut list = view().gap_1();
-            for prof in profiles {
-                let p_clone = prof.clone();
-                list = list.child(pill_button(
-                    t!(
-                        "forms.profile.apply",
-                        name = prof.name,
-                        count = prof.values.len()
-                    ),
-                    false,
-                    move || {
-                        state.form_session.with(|opt| {
-                            if let Some(session) = opt {
-                                match apply_profile(
-                                    &p_clone,
-                                    session.form_mut(),
-                                    ProfileMatchMode::NormalizedName,
-                                ) {
-                                    Ok(rep) => state.forms_status.set(t!(
-                                        "forms.imported",
-                                        updated = rep.matched_fields.len()
-                                    )),
-                                    Err(err) => state.forms_status.set(err.to_string()),
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _rev = state.form_rev.get();
+                let profiles = state.saved_profiles.with(|v| v.clone());
+                if profiles.is_empty() {
+                    return status_caption(move || t!("forms.profile.empty")).into_element();
+                }
+                let mut list = view().gap_1();
+                for prof in profiles {
+                    let p_clone = prof.clone();
+                    list = list.child(pill_button(
+                        t!(
+                            "forms.profile.apply",
+                            name = prof.name,
+                            count = prof.values.len()
+                        ),
+                        false,
+                        move || {
+                            state.form_session.with(|opt| {
+                                if let Some(session) = opt {
+                                    match apply_profile(
+                                        &p_clone,
+                                        session.form_mut(),
+                                        ProfileMatchMode::NormalizedName,
+                                    ) {
+                                        Ok(rep) => state.forms_status.set(t!(
+                                            "forms.imported",
+                                            updated = rep.matched_fields.len()
+                                        )),
+                                        Err(err) => state.forms_status.set(err.to_string()),
+                                    }
                                 }
-                            }
-                        });
-                        state.form_rev.update(|r| *r = r.wrapping_add(1));
-                    },
-                ));
-            }
-            list.into_element()
-        })))
+                            });
+                            state.form_rev.update(|r| *r = r.wrapping_add(1));
+                        },
+                    ));
+                }
+                list.into_element()
+            }))
+            .max_h(px(170.0)),
+        )
 }
 
 struct SignExecutionParams {
@@ -1751,7 +1757,7 @@ fn signatures_dialog(
             .text_color(move || theme().secondary_foreground),
         );
 
-    let scrollable_content = scroll().flex_auto().min_h(px(0.0)).child(
+    let scrollable_content = crate::scroll_bar::popup_scroll(
         view()
             .gap_3()
             .child(when(
@@ -1759,59 +1765,63 @@ fn signatures_dialog(
                 move || status_caption(move || state.sig_status.get()),
             ))
             .child(target_selector)
-            .child(scroll().max_h(px(130.0)).child(dynamic(move || {
-                let _rev = state.sig_rev.get();
-                let Some(panel) = state.sig_panel.with(|p| p.clone()) else {
-                    return status_caption(move || t!("sign.empty")).into_element();
-                };
-                if panel.signatures.is_empty() {
-                    return status_caption(move || t!("sign.empty")).into_element();
-                }
-                let mut list = view().gap_2();
-                for (idx, sig) in panel.signatures.into_iter().enumerate() {
-                    let field_name = sig.field_name.clone();
-                    let status_txt = format!(
-                        "{} | {:?} ({:?})",
-                        sig.signer_name, sig.trust_status, panel.pades.achieved_level
-                    );
-                    let issuer = sig.issuer_name.clone();
-                    list = list.child(
-                        view()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                view()
-                                    .gap_1()
-                                    .child(
-                                        text(format!("{field_name}: {status_txt}"))
-                                            .text_size(px(12.0))
-                                            .text_color(move || theme().foreground),
-                                    )
-                                    .child(status_caption(move || issuer.clone())),
-                            )
-                            .child(pill_button(t!("sign.view_revision"), false, move || {
-                                if let Some(path) = panes.active().tabs.shown_path() {
-                                    let resolved = crate::expdf::resolve_open_path(&path);
-                                    if let Ok(bytes) = std::fs::read(&resolved)
-                                        && let Ok(rev_bytes) = extract_signed_revision(&bytes, idx)
-                                    {
-                                        let tmp = std::env::temp_dir()
-                                            .join(format!("signed-rev-{}.pdf", idx + 1));
-                                        if write_atomically(&tmp, &rev_bytes).is_ok() {
-                                            workspaces.open_paths(vec![tmp]);
+            .child(
+                crate::scroll_bar::popup_scroll(dynamic(move || {
+                    let _rev = state.sig_rev.get();
+                    let Some(panel) = state.sig_panel.with(|p| p.clone()) else {
+                        return status_caption(move || t!("sign.empty")).into_element();
+                    };
+                    if panel.signatures.is_empty() {
+                        return status_caption(move || t!("sign.empty")).into_element();
+                    }
+                    let mut list = view().gap_2();
+                    for (idx, sig) in panel.signatures.into_iter().enumerate() {
+                        let field_name = sig.field_name.clone();
+                        let status_txt = format!(
+                            "{} | {:?} ({:?})",
+                            sig.signer_name, sig.trust_status, panel.pades.achieved_level
+                        );
+                        let issuer = sig.issuer_name.clone();
+                        list = list.child(
+                            view()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            text(format!("{field_name}: {status_txt}"))
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .child(status_caption(move || issuer.clone())),
+                                )
+                                .child(pill_button(t!("sign.view_revision"), false, move || {
+                                    if let Some(path) = panes.active().tabs.shown_path() {
+                                        let resolved = crate::expdf::resolve_open_path(&path);
+                                        if let Ok(bytes) = std::fs::read(&resolved)
+                                            && let Ok(rev_bytes) =
+                                                extract_signed_revision(&bytes, idx)
+                                        {
+                                            let tmp = std::env::temp_dir()
+                                                .join(format!("signed-rev-{}.pdf", idx + 1));
+                                            if write_atomically(&tmp, &rev_bytes).is_ok() {
+                                                workspaces.open_paths(vec![tmp]);
+                                            }
                                         }
                                     }
-                                }
-                            })),
-                    );
-                }
-                list.into_element()
-            })))
+                                })),
+                        );
+                    }
+                    list.into_element()
+                }))
+                .max_h(px(130.0)),
+            )
             .child(
                 view()
                     .gap_2()
@@ -1858,7 +1868,9 @@ fn signatures_dialog(
                             )),
                     ),
             ),
-    );
+    )
+    .flex_auto()
+    .min_h(px(0.0));
 
     let footer = view()
         .flex_shrink_0()

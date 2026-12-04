@@ -45,7 +45,7 @@ static const char *mark_close = "";
 static int mugrep_usage(void)
 {
 	fprintf(stderr,
-		"usage: SumatraPDF grep [options] pattern input.pdf [ input2.pdf ... ]\n"
+		"usage: mugrep [options] pattern input.pdf [ input2.pdf ... ]\n"
 		"\t-p -\tpassword for encrypted PDF files\n"
 		"\t-F\tpattern is a fixed string\n"
 		"\t-a\tignore accents (diacritics)\n"
@@ -236,13 +236,7 @@ show_match_snippet(char *file_name, int page_number, fz_stext_position begin, fz
 		(void)show_segment_inc(end.page->first_block, NULL, NULL, end.line, end.ch, &last);
 	}
 	fz_write_string(ctx, out, mark_close);
-	/* SumatraPDF: the search drops a page once it is past it, but the rest of
-	 * this line is only shown at the next match, so keep the page (#6276). */
-	if (prev_pos->page != end.page)
-	{
-		fz_drop_stext_page(ctx, prev_pos->page);
-		prev_pos->page = fz_keep_stext_page(ctx, end.page);
-	}
+	prev_pos->page = end.page;
 	prev_pos->block = end.block;
 	prev_pos->line = end.line;
 	prev_pos->ch = end.ch;
@@ -258,7 +252,6 @@ mugrep_run(char *filename, fz_document *doc, char *pattern, fz_search_options op
 	fz_stext_position prev_pos = { 0 };
 
 	fz_var(search);
-	fz_var(prev_pos);
 
 	fz_try(ctx)
 	{
@@ -326,10 +319,7 @@ mugrep_run(char *filename, fz_document *doc, char *pattern, fz_search_options op
 		}
 	}
 	fz_always(ctx)
-	{
-		fz_drop_stext_page(ctx, prev_pos.page);
 		fz_drop_search(ctx, search);
-	}
 	fz_catch(ctx)
 		fz_rethrow(ctx);
 
@@ -337,13 +327,6 @@ mugrep_run(char *filename, fz_document *doc, char *pattern, fz_search_options op
 }
 
 static void silence(void *user, const char *message) {}
-
-static int mugrep_bad_options(void)
-{
-	fz_report_error(ctx);
-	fz_drop_context(ctx);
-	return EXIT_FAILURE;
-}
 
 int mugrep_main(int argc, char **argv)
 {
@@ -383,16 +366,10 @@ int mugrep_main(int argc, char **argv)
 		switch (c)
 		{
 		case 'O':
-			fz_try(ctx)
-				fz_parse_stext_options(ctx, &stext_options, fz_optarg);
-			fz_catch(ctx)
-				return mugrep_bad_options();
+			fz_parse_stext_options(ctx, &stext_options, fz_optarg);
 			break;
 		case 'S':
-			fz_try(ctx)
-				fz_parse_search_options(ctx, &options, fz_optarg);
-			fz_catch(ctx)
-				return mugrep_bad_options();
+			fz_parse_search_options(ctx, &options, fz_optarg);
 			break;
 		case 'F':
 			is_fixed_string = 1;

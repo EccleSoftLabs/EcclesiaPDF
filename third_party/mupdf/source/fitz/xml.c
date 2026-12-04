@@ -638,7 +638,7 @@ static int close_tag(fz_context *ctx, struct parser *parser, const char *mark, c
 	}
 	return 1;
 }
-#else /* SumatraPDF: recover from mismatched closers (FB2 #5792) */
+#else /* EcclesiaPDF: recover from mismatched closers (FB2 #5792) */
 static int close_tag(fz_context *ctx, struct parser *parser, const char *mark, const char *p)
 {
 	const char *ns, *tag;

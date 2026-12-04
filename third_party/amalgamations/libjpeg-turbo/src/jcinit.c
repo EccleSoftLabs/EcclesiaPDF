@@ -39,7 +39,7 @@ jinit_compress_master(j_compress_ptr cinfo)
   jinit_c_master_control(cinfo, FALSE /* full compression */);
 
   /* Preprocessing.
-   * SumatraPDF: 8-bit only (no 12/16-bit precision wrappers linked).
+   * EcclesiaPDF: 8-bit build (no 12/16-bit precision wrappers linked).
    */
   if (!cinfo->raw_data_in) {
     if (cinfo->data_precision <= 8) {

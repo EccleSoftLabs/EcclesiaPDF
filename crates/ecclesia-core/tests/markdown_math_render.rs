@@ -1009,6 +1009,60 @@ fn chunked_markdown_deduplicates_embedded_fonts_and_preserves_text() {
     }
 }
 
+#[cfg(windows)]
+fn process_memory_mb() -> (f64, f64, f64) {
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut c = ProcessMemoryCountersEx {
+        cb: core::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+        private_usage: 0,
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    if ok == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    const MIB: f64 = 1_048_576.0;
+    (
+        c.working_set_size as f64 / MIB,
+        c.peak_working_set_size as f64 / MIB,
+        c.peak_pagefile_usage as f64 / MIB,
+    )
+}
+
+#[cfg(not(windows))]
+fn process_memory_mb() -> (f64, f64, f64) {
+    (0.0, 0.0, 0.0)
+}
+
 #[test]
 #[ignore = "local benchmark against user's >1MB Surya HPC Markdown corpus"]
 fn bench_large_surya_markdown_corpus_memory_and_scroll() {
@@ -1023,107 +1077,150 @@ fn bench_large_surya_markdown_corpus_memory_and_scroll() {
     let dir = Path::new(
         r"C:\Users\abelo\Documents\LSA_Research_Pub\private\word_corpus_surya_hpc\documents",
     );
-    for name in ["0435.md", "0263.md", "0413.md"] {
-        let path = dir.join(name);
-        if !path.exists() {
-            eprintln!("skipping missing benchmark file: {}", path.display());
-            continue;
-        }
-        let markdown = fs::read_to_string(&path).expect("read corpus md");
-        let style = ReflowStyle::default();
-        let size = DEFAULT_MARKDOWN_FONT_SIZE_PT;
-
-        let t0 = Instant::now();
-        let preview =
-            render_markdown_preview_with_style(&markdown, size, &style).expect("stage-1 preview");
-        let preview_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let preview_pages = Document::from_bytes(&preview.preview_pdf, "markdown.pdf")
-            .expect("open preview")
-            .page_count()
-            .expect("preview pages");
-
-        let cancel = AtomicBool::new(false);
-        let t_full = Instant::now();
-        let mut milestone_info = None;
-        let source = render_markdown_full_progressive_source_with_style(
-            &markdown,
-            size,
-            &style,
-            Some(preview.chunk0_raw_pdf),
-            &cancel,
-            |ms| {
-                let elapsed_ms = t_full.elapsed().as_secs_f64() * 1000.0;
-                let pages = ms
-                    .open_mupdf()
-                    .expect("open milestone")
-                    .page_count()
-                    .expect("ms pages");
-                milestone_info = Some((elapsed_ms, pages));
-            },
-        )
-        .expect("full progressive")
-        .expect("not cancelled");
-        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
-
-        let (pdf_bytes_len, font_files, is_file_backed) = match &source {
-            CachedMarkdownPdf::File(p) => {
-                let raw = fs::read(p).expect("read cached pdf");
-                (raw.len(), count_font_file_refs(&raw), true)
+    let cold_nonce = format!(
+        "/* bench-cold-{} */",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let profiles: [(&str, f32, Option<&str>, Option<&str>); 2] = [
+        ("default-12pt", DEFAULT_MARKDOWN_FONT_SIZE_PT, None, None),
+        (
+            "EcclesiaCMMath-11pt",
+            11.0,
+            Some("Ecclesia CM Math"),
+            Some("Ecclesia CM Math"),
+        ),
+    ];
+    for (profile_name, size, body_font, math_font) in profiles {
+        for name in ["0435.md", "0263.md"] {
+            let path = dir.join(name);
+            if !path.exists() {
+                eprintln!("skipping missing benchmark file: {}", path.display());
+                continue;
             }
-            CachedMarkdownPdf::Bytes(b) => (b.len(), count_font_file_refs(b), false),
-        };
+            let markdown = fs::read_to_string(&path).expect("read corpus md");
+            let mut css = String::new();
+            if let Some(bf) = body_font {
+                let _ = writeln!(
+                    css,
+                    "body {{ font-family: \"{bf}\", serif !important; text-align: justify !important; }}"
+                );
+            }
+            css.push_str(&cold_nonce);
+            let style = ReflowStyle {
+                font_family: body_font.map(str::to_owned),
+                markdown_math_font_family: math_font.map(str::to_owned),
+                user_css: Some(css),
+                ..ReflowStyle::default()
+            };
 
-        // Measure cached reopen speed
-        let t_reopen = Instant::now();
-        let cached = try_cached_markdown_pdf_source(&markdown, size, &style).expect("cache hit");
-        let doc = cached.open_mupdf().expect("open cached");
-        let total_pages = doc.page_count().expect("page count");
-        let reopen_ms = t_reopen.elapsed().as_secs_f64() * 1000.0;
+            let (ws0, peak0, commit0) = process_memory_mb();
+            let t0 = Instant::now();
+            let preview = render_markdown_preview_with_style(&markdown, size, &style)
+                .expect("stage-1 preview");
+            let preview_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let preview_pages = Document::from_bytes(&preview.preview_pdf, "markdown.pdf")
+                .expect("open preview")
+                .page_count()
+                .expect("preview pages");
+            let (ws1, peak1, commit1) = process_memory_mb();
 
-        // Simulate scrolling across 150 pages evenly distributed from first to last page
-        let mut page_times_ms = Vec::with_capacity(150);
-        let step = (total_pages / 150).max(1);
-        let t_scroll = Instant::now();
-        for p in (0..total_pages).step_by(step) {
-            let tp = Instant::now();
-            let page = doc.load_page(p).expect("load page");
-            let dl = page.display_list(None).expect("display list");
-            let _pix = dl
-                .render(&Matrix::scale(1.25, 1.25), Background::White)
-                .expect("render page");
-            page_times_ms.push(tp.elapsed().as_secs_f64() * 1000.0);
+            let cancel = AtomicBool::new(false);
+            let t_full = Instant::now();
+            let mut milestone_info = None;
+            let source = render_markdown_full_progressive_source_with_style(
+                &markdown,
+                size,
+                &style,
+                Some(preview.chunk0_raw_pdf),
+                &cancel,
+                |ms| {
+                    let elapsed_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+                    let pages = ms
+                        .open_mupdf()
+                        .expect("open milestone")
+                        .page_count()
+                        .expect("ms pages");
+                    let (wsm, peakm, commitm) = process_memory_mb();
+                    eprintln!(
+                        "  [{name}|{profile_name}] milestone: {:.0}ms pages={} ws={:.1}MB peak_ws={:.1}MB peak_commit={:.1}MB",
+                        elapsed_ms, pages, wsm, peakm, commitm
+                    );
+                    milestone_info = Some((elapsed_ms, pages));
+                },
+            )
+            .expect("full progressive")
+            .expect("not cancelled");
+            let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+            let (ws2, peak2, commit2) = process_memory_mb();
+
+            let (pdf_bytes_len, font_files, is_file_backed) = match &source {
+                CachedMarkdownPdf::File(p) => {
+                    let raw = fs::read(p).expect("read cached pdf");
+                    (raw.len(), count_font_file_refs(&raw), true)
+                }
+                CachedMarkdownPdf::Bytes(b) => (b.len(), count_font_file_refs(b), false),
+            };
+
+            // Measure cached reopen speed
+            let t_reopen = Instant::now();
+            let cached =
+                try_cached_markdown_pdf_source(&markdown, size, &style).expect("cache hit");
+            let doc = cached.open_mupdf().expect("open cached");
+            let total_pages = doc.page_count().expect("page count");
+            let reopen_ms = t_reopen.elapsed().as_secs_f64() * 1000.0;
+
+            // Simulate scrolling across 150 pages evenly distributed from first to last page
+            let mut page_times_ms = Vec::with_capacity(150);
+            let step = (total_pages / 150).max(1);
+            let t_scroll = Instant::now();
+            for p in (0..total_pages).step_by(step) {
+                let tp = Instant::now();
+                let page = doc.load_page(p).expect("load page");
+                let dl = page.display_list(None).expect("display list");
+                let _pix = dl
+                    .render(&Matrix::scale(1.25, 1.25), Background::White)
+                    .expect("render page");
+                page_times_ms.push(tp.elapsed().as_secs_f64() * 1000.0);
+            }
+            let scroll_total_ms = t_scroll.elapsed().as_secs_f64() * 1000.0;
+            page_times_ms.sort_by(f64::total_cmp);
+            let p50 = page_times_ms[page_times_ms.len() / 2];
+            let p95 = page_times_ms[(page_times_ms.len() * 95) / 100];
+            let (ws3, peak3, commit3) = process_memory_mb();
+
+            eprintln!(
+                "[{name}|{profile_name}] md={:.2}MB chunks={} preview={:.0}ms ({}p) milestone={:?} full={:.0}ms pdf={:.2}MB font_files={} file_backed={} pages={} reopen={:.1}ms scroll({}p)={:.0}ms (p50={:.1}ms p95={:.1}ms)",
+                markdown.len() as f64 / 1_048_576.0,
+                preview.chunks_count,
+                preview_ms,
+                preview_pages,
+                milestone_info,
+                full_ms,
+                pdf_bytes_len as f64 / 1_048_576.0,
+                font_files,
+                is_file_backed,
+                total_pages,
+                reopen_ms,
+                page_times_ms.len(),
+                scroll_total_ms,
+                p50,
+                p95
+            );
+            eprintln!(
+                "[{name}|{profile_name}] MEM(MB): start(ws={:.1} peak={:.1} commit={:.1}) -> preview(ws={:.1} peak={:.1} commit={:.1}) -> full(ws={:.1} peak={:.1} commit={:.1}) -> scroll(ws={:.1} peak={:.1} commit={:.1})",
+                ws0, peak0, commit0, ws1, peak1, commit1, ws2, peak2, commit2, ws3, peak3, commit3
+            );
+            assert!(
+                font_files <= 12,
+                "{name}|{profile_name}: expected <= 12 deduplicated FontFile refs, got {font_files}"
+            );
+            assert!(
+                pdf_bytes_len < 30 * 1024 * 1024,
+                "{name}|{profile_name}: expected deduplicated PDF < 30 MB, got {:.2} MB",
+                pdf_bytes_len as f64 / 1_048_576.0
+            );
         }
-        let scroll_total_ms = t_scroll.elapsed().as_secs_f64() * 1000.0;
-        page_times_ms.sort_by(f64::total_cmp);
-        let p50 = page_times_ms[page_times_ms.len() / 2];
-        let p95 = page_times_ms[(page_times_ms.len() * 95) / 100];
-
-        eprintln!(
-            "[{name}] md={:.2}MB chunks={} preview={:.0}ms ({}p) milestone={:?} full={:.0}ms pdf={:.2}MB font_files={} file_backed={} pages={} reopen={:.1}ms scroll({}p)={:.0}ms (p50={:.1}ms p95={:.1}ms)",
-            markdown.len() as f64 / 1_048_576.0,
-            preview.chunks_count,
-            preview_ms,
-            preview_pages,
-            milestone_info,
-            full_ms,
-            pdf_bytes_len as f64 / 1_048_576.0,
-            font_files,
-            is_file_backed,
-            total_pages,
-            reopen_ms,
-            page_times_ms.len(),
-            scroll_total_ms,
-            p50,
-            p95
-        );
-        assert!(
-            font_files <= 12,
-            "{name}: expected <= 12 deduplicated FontFile refs, got {font_files}"
-        );
-        assert!(
-            pdf_bytes_len < 30 * 1024 * 1024,
-            "{name}: expected deduplicated PDF < 30 MB, got {:.2} MB",
-            pdf_bytes_len as f64 / 1_048_576.0
-        );
     }
 }

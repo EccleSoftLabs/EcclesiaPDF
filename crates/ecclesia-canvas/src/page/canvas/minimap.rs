@@ -30,10 +30,12 @@ const INSET: f32 = 2.0;
 const MIN_VIEW: f32 = 8.0;
 /// Least height of the scrollable track between the top and bottom arrows, in pixels at 96 dpi.
 const MIN_TRACK_HEIGHT: f32 = 24.0;
-/// Horizontal inset on each side of the scrollbar thumb pill, in pixels at 96 dpi.
+/// Horizontal inset on each side of the expanded scrollbar thumb pill, in pixels at 96 dpi.
 const THUMB_INSET_X: f32 = 3.0;
-/// Least width of the scrollbar thumb pill, in pixels at 96 dpi.
+/// Least width of the expanded scrollbar thumb pill, in pixels at 96 dpi.
 const MIN_THUMB_WIDTH: f32 = 4.0;
+/// Slim resting width of the scrollbar thumb pill when the pointer is away, in pixels at 96 dpi.
+const RESTING_THUMB_WIDTH: f32 = 4.0;
 /// Width of each scrollbar arrow triangle (75° apex at 30% corner curve), in pixels at 96 dpi.
 const ARROW_TRIANGLE_WIDTH: f32 = 9.5;
 /// Height of each scrollbar arrow triangle (75° apex: `9.5 / (2 * tan(37.5°)) ≈ 6.2`), in pixels at 96 dpi.
@@ -60,6 +62,9 @@ pub(super) struct MiniMap {
     bookmarks: Vec<(usize, PagePoint, u32)>,
     /// While the strip is held: how far below the thumb's middle the pointer is, in pixels.
     held: Option<f32>,
+    /// Whether the pointer is currently hovering the scrollbar strip (expands from slim resting pill
+    /// to the full 16 px track with arrows and 10 px thumb).
+    hovered: bool,
 }
 
 impl MiniMap {
@@ -71,6 +76,7 @@ impl MiniMap {
         self.loading = None;
         self.edits = None;
         self.held = None;
+        self.hovered = false;
     }
 }
 
@@ -305,8 +311,10 @@ impl<H: Host> PageCanvas<H> {
         annotations.chain(bookmarks).chain(hits).collect()
     }
 
-    /// Draws the strip over the pages: its fill, top and bottom arrow triangles, a tick per row of pages, the pill
-    /// thumb and the marks. A document that fits on screen and has nothing marked draws none.
+    /// Draws the strip over the pages: at rest a slim visible right-edge pill (with compact marks if
+    /// present); when hovered or dragged it expands to the full default 16 px strip with its track,
+    /// top and bottom arrow triangles, page ticks, 10 px pill thumb, and full-width marks.
+    /// A document that fits on screen and has nothing marked draws none.
     pub(super) fn draw_minimap(&mut self) -> Result<(), H::Error> {
         let Some(Strip {
             rect,
@@ -323,54 +331,74 @@ impl<H: Host> PageCanvas<H> {
         if marks.is_empty() && scale.shows_all(from, to) {
             return Ok(());
         }
+        let expanded = self.minimap.hovered || self.minimap.held.is_some();
         let palette = Palette::for_background(self.background);
         let px = self.dpi_scale();
-        let ticks = scale.ticks(self.layout.bands().iter().map(|band| band.start));
         let placed = scale.place(&marks);
         let (y0, y1) = scale.thumb(from, to);
-        let top_tri = arrow_triangle_rect(&top_arrow, px);
-        let bottom_tri = arrow_triangle_rect(&bottom_arrow, px);
-        let corner_radius = ARROW_CORNER_RADIUS * px;
-        let thumb_w = (track.width() - 2.0 * THUMB_INSET_X * px).max(MIN_THUMB_WIDTH * px);
-        let thumb_x = track.x0 + (track.width() - thumb_w) * 0.5;
         let host = &mut self.host;
-        host.fill(&rect, palette.track)?;
-        host.rounded_triangle(
-            &top_tri,
-            TriangleDirection::Up,
-            corner_radius,
-            palette.arrow,
-        )?;
-        host.rounded_triangle(
-            &bottom_tri,
-            TriangleDirection::Down,
-            corner_radius,
-            palette.arrow,
-        )?;
-        for y in ticks {
-            host.fill(
-                &Rect::new(track.x0, y, track.width(), px.round().max(1.0)),
-                palette.tick,
+
+        if expanded {
+            let ticks = scale.ticks(self.layout.bands().iter().map(|band| band.start));
+            let top_tri = arrow_triangle_rect(&top_arrow, px);
+            let bottom_tri = arrow_triangle_rect(&bottom_arrow, px);
+            let corner_radius = ARROW_CORNER_RADIUS * px;
+            let thumb_w = (track.width() - 2.0 * THUMB_INSET_X * px).max(MIN_THUMB_WIDTH * px);
+            let thumb_x = track.x0 + (track.width() - thumb_w) * 0.5;
+            host.fill(&rect, palette.track)?;
+            host.rounded_triangle(
+                &top_tri,
+                TriangleDirection::Up,
+                corner_radius,
+                palette.arrow,
             )?;
-        }
-        host.band(
-            &Rect::new(thumb_x, y0, thumb_w, y1 - y0),
-            thumb_w * 0.5,
-            palette.thumb,
-            Wash::Translucent,
-        )?;
-        for mark in placed {
-            let (x0, x1) = mark.lane.span(track.x0, track.width());
-            // Lanes keep a hairline apart, so neighbours read as two marks.
-            let gap = if mark.lane == Lane::Across {
-                0.0
-            } else {
-                px * 0.5
-            };
-            host.fill(
-                &Rect::new(x0 + gap, mark.y0, x1 - x0 - 2.0 * gap, mark.y1 - mark.y0),
-                palette.ink(mark.color),
+            host.rounded_triangle(
+                &bottom_tri,
+                TriangleDirection::Down,
+                corner_radius,
+                palette.arrow,
             )?;
+            for y in ticks {
+                host.fill(
+                    &Rect::new(track.x0, y, track.width(), px.round().max(1.0)),
+                    palette.tick,
+                )?;
+            }
+            host.band(
+                &Rect::new(thumb_x, y0, thumb_w, y1 - y0),
+                thumb_w * 0.5,
+                palette.thumb,
+                Wash::Translucent,
+            )?;
+            for mark in placed {
+                let (x0, x1) = mark.lane.span(track.x0, track.width());
+                // Lanes keep a hairline apart, so neighbours read as two marks.
+                let gap = if mark.lane == Lane::Across {
+                    0.0
+                } else {
+                    px * 0.5
+                };
+                host.fill(
+                    &Rect::new(x0 + gap, mark.y0, x1 - x0 - 2.0 * gap, mark.y1 - mark.y0),
+                    palette.ink(mark.color),
+                )?;
+            }
+        } else {
+            // Resting state: slim visible right-edge pill without track box or arrow clutter.
+            let resting_w = (RESTING_THUMB_WIDTH * px).min(track.width());
+            let thumb_x = track.x1 - THUMB_INSET_X * px - resting_w;
+            host.band(
+                &Rect::new(thumb_x, y0, resting_w, y1 - y0),
+                resting_w * 0.5,
+                palette.thumb,
+                Wash::Translucent,
+            )?;
+            for mark in placed {
+                host.fill(
+                    &Rect::new(thumb_x, mark.y0, resting_w, mark.y1 - mark.y0),
+                    palette.ink(mark.color),
+                )?;
+            }
         }
         Ok(())
     }
@@ -402,6 +430,7 @@ impl<H: Host> PageCanvas<H> {
             let step = (self.viewport_size().1 * ARROW_SCROLL_FRACTION)
                 .max(MIN_ARROW_SCROLL * self.dpi_scale());
             self.viewport.scroll_forward(-step, &self.layout);
+            self.sync_margin();
             self.invalidate();
             return true;
         }
@@ -409,6 +438,7 @@ impl<H: Host> PageCanvas<H> {
             let step = (self.viewport_size().1 * ARROW_SCROLL_FRACTION)
                 .max(MIN_ARROW_SCROLL * self.dpi_scale());
             self.viewport.scroll_forward(step, &self.layout);
+            self.sync_margin();
             self.invalidate();
             return true;
         }
@@ -436,15 +466,57 @@ impl<H: Host> PageCanvas<H> {
 
     /// The left button came up: the strip lets go. Returns whether it was held.
     pub(super) fn minimap_up(&mut self) -> bool {
-        self.minimap.held.take().is_some()
+        if self.minimap.held.take().is_some() {
+            self.invalidate();
+            true
+        } else {
+            false
+        }
     }
 
-    /// Whether the strip is held, or the pointer at client pixel (`x`, `y`) is over it: the pointer is an arrow.
+    /// Tracks whether the pointer is hovering over the visible 16 px scrollbar strip so it expands
+    /// smoothly on mouse entry and collapses back to the slim resting pill on leave.
+    pub(super) fn minimap_hover(&mut self, at: Option<(i32, i32)>) {
+        let over = at.is_some_and(|(x, y)| {
+            let Some(Strip { rect, scale, .. }) = self.strip() else {
+                return false;
+            };
+            let (from, to) = self.shown();
+            if scale.shows_all(from, to) && self.marks().is_empty() {
+                return false;
+            }
+            contains(&rect, x as f32, y as f32)
+        });
+        if self.minimap.hovered != over {
+            self.minimap.hovered = over;
+            self.invalidate();
+        }
+    }
+
+    /// Whether the right-edge vertical scrollbar strip is currently visible (used by the bottom
+    /// horizontal scrollbar to avoid colliding at the bottom-right corner).
+    pub(super) fn minimap_visible(&self) -> bool {
+        let Some(Strip { scale, .. }) = self.strip() else {
+            return false;
+        };
+        let (from, to) = self.shown();
+        !scale.shows_all(from, to) || !self.marks().is_empty()
+    }
+
+    /// Whether the strip is held, or the pointer at client pixel (`x`, `y`) is over a visible strip:
+    /// the pointer is an arrow.
     pub(super) fn over_minimap(&self, x: i32, y: i32) -> bool {
-        self.minimap.held.is_some()
-            || self
-                .strip()
-                .is_some_and(|Strip { rect, .. }| contains(&rect, x as f32, y as f32))
+        if self.minimap.held.is_some() {
+            return true;
+        }
+        let Some(Strip { rect, scale, .. }) = self.strip() else {
+            return false;
+        };
+        let (from, to) = self.shown();
+        if scale.shows_all(from, to) && self.marks().is_empty() {
+            return false;
+        }
+        contains(&rect, x as f32, y as f32)
     }
 
     /// Scrolls so the screen sits where strip pixel `y` says, held `grab` pixels below the thumb's middle.
@@ -464,6 +536,7 @@ impl<H: Host> PageCanvas<H> {
             Axis::Vertical => self.viewport.scroll_by(0.0, delta, &self.layout),
             Axis::Horizontal => self.viewport.scroll_by(delta, 0.0, &self.layout),
         }
+        self.sync_margin();
         self.invalidate();
     }
 }

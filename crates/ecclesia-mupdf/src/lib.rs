@@ -1,4 +1,4 @@
-//! Safe Rust API over SumatraPDF's MuPDF 1.28.5 (plan §6.3, K.3).
+//! Safe Rust API over upstream Artifex MuPDF 1.28.7 (ADR 0003, plan §6.3, K.3).
 //!
 //! Every call goes through `ecclesia-mupdf-sys`'s C shim, which catches MuPDF's errors, so failures come back as
 //! [`MuError`] and no `longjmp` crosses a Rust frame. Owned MuPDF objects are Rust types whose `Drop` releases them.
@@ -29,6 +29,7 @@ mod fonts;
 mod geometry;
 mod html;
 mod image;
+mod jxl;
 mod layer;
 mod link;
 mod outline;
@@ -42,7 +43,10 @@ pub use annot::{Align, Annot, AnnotData, AnnotKind, Intent, LineEnd};
 pub use attachment::Attachment;
 pub use cookie::Cookie;
 pub use display_list::DisplayList;
-pub use document::{Document, Reflow, ReflowStyle, build_reflow_css, build_reflow_css_with_mono};
+pub use document::{
+    Document, PdfDocumentProperties, PdfFontInfo, Reflow, ReflowStyle, build_reflow_css,
+    build_reflow_css_with_mono, hyphenate_word,
+};
 pub use edit::{
     CompressFlags, CompressStats, Edit, Forms, MergeOutlineMode, MergeSourceBytes, NewOutlineEntry,
     OutlineChange, PdfPageBoxEdit, PdfPageBoxKind, PdfPageLabelRange, RedactionFlags,

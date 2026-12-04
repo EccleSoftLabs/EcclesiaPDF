@@ -534,7 +534,7 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
 	else
 		fontp = &ctx->font->fallback[index].sans;
 
-	/* SumatraPDF: cache bold apart, or the first bold heading makes all later
+	/* EcclesiaPDF: cache bold apart, or the first bold heading makes all later
 	   regular text in that script bold (#6420). Without a bold system font it
 	   shares the regular one. */
 	if (bold)

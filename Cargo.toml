@@ -19,11 +19,10 @@ unreachable_pub = "deny"
 cc = { version = "1.2", features = ["parallel"] }
 bindgen = "0.73"
 
-# UI: NSH (semver range matching the installed CLI, AGENTS D2). No default features: we use NSH's Rust components
-# only (plus `svg` for native vector icon rasterization), so neither QuickJS nor the optional components
-# (editor, plots, terminal, ...) are built in.
+# UI: NSH (semver range matching the installed CLI, AGENTS D2). Opt into `editor` (rope-backed Markdown source
+# editor) and `math` (RaTeX pure-Rust KaTeX Direct2D vector math outlines) while skipping QuickJS/plots/terminal.
 nsh-core = { version = "0.8", features = ["svg"] }
-nsh-base = { version = "0.8", default-features = false }
+nsh-base = { version = "0.8", default-features = false, features = ["editor", "math"] }
 nsh-platform-windows = { version = "0.8", default-features = false, features = ["svg"] }
 nsh-platform-macos = { version = "0.8", default-features = false, features = ["svg"] }
 nsh-platform-linux = { version = "0.8", default-features = false, features = ["svg"] }
@@ -68,6 +67,8 @@ log = "0.4"
 serde_json = "1"
 # XFDF import and export (A.24).
 quick-xml = "0.42"
+# Pure-Rust JPEG XL image decoder bridged into MuPDF (replaces C jxldec).
+jxl-oxide = { version = "0.12.6", default-features = false }
 # Packs (K.21): the signed index and pack files (Ed25519, SHA-256), downloads with resume, the zip inside a pack.
 # Each is the version NSH already builds, with the features it already turns on.
 ed25519-dalek = "2.2"
@@ -143,9 +144,14 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates at workspace opt-level = "z" (<= 15 MB MSI budget).
+# Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates at workspace opt-level = "z" (<= 20 MB MSI budget).
 [profile.release.package.ecclesia-mupdf-sys]
 opt-level = 3
 
 [profile.release.package.ecclesia-ink]
 opt-level = 3
+
+# Patch nsh-platform-windows (0.8.1) for visible '-' hyphens at U+00AD soft-hyphen line breaks
+# and live process-wide interface zoom (50%-300%) and UI font scaling.
+[patch.crates-io]
+nsh-platform-windows = { path = "third_party/nsh-platform-windows" }

@@ -51,21 +51,21 @@ typedef struct svg_state
 	int fill_is_set;
 	float fill_color[3];
 	float fill_opacity;
-	float fill_alpha; /* SumatraPDF: of an rgba() fill (#6339) */
+	float fill_alpha; /* EcclesiaPDF: of an rgba() fill (#6339) */
 
 	int stroke_is_set;
 	float stroke_color[3];
 	float stroke_opacity;
-	float stroke_alpha; /* SumatraPDF: of an rgba() stroke (#6339) */
+	float stroke_alpha; /* EcclesiaPDF: of an rgba() stroke (#6339) */
 
 	const char *font_family;
 	int is_bold;
 	int is_italic;
 	int text_anchor;
-	const svg_text_path *text_path; /* SumatraPDF: inside <textPath> */
+	const svg_text_path *text_path; /* EcclesiaPDF: inside <textPath> */
 } svg_state;
 
-/* SumatraPDF: text on a path (#6332). The referenced path flattened to line
+/* EcclesiaPDF: text on a path (#6332). The referenced path flattened to line
  * segments; glyphs are placed by their distance along it. */
 typedef struct
 {
@@ -1178,7 +1178,7 @@ svg_parse_viewbox(fz_context *ctx, svg_document *doc, fz_xml *node, svg_state *s
 static const char *linecap_table[] = { "butt", "round", "square" };
 static const char *linejoin_table[] = { "miter", "round", "bevel" };
 
-/* SumatraPDF: minimal CSS class support (#2155) */
+/* EcclesiaPDF: minimal CSS class support (#2155) */
 static int
 svg_has_class(const char *class_att, const char *name)
 {
@@ -1632,7 +1632,7 @@ svg_run_use(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, co
 		fz_rethrow(ctx);
 }
 
-/* SumatraPDF: load the raster an <image> points at. NULL if it cannot be read. */
+/* EcclesiaPDF: load the raster an <image> points at. NULL if it cannot be read. */
 static const char *
 svg_image_data_uri(const char *href)
 {
@@ -1770,47 +1770,93 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 {
 	svg_state local_state;
 	float x=0, y=0, w=0, h=0;
-	fz_image *img = NULL;
+	const char *data;
 
 	char *href_att = fz_xml_att_alt(root, "xlink:href", "href");
 	char *x_att = fz_xml_att(root, "x");
 	char *y_att = fz_xml_att(root, "y");
 	char *w_att = fz_xml_att(root, "width");
 	char *h_att = fz_xml_att(root, "height");
+	fz_buffer *buf = NULL;
+	fz_image *img = NULL;
+	fz_matrix orient;
+	char path[2048];
+
+	fz_var(buf);
+	fz_var(img);
 
 	svg_begin_state(ctx, &local_state, inherit_state);
-	fz_var(img);
 	fz_try(ctx)
 	{
 		svg_parse_common(ctx, doc, root, &local_state);
 		if (x_att) x = svg_parse_length(x_att, local_state.viewbox_w, local_state.fontsize);
 		if (y_att) y = svg_parse_length(y_att, local_state.viewbox_h, local_state.fontsize);
-		if (w_att) w = svg_parse_length(w_att, local_state.viewbox_w, local_state.fontsize);
-		if (h_att) h = svg_parse_length(h_att, local_state.viewbox_h, local_state.fontsize);
 
 		if (!href_att)
 			break; // out of try-catch
 
-		img = svg_load_image_href(ctx, doc, href_att);
-		if (!img)
+		data = svg_image_data_uri(href_att);
+		if (data)
 		{
-			fz_warn(ctx, "svg: ignoring image '%s'", href_att);
-			break; // out of try-catch
+			buf = fz_new_buffer_from_base64(ctx, data, 0);
+		}
+		else if (doc->zip)
+		{
+			fz_strlcpy(path, doc->base_uri, sizeof path);
+			fz_strlcat(path, "/", sizeof path);
+			fz_strlcat(path, href_att, sizeof path);
+			fz_urldecode(path);
+
+			buf = fz_read_archive_entry(ctx, doc->zip, path);
+		}
+		else
+		{
+			fz_warn(ctx, "svg: ignoring external image '%s'", href_att);
+		}
+		if (!buf)
+			break;
+
+		img = fz_new_image_from_buffer(ctx, buf);
+		orient = fz_image_orientation_matrix(ctx, img);
+
+		if (w_att && strcmp(w_att, "auto") != 0)
+		{
+			w = svg_parse_length(w_att, local_state.viewbox_w, local_state.fontsize);
+			if (h_att && strcmp(h_att, "auto") != 0)
+				h = svg_parse_length(h_att, local_state.viewbox_h, local_state.fontsize);
+			else
+			{
+				/* Derive h from w and aspect ratio */
+				if (img->w)
+					h = w * img->h / img->w;
+			}
+		}
+		else if (h_att && strcmp(h_att, "auto") != 0)
+		{
+			h = svg_parse_length(h_att, local_state.viewbox_h, local_state.fontsize);
+			/* Derive w from h and aspect ratio */
+			if (img->h)
+				w = h * img->w / img->h;
+		}
+		else if (img->w > 0 && img->h > 0)
+		{
+			/* In the absence of either a width or height tag, we are supposed to
+			 * assume the 'native' pixel sizes, with no scaling to fit. */
+			w = img->w;
+			h = img->h;
 		}
 
-		/* SumatraPDF: omitted width/height is the raster's pixel size (#6266) */
-		if (w <= 0 || h <= 0)
-			svg_image_intrinsic_size(img, &w, &h);
 		if (w <= 0 || h <= 0)
 			break; // out of try-catch
-
 		local_state.transform = fz_concat(fz_translate(x, y), local_state.transform);
 		local_state.transform = fz_concat(fz_scale(w, h), local_state.transform);
-		local_state.transform = fz_concat(fz_image_orientation_matrix(ctx, img), local_state.transform);
+
+		local_state.transform = fz_concat(orient, local_state.transform);
 		fz_fill_image(ctx, dev, img, local_state.transform, 1, fz_default_color_params);
 	}
 	fz_always(ctx)
 	{
+		fz_drop_buffer(ctx, buf);
 		fz_drop_image(ctx, img);
 		svg_end_state(ctx, &local_state);
 	}
@@ -1818,7 +1864,7 @@ svg_run_image(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, 
 		fz_rethrow(ctx);
 }
 
-/* SumatraPDF: an @font-face font named in the font-family list, preferring
+/* EcclesiaPDF: an @font-face font named in the font-family list, preferring
  * the face whose weight and style match (#6339). */
 static fz_font *
 svg_find_font_face(fz_context *ctx, svg_document *doc, const svg_state *state)
@@ -2184,7 +2230,7 @@ svg_run_text(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, c
 		trm.e = x;
 		trm.f = y;
 
-		/* SumatraPDF: text on a path (#6332) */
+		/* EcclesiaPDF: text on a path (#6332) */
 		if (fz_xml_is_tag(root, "textPath"))
 		{
 			char *href_att = fz_xml_att_alt(root, "xlink:href", "href");
@@ -2331,7 +2377,7 @@ svg_parse_document_bounds(fz_context *ctx, svg_document *doc, fz_xml *root)
 			doc->height = svg_parse_length(h_att, doc->height, DEF_FONTSIZE);
 	}
 
-	/* SumatraPDF: no viewBox and a percentage size. An unsized <image>
+	/* EcclesiaPDF: no viewBox and a percentage size. An unsized <image>
 	 * was skipped, leaving a blank letter page. Use its pixel size (#6266). */
 	if (!viewbox_att && svg_length_is_auto(w_att) && svg_length_is_auto(h_att))
 	{

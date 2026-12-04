@@ -33,7 +33,7 @@ use crate::color_picker_ui::{FullPickerConfig, hex_from_hsla, nsh_full_picker};
 use crate::commands::{COMMANDS, CommandId};
 use crate::goto::{
     DEFAULT_PAGE_NUMBER_FONT_SIZE, MAX_PAGE_NUMBER_FONT_SIZE, MIN_PAGE_NUMBER_FONT_SIZE,
-    PAGE_NUMBER_FONT_SIZE,
+    PAGE_NUMBER_FONT_SIZE, PAGE_NUMBER_FORMAT, PageNumberFormat,
 };
 use crate::home::{
     DEFAULT_HOME_MAX_RECENT, DEFAULT_HOME_THUMB_SIZE, HOME_DESIGN_STYLE, HOME_FIXED_HEADER,
@@ -51,13 +51,18 @@ use crate::panes::{CLOSE_PANE_TABS, ClosingTabs, SYNC_SCROLL, SYNC_ZOOM};
 use crate::print::{PRINT_ANNOTATIONS, PRINT_SCALING};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
-    FOCUS_SCOPE, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS,
-    MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MATH_FONT_FAMILY,
+    FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
+    MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
+    MARKDOWN_MARGIN_BOTTOM, MARKDOWN_MARGIN_LEFT, MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP,
+    MARKDOWN_MARGIN_UNIT, MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_PREVIEW_FONT_FAMILY,
     MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK,
     READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY,
-    REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH,
-    REMEMBER_READING_POSITION, RULER_COLOR, RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading,
-    hex, parse_hex, remember_reading_position,
+    REFLOW_FONT_SIZE, REFLOW_MARGIN_BOTTOM, REFLOW_MARGIN_LEFT, REFLOW_MARGIN_RIGHT,
+    REFLOW_MARGIN_TOP, REFLOW_MARGIN_UNIT, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE,
+    REFLOW_PAGE_HEIGHT,
+    REFLOW_PAGE_LANDSCAPE, REFLOW_PAGE_PRESET, REFLOW_PAGE_UNIT, REFLOW_PAGE_WIDTH,
+    REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH, REMEMBER_READING_POSITION, RULER_COLOR,
+    RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex, remember_reading_position,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
@@ -100,12 +105,6 @@ const CARD_RADIUS: f32 = 10.0;
 /// Corner radius of standard controls and sidebar items (matching EcclesiaBible's `size::RADIUS`).
 const CONTROL_RADIUS: f32 = 6.0;
 
-/// Width of the active section's vertical left accent bar.
-const ACCENT_BAR_WIDTH: f32 = 3.0;
-
-/// Vertical inset of the active section's left accent bar.
-const ACCENT_BAR_INSET_Y: f32 = 7.0;
-
 /// The ruler colours offered: light tints that keep black text readable (content colours, not the theme's).
 const RULER_COLORS: [(&str, &str); 5] = [
     ("#ffe082", "settings.ruler_color.yellow"),
@@ -134,8 +133,8 @@ pub(crate) const SWITCH_TRACK: &str = "w-9 h-5 p-0.5 rounded-full bg-input check
 /// Tailwind classes for the switch thumb.
 pub(crate) const SWITCH_THUMB: &str = "size-4 rounded-full bg-background shadow-sm checked:ml-4";
 
-/// Top-level sections listed in the settings sidebar, split into everyday General sections
-/// and the dedicated Advanced section (mirroring SumatraPDF Enhanced's Advanced Settings split).
+/// Top-level sections listed in the settings sidebar, grouped into everyday reading sections
+/// and a dedicated Advanced section for power-user preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsSection {
     /// Theme family, light/dark appearance, language, and system high contrast.
@@ -242,6 +241,9 @@ impl SettingsSection {
                 ("settings.appearance", "settings.appearance_hint"),
                 ("settings.high_contrast", "settings.high_contrast_hint"),
                 ("settings.language", "settings.language_hint"),
+                ("settings.ui_font_family", "settings.ui_font_family_hint"),
+                ("settings.ui_font_size", "settings.ui_font_size_hint"),
+                ("settings.ui_zoom", "settings.ui_zoom_hint"),
                 (
                     "settings.follow_system_contrast",
                     "settings.follow_system_contrast_hint",
@@ -249,6 +251,10 @@ impl SettingsSection {
                 (
                     "settings.page_number_font_size",
                     "settings.page_number_font_size_hint",
+                ),
+                (
+                    "settings.page_number_format",
+                    "settings.page_number_format_hint",
                 ),
                 ("settings.sidebar_width", "settings.sidebar_width_hint"),
                 ("settings.sidebar_height", "settings.sidebar_height_hint"),
@@ -266,8 +272,17 @@ impl SettingsSection {
                 ("settings.reading_theme", "settings.reading_theme_hint"),
                 ("settings.reading_custom", "settings.reading_custom_hint"),
                 (
+                    "settings.reflow_page_size",
+                    "settings.reflow_page_size_hint",
+                ),
+                ("settings.reflow_margins", "settings.reflow_margins_hint"),
+                (
                     "settings.reflow_font_size",
                     "settings.reflow_font_size_hint",
+                ),
+                (
+                    "settings.reflow_mono_font_size",
+                    "settings.reflow_mono_font_size_hint",
                 ),
                 (
                     "settings.reflow_font_family",
@@ -278,8 +293,20 @@ impl SettingsSection {
                     "settings.reflow_mono_font_family_hint",
                 ),
                 (
+                    "settings.markdown_preview_font_family",
+                    "settings.markdown_preview_font_family_hint",
+                ),
+                (
+                    "settings.markdown_editor_font_family",
+                    "settings.markdown_editor_font_family_hint",
+                ),
+                (
                     "settings.markdown_math_font_family",
                     "settings.markdown_math_font_family_hint",
+                ),
+                (
+                    "settings.markdown_margins",
+                    "settings.markdown_margins_hint",
                 ),
                 (
                     "settings.markdown_justify_document",
@@ -789,27 +816,24 @@ fn settings_body(
         .min_w(px(0.0))
         .bg(move || theme().background)
         .child(
-            scroll().flex_1().scrollbar(true).child(
-                view()
-                    .w_full()
-                    .px(px(28.0))
-                    .py(px(24.0))
-                    .child(dynamic(move || {
-                        let key = content_key.get();
-                        untracked(move || {
-                            content_view(
-                                &key,
-                                live,
-                                theme_choice,
-                                hand_over,
-                                close,
-                                host,
-                                shortcut_capture,
-                            )
-                        })
-                        .into_element()
-                    })),
-            ),
+            crate::scroll_bar::popup_scroll(view().w_full().px(px(28.0)).py(px(24.0)).child(
+                dynamic(move || {
+                    let key = content_key.get();
+                    untracked(move || {
+                        content_view(
+                            &key,
+                            live,
+                            theme_choice,
+                            hand_over,
+                            close,
+                            host,
+                            shortcut_capture,
+                        )
+                    })
+                    .into_element()
+                }),
+            ))
+            .flex_1(),
         );
 
     view()
@@ -822,9 +846,9 @@ fn settings_body(
 
 /// Subtle muted group caption in the settings sidebar.
 fn sidebar_group_label(key: &'static str) -> View {
-    view().px(px(10.0)).pt(px(8.0)).pb(px(4.0)).child(
+    view().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(
         text(move || t!(key))
-            .text_size(px(11.0))
+            .text_size(px(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().muted_foreground),
     )
@@ -851,7 +875,7 @@ fn sidebar(
                 .child(
                     view()
                         .my(px(8.0))
-                        .mx(px(10.0))
+                        .mx(px(8.0))
                         .h(px(1.0))
                         .bg(move || theme().border),
                 )
@@ -870,8 +894,8 @@ fn sidebar(
         .gap(px(10.0))
         .child(
             text(move || t!("settings.title"))
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(16.0))
+                .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().sidebar_foreground),
         )
         .child(search_field(live, search_query));
@@ -883,7 +907,7 @@ fn sidebar(
         .border_t_color(move || theme().border)
         .child(
             text(move || t!("settings.saved_as_you_go"))
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(move || theme().muted_foreground),
         )
         .child(
@@ -915,7 +939,7 @@ fn sidebar(
         .border_r_1()
         .border_r_color(move || theme().border)
         .child(header)
-        .child(scroll().flex_1().child(nav_list))
+        .child(crate::scroll_bar::popup_scroll(nav_list).flex_1())
         .child(footer)
 }
 
@@ -947,7 +971,7 @@ fn search_field(live: Live, search_query: Signal<String>) -> View {
                 .min_w(px(0.0))
                 .placeholder(t!("settings.search_placeholder"))
                 .label(t!("settings.search_placeholder"))
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .text_color(move || theme().foreground)
                 .value(move || search_query.get())
                 .on_change(move |value: &str| search_query.set(value.to_owned())),
@@ -963,7 +987,7 @@ fn search_field(live: Live, search_query: Signal<String>) -> View {
         }))
 }
 
-/// One section row in the left sidebar with EcclesiaBible's 3 px left primary accent bar.
+/// One section row in the left sidebar with a clean rounded active fill and minimal left inset.
 fn sidebar_row(
     section: SettingsSection,
     active_section: Signal<SettingsSection>,
@@ -974,13 +998,12 @@ fn sidebar_row(
         move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
     let row_h = (icon_px + 14.0).max(SIDEBAR_ROW_HEIGHT);
     view()
-        .relative()
         .h(px(row_h))
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .px(px(10.0))
-        .rounded(px(CONTROL_RADIUS))
+        .px(px(8.0))
+        .rounded(px(8.0))
         .cursor_pointer()
         .role(AccessibilityRole::Button)
         .label(t!(section.title_key()))
@@ -994,20 +1017,9 @@ fn sidebar_row(
             active_section.set(section);
             search_query.set(String::new());
         })
-        .child(
-            view()
-                .absolute()
-                .left_0()
-                .top(px(ACCENT_BAR_INSET_Y))
-                .bottom(px(ACCENT_BAR_INSET_Y))
-                .w(px(ACCENT_BAR_WIDTH))
-                .rounded(px(1.5))
-                .bg(move || theme().primary)
-                .opacity(move || if active() { 1.0_f32 } else { 0.0 }),
-        )
         .child(chrome_icon(section.icon(), icon_px, move || {
             if active() {
-                theme().primary
+                theme().foreground
             } else {
                 theme().muted_foreground
             }
@@ -1016,7 +1028,7 @@ fn sidebar_row(
             text(move || t!(section.title_key()))
                 .flex_1()
                 .number_of_lines(1u32)
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .text_color(move || {
                     if active() {
@@ -1246,7 +1258,7 @@ fn settings_card(title_key: &'static str, rows: Vec<View>) -> View {
         .gap(px(8.0))
         .child(
             text(move || t!(title_key))
-                .text_size(px(12.0))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().muted_foreground),
         )
@@ -1278,13 +1290,13 @@ fn card_row(
                 .gap(px(2.0))
                 .child(
                     text(move || t!(label))
-                        .text_size(px(13.5))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
                 .child(
                     text(move || t!(hint))
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
@@ -1317,8 +1329,7 @@ fn appearance_cards(
             label,
             move || theme_choice.get().appearance == mode,
             move || {
-                let mut next = theme_choice.get_untracked();
-                next.appearance = mode;
+                let next = theme_choice.get_untracked().with_appearance(mode);
                 apply_choice(next);
             },
         ))
@@ -1387,6 +1398,9 @@ fn appearance_cards(
                                 .on_press(move || {
                                     let mut next = theme_choice.get_untracked();
                                     next.family = family;
+                                    if let Some(app) = family.preferred_appearance {
+                                        next.appearance = app;
+                                    }
                                     apply_choice(next);
                                     theme_open.set(false);
                                 })
@@ -1451,7 +1465,7 @@ fn appearance_cards(
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
                 .shadow_lg()
-                .child(scroll().max_h(px(280.0)).child(list))
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(280.0)))
         });
 
     let rows = vec![
@@ -1484,6 +1498,42 @@ fn appearance_cards(
             language_choice(live),
         ),
         RowItem::new(
+            "settings.ui_font_family",
+            "settings.ui_font_family_hint",
+            system_font_picker(
+                live,
+                themes::UI_FONT_FAMILY,
+                "settings.ui_font_family",
+                "settings.ui_font_default",
+            ),
+        ),
+        RowItem::new(
+            "settings.ui_font_size",
+            "settings.ui_font_size_hint",
+            number_field(
+                live,
+                "settings.ui_font_size",
+                themes::UI_FONT_SIZE,
+                themes::DEFAULT_UI_FONT_SIZE,
+                (themes::MIN_UI_FONT_SIZE, themes::MAX_UI_FONT_SIZE),
+                1.0,
+                "settings.unit.pixels",
+            ),
+        ),
+        RowItem::new(
+            "settings.ui_zoom",
+            "settings.ui_zoom_hint",
+            number_field(
+                live,
+                "settings.ui_zoom",
+                themes::UI_ZOOM,
+                themes::DEFAULT_UI_ZOOM_PCT,
+                (themes::MIN_UI_ZOOM_PCT, themes::MAX_UI_ZOOM_PCT),
+                10.0,
+                "settings.unit.percent",
+            ),
+        ),
+        RowItem::new(
             "settings.follow_system_contrast",
             "settings.follow_system_contrast_hint",
             on_off(
@@ -1511,6 +1561,23 @@ fn appearance_cards(
                 1.0,
                 "settings.unit.pixels",
             ),
+        ),
+        RowItem::new(
+            "settings.page_number_format",
+            "settings.page_number_format_hint",
+            PageNumberFormat::ALL
+                .into_iter()
+                .fold(segmented(), |bar, choice| {
+                    bar.child(segment(
+                        choice.label_key(),
+                        move || live.read(PageNumberFormat::from_settings) == choice,
+                        move || {
+                            live.change(|s| {
+                                s.set_text(PAGE_NUMBER_FORMAT, choice.setting_value());
+                            });
+                        },
+                    ))
+                }),
         ),
         RowItem::new(
             "settings.sidebar_width",
@@ -1698,7 +1765,7 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                                         .hover(|s| s.bg(move || theme().accent))
                                         .child(
                                             text(move || t!("settings.reading_picker_done"))
-                                                .text_size(px(11.5))
+                                                .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || theme().muted_foreground),
                                         ),
@@ -1809,6 +1876,25 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
         query,
         vec![
             RowItem::new(
+                "settings.reflow_page_size",
+                "settings.reflow_page_size_hint",
+                reflow_page_size_control(live),
+            ),
+            RowItem::new(
+                "settings.reflow_margins",
+                "settings.reflow_margins_hint",
+                page_margins_control(
+                    live,
+                    MarginKeys {
+                        top: REFLOW_MARGIN_TOP,
+                        right: REFLOW_MARGIN_RIGHT,
+                        bottom: REFLOW_MARGIN_BOTTOM,
+                        left: REFLOW_MARGIN_LEFT,
+                        unit: REFLOW_MARGIN_UNIT,
+                    },
+                ),
+            ),
+            RowItem::new(
                 "settings.reflow_font_size",
                 "settings.reflow_font_size_hint",
                 number_field(
@@ -1817,6 +1903,29 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     REFLOW_FONT_SIZE,
                     f64::from(DEFAULT_FONT_SIZE),
                     (f64::from(*FONT_SIZES.start()), f64::from(*FONT_SIZES.end())),
+                    1.0,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
+                "settings.reflow_mono_font_size",
+                "settings.reflow_mono_font_size_hint",
+                number_field_with_default(
+                    live,
+                    "settings.reflow_mono_font_size",
+                    REFLOW_MONO_FONT_SIZE,
+                    move || {
+                        let body = live
+                            .read(|s| s.number(REFLOW_FONT_SIZE))
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(f64::from(DEFAULT_FONT_SIZE))
+                            .clamp(f64::from(*FONT_SIZES.start()), f64::from(*FONT_SIZES.end()));
+                        ((body * f64::from(ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE))
+                            * 100.0)
+                            .round()
+                            / 100.0
+                    },
+                    (6.0, f64::from(*FONT_SIZES.end())),
                     1.0,
                     "settings.unit.points",
                 ),
@@ -1842,6 +1951,26 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.markdown_preview_font_family",
+                "settings.markdown_preview_font_family_hint",
+                system_font_picker(
+                    live,
+                    MARKDOWN_PREVIEW_FONT_FAMILY,
+                    "settings.markdown_preview_font_family",
+                    "settings.markdown_preview_font_default",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_editor_font_family",
+                "settings.markdown_editor_font_family_hint",
+                system_font_picker(
+                    live,
+                    MARKDOWN_EDITOR_FONT_FAMILY,
+                    "settings.markdown_editor_font_family",
+                    "settings.markdown_editor_font_default",
+                ),
+            ),
+            RowItem::new(
                 "settings.markdown_math_font_family",
                 "settings.markdown_math_font_family_hint",
                 system_font_picker(
@@ -1849,6 +1978,20 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     MARKDOWN_MATH_FONT_FAMILY,
                     "settings.markdown_math_font_family",
                     "settings.markdown_math_font_default",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_margins",
+                "settings.markdown_margins_hint",
+                page_margins_control(
+                    live,
+                    MarginKeys {
+                        top: MARKDOWN_MARGIN_TOP,
+                        right: MARKDOWN_MARGIN_RIGHT,
+                        bottom: MARKDOWN_MARGIN_BOTTOM,
+                        left: MARKDOWN_MARGIN_LEFT,
+                        unit: MARKDOWN_MARGIN_UNIT,
+                    },
                 ),
             ),
             RowItem::new(
@@ -2063,6 +2206,577 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
 }
 
 /// Compact dropdown selector for the page reading theme right inside Settings.
+fn reflow_page_preset_label(preset: ecclesia_core::formats::ReflowPagePreset) -> &'static str {
+    use ecclesia_core::formats::ReflowPagePreset as P;
+    match preset {
+        P::Auto => "settings.reflow_page_size.auto",
+        P::A4 => "settings.reflow_page_size.a4",
+        P::A5 => "settings.reflow_page_size.a5",
+        P::B5 => "settings.reflow_page_size.b5",
+        P::Letter => "settings.reflow_page_size.letter",
+        P::Legal => "settings.reflow_page_size.legal",
+        P::Trade6x9 => "settings.reflow_page_size.trade_6x9",
+        P::Ereader => "settings.reflow_page_size.ereader",
+        P::Custom => "settings.reflow_page_size.custom",
+    }
+}
+
+/// EPUB / MOBI / reflowable page-size selector: preset dropdown (`Auto`, `A4`, `A5`, `B5`,
+/// `US Letter`, `US Legal`, `6x9 Trade`, `E-Reader`, `Custom`), optional Landscape toggle, and
+/// custom `width x height + unit (mm/cm/in/pt/px)` inputs that also accept inline units like `15 cm`
+/// or `6 in`.
+fn reflow_page_size_control(live: Live) -> impl IntoElement {
+    use ecclesia_core::formats::{LengthUnit, ReflowPagePreset};
+
+    let open = signal(false);
+    let unit_open = signal(false);
+    let active_preset = move || {
+        live.read(|s| ReflowPagePreset::parse(s.text(REFLOW_PAGE_PRESET)))
+    };
+    let active_unit = move || {
+        live.read(|s| {
+            s.text(REFLOW_PAGE_UNIT)
+                .and_then(LengthUnit::parse)
+                .unwrap_or_default()
+        })
+    };
+    let is_landscape = move || live.read(|s| s.flag(REFLOW_PAGE_LANDSCAPE).unwrap_or(false));
+    let width_text = signal(live.read(|s| {
+        s.text(REFLOW_PAGE_WIDTH)
+            .unwrap_or("210")
+            .to_owned()
+    }));
+    let height_text = signal(live.read(|s| {
+        s.text(REFLOW_PAGE_HEIGHT)
+            .unwrap_or("297")
+            .to_owned()
+    }));
+
+    let trigger = button()
+        .accessibility_label(t!("settings.reflow_page_size"))
+        .h(px(34.0))
+        .min_w(px(210.0))
+        .max_w(px(250.0))
+        .px_3()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(
+            text(move || t!(reflow_page_preset_label(active_preset())))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+        .child(view().flex_shrink_0().child(dropdown_arrow()));
+
+    let preset_dropdown = popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = dynamic(move || {
+                let current = active_preset();
+                ReflowPagePreset::ALL
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, choice| {
+                        let selected = current == choice;
+                        col.child(
+                            button()
+                                .accessibility_label(t!(reflow_page_preset_label(choice)))
+                                .on_press(move || {
+                                    live.change(|s| {
+                                        let val = (choice != ReflowPagePreset::Auto)
+                                            .then_some(choice.id());
+                                        s.set_text(REFLOW_PAGE_PRESET, val);
+                                    });
+                                    open.set(false);
+                                })
+                                .w_full()
+                                .h(px(32.0))
+                                .px_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    text(move || t!(reflow_page_preset_label(choice)))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(when(
+                                    move || selected,
+                                    move || check_mark(13.0, move || theme().primary),
+                                )),
+                        )
+                    })
+            });
+            view()
+                .w(px(240.0))
+                .p_1p5()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(280.0)))
+        });
+
+    let unit_dropdown = move || {
+        let unit_trigger = button()
+            .accessibility_label(t!("settings.reflow_page_size.unit"))
+            .h(px(32.0))
+            .w(px(64.0))
+            .px_2()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .hover(|s| s.bg(move || theme().accent))
+            .child(
+                text(move || active_unit().id())
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+            )
+            .child(dropdown_arrow());
+
+        popover()
+            .open(move || Some(unit_open.get()))
+            .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+                if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                    unit_open.set(next);
+                }
+            })
+            .placement(Placement::Bottom)
+            .align(Align::End)
+            .offset(px(4.0))
+            .margin(px(8.0))
+            .trigger(unit_trigger)
+            .child({
+                let list = dynamic(move || {
+                    let current = active_unit();
+                    LengthUnit::ALL
+                        .into_iter()
+                        .fold(view().gap(px(2.0)), |col, u| {
+                            let selected = current == u;
+                            col.child(
+                                button()
+                                    .accessibility_label(u.id())
+                                    .on_press(move || {
+                                        live.change(|s| {
+                                            let val = (u != LengthUnit::Mm).then_some(u.id());
+                                            s.set_text(REFLOW_PAGE_UNIT, val);
+                                        });
+                                        unit_open.set(false);
+                                    })
+                                    .w_full()
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(6.0))
+                                    .bg(move || {
+                                        if selected {
+                                            theme().accent
+                                        } else {
+                                            AdaptiveColor::TRANSPARENT
+                                        }
+                                    })
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(u.id())
+                                            .text_size(px(12.5))
+                                            .text_color(move || theme().popover_foreground),
+                                    )
+                                    .child(when(
+                                        move || selected,
+                                        move || check_mark(13.0, move || theme().primary),
+                                    )),
+                            )
+                        })
+                });
+                view()
+                    .w(px(90.0))
+                    .p_1()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().popover)
+                    .shadow_lg()
+                    .child(list)
+            })
+    };
+
+    let dim_input = move |label_key: &'static str,
+                          setting_key: &'static str,
+                          sig: Signal<String>,
+                          placeholder: &'static str| {
+        input()
+            .value(move || sig.get())
+            .on_change(move |raw: &str| {
+                sig.set(raw.to_owned());
+                let trimmed = raw.trim().to_owned();
+                live.change(|s| {
+                    let v = (!trimmed.is_empty()).then_some(trimmed.as_str());
+                    s.set_text(setting_key, v);
+                });
+            })
+            .placeholder(placeholder)
+            .label(t!(label_key))
+            .w(px(84.0))
+            .h(px(32.0))
+            .px_2()
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .text_size(px(12.5))
+            .text_color(move || theme().popover_foreground)
+            .placeholder_color(move || color(theme().muted_foreground))
+            .caret_color(move || color(theme().popover_foreground))
+    };
+
+    view()
+        .flex_col()
+        .items_end()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(preset_dropdown)
+                .child(when(
+                    move || active_preset() != ReflowPagePreset::Auto,
+                    move || {
+                        button()
+                            .accessibility_label(t!("settings.reflow_page_size.landscape"))
+                            .on_press(move || {
+                                let next = !untracked(is_landscape);
+                                live.change(|s| {
+                                    s.set_flag(REFLOW_PAGE_LANDSCAPE, next.then_some(true));
+                                });
+                            })
+                            .h(px(34.0))
+                            .px_2p5()
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(move || {
+                                if is_landscape() {
+                                    theme().primary
+                                } else {
+                                    theme().border
+                                }
+                            })
+                            .bg(move || {
+                                if is_landscape() {
+                                    theme().accent
+                                } else {
+                                    theme().background
+                                }
+                            })
+                            .hover(|s| s.bg(move || theme().accent))
+                            .child(
+                                text(move || t!("settings.reflow_page_size.landscape"))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                    },
+                )),
+        )
+        .child(when(
+            move || active_preset() == ReflowPagePreset::Custom,
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(dim_input(
+                        "settings.reflow_page_size.width",
+                        REFLOW_PAGE_WIDTH,
+                        width_text,
+                        "210",
+                    ))
+                    .child(
+                        text("x")
+                            .text_size(px(12.5))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(dim_input(
+                        "settings.reflow_page_size.height",
+                        REFLOW_PAGE_HEIGHT,
+                        height_text,
+                        "297",
+                    ))
+                    .child(unit_dropdown())
+            },
+        ))
+}
+
+#[derive(Clone, Copy)]
+struct MarginKeys {
+    top: &'static str,
+    right: &'static str,
+    bottom: &'static str,
+    left: &'static str,
+    unit: &'static str,
+}
+
+fn page_margins_control(live: Live, keys: MarginKeys) -> impl IntoElement {
+    use ecclesia_core::formats::LengthUnit;
+
+    let unit_open = signal(false);
+    let top_text = signal(live.read(|s| s.text(keys.top).unwrap_or_default().to_owned()));
+    let right_text = signal(live.read(|s| s.text(keys.right).unwrap_or_default().to_owned()));
+    let bottom_text = signal(live.read(|s| s.text(keys.bottom).unwrap_or_default().to_owned()));
+    let left_text = signal(live.read(|s| s.text(keys.left).unwrap_or_default().to_owned()));
+
+    let active_unit = move || {
+        live.read(|s| {
+            s.text(keys.unit)
+                .and_then(LengthUnit::parse)
+                .unwrap_or_default()
+        })
+    };
+    let any_set = move || {
+        !top_text.with(|v| v.trim().is_empty())
+            || !right_text.with(|v| v.trim().is_empty())
+            || !bottom_text.with(|v| v.trim().is_empty())
+            || !left_text.with(|v| v.trim().is_empty())
+    };
+
+    let side_input = move |short_label: &'static str,
+                           a11y_key: &'static str,
+                           setting_key: &'static str,
+                           sig: Signal<String>| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                text(short_label)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                input()
+                    .value(move || sig.get())
+                    .on_change(move |raw: &str| {
+                        sig.set(raw.to_owned());
+                        let trimmed = raw.trim().to_owned();
+                        live.change(|s| {
+                            let v = (!trimmed.is_empty()).then_some(trimmed.as_str());
+                            s.set_text(setting_key, v);
+                        });
+                    })
+                    .placeholder("Auto")
+                    .label(t!(a11y_key))
+                    .w(px(58.0))
+                    .h(px(30.0))
+                    .px_1p5()
+                    .rounded(px(CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .text_size(px(12.0))
+                    .text_color(move || theme().popover_foreground)
+                    .placeholder_color(move || color(theme().muted_foreground))
+                    .caret_color(move || color(theme().popover_foreground)),
+            )
+    };
+
+    let unit_trigger = button()
+        .accessibility_label(t!("settings.reflow_page_size.unit"))
+        .h(px(30.0))
+        .w(px(62.0))
+        .px_2()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .child(
+            text(move || active_unit().id())
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+        .child(dropdown_arrow());
+
+    let unit_dropdown = popover()
+        .open(move || Some(unit_open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                unit_open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(unit_trigger)
+        .child({
+            let list = dynamic(move || {
+                let current = active_unit();
+                LengthUnit::ALL
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, u| {
+                        let selected = current == u;
+                        col.child(
+                            button()
+                                .accessibility_label(u.id())
+                                .on_press(move || {
+                                    live.change(|s| {
+                                        let val = (u != LengthUnit::Mm).then_some(u.id());
+                                        s.set_text(keys.unit, val);
+                                    });
+                                    unit_open.set(false);
+                                })
+                                .w_full()
+                                .h(px(28.0))
+                                .px_2()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .child(
+                                    text(u.id())
+                                        .text_size(px(12.5))
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(when(
+                                    move || selected,
+                                    move || check_mark(13.0, move || theme().primary),
+                                )),
+                        )
+                    })
+            });
+            view()
+                .w(px(90.0))
+                .p_1()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(list)
+        });
+
+    view()
+        .flex_col()
+        .items_end()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(side_input("T", "settings.margins.top", keys.top, top_text))
+                .child(side_input(
+                    "R",
+                    "settings.margins.right",
+                    keys.right,
+                    right_text,
+                ))
+                .child(side_input(
+                    "B",
+                    "settings.margins.bottom",
+                    keys.bottom,
+                    bottom_text,
+                ))
+                .child(side_input(
+                    "L",
+                    "settings.margins.left",
+                    keys.left,
+                    left_text,
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(unit_dropdown)
+                .child(when(any_set, move || {
+                    button()
+                        .accessibility_label(t!("settings.margins.reset"))
+                        .on_press(move || {
+                            top_text.set(String::new());
+                            right_text.set(String::new());
+                            bottom_text.set(String::new());
+                            left_text.set(String::new());
+                            live.change(|s| {
+                                s.set_text(keys.top, None);
+                                s.set_text(keys.right, None);
+                                s.set_text(keys.bottom, None);
+                                s.set_text(keys.left, None);
+                            });
+                        })
+                        .h(px(30.0))
+                        .px_2p5()
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .hover(|s| s.bg(move || theme().accent))
+                        .child(
+                            text(move || t!("settings.margins.reset"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                })),
+        )
+}
+
 fn reading_theme_dropdown(reading: Reading) -> impl IntoElement {
     let open = signal(false);
     let swatch = move |choice: ReadingTheme| {
@@ -2209,7 +2923,7 @@ fn reading_theme_dropdown(reading: Reading) -> impl IntoElement {
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
                 .shadow_lg()
-                .child(scroll().max_h(px(260.0)).child(list))
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(260.0)))
         })
 }
 
@@ -2350,7 +3064,7 @@ fn system_font_picker(
                 .bg(move || theme().popover)
                 .shadow_lg()
                 .child(search)
-                .child(scroll().max_h(px(210.0)).child(list))
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(210.0)))
         })
 }
 
@@ -3235,7 +3949,7 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 "settings.toolbar_icon_pack",
                 "settings.toolbar_icon_pack_hint",
                 view()
-                    .w(px(360.0))
+                    .w(px(420.0))
                     .child(crate::modes::toolbar_pack_picker(live)),
             ),
             RowItem::new(
@@ -3558,7 +4272,7 @@ fn packs_card(live: Live, query: Option<&str>) -> Option<View> {
                             )
                             .child(
                                 text(meta)
-                                    .text_size(px(11.0))
+                                    .text_size(px(12.0))
                                     .text_color(move || theme().muted_foreground),
                             ),
                     )
@@ -3602,7 +4316,7 @@ fn packs_card(live: Live, query: Option<&str>) -> Option<View> {
                                 )
                                 .child(
                                     text(meta)
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .text_color(move || theme().muted_foreground),
                                 ),
                         )
@@ -4164,7 +4878,7 @@ fn security_card(live: Live, query: Option<&str>) -> Option<View> {
 }
 
 // ---------------------------------------------------------------------------
-// Advanced Card 3: settings.toml Override Inspector (SumatraPDF Enhanced style)
+// Advanced Card 3: settings.toml Override Inspector
 // ---------------------------------------------------------------------------
 
 /// Live inspector listing every non-default key currently stored in `settings.toml` with a
@@ -4618,7 +5332,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                             text(move || {
                                 active_cmd().map_or_else(String::new, |cmd| cmd.name.to_owned())
                             })
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(move || theme().muted_foreground),
                         ),
                 )
@@ -4679,7 +5393,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                     move || capture_error.with(Option::is_some),
                     move || {
                         text(move || capture_error.get().unwrap_or_default())
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(move || theme().destructive)
                     },
                 ))
@@ -4687,7 +5401,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                     move || conflict_msg().is_some(),
                     move || {
                         text(move || conflict_msg().unwrap_or_default())
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(move || theme().destructive)
                     },
                 ))
@@ -4774,7 +5488,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
             let keys_view = if unbound {
                 view().child(
                     text(move || t!("settings.shortcuts.unbound"))
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(move || theme().muted_foreground),
                 )
             } else {
@@ -4827,7 +5541,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                                     .py(px(1.0))
                                     .rounded(px(4.0))
                                     .bg(move || theme().muted)
-                                    .text_size(px(10.0))
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().primary)
                             })),
@@ -4870,7 +5584,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                         text(scope_text)
                             .w(px(84.0))
                             .flex_shrink_0()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(move || theme().muted_foreground),
                     )
                     .child(
@@ -4883,7 +5597,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                         })
                         .w(px(58.0))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .style_when(is_custom, |s| {
                             s.font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().primary)
@@ -4927,7 +5641,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                 .child(
                     text(move || t!("settings.shortcuts.col_command"))
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
                 )
@@ -4935,7 +5649,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                     text(move || t!("settings.shortcuts.col_keybinding"))
                         .w(px(180.0))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
                 )
@@ -4943,7 +5657,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                     text(move || t!("settings.shortcuts.col_when"))
                         .w(px(84.0))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
                 )
@@ -4951,7 +5665,7 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
                     text(move || t!("settings.shortcuts.col_source"))
                         .w(px(58.0))
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().muted_foreground),
                 );
@@ -5371,7 +6085,7 @@ fn custom_reading_theme_control(
                                     .hover(|s| s.bg(move || theme().accent))
                                     .child(
                                         text(move || t!("settings.reading_picker_done"))
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || theme().muted_foreground),
                                     ),
@@ -5389,7 +6103,7 @@ fn custom_reading_theme_control(
                                 .gap_1p5()
                                 .child(
                                     text(move || t!("settings.reading_picker_presets"))
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.5))
                                         .text_color(move || theme().muted_foreground),
                                 )
                                 .child(presets)
@@ -5744,7 +6458,7 @@ fn app_icon_picker(live: Live) -> impl IntoElement {
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
                 .shadow_lg()
-                .child(scroll().max_h(px(280.0)).child(list))
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(280.0)))
         })
 }
 
@@ -6033,6 +6747,20 @@ fn number_field(
     label: &'static str,
     key: &'static str,
     default: f64,
+    bounds: (f64, f64),
+    step: f64,
+    unit: &'static str,
+) -> impl IntoElement {
+    number_field_with_default(live, label, key, move || default, bounds, step, unit)
+}
+
+/// A number setting's field whose default follows a reactive closure `default_fn` (e.g. monospace
+/// font size matching the main Markdown/e-book font size unless customized separately).
+fn number_field_with_default(
+    live: Live,
+    label: &'static str,
+    key: &'static str,
+    default_fn: impl Fn() -> f64 + Copy + 'static,
     (min, max): (f64, f64),
     step: f64,
     unit: &'static str,
@@ -6040,7 +6768,7 @@ fn number_field(
     let current_val = move || {
         live.read(|s| s.number(key))
             .filter(|v| v.is_finite())
-            .unwrap_or(default)
+            .unwrap_or_else(default_fn)
             .clamp(min, max)
     };
     let draft = signal(format_setting_number(untracked(current_val)));
@@ -6059,6 +6787,7 @@ fn number_field(
 
     let commit = move || {
         let raw = untracked(|| draft.get());
+        let default = untracked(default_fn);
         if let Some(v) = parse_and_clamp_setting_number(&raw, min, max) {
             live.change(|s| {
                 let is_def = (v - default).abs() < 1e-6;
@@ -6081,6 +6810,7 @@ fn number_field(
             .unwrap_or_else(|| untracked(current_val));
         let next = ((base + delta).clamp(min, max) * 100.0).round() / 100.0;
         let next = next.clamp(min, max);
+        let default = untracked(default_fn);
         live.change(|s| {
             let is_def = (next - default).abs() < 1e-6;
             s.set_number(key, (!is_def).then_some(next));

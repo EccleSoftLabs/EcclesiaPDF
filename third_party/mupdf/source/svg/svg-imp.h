@@ -31,7 +31,7 @@ struct svg_cycle_list_s {
 
 typedef struct svg_document_s svg_document;
 
-/* SumatraPDF: one ".name { decl }" rule from a <style> sheet. The list is in reverse
+/* EcclesiaPDF: one ".name { decl }" rule from a <style> sheet. The list is in reverse
  * document order, so the first match is the one the cascade prefers. */
 typedef struct svg_class_s svg_class;
 struct svg_class_s
@@ -41,7 +41,7 @@ struct svg_class_s
 	char *decl;
 };
 
-/* SumatraPDF: an @font-face font from a <style> sheet (#6339) */
+/* EcclesiaPDF: an @font-face font from a <style> sheet (#6339) */
 typedef struct svg_font_face_s svg_font_face;
 struct svg_font_face_s
 {

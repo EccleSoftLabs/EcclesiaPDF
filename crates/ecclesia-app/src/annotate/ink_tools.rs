@@ -1196,7 +1196,7 @@ pub(crate) fn palettes_dialog(state: AnnotateState) -> impl IntoElement {
                     export_json,
                 )),
         )
-        .child(scroll().max_h(px(320.0)).child(list_view))
+        .child(crate::scroll_bar::popup_scroll(list_view).max_h(px(320.0)))
         .child(view().h(px(1.0)).bg(move || theme().border))
         .child(caption("ink_tools.palettes.new"))
         .child(

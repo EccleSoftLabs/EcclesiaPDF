@@ -22,6 +22,7 @@ mod l10n;
 mod library;
 mod links;
 mod list_dialog;
+mod markdown_view;
 mod modes;
 mod notebooks;
 mod onboarding;
@@ -35,6 +36,7 @@ mod reading;
 mod reading_theme_bar;
 mod recent;
 mod recovery_bar;
+mod scroll_bar;
 mod session;
 mod settings;
 mod settings_window;
@@ -65,6 +67,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     // With the line `main` logs, this splits cold start between NSH's setup and our first build (T10).
     log::debug!("app: building the root view");
+    nsh_base::set_scrollbar_theme(Some(scroll_bar::desktop_scrollbar_theme()));
     view()
         .flex_1()
         .bg(move || current_theme().background)
@@ -136,7 +139,12 @@ pub fn components(components: &nsh_platform_macos::Components) {
 /// the window shows (K.17).
 pub fn root() -> Root {
     let choice = theme::saved();
-    theme::follow_system(&settings::shared());
+    {
+        let settings = settings::shared();
+        theme::follow_system(&settings);
+        theme::sync_ui_font_family(&settings);
+        theme::apply_ui_scaling(&settings);
+    }
     app_icon::sync_saved();
     open::sync_saved_file_type_icons();
     Root::of::<App>()

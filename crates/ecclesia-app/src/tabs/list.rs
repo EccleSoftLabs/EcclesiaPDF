@@ -208,7 +208,8 @@ pub(crate) fn tab_list(
     let overflow_menu = menu()
         .align(Align::End)
         .offset(px(4.0))
-        .popup_class("w-52 p-1 rounded-xl border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS_XL)
+        .popup_style(crate::shell::app_menu::menu_popup_style(216.0, 380.0))
         .trigger(
             view()
                 .label(t!("tabs.list.more"))
@@ -365,7 +366,7 @@ pub(crate) fn tab_list(
         workspaces,
     };
 
-    let sections = scroll().max_h(px(540.0)).child(
+    let sections = crate::scroll_bar::popup_scroll(
         view()
             .px(px(12.0))
             .pb(px(12.0))
@@ -402,7 +403,8 @@ pub(crate) fn tab_list(
                 closed_entries,
                 close,
             )),
-    );
+    )
+    .max_h(px(540.0));
 
     let resize_handle = view()
         .w(px(HANDLE_WIDTH))
@@ -623,18 +625,17 @@ fn section_card(
             |entry: &TabEntry| entry.key.clone(),
             move |entry, _| tab_entry_row(entry, state, home_open, workspaces, close),
         );
-        scroll()
-            .max_h(px(360.0))
-            .child(view().py(px(4.0)).child(rows).child(when(
-                move || entries().is_empty(),
-                move || {
-                    view().px(px(12.0)).py(px(10.0)).child(
-                        text(move || t!("tabs.list.empty_section"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                },
-            )))
+        crate::scroll_bar::popup_scroll(view().py(px(4.0)).child(rows).child(when(
+            move || entries().is_empty(),
+            move || {
+                view().px(px(12.0)).py(px(10.0)).child(
+                    text(move || t!("tabs.list.empty_section"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+            },
+        )))
+        .max_h(px(360.0))
     });
 
     view()
@@ -772,7 +773,8 @@ fn overflow_item(label: String, select: impl Fn() + 'static) -> MenuItemElement 
         .accessibility_label(label.clone())
         .flex_row()
         .items_center()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -780,7 +782,8 @@ fn overflow_item(label: String, select: impl Fn() + 'static) -> MenuItemElement 
         .disabled_style(|s| s.opacity(0.45))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )

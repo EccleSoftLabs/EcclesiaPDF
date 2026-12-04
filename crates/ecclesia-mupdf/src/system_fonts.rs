@@ -161,25 +161,30 @@ pub(crate) unsafe extern "C" fn lookup(
     if name.is_null() || path_buf.is_null() || face_index.is_null() || path_cap <= 1 {
         return 0;
     }
-    // SAFETY: MuPDF passes a NUL-terminated family name string.
-    let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else {
-        return 0;
-    };
-    let Some((path, index)) = resolve_in(catalog(), name_str, bold != 0, italic != 0) else {
-        return 0;
-    };
-    let bytes = path.as_bytes();
-    let cap = usize::try_from(path_cap).unwrap_or(0);
-    if bytes.is_empty() || bytes.len() + 1 > cap || bytes.contains(&0) {
-        return 0;
-    }
-    // SAFETY: `path_buf` has capacity `cap >= bytes.len() + 1` and does not overlap `bytes`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), path_buf, bytes.len());
-        *path_buf.add(bytes.len()) = 0;
-        face_index.write(index);
-    }
-    1
+    std::panic::catch_unwind(|| {
+        // SAFETY: MuPDF passes a NUL-terminated family name string.
+        let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else {
+            return 0;
+        };
+        let Some((path, index)) = resolve_in(catalog(), name_str, bold != 0, italic != 0) else {
+            return 0;
+        };
+        let bytes = path.as_bytes();
+        let Ok(cap) = usize::try_from(path_cap) else {
+            return 0;
+        };
+        if bytes.is_empty() || bytes.len() >= cap || bytes.contains(&0) {
+            return 0;
+        }
+        // SAFETY: `path_buf` has capacity `cap > bytes.len()` and does not overlap `bytes`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), path_buf, bytes.len());
+            *path_buf.add(bytes.len()) = 0;
+            face_index.write(index);
+        }
+        1
+    })
+    .unwrap_or(0)
 }
 
 /// Strips trailing Windows font format tags like `" (TrueType)"` or `" (OpenType)"`.
@@ -189,12 +194,13 @@ fn strip_format_tag(raw: &str) -> &str {
         && trimmed.ends_with(')')
     {
         let tag = &trimmed[open + 2..trimmed.len() - 1];
-        if tag.eq_ignore_ascii_case("TrueType")
-            || tag.eq_ignore_ascii_case("OpenType")
-            || tag.eq_ignore_ascii_case("All res")
-            || tag.eq_ignore_ascii_case("VGA res")
-            || tag.to_ascii_lowercase().contains("truetype")
-            || tag.to_ascii_lowercase().contains("opentype")
+        let lower = tag.to_ascii_lowercase();
+        if lower == "truetype"
+            || lower == "opentype"
+            || lower == "all res"
+            || lower == "vga res"
+            || lower.contains("truetype")
+            || lower.contains("opentype")
         {
             return trimmed[..open].trim();
         }
@@ -265,7 +271,7 @@ fn parse_face_name(name: &str) -> (&str, bool, bool, bool) {
 
 fn strip_suffix_ci<'a>(orig: &'a str, lower: &str, suffix: &str) -> Option<&'a str> {
     if lower.ends_with(suffix) && orig.len() >= suffix.len() {
-        Some(&orig[..orig.len() - suffix.len()])
+        orig.get(..orig.len() - suffix.len())
     } else {
         None
     }
@@ -296,14 +302,14 @@ fn register_entry(
         return;
     }
 
-    for (idx, part) in cleaned.split(" & ").enumerate() {
+    let mut add_face = |part: &str, face_index: i32| {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            return;
         }
         let (family, bold, italic, plain_weight) = parse_face_name(part);
         if family.is_empty() {
-            continue;
+            return;
         }
         let key = family.to_ascii_lowercase();
         display_names
@@ -311,11 +317,19 @@ fn register_entry(
             .or_insert_with(|| family.to_owned());
         by_family.entry(key).or_default().push(FontFace {
             path: path_str.to_owned(),
-            face_index: i32::try_from(idx).unwrap_or(0),
+            face_index,
             bold,
             italic,
             plain_weight,
         });
+    };
+
+    if ext.eq_ignore_ascii_case("ttc") {
+        for (idx, part) in cleaned.split(" & ").enumerate() {
+            add_face(part, i32::try_from(idx).unwrap_or(0));
+        }
+    } else {
+        add_face(cleaned, 0);
     }
 }
 
@@ -338,6 +352,38 @@ fn build_catalog() -> Catalog {
 }
 
 #[cfg(windows)]
+fn expand_env_utf16(words: &[u16]) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+
+    let mut src = Vec::with_capacity(words.len() + 1);
+    src.extend_from_slice(words);
+    src.push(0);
+
+    // SAFETY: `src` is NUL-terminated UTF-16; null `lp_dst` with size 0 queries the required buffer size.
+    let required = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), core::ptr::null_mut(), 0) };
+    if required == 0 {
+        return None;
+    }
+    let buf_len = usize::try_from(required).ok()?;
+    let mut dst = vec![0u16; buf_len];
+    // SAFETY: `src` is NUL-terminated UTF-16 and `dst` has capacity `required` UTF-16 code units.
+    let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), required) };
+    if written == 0 || written > required {
+        return None;
+    }
+    let content_len = usize::try_from(written).ok()?.min(dst.len());
+    let trimmed: Vec<u16> = dst[..content_len]
+        .iter()
+        .copied()
+        .take_while(|&w| w != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&trimmed))
+}
+
+#[cfg(windows)]
 fn scan_windows_registry(
     display_names: &mut BTreeMap<String, String>,
     by_family: &mut HashMap<String, Vec<FontFace>>,
@@ -348,6 +394,15 @@ fn scan_windows_registry(
         REG_VALUE_TYPE, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
     };
     use windows::core::PCWSTR;
+
+    struct RegKey(HKEY);
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed once on drop.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
 
     let windir = std::env::var_os("WINDIR")
         .map(PathBuf::from)
@@ -366,6 +421,7 @@ fn scan_windows_registry(
         if opened != ERROR_SUCCESS {
             continue;
         }
+        let key = RegKey(hkey);
 
         let mut index = 0u32;
         let mut name_buf = vec![0u16; 512];
@@ -377,7 +433,7 @@ fn scan_windows_registry(
             // SAFETY: buffers are valid for `name_len` UTF-16 units and `data_len` bytes respectively.
             let status = unsafe {
                 RegEnumValueW(
-                    hkey,
+                    key.0,
                     index,
                     Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
                     &mut name_len,
@@ -387,18 +443,23 @@ fn scan_windows_registry(
                     Some(&mut data_len),
                 )
             };
-            index = index.saturating_add(1);
             if status == ERROR_NO_MORE_ITEMS {
                 break;
             }
+            let Some(next_index) = index.checked_add(1) else {
+                break;
+            };
+            index = next_index;
             if status != ERROR_SUCCESS {
                 continue;
             }
             if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
                 continue;
             }
-            let raw_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let data_slice = &data_buf[..data_len as usize];
+            let name_used = usize::try_from(name_len).unwrap_or(0).min(name_buf.len());
+            let data_used = usize::try_from(data_len).unwrap_or(0).min(data_buf.len());
+            let raw_name = String::from_utf16_lossy(&name_buf[..name_used]);
+            let data_slice = &data_buf[..data_used];
             let words: Vec<u16> = data_slice
                 .as_chunks::<2>()
                 .0
@@ -406,8 +467,12 @@ fn scan_windows_registry(
                 .map(|&c| u16::from_le_bytes(c))
                 .take_while(|&w| w != 0)
                 .collect();
-            let raw_path = String::from_utf16_lossy(&words);
-            let raw_path = raw_path.trim();
+            let raw_path_owned = if value_type == REG_EXPAND_SZ {
+                expand_env_utf16(&words).unwrap_or_else(|| String::from_utf16_lossy(&words))
+            } else {
+                String::from_utf16_lossy(&words)
+            };
+            let raw_path = raw_path_owned.trim();
             if raw_path.is_empty() {
                 continue;
             }
@@ -419,9 +484,6 @@ fn scan_windows_registry(
             };
             register_entry(display_names, by_family, &raw_name, &resolved);
         }
-
-        // SAFETY: `hkey` was opened by `RegOpenKeyExW` above and is closed once here.
-        let _ = unsafe { RegCloseKey(hkey) };
     }
 }
 
@@ -449,7 +511,7 @@ fn scan_unix_font_dirs(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 stack.push(path);
             } else if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 let pretty = stem.replace(['_', '-'], " ");
@@ -490,6 +552,42 @@ mod tests {
             parse_face_name("Segoe UI Semibold"),
             ("Segoe UI Semibold", false, false, false)
         );
+    }
+
+    #[test]
+    fn splits_ampersand_names_only_for_ttc_collections() {
+        let mut display_names = BTreeMap::new();
+        let mut by_family = HashMap::new();
+        register_entry(
+            &mut display_names,
+            &mut by_family,
+            "Cambria & Cambria Math (TrueType)",
+            Path::new("cambria.ttc"),
+        );
+        register_entry(
+            &mut display_names,
+            &mut by_family,
+            "A & B Serif (TrueType)",
+            Path::new("ab_serif.ttf"),
+        );
+
+        let cambria = by_family.get("cambria").expect("cambria registered");
+        assert_eq!(cambria.len(), 1);
+        assert_eq!(cambria[0].face_index, 0);
+
+        let cambria_math = by_family
+            .get("cambria math")
+            .expect("cambria math registered");
+        assert_eq!(cambria_math.len(), 1);
+        assert_eq!(cambria_math[0].face_index, 1);
+
+        let ab = by_family
+            .get("a & b serif")
+            .expect("single-face ttf name preserved");
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].face_index, 0);
+        assert!(!by_family.contains_key("a"));
+        assert!(!by_family.contains_key("b serif"));
     }
 
     #[test]

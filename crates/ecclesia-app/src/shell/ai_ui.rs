@@ -838,7 +838,7 @@ fn chat_tab_view(
         });
     };
 
-    let turns_view = scroll().max_h(px(280.0)).child(dynamic(move || {
+    let turns_view = crate::scroll_bar::popup_scroll(dynamic(move || {
         let _rev = state.turns_rev.get();
         let turns = state.chat_model.with(|slot| {
             slot.as_ref()
@@ -887,7 +887,8 @@ fn chat_tab_view(
             );
         }
         list.into_element()
-    }));
+    }))
+    .max_h(px(280.0));
 
     view().gap_2().child(scope_bar).child(turns_view).child(
         view()
@@ -1060,29 +1061,32 @@ fn actions_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElemen
                     run_passage_action(2)
                 })),
         )
-        .child(scroll().max_h(px(210.0)).child(dynamic(move || {
-            let Some(out) = state.action_output.get() else {
-                return status_caption(move || t!("ai.actions.empty")).into_element();
-            };
-            view()
-                .p_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .gap_1()
-                .child(
-                    text(out.title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(out.markdown)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                )
-                .into_element()
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let Some(out) = state.action_output.get() else {
+                    return status_caption(move || t!("ai.actions.empty")).into_element();
+                };
+                view()
+                    .p_2()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .gap_1()
+                    .child(
+                        text(out.title)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(out.markdown)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    )
+                    .into_element()
+            }))
+            .max_h(px(210.0)),
+        )
 }
 
 fn study_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement {
@@ -1213,86 +1217,89 @@ fn study_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement 
                     commit_accepted,
                 )),
         )
-        .child(scroll().max_h(px(280.0)).child(dynamic(move || {
-            let _rev = state.study_rev.get();
-            let Some(batch) = state.study_batch.with(|b| b.clone()) else {
-                return status_caption(move || t!("ai.study.empty")).into_element();
-            };
-            let mut list = view().gap_2();
-            for fc in batch.flashcards {
-                let id = fc.id.clone();
-                let id_dismiss = fc.id.clone();
-                let status = match fc.decision {
-                    DraftDecision::PendingReview => t!("ai.draft.pending"),
-                    DraftDecision::Accepted => t!("ai.draft.accepted"),
-                    DraftDecision::Dismissed => t!("ai.draft.dismissed"),
-                    _ => t!("ai.draft.pending"),
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _rev = state.study_rev.get();
+                let Some(batch) = state.study_batch.with(|b| b.clone()) else {
+                    return status_caption(move || t!("ai.study.empty")).into_element();
                 };
-                let back_txt = fc.back.clone();
-                list = list.child(
-                    view()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_1()
-                        .child(
-                            text(format!("[{status}] {}", fc.front))
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(status_caption(move || back_txt.clone()))
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_2()
-                                .child(pill_button(t!("ai.draft.accept"), true, move || {
-                                    state.study_batch.with(|opt| {
-                                        if let Some(b) = opt {
-                                            let _ = b.accept_flashcard(&id);
-                                        }
-                                    });
-                                    state.study_rev.update(|r| *r = r.wrapping_add(1));
-                                }))
-                                .child(pill_button(t!("ai.draft.dismiss"), false, move || {
-                                    state.study_batch.with(|opt| {
-                                        if let Some(b) = opt {
-                                            let _ = b.dismiss_flashcard(&id_dismiss);
-                                        }
-                                    });
-                                    state.study_rev.update(|r| *r = r.wrapping_add(1));
-                                })),
-                        ),
-                );
-            }
-            for gl in batch.glossary {
-                let gid = gl.id.clone();
-                list = list.child(
-                    view()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(format!("{}: {}", gl.term, gl.definition))
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(pill_button(t!("ai.draft.accept"), false, move || {
-                            state.study_batch.with(|opt| {
-                                if let Some(b) = opt {
-                                    let _ = b.accept_glossary(&gid);
-                                }
-                            });
-                            state.study_rev.update(|r| *r = r.wrapping_add(1));
-                        })),
-                );
-            }
-            list.into_element()
-        })))
+                let mut list = view().gap_2();
+                for fc in batch.flashcards {
+                    let id = fc.id.clone();
+                    let id_dismiss = fc.id.clone();
+                    let status = match fc.decision {
+                        DraftDecision::PendingReview => t!("ai.draft.pending"),
+                        DraftDecision::Accepted => t!("ai.draft.accepted"),
+                        DraftDecision::Dismissed => t!("ai.draft.dismissed"),
+                        _ => t!("ai.draft.pending"),
+                    };
+                    let back_txt = fc.back.clone();
+                    list = list.child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .gap_1()
+                            .child(
+                                text(format!("[{status}] {}", fc.front))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(status_caption(move || back_txt.clone()))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(pill_button(t!("ai.draft.accept"), true, move || {
+                                        state.study_batch.with(|opt| {
+                                            if let Some(b) = opt {
+                                                let _ = b.accept_flashcard(&id);
+                                            }
+                                        });
+                                        state.study_rev.update(|r| *r = r.wrapping_add(1));
+                                    }))
+                                    .child(pill_button(t!("ai.draft.dismiss"), false, move || {
+                                        state.study_batch.with(|opt| {
+                                            if let Some(b) = opt {
+                                                let _ = b.dismiss_flashcard(&id_dismiss);
+                                            }
+                                        });
+                                        state.study_rev.update(|r| *r = r.wrapping_add(1));
+                                    })),
+                            ),
+                    );
+                }
+                for gl in batch.glossary {
+                    let gid = gl.id.clone();
+                    list = list.child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(format!("{}: {}", gl.term, gl.definition))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(pill_button(t!("ai.draft.accept"), false, move || {
+                                state.study_batch.with(|opt| {
+                                    if let Some(b) = opt {
+                                        let _ = b.accept_glossary(&gid);
+                                    }
+                                });
+                                state.study_rev.update(|r| *r = r.wrapping_add(1));
+                            })),
+                    );
+                }
+                list.into_element()
+            }))
+            .max_h(px(280.0)),
+        )
 }
 
 fn research_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement {
@@ -1402,57 +1409,60 @@ fn research_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoEleme
                     apply_ghosts,
                 )),
         )
-        .child(scroll().max_h(px(280.0)).child(dynamic(move || {
-            let _rev = state.research_rev.get();
-            let ghosts = state.ghost_highlights.with(|v| v.clone());
-            if ghosts.is_empty() {
-                return status_caption(move || t!("ai.research.empty")).into_element();
-            }
-            let mut list = view().gap_2();
-            for (idx, g) in ghosts.into_iter().enumerate() {
-                let gid = g.id.clone();
-                let status = match g.decision {
-                    DraftDecision::PendingReview => t!("ai.draft.pending"),
-                    DraftDecision::Accepted => t!("ai.draft.accepted"),
-                    DraftDecision::Dismissed => t!("ai.draft.dismissed"),
-                    _ => t!("ai.draft.pending"),
-                };
-                let quote_line = format!("p.{}: \"{}\"", g.page + 1, g.quote);
-                list = list.child(
-                    view()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_1()
-                        .child(
-                            text(format!(
-                                "#{}: [{}] {} ({})",
-                                idx + 1,
-                                status,
-                                g.rationale,
-                                g.category.key()
-                            ))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
-                        )
-                        .child(status_caption(move || quote_line.clone()))
-                        .child(view().flex_row().gap_2().child(pill_button(
-                            t!("ai.draft.accept"),
-                            true,
-                            move || {
-                                state.ghost_highlights.with(|vec| {
-                                    if let Some(item) = vec.iter_mut().find(|x| x.id == gid) {
-                                        item.accept();
-                                    }
-                                });
-                                state.research_rev.update(|r| *r = r.wrapping_add(1));
-                            },
-                        ))),
-                );
-            }
-            list.into_element()
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _rev = state.research_rev.get();
+                let ghosts = state.ghost_highlights.with(|v| v.clone());
+                if ghosts.is_empty() {
+                    return status_caption(move || t!("ai.research.empty")).into_element();
+                }
+                let mut list = view().gap_2();
+                for (idx, g) in ghosts.into_iter().enumerate() {
+                    let gid = g.id.clone();
+                    let status = match g.decision {
+                        DraftDecision::PendingReview => t!("ai.draft.pending"),
+                        DraftDecision::Accepted => t!("ai.draft.accepted"),
+                        DraftDecision::Dismissed => t!("ai.draft.dismissed"),
+                        _ => t!("ai.draft.pending"),
+                    };
+                    let quote_line = format!("p.{}: \"{}\"", g.page + 1, g.quote);
+                    list = list.child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .gap_1()
+                            .child(
+                                text(format!(
+                                    "#{}: [{}] {} ({})",
+                                    idx + 1,
+                                    status,
+                                    g.rationale,
+                                    g.category.key()
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                            )
+                            .child(status_caption(move || quote_line.clone()))
+                            .child(view().flex_row().gap_2().child(pill_button(
+                                t!("ai.draft.accept"),
+                                true,
+                                move || {
+                                    state.ghost_highlights.with(|vec| {
+                                        if let Some(item) = vec.iter_mut().find(|x| x.id == gid) {
+                                            item.accept();
+                                        }
+                                    });
+                                    state.research_rev.update(|r| *r = r.wrapping_add(1));
+                                },
+                            ))),
+                    );
+                }
+                list.into_element()
+            }))
+            .max_h(px(280.0)),
+        )
 }
 
 fn quiz_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement {
@@ -1562,62 +1572,65 @@ fn quiz_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoElement {
                 })
             },
         ))
-        .child(scroll().max_h(px(260.0)).child(dynamic(move || {
-            let _rev = state.quiz_rev.get();
-            let Some(draft) = state.quiz_draft.with(|d| d.clone()) else {
-                return status_caption(move || t!("ai.quiz.empty")).into_element();
-            };
-            let mut list = view().gap_2();
-            for (idx, q) in draft.questions.into_iter().enumerate() {
-                let qid = q.id.clone();
-                let kind_desc = match q.kind {
-                    QuizQuestionKind::MultipleChoice { options, .. } => options.join(" | "),
-                    QuizQuestionKind::ShortAnswer { expected_answer } => expected_answer,
-                    _ => String::new(),
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _rev = state.quiz_rev.get();
+                let Some(draft) = state.quiz_draft.with(|d| d.clone()) else {
+                    return status_caption(move || t!("ai.quiz.empty")).into_element();
                 };
-                let status = match q.decision {
-                    DraftDecision::PendingReview => t!("ai.draft.pending"),
-                    DraftDecision::Accepted => t!("ai.draft.accepted"),
-                    DraftDecision::Dismissed => t!("ai.draft.dismissed"),
-                    _ => t!("ai.draft.pending"),
-                };
-                list = list.child(
-                    view()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_1()
-                        .child(
-                            text(format!("Q{} [{}]: {}", idx + 1, status, q.prompt))
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(status_caption(move || kind_desc.clone()))
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_2()
-                                .child(pill_button(t!("ai.draft.accept"), true, move || {
-                                    state.quiz_draft.with(|opt| {
-                                        if let Some(d) = opt {
-                                            let _ = d.accept_question(&qid);
-                                        }
-                                    });
-                                    state.quiz_rev.update(|r| *r = r.wrapping_add(1));
-                                }))
-                                .child(pill_button("Answer 0", false, move || {
-                                    state.quiz_runner.with(|opt| {
-                                        if let Some(r) = opt {
-                                            let _ = r.submit_answer(idx, "0");
-                                        }
-                                    });
-                                })),
-                        ),
-                );
-            }
-            list.into_element()
-        })))
+                let mut list = view().gap_2();
+                for (idx, q) in draft.questions.into_iter().enumerate() {
+                    let qid = q.id.clone();
+                    let kind_desc = match q.kind {
+                        QuizQuestionKind::MultipleChoice { options, .. } => options.join(" | "),
+                        QuizQuestionKind::ShortAnswer { expected_answer } => expected_answer,
+                        _ => String::new(),
+                    };
+                    let status = match q.decision {
+                        DraftDecision::PendingReview => t!("ai.draft.pending"),
+                        DraftDecision::Accepted => t!("ai.draft.accepted"),
+                        DraftDecision::Dismissed => t!("ai.draft.dismissed"),
+                        _ => t!("ai.draft.pending"),
+                    };
+                    list = list.child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .gap_1()
+                            .child(
+                                text(format!("Q{} [{}]: {}", idx + 1, status, q.prompt))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(status_caption(move || kind_desc.clone()))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(pill_button(t!("ai.draft.accept"), true, move || {
+                                        state.quiz_draft.with(|opt| {
+                                            if let Some(d) = opt {
+                                                let _ = d.accept_question(&qid);
+                                            }
+                                        });
+                                        state.quiz_rev.update(|r| *r = r.wrapping_add(1));
+                                    }))
+                                    .child(pill_button("Answer 0", false, move || {
+                                        state.quiz_runner.with(|opt| {
+                                            if let Some(r) = opt {
+                                                let _ = r.submit_answer(idx, "0");
+                                            }
+                                        });
+                                    })),
+                            ),
+                    );
+                }
+                list.into_element()
+            }))
+            .max_h(px(260.0)),
+        )
 }
 
 fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {

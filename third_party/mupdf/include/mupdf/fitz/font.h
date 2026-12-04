@@ -40,7 +40,7 @@ FZ_DATA extern const char *fz_glyph_name_from_koi8u[256];
 FZ_DATA extern const char *fz_glyph_name_from_mac_expert[256];
 FZ_DATA extern const char *fz_glyph_name_from_mac_roman[256];
 FZ_DATA extern const char *fz_glyph_name_from_win_ansi[256];
-/* SumatraPDF: expose for the CP-1250 form-field appearance path (#5404) */
+/* EcclesiaPDF: expose for the CP-1250 form-field appearance path (#5404) */
 FZ_DATA extern const char *fz_glyph_name_from_windows_1250[256];
 FZ_DATA extern const char *fz_glyph_name_from_windows_1252[256];
 
@@ -163,7 +163,7 @@ typedef struct
 	unsigned int embed : 1;
 	unsigned int never_embed : 1;
 
-	unsigned int html_generic : 1; /* SumatraPDF: html default for a generic family (serif, sans-serif, monospace) */
+	unsigned int html_generic : 1; /* EcclesiaPDF: html default for a generic family (serif, sans-serif, monospace) */
 } fz_font_flags_t;
 
 /**

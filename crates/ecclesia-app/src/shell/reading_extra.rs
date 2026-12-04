@@ -250,56 +250,59 @@ pub(crate) fn reflow_dialog(
                     move || state.reflow_theme_idx.set(2),
                 )),
         )
-        .child(scroll().max_h(px(340.0)).child(dynamic(move || {
-            let font_sz = state.reflow_font_pt.get();
-            let bionic = if state.bionic_on.get() {
-                BionicMode::On {
-                    strength: state.bionic_strength.get(),
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let font_sz = state.reflow_font_pt.get();
+                let bionic = if state.bionic_on.get() {
+                    BionicMode::On {
+                        strength: state.bionic_strength.get(),
+                    }
+                } else {
+                    BionicMode::Off
+                };
+                let reflow_theme = match state.reflow_theme_idx.get() {
+                    1 => ReflowTheme::Sepia,
+                    2 => ReflowTheme::Dark,
+                    _ => ReflowTheme::Light,
+                };
+                let (bg_hex, fg_hex) = reflow_theme.css_colors();
+                let bg_u32 =
+                    u32::from_str_radix(bg_hex.trim_start_matches('#'), 16).unwrap_or(0xFFFFFF);
+                let fg_u32 =
+                    u32::from_str_radix(fg_hex.trim_start_matches('#'), 16).unwrap_or(0x1A1A1A);
+                let list = blocks_sig.get();
+                if list.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("reading.reflow.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
                 }
-            } else {
-                BionicMode::Off
-            };
-            let reflow_theme = match state.reflow_theme_idx.get() {
-                1 => ReflowTheme::Sepia,
-                2 => ReflowTheme::Dark,
-                _ => ReflowTheme::Light,
-            };
-            let (bg_hex, fg_hex) = reflow_theme.css_colors();
-            let bg_u32 =
-                u32::from_str_radix(bg_hex.trim_start_matches('#'), 16).unwrap_or(0xFFFFFF);
-            let fg_u32 =
-                u32::from_str_radix(fg_hex.trim_start_matches('#'), 16).unwrap_or(0x1A1A1A);
-            let list = blocks_sig.get();
-            if list.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("reading.reflow.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            let fg = Hsla::from(rgb(fg_u32));
-            list.into_iter().fold(
-                view()
-                    .p_4()
-                    .gap_2()
-                    .rounded(px(8.0))
-                    .bg(Hsla::from(rgb(bg_u32))),
-                |col, blk| {
-                    let plain = blk.plain_text.trim();
-                    if plain.is_empty() {
-                        return col;
-                    }
-                    match bionic {
-                        BionicMode::On { strength } => {
-                            col.child(render_bionic_paragraph(plain, strength, font_sz, fg))
+                let fg = Hsla::from(rgb(fg_u32));
+                list.into_iter().fold(
+                    view()
+                        .p_4()
+                        .gap_2()
+                        .rounded(px(8.0))
+                        .bg(Hsla::from(rgb(bg_u32))),
+                    |col, blk| {
+                        let plain = blk.plain_text.trim();
+                        if plain.is_empty() {
+                            return col;
                         }
-                        BionicMode::Off => {
-                            col.child(text(plain.to_owned()).text_size(px(font_sz)).text_color(fg))
+                        match bionic {
+                            BionicMode::On { strength } => {
+                                col.child(render_bionic_paragraph(plain, strength, font_sz, fg))
+                            }
+                            BionicMode::Off => col.child(
+                                text(plain.to_owned()).text_size(px(font_sz)).text_color(fg),
+                            ),
                         }
-                    }
-                },
-            )
-        })))
+                    },
+                )
+            }))
+            .max_h(px(340.0)),
+        )
         .child(
             view()
                 .flex_row()
@@ -706,11 +709,12 @@ pub(crate) fn extra_format_dialog(state: ReadingExtraState) -> impl IntoElement 
                 .text_color(move || theme().muted_foreground),
         )
         .child(
-            scroll().max_h(px(280.0)).child(
+            crate::scroll_bar::popup_scroll(
                 text(move || doc_text.get())
                     .text_size(px(13.0))
                     .text_color(move || theme().foreground),
-            ),
+            )
+            .max_h(px(280.0)),
         )
         .child(
             view()

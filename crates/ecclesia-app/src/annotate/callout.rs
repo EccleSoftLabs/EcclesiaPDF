@@ -92,9 +92,6 @@ pub(crate) const CALLOUT_SHOW_RAW_SYNTAX: &str = "callout_show_raw_syntax";
 /// Settings key selecting the comment callout icon pack (`"tango"`, `"tango_scroll"`, `"classic"`).
 pub(crate) const COMMENT_ICON_PACK: &str = "comment_icon_pack";
 
-/// Approximate average character advance for 13 px proportional Segoe UI text in logical DIPs.
-const AVG_CHAR_WIDTH_PX: f32 = 6.4;
-
 /// Horizontal gap between the top-left callout icon and the text sitting beside it.
 const ICON_TEXT_GAP_PX: f32 = 10.0;
 
@@ -200,7 +197,7 @@ pub(crate) fn compute_comment_popup_metrics(
     let line_height = (font_px * 1.38).max(font_px + 3.0);
     // Size the reading-mode callout icon to span ~2 text lines so drop-cap wrapping places 2 full
     // lines beside the icon before flowing underneath on line 3 at every font size and zoom level.
-    let read_icon_px = (line_height * 2.05).clamp(18.0, 68.0);
+    let read_icon_px = (line_height * 2.05).clamp(18.0, 140.0);
     let edit_icon_px = (30.0 * zoom).clamp(22.0, 56.0);
     let pad_px = (12.0 * zoom).clamp(6.0, 20.0);
     let radius_px = (10.0 * zoom).clamp(6.0, 16.0);
@@ -803,26 +800,22 @@ fn render_runs(runs: &[TextRun], text_color: Hsla, font_px: f32, line_height: f3
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StyledWord {
     parts: Vec<TextRun>,
-    char_len: usize,
 }
 
 fn runs_to_paragraphs(runs: &[TextRun]) -> Vec<Vec<StyledWord>> {
     let mut paragraphs: Vec<Vec<StyledWord>> = vec![Vec::new()];
     let mut current_word: Vec<TextRun> = Vec::new();
-    let mut current_word_len = 0usize;
 
-    let flush_word =
-        |paragraphs: &mut Vec<Vec<StyledWord>>, word: &mut Vec<TextRun>, word_len: &mut usize| {
-            if *word_len > 0 {
-                paragraphs
-                    .last_mut()
-                    .expect("at least one paragraph")
-                    .push(StyledWord {
-                        parts: std::mem::take(word),
-                        char_len: std::mem::take(word_len),
-                    });
-            }
-        };
+    let flush_word = |paragraphs: &mut Vec<Vec<StyledWord>>, word: &mut Vec<TextRun>| {
+        if !word.is_empty() {
+            paragraphs
+                .last_mut()
+                .expect("at least one paragraph")
+                .push(StyledWord {
+                    parts: std::mem::take(word),
+                });
+        }
+    };
 
     for run in runs {
         let mut seg_start: Option<usize> = None;
@@ -831,17 +824,15 @@ fn runs_to_paragraphs(runs: &[TextRun]) -> Vec<Vec<StyledWord>> {
                 if let Some(start) = seg_start.take() {
                     let piece = &run.text[start..idx];
                     push_run(&mut current_word, piece, run.bold, run.italic);
-                    current_word_len += piece.chars().count();
                 }
-                flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+                flush_word(&mut paragraphs, &mut current_word);
                 paragraphs.push(Vec::new());
             } else if ch.is_whitespace() {
                 if let Some(start) = seg_start.take() {
                     let piece = &run.text[start..idx];
                     push_run(&mut current_word, piece, run.bold, run.italic);
-                    current_word_len += piece.chars().count();
                 }
-                flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+                flush_word(&mut paragraphs, &mut current_word);
             } else if seg_start.is_none() {
                 seg_start = Some(idx);
             }
@@ -849,11 +840,39 @@ fn runs_to_paragraphs(runs: &[TextRun]) -> Vec<Vec<StyledWord>> {
         if let Some(start) = seg_start {
             let piece = &run.text[start..];
             push_run(&mut current_word, piece, run.bold, run.italic);
-            current_word_len += piece.chars().count();
         }
     }
-    flush_word(&mut paragraphs, &mut current_word, &mut current_word_len);
+    flush_word(&mut paragraphs, &mut current_word);
     paragraphs
+}
+
+/// Estimates the horizontal glyph advance in logical pixels for a single character in proportional
+/// sans-serif UI text (Segoe UI) at `font_px`.
+fn estimate_char_width_px(ch: char, font_px: f32, bold: bool) -> f32 {
+    let ratio = match ch {
+        'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|' | '\''
+        | '`' | '(' | ')' | '[' | ']' => 0.28,
+        '-' | '/' | '\\' | '"' | '1' => 0.38,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => 0.78,
+        'A'..='Z' => 0.62,
+        c if (c as u32) >= 0x2E80 => 0.95,
+        _ => 0.50,
+    };
+    let bold_scale = if bold { 1.06 } else { 1.0 };
+    font_px * ratio * bold_scale
+}
+
+/// Estimates the rendered pixel width of a styled word by summing per-character advances across
+/// all of its inline-styled segments.
+fn estimate_word_width_px(word: &StyledWord, font_px: f32) -> f32 {
+    word.parts
+        .iter()
+        .flat_map(|part| {
+            part.text
+                .chars()
+                .map(move |ch| estimate_char_width_px(ch, font_px, part.bold))
+        })
+        .sum()
 }
 
 fn flatten_lines_to_runs(lines: Vec<Vec<StyledWord>>) -> Vec<TextRun> {
@@ -882,10 +901,10 @@ fn flatten_lines_to_runs(lines: Vec<Vec<StyledWord>>) -> Vec<TextRun> {
     out
 }
 
-/// Splits parsed `runs` into `(beside_runs, below_runs)` at word boundaries so the first
-/// `(icon_px / line_height).floor().clamp(1, 3)` lines sit beside the top-left icon and
-/// all subsequent text flows flush-left directly beneath the icon while preserving bold/italic
-/// styling across the split.
+/// Splits parsed `runs` into `(beside_runs, below_runs)` at word boundaries using weighted
+/// proportional glyph-advance widths so the first `(icon_px / line_height).floor().clamp(2, 4)`
+/// lines (at least 2 lines) sit beside the top-left icon and all subsequent text flows flush-left
+/// directly beneath the icon while preserving bold/italic styling across the split.
 fn split_runs_around_icon(
     runs: &[TextRun],
     icon_px: f32,
@@ -898,10 +917,11 @@ fn split_runs_around_icon(
         return (Vec::new(), Vec::new());
     }
 
-    let beside_line_cap = (icon_px / line_height.max(8.0)).floor().clamp(1.0, 3.0) as usize;
+    let beside_line_cap = (icon_px / line_height.max(8.0)).floor().clamp(2.0, 4.0) as usize;
     let beside_width = (card_inner_width - icon_px - gap_px).max(40.0);
-    let char_w = (AVG_CHAR_WIDTH_PX * (font_px / 13.0)).max(4.0);
-    let max_chars = (beside_width / char_w).floor().max(8.0) as usize;
+    let max_line_px = beside_width * 0.96;
+    let effective_font_px = font_px.max(6.0);
+    let space_w = effective_font_px * 0.28;
 
     let paragraphs = runs_to_paragraphs(runs);
     let mut beside_lines: Vec<Vec<StyledWord>> = Vec::with_capacity(beside_line_cap);
@@ -924,7 +944,7 @@ fn split_runs_around_icon(
         }
 
         let mut current: Vec<StyledWord> = Vec::new();
-        let mut current_len = 0usize;
+        let mut current_w = 0.0f32;
         let mut remainder: Vec<StyledWord> = Vec::new();
 
         for word in para {
@@ -932,24 +952,23 @@ fn split_runs_around_icon(
                 remainder.push(word);
                 continue;
             }
-            let wlen = word.char_len;
-            if current_len == 0 {
+            let word_w = estimate_word_width_px(&word, effective_font_px);
+            if current.is_empty() {
                 if beside_lines.len() < beside_line_cap {
                     current.push(word);
-                    current_len = wlen;
+                    current_w = word_w;
                 } else {
                     overflowed = true;
                     remainder.push(word);
                 }
-            } else if current_len + 1 + wlen <= max_chars {
+            } else if current_w + space_w + word_w <= max_line_px {
                 current.push(word);
-                current_len += 1 + wlen;
+                current_w += space_w + word_w;
             } else {
                 beside_lines.push(std::mem::take(&mut current));
-                current_len = 0;
                 if beside_lines.len() < beside_line_cap {
                     current.push(word);
-                    current_len = wlen;
+                    current_w = word_w;
                 } else {
                     overflowed = true;
                     remainder.push(word);
@@ -1164,8 +1183,8 @@ fn compute_margin_icon_slots(
         .collect();
 
     struct MarginColumn {
-        page_rect: PageScreenRect,
-        btn_size: f32,
+        min_y: f32,
+        max_y: f32,
         min_spacing: f32,
         slots: Vec<MarginIconSlot>,
     }
@@ -1222,9 +1241,6 @@ fn compute_margin_icon_slots(
                     sy - btn_size * 0.5,
                     btn_size,
                 );
-                if clamped_y + btn_size < 0.0 {
-                    continue;
-                }
                 custom_slots.push(MarginIconSlot {
                     target,
                     page,
@@ -1249,15 +1265,15 @@ fn compute_margin_icon_slots(
             let is_left = sx <= page_mid_x;
             let x = if is_left { left_x } else { right_x };
             let y = (sy - btn_size * 0.5).clamp(min_y, max_y);
-            if y + btn_size < 0.0 {
-                continue;
-            }
 
+            // Never drop off-top icons before solving column overlaps: keeping all annotations on
+            // the page in the solver guarantees every icon's vertical offset relative to the page
+            // stays strictly scroll-invariant (zero bounce as upper icons pass the top edge).
             grouped
                 .entry((page, is_left))
                 .or_insert_with(|| MarginColumn {
-                    page_rect,
-                    btn_size,
+                    min_y,
+                    max_y,
                     min_spacing,
                     slots: Vec::new(),
                 })
@@ -1279,17 +1295,12 @@ fn compute_margin_icon_slots(
 
     let mut out = Vec::new();
     for MarginColumn {
-        page_rect,
-        btn_size,
+        min_y,
+        max_y,
         min_spacing,
         mut slots,
     } in grouped.into_values()
     {
-        let page_height_px = (page_rect.bottom - page_rect.top).max(0.0);
-        let inner_y_gap = 6.0_f32.min((page_height_px - btn_size).max(0.0) * 0.5);
-        let min_y = page_rect.top + inner_y_gap;
-        let max_y = (page_rect.bottom - btn_size - inner_y_gap).max(min_y);
-
         slots.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.target.id.cmp(&b.target.id)));
         // Forward pass: avoid vertical overlaps.
         let mut next_min_y = min_y;
@@ -1340,24 +1351,62 @@ fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
     color
 }
 
-fn margin_icon_badge(
+/// Stable structural descriptor for a mounted margin comment icon (rebuilt only when visible
+/// pages, annotation edits, or the icon pack change, never while scrolling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarginIconItem {
+    target: Target,
+    page: usize,
     kind: CommentKind,
-    pack: CommentIconPack,
+    preview: String,
+    custom_positioned: bool,
+}
+
+/// Live scroll/zoom geometry for one mounted margin comment icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MarginIconGeom {
+    x: f32,
+    y: f32,
     icon_size: f32,
     btn_size: f32,
+    is_left: bool,
+}
+
+impl Default for MarginIconGeom {
+    fn default() -> Self {
+        Self {
+            x: -10_000.0,
+            y: -10_000.0,
+            icon_size: DEFAULT_MARGIN_ICON_SIZE,
+            btn_size: DEFAULT_MARGIN_ICON_SIZE + MARGIN_BTN_PADDING,
+            is_left: true,
+        }
+    }
+}
+
+fn margin_icon_badge_reactive(
+    kind: CommentKind,
+    pack: CommentIconPack,
+    geom: impl Fn() -> MarginIconGeom + Copy + 'static,
 ) -> View {
-    let radius = (btn_size * 0.22).clamp(4.0, 14.0);
     view()
-        .w(px(btn_size))
-        .h(px(btn_size))
-        .rounded(px(radius))
+        .w(move || Length::from(px(geom().btn_size)))
+        .h(move || Length::from(px(geom().btn_size)))
+        .rounded(move || px((geom().btn_size * 0.22).clamp(4.0, 14.0)))
         .items_center()
         .justify_center()
         .bg(hsla_alpha(kind.card_bg(), 0.88))
         .border_1()
         .border_color(hsla_alpha(kind.card_border(), 0.72))
         .shadow_sm()
-        .child(kind.icon_view_for(pack, icon_size))
+        .child(
+            image(kind.icon_uri_for(pack))
+                .w(move || Length::from(px(geom().icon_size)))
+                .h(move || Length::from(px(geom().icon_size)))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
+                .accessibility_elements_hidden(true),
+        )
 }
 
 fn margin_icon_menu_row(
@@ -1372,14 +1421,16 @@ fn margin_icon_menu_row(
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
         .child(
             text(move || t!(label_key))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || {
                     if destructive {
@@ -1465,27 +1516,91 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
         }
     };
 
-    let base_layer = dynamic(move || {
-        let maps = annotate.page_maps_snapshot();
+    // Read page annotations from MuPDF ONLY when visible pages enter/leave view or an edit
+    // occurs, never during scrolling (eliminating UI-thread MuPDF mutex stalls on scroll).
+    let cached_annotations = computed(move || {
+        let pages = annotate.shown_pages_snapshot();
         let _rev = annotate.edit_revision();
+        pages
+            .into_iter()
+            .map(|page| (page, untracked(|| annotate.page(page))))
+            .collect::<Vec<(usize, Vec<Annotation>)>>()
+    });
+
+    // Stable list of mounted icon nodes; changes only on page entry/exit or annotation edits,
+    // never on scroll or zoom, so SVG images, context menus, and tooltips stay mounted in place.
+    let icon_items = computed(move || {
+        cached_annotations.with(|by_page| {
+            let mut items = Vec::new();
+            for (page, annots) in by_page {
+                for annotation in annots {
+                    let Some(kind) = CommentKind::for_annotation(annotation) else {
+                        continue;
+                    };
+                    if annotation.icon_pos.is_none() && edit::bounds(annotation).is_none() {
+                        continue;
+                    }
+                    let normalized = notes::normalize(&annotation.contents);
+                    let preview = notes::first_line(&normalized, TOOLTIP_PREVIEW_CHARS);
+                    items.push(MarginIconItem {
+                        target: Target {
+                            page: annotation.page,
+                            id: annotation.id.clone(),
+                        },
+                        page: *page,
+                        kind,
+                        preview,
+                        custom_positioned: annotation.icon_pos.is_some(),
+                    });
+                }
+            }
+            items
+        })
+    });
+
+    // Pure f32 geometry memo updated synchronously on scroll/zoom in microseconds with zero DOM
+    // churn and zero MuPDF locking.
+    let live_layout = computed(move || {
+        let maps = annotate.page_maps_snapshot();
+        if maps.is_empty() {
+            return (Vec::<(Target, MarginIconGeom)>::new(), Vec::<PageScreenRect>::new());
+        }
         let icon_size = annotate.margin_icon_size();
         let max_zoom = annotate.comment_max_zoom_scale();
+        let page_rects: Vec<PageScreenRect> = maps
+            .iter()
+            .map(|&(page, to_screen, w, h)| page_screen_rect(page, to_screen, w, h))
+            .collect();
+        let slots = cached_annotations
+            .with(|by_page| compute_margin_icon_slots(&maps, by_page, icon_size, max_zoom));
+        let geoms = slots
+            .into_iter()
+            .map(|slot| {
+                (
+                    slot.target,
+                    MarginIconGeom {
+                        x: slot.x,
+                        y: slot.y,
+                        icon_size: slot.icon_size,
+                        btn_size: slot.btn_size,
+                        is_left: slot.is_left,
+                    },
+                )
+            })
+            .collect();
+        (geoms, page_rects)
+    });
+
+    let base_layer = dynamic(move || {
+        let items = icon_items.get();
         let pack = annotate.comment_icon_pack();
-        // Any rebuild replaces the responder nodes underneath an active drag, so clear drag state
-        // before returning to prevent a permanently displaced icon stuck in grabbing state.
+        // Structural rebuilds (page change, edit, icon pack switch) replace responder nodes, so
+        // clear any stale drag state here; plain scrolling never re-runs this closure.
         untracked(|| {
             active_drag.set(None);
             drag_delta.set((0.0, 0.0));
         });
-        if maps.is_empty() {
-            return view().into_element();
-        }
-        let annotations_by_page: Vec<(usize, Vec<Annotation>)> = maps
-            .iter()
-            .map(|&(page, ..)| (page, untracked(|| annotate.page(page))))
-            .collect();
-        let slots = compute_margin_icon_slots(&maps, &annotations_by_page, icon_size, max_zoom);
-        if slots.is_empty() {
+        if items.is_empty() {
             return view().into_element();
         }
 
@@ -1494,26 +1609,37 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
             .inset_0()
             .pointer_events(PointerEvents::BoxNone);
 
-        for slot in slots {
-            let slot_icon_size = slot.icon_size;
-            let btn_size = slot.btn_size;
-            let kind_name = t!(slot.kind.label_key());
-            let tooltip_label = if slot.preview.is_empty() {
+        for item in items {
+            let kind_name = t!(item.kind.label_key());
+            let tooltip_label = if item.preview.is_empty() {
                 kind_name
             } else {
                 t!(
                     "annotate.callout.margin_tooltip_with_text",
                     kind = kind_name,
-                    text = slot.preview
+                    text = item.preview
                 )
             };
-            let placement = if slot.is_left {
+
+            let target = item.target;
+            let target_geom = target.clone();
+            let geom_memo = computed(move || {
+                live_layout.with(|(geoms, _)| {
+                    geoms
+                        .iter()
+                        .find(|(t, _)| *t == target_geom)
+                        .map(|(_, g)| *g)
+                        .unwrap_or_default()
+                })
+            });
+            let geom = move || geom_memo.get();
+            let initial_is_left = untracked(|| geom().is_left);
+            let placement = if initial_is_left {
                 Placement::Right
             } else {
                 Placement::Left
             };
 
-            let target = slot.target;
             let target_drag = target.clone();
             let target_tx = target.clone();
             let target_ty = target.clone();
@@ -1523,24 +1649,11 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
             let target_reset = target.clone();
             let target_sidebar = target.clone();
             let target_delete = target;
-            let slot_page = slot.page;
-            let slot_page_rect = maps
-                .iter()
-                .find(|&&(p, ..)| p == slot_page)
-                .map(|&(p, to_screen, w, h)| page_screen_rect(p, to_screen, w, h))
-                .unwrap_or(PageScreenRect {
-                    page: slot_page,
-                    left: slot.x,
-                    right: slot.x + btn_size,
-                    top: slot.y,
-                    bottom: slot.y + btn_size,
-                });
-            let slot_kind = slot.kind;
-            let slot_x = slot.x;
-            let slot_y = slot.y;
-            let custom_positioned = slot.custom_positioned;
+            let slot_page = item.page;
+            let slot_kind = item.kind;
+            let custom_positioned = item.custom_positioned;
 
-            let badge = margin_icon_badge(slot_kind, pack, slot_icon_size, btn_size)
+            let badge = margin_icon_badge_reactive(slot_kind, pack, geom)
                 .role(AccessibilityRole::Button)
                 .label(tooltip_label.clone())
                 .cursor(Cursor::Grab)
@@ -1557,14 +1670,27 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
                 .claim_touches(TouchClaim::on_start())
                 .keep_touches(true)
                 .on_responder_grant(move |ev: &ResponderEvent| {
+                    let cur = untracked(geom);
+                    let page_rect = untracked(|| {
+                        live_layout.with(|(_, rects)| {
+                            rects.iter().find(|r| r.page == slot_page).copied()
+                        })
+                    })
+                    .unwrap_or(PageScreenRect {
+                        page: slot_page,
+                        left: cur.x,
+                        right: cur.x + cur.btn_size,
+                        top: cur.y,
+                        bottom: cur.y + cur.btn_size,
+                    });
                     drag_delta.set((0.0, 0.0));
                     active_drag.set(Some(ActiveDrag {
                         target: target_drag.clone(),
                         page: slot_page,
-                        page_rect: slot_page_rect,
-                        btn_size,
-                        origin_x: slot_x,
-                        origin_y: slot_y,
+                        page_rect,
+                        btn_size: cur.btn_size,
+                        origin_x: cur.x,
+                        origin_y: cur.y,
                         start_x: ev.page.x.0,
                         start_y: ev.page.y.0,
                         moved: false,
@@ -1605,7 +1731,8 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
 
             let mut menu = context_menu()
                 .trigger(badge)
-                .popup_class("w-56 p-1 rounded-lg border border-border bg-popover shadow-lg")
+                .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+                .popup_style(crate::shell::app_menu::menu_popup_style(224.0, 380.0))
                 .child(margin_icon_menu_row(
                     "annotate.callout.edit_comment",
                     false,
@@ -1639,8 +1766,8 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
             layer = layer.child(
                 view()
                     .absolute()
-                    .left(px(slot_x))
-                    .top(px(slot_y))
+                    .left(move || Length::from(px(geom().x)))
+                    .top(move || Length::from(px(geom().y)))
                     .translate_x(move || {
                         let dragging = active_drag
                             .with(|d| d.as_ref().is_some_and(|a| a.moved && a.target == target_tx));
@@ -1927,7 +2054,7 @@ mod tests {
             "all words must remain intact in exact order"
         );
 
-        // Smaller 28px icon yields floor(28/18) = 1 line beside the icon.
+        // Smaller 28px icon still keeps at least 2 lines beside the icon, flowing line 3 underneath.
         let multi = "Line one.\nLine two underneath.\nLine three underneath.";
         let parsed_multi = parse_inline_markdown(multi);
         let (beside_p, below_p) = split_runs_around_icon(
@@ -1938,11 +2065,8 @@ mod tests {
             CALLOUT_LINE_HEIGHT,
             ICON_TEXT_GAP_PX,
         );
-        assert_eq!(plain_text(&beside_p), "Line one.");
-        assert_eq!(
-            plain_text(&below_p),
-            "Line two underneath.\nLine three underneath."
-        );
+        assert_eq!(plain_text(&beside_p), "Line one.\nLine two underneath.");
+        assert_eq!(plain_text(&below_p), "Line three underneath.");
 
         // Both drop-cap ON/OFF and formatted/raw modes construct cleanly with inline Markdown.
         let _dropcap_on = callout_text_body(
@@ -2312,6 +2436,82 @@ mod tests {
         );
         assert_eq!(plain_text(&b3).lines().count(), 2);
         assert!(!u3.is_empty());
+
+        // Across 50% shrink, 100%, 200%, and 250% zoom, a two-line comment keeps all words beside
+        // the icon (below is empty), and a longer 4-line note keeps 2 lines beside and wraps the
+        // rest flush-left underneath.
+        let short_note_text = "proper punctuation should be added here.";
+        let short_note = parse_inline_markdown(short_note_text);
+        let long_note_text = "proper punctuation should be added here so the reader can follow the argument smoothly across every sentence, and all remaining commentary flows flush-left underneath the callout icon without leaving awkward gaps beside the icon at any zoom level.";
+        let long_note = parse_inline_markdown(long_note_text);
+        for zoom in [0.5_f32, 1.0, 2.0, 2.5] {
+            let m = compute_comment_popup_metrics(
+                DEFAULT_COMMENT_POPUP_FONT_PT,
+                DEFAULT_COMMENT_POPUP_WIDTH,
+                true,
+                3.0,
+                Some(UI_PX_PER_PT_AT_100 * zoom),
+                1600.0,
+            );
+            assert!(
+                m.read_icon_px / m.line_height >= 2.0,
+                "read_icon_px should span at least 2 lines at {zoom}x zoom (icon={}, lh={})",
+                m.read_icon_px,
+                m.line_height
+            );
+            let z_inner_w = m.read_width - m.pad_px * 2.0;
+            let z_gap = (ICON_TEXT_GAP_PX * (m.font_px / 13.0)).clamp(5.0, 18.0);
+
+            let (beside_short, below_short) = split_runs_around_icon(
+                &short_note,
+                m.read_icon_px,
+                z_inner_w,
+                m.font_px,
+                m.line_height,
+                z_gap,
+            );
+            assert!(
+                below_short.is_empty(),
+                "short two-line note must stay beside the icon at {zoom}x zoom (below={:?})",
+                plain_text(&below_short)
+            );
+            assert!(
+                plain_text(&beside_short).lines().count() <= 2,
+                "short note must occupy at most 2 lines beside the icon at {zoom}x zoom"
+            );
+            assert_eq!(
+                plain_text(&beside_short).replace('\n', " "),
+                short_note_text,
+                "all words of short note must stay beside the icon at {zoom}x zoom"
+            );
+
+            let (beside_long, below_long) = split_runs_around_icon(
+                &long_note,
+                m.read_icon_px,
+                z_inner_w,
+                m.font_px,
+                m.line_height,
+                z_gap,
+            );
+            assert_eq!(
+                plain_text(&beside_long).lines().count(),
+                2,
+                "long 4-line note must keep 2 lines beside the icon at {zoom}x zoom"
+            );
+            assert!(
+                !below_long.is_empty(),
+                "long 4-line note must wrap remaining lines below the icon at {zoom}x zoom"
+            );
+            let rejoined_long = format!(
+                "{} {}",
+                plain_text(&beside_long).replace('\n', " "),
+                plain_text(&below_long).replace('\n', " ")
+            );
+            assert_eq!(
+                rejoined_long, long_note_text,
+                "long note words must remain intact in exact order at {zoom}x zoom"
+            );
+        }
     }
 
     #[test]
@@ -2338,5 +2538,84 @@ mod tests {
             12.0 + expected_gap,
             slots[0].x
         );
+    }
+
+    #[test]
+    fn margin_icon_slots_scroll_in_exact_lockstep_without_bounce_across_top_edge() {
+        let make = |id: &str, y0: f32, y1: f32, custom: Option<PagePoint>| {
+            let mut ann = Annotation::new(
+                0,
+                Shape::Markup(Markup::Highlight, vec![quad(60.0, y0, 200.0, y1)]),
+                Style::default(),
+                "reader",
+            );
+            ann.id = id.to_owned();
+            ann.icon = CommentKind::Note.pdf_name().to_owned();
+            ann.contents = format!("Note {id}");
+            ann.icon_pos = custom;
+            ann
+        };
+        // Three stacked icons near the top of the page (forcing collision push-down) plus a
+        // custom-positioned icon.
+        let annots = vec![
+            make("top1", 40.0, 54.0, None),
+            make("top2", 44.0, 58.0, None),
+            make("top3", 48.0, 62.0, None),
+            make("custom", 100.0, 114.0, Some(PagePoint { x: 250.0, y: 60.0 })),
+        ];
+
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let base_y = 30.0_f32;
+            let base_map =
+                ToScreen::through((80.0, base_y), (80.0 + scale, base_y), (80.0, base_y + scale));
+            let base_slots = compute_margin_icon_slots(
+                &[(0, base_map, 600.0, 800.0)],
+                &[(0, annots.clone())],
+                DEFAULT_MARGIN_ICON_SIZE,
+                2.0,
+            );
+            assert_eq!(base_slots.len(), 4);
+
+            // Scroll downward in fine and large steps so top1 and top2 move well above y = 0.
+            for delta in [-15.0_f32, -60.0, -140.0, -260.0, 80.0] {
+                let scrolled_y = base_y + delta;
+                let scrolled_map = ToScreen::through(
+                    (80.0, scrolled_y),
+                    (80.0 + scale, scrolled_y),
+                    (80.0, scrolled_y + scale),
+                );
+                let scrolled_slots = compute_margin_icon_slots(
+                    &[(0, scrolled_map, 600.0, 800.0)],
+                    &[(0, annots.clone())],
+                    DEFAULT_MARGIN_ICON_SIZE,
+                    2.0,
+                );
+                assert_eq!(
+                    scrolled_slots.len(),
+                    base_slots.len(),
+                    "scroll delta {delta} at scale {scale} must keep all page slots in solver"
+                );
+                for base in &base_slots {
+                    let cur = scrolled_slots
+                        .iter()
+                        .find(|s| s.target == base.target)
+                        .expect("slot present after scroll");
+                    assert!(
+                        (cur.x - base.x).abs() < 1e-3,
+                        "icon {} drifted horizontally at scale {scale}, delta {delta}: {} vs {}",
+                        base.target.id,
+                        cur.x,
+                        base.x
+                    );
+                    assert!(
+                        ((cur.y - base.y) - delta).abs() < 1e-3,
+                        "icon {} bounced vertically at scale {scale}, delta {delta}: expected {}, got {}",
+                        base.target.id,
+                        base.y + delta,
+                        cur.y
+                    );
+                }
+            }
+        }
     }
 }

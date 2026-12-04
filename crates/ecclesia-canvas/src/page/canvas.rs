@@ -46,6 +46,7 @@ mod draw;
 mod erase;
 mod find;
 mod guides;
+mod hscroll;
 mod margin;
 mod markbar;
 mod measure;
@@ -311,6 +312,9 @@ pub struct PageCanvas<H: Host> {
     reflow_style: ReflowStyle,
     /// Styling last applied to the currently open reflowable or Markdown document.
     applied_reflow_style: ReflowStyle,
+    /// Optional explicit page size `(width_pt, height_pt)` for reflowable books (EPUB, MOBI, FB2,
+    /// HTML); `None` fits pages automatically to the window viewport.
+    reflow_page_size: Option<(f32, f32)>,
     /// The pages the book shown is laid out on; `None` for fixed pages.
     reflow: Option<Reflow>,
     /// The book being laid out again for a new window size or text size.
@@ -321,6 +325,8 @@ pub struct PageCanvas<H: Host> {
     finder: find::Finder,
     /// The mini-map (R.17).
     minimap: minimap::MiniMap,
+    /// Bottom horizontal scrollbar shown when pages exceed the viewport width.
+    hscroll: hscroll::HorizontalScroll,
     /// Citation and equation hover (R.25).
     refhover: refhover::RefHover<H::Image>,
     /// The markup bar under selected text (A.1).
@@ -454,11 +460,13 @@ impl<H: Host> PageCanvas<H> {
             applied_font_size: formats::DEFAULT_FONT_SIZE,
             reflow_style: ReflowStyle::default(),
             applied_reflow_style: ReflowStyle::default(),
+            reflow_page_size: None,
             reflow: None,
             reflowing: None,
             reflow_again: false,
             finder: find::Finder::default(),
             minimap: minimap::MiniMap::default(),
+            hscroll: hscroll::HorizontalScroll::default(),
             refhover: refhover::RefHover::default(),
             markbar: markbar::MarkBar::default(),
             block_select: block_select::BlockSelectState::default(),
@@ -496,6 +504,9 @@ impl<H: Host> PageCanvas<H> {
 
     /// The pages a reflowable book is laid out on in this window, at the reader's text size (R.28).
     fn reflow_size(&self) -> Reflow {
+        if let Some((width_pt, height_pt)) = self.reflow_page_size {
+            return formats::reflow_pages_fixed(width_pt, height_pt, self.font_size);
+        }
         let (mut width, mut height) = self.viewport_size();
         let ppp = self.viewport.pixels_per_point();
         // Before the first `draw`/`resize` delivers real window bounds, use a realistic desktop
@@ -508,6 +519,23 @@ impl<H: Host> PageCanvas<H> {
         // The layout keeps a gap round the pages; the book's pages fill what is left.
         let gaps = 2.0 * crate::layout::GAP;
         formats::reflow_pages(width / ppp - gaps, height / ppp - gaps, self.font_size)
+    }
+
+    /// Sets an explicit page size in PDF points for reflowable books (`None`: fit window).
+    pub fn set_reflow_page_size(&mut self, size_pt: Option<(f32, f32)>) {
+        let normalized = size_pt
+            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+            .map(|(w, h)| {
+                (
+                    w.clamp(formats::REFLOW_PAGE_MIN_PT, formats::REFLOW_PAGE_MAX_PT),
+                    h.clamp(formats::REFLOW_PAGE_MIN_PT, formats::REFLOW_PAGE_MAX_PT),
+                )
+            });
+        if self.reflow_page_size == normalized {
+            return;
+        }
+        self.reflow_page_size = normalized;
+        self.reflow();
     }
 
     /// The reader's text size for books, in points (`None`: the default).
@@ -693,6 +721,7 @@ impl<H: Host> PageCanvas<H> {
             self.viewport.relayout(Some(anchor), &self.layout);
         }
         self.following = true;
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -703,10 +732,11 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_view(&mut self, saved: SavedView) {
         let page = saved.place.anchor.page;
         if page >= self.layout.len() {
-            if self
-                .document
-                .as_ref()
-                .is_some_and(|d| d.is_markdown_upgrading())
+            if self.upgrading.is_some()
+                || self
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.needs_markdown_upgrade_sync(self.upgrade_gen))
             {
                 self.pending_upgrade_view = Some(saved);
                 return;
@@ -767,10 +797,11 @@ impl<H: Host> PageCanvas<H> {
     /// Jumps to `target` (go to page, a link), remembering where the reader was (R.8).
     fn jump(&mut self, target: Target) {
         if target.page >= self.layout.len() {
-            if self
-                .document
-                .as_ref()
-                .is_some_and(|d| d.is_markdown_upgrading())
+            if self.upgrading.is_some()
+                || self
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.needs_markdown_upgrade_sync(self.upgrade_gen))
             {
                 self.pending_upgrade_view = Some(SavedView {
                     place: Place {
@@ -804,6 +835,7 @@ impl<H: Host> PageCanvas<H> {
             }
             None => self.viewport.scroll_to_page(target.page, &self.layout),
         }
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -957,6 +989,8 @@ impl<H: Host> PageCanvas<H> {
     pub fn cursor_at(&self, x: i32, y: i32) -> Cursor {
         if self.reading.is_panning() {
             Cursor::Pan
+        } else if self.over_minimap(x, y) || self.over_hscroll(x, y) {
+            Cursor::Arrow
         } else if let Some(cursor) = self.popover_cursor_at(x, y) {
             cursor
         } else if self.uses_crosshair_cursor() {
@@ -1004,6 +1038,10 @@ impl<H: Host> PageCanvas<H> {
     /// follows it. Otherwise tells the app when the link under it changes (`linkHover`: `{uri, page}`, page `null`
     /// for a link out of the document; `null` for no link).
     pub fn mouse_moved(&mut self, at: Option<(i32, i32)>) {
+        if at.is_none() {
+            self.minimap_hover(None);
+            self.hscroll_hover(None);
+        }
         if self.present_mouse_moved(at) {
             return;
         }
@@ -1025,9 +1063,13 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         self.markbar_hover(at);
+        self.minimap_hover(at);
+        self.hscroll_hover(at);
         if let Some((x, y)) = at
             && (self.minimap_drag(y)
+                || self.hscroll_drag(x)
                 || self.over_minimap(x, y)
+                || self.over_hscroll(x, y)
                 || self.over_popover(x, y)
                 || self.over_markbar(x, y))
         {
@@ -1098,6 +1140,7 @@ impl<H: Host> PageCanvas<H> {
             PopoverPress::StartedResize | PopoverPress::StartedSelect => return true,
         }
         if self.minimap_down(x, y)
+            || self.hscroll_down(x, y)
             || self.guide_down(x, y)
             || self.draw_down(x, y, time, limits)
             || self.measure_down(x, y)
@@ -1193,6 +1236,7 @@ impl<H: Host> PageCanvas<H> {
         }
         if self.popover_up(x, y)
             || self.minimap_up()
+            || self.hscroll_up()
             || self.guide_up()
             || self.draw_up(x, y)
             || self.measure_up(x, y)
@@ -1253,6 +1297,9 @@ impl<H: Host> PageCanvas<H> {
         }
         self.popover_cancel();
         self.minimap_up();
+        self.minimap_hover(None);
+        self.hscroll_up();
+        self.hscroll_hover(None);
         self.draw_cancel();
         self.measure_cancel();
         self.select_cancel();
@@ -1470,6 +1517,7 @@ impl<H: Host> PageCanvas<H> {
         self.on_page = false;
         self.finder.forget(true);
         self.minimap.forget();
+        self.hscroll.forget();
         self.refhover.forget();
     }
 
@@ -1490,6 +1538,7 @@ impl<H: Host> PageCanvas<H> {
             self.lose_device();
         }
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1497,6 +1546,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
         self.pending_upgrade_view = None;
         self.viewport.scroll_by(dx, dy, &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1505,6 +1555,7 @@ impl<H: Host> PageCanvas<H> {
         self.pending_upgrade_view = None;
         if dx == 0.0 && self.layout.axis() == Axis::Horizontal {
             self.viewport.scroll_forward(dy, &self.layout);
+            self.sync_margin();
             self.invalidate();
         } else {
             self.scroll_by(dx, dy);
@@ -1517,6 +1568,7 @@ impl<H: Host> PageCanvas<H> {
         self.pending_upgrade_view = None;
         let pixels = self.viewport.width() * SIDE_STEP;
         self.viewport.step_side(side, pixels, &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1526,6 +1578,7 @@ impl<H: Host> PageCanvas<H> {
         let length = self.viewport.screen_length(&self.layout) * SCREEN_STEP;
         self.viewport
             .scroll_forward(direction * length, &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1533,6 +1586,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn zoom_about(&mut self, factor: f32, x: f32, y: f32) {
         self.viewport.zoom_about(factor, x, y, &self.layout);
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1545,6 +1599,7 @@ impl<H: Host> PageCanvas<H> {
         };
         self.viewport.set_zoom(next, &self.layout);
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1552,6 +1607,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn actual_size(&mut self) {
         self.viewport.set_zoom(1.0, &self.layout);
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1565,6 +1621,7 @@ impl<H: Host> PageCanvas<H> {
             .clamp(viewport::MIN_ZOOM, viewport::MAX_ZOOM);
         self.viewport.set_zoom(zoom, &self.layout);
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1665,6 +1722,7 @@ impl<H: Host> PageCanvas<H> {
         self.viewport
             .relayout(Some(viewport::Anchor { page, across, down }), &self.layout);
         self.report_view();
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1705,6 +1763,7 @@ impl<H: Host> PageCanvas<H> {
             Effect::Fit(mode) => {
                 self.viewport.fit(mode, &self.layout);
                 self.report_view();
+                self.sync_margin();
                 self.invalidate();
             }
         }
@@ -1726,6 +1785,7 @@ impl<H: Host> PageCanvas<H> {
             mode => self.viewport.fit(mode, &self.layout),
         }
         self.viewport.relayout(Some(place.anchor), &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -1767,6 +1827,7 @@ impl<H: Host> PageCanvas<H> {
         let anchor = self.viewport.anchor(&self.layout);
         self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
         self.viewport.relayout(anchor, &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 
@@ -2154,9 +2215,11 @@ impl<H: Host> PageCanvas<H> {
                 self.report_pages(opened.labels);
                 self.upgrade_gen = 0;
                 self.pending_upgrade_view = None;
-                self.start_markdown_upgrade_watcher();
                 // The window or the text size may have changed while it opened.
                 self.reflow();
+                if self.reflowing.is_none() {
+                    self.start_markdown_upgrade_watcher();
+                }
             }
             // shortcut: the failure is only logged; the error view comes with R.11's open flow.
             Err(err) => {
@@ -2195,12 +2258,19 @@ impl<H: Host> PageCanvas<H> {
                 }
                 self.report_pages(None);
                 self.upgrade_gen = 0;
-                self.start_markdown_upgrade_watcher();
+                if std::mem::take(&mut self.reflow_again) {
+                    self.reflow();
+                }
+                if self.reflowing.is_none() {
+                    self.start_markdown_upgrade_watcher();
+                }
             }
-            Err(err) => log::warn!("cannot lay the book out again: {err}"),
-        }
-        if std::mem::take(&mut self.reflow_again) {
-            self.reflow();
+            Err(err) => {
+                log::warn!("cannot lay the book out again: {err}");
+                if std::mem::take(&mut self.reflow_again) {
+                    self.reflow();
+                }
+            }
         }
         true
     }
@@ -2294,6 +2364,7 @@ impl<H: Host> PageCanvas<H> {
             .and_then(|()| self.draw_measure())
             .and_then(|()| self.draw_selected())
             .and_then(|()| self.draw_minimap())
+            .and_then(|()| self.draw_hscroll())
             .and_then(|()| self.draw_popover())
             .and_then(|()| self.draw_markbar())
             .and_then(|()| self.draw_present_overlay(&needed))
@@ -2703,29 +2774,46 @@ impl<H: Host> PageCanvas<H> {
 
     /// Spawns a background watcher that wakes the canvas as soon as an in-progress Stage-2
     /// Markdown upgrade publishes a milestone or completes full compilation.
+    ///
+    /// Holds only a `Weak<Document>` and an opaque [`document::MarkdownUpgradeWaiter`] while
+    /// waiting so closing a tab drops `Document` immediately and cancels Stage-2.
     fn start_markdown_upgrade_watcher(&mut self) {
-        let Some(document) = self.document.clone() else {
+        let Some(document) = self.document.as_ref() else {
             return;
         };
-        if !document.is_markdown_upgrading() || self.upgrading.is_some() {
+        if !document.needs_markdown_upgrade_sync(self.upgrade_gen) || self.upgrading.is_some() {
             return;
         }
+        let Some(waiter) = document.markdown_upgrade_waiter() else {
+            return;
+        };
+        let doc_weak = Arc::downgrade(document);
         let after_gen = self.upgrade_gen;
         let page_box = self.view.page_box;
         self.upgrading = self.in_background("upgrade-markdown", move || {
-            let Some((generation, done)) = document.wait_for_markdown_upgrade_step(after_gen)
-            else {
+            let Some(step) = waiter.wait_step(after_gen) else {
+                return Ok(None);
+            };
+            if step.generation == after_gen {
+                return Ok(Some(Upgraded {
+                    bounds: Vec::new(),
+                    labels: None,
+                    generation: step.generation,
+                    done: step.done,
+                }));
+            }
+            let Some(document) = doc_weak.upgrade() else {
                 return Ok(None);
             };
             let mupdf = document.mupdf()?;
             let mupdf = mupdf.lock().expect("document lock poisoned");
-            let (bounds, _) = page_boxes_initial(&mupdf, page_box, true, false)?;
+            let (bounds, _) = page_boxes_initial(&mupdf, page_box, PageBoxProbe::Uniform)?;
             let labels = mupdf.page_labels().unwrap_or(None);
             Ok(Some(Upgraded {
                 bounds,
                 labels,
-                generation,
-                done,
+                generation: step.generation,
+                done: step.done,
             }))
         });
     }
@@ -2738,6 +2826,14 @@ impl<H: Host> PageCanvas<H> {
         };
         match result {
             Ok(Some(upgraded)) => {
+                if upgraded.generation == self.upgrade_gen {
+                    if upgraded.done {
+                        self.pending_upgrade_view = None;
+                    } else {
+                        self.start_markdown_upgrade_watcher();
+                    }
+                    return false;
+                }
                 let current_saved = self.place().map(|place| SavedView {
                     place,
                     spec: self.view.spec,
@@ -2767,14 +2863,20 @@ impl<H: Host> PageCanvas<H> {
                         saved.place.anchor.page = saved.place.anchor.page.min(max_page);
                         self.set_view(saved);
                     }
+                } else if upgraded.done {
+                    self.pending_upgrade_view = None;
                 }
                 if !upgraded.done {
                     self.start_markdown_upgrade_watcher();
                 }
                 true
             }
-            Ok(None) => false,
+            Ok(None) => {
+                self.pending_upgrade_view = None;
+                false
+            }
             Err(err) => {
+                self.pending_upgrade_view = None;
                 log::warn!("progressive markdown upgrade watcher failed: {err}");
                 false
             }
@@ -2957,6 +3059,17 @@ fn page_boxes(
         .collect()
 }
 
+/// Strategy for reading initial page boxes when opening or upgrading a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageBoxProbe {
+    /// All pages share Page 0's dimensions (reflowable books and fixed-A4 Markdown PDFs).
+    Uniform,
+    /// PDFs: probe up to the first 32 pages eagerly and seed the rest from Page 0.
+    PdfPrefix,
+    /// Non-PDF variable-size formats: probe Page 0 eagerly and measure the rest lazily.
+    FirstOnly,
+}
+
 /// Reads initial page boxes in constant `O(1)` time so Page 0 renders immediately across every
 /// filetype (PDF, Markdown, EPUB, CBZ/CBR, OFD, XPS, multi-page TIFF, HTML/FB2/MOBI).
 ///
@@ -2965,18 +3078,21 @@ fn page_boxes(
 fn page_boxes_initial(
     document: &ecclesia_mupdf::Document,
     page_box: PageBox,
-    uniform_pages: bool,
-    is_pdf: bool,
+    probe: PageBoxProbe,
 ) -> ecclesia_mupdf::Result<(Vec<PageRect>, bool)> {
     let count = document.page_count()?;
     if count == 0 {
         return Ok((Vec::new(), false));
     }
     let first = document.page_box(0, page_box)?;
-    if uniform_pages || count == 1 {
+    if probe == PageBoxProbe::Uniform || count == 1 {
         return Ok((vec![first; count], false));
     }
-    let prefix = if is_pdf { count.min(32) } else { 1 };
+    let prefix = match probe {
+        PageBoxProbe::PdfPrefix => count.min(32),
+        PageBoxProbe::FirstOnly => 1,
+        PageBoxProbe::Uniform => unreachable!(),
+    };
     let mut bounds = Vec::with_capacity(count);
     bounds.push(first);
     for index in 1..prefix {
@@ -3011,8 +3127,14 @@ fn open_document(
         let mupdf = mupdf.lock().expect("document lock poisoned");
         let is_reflowable = mupdf.is_reflowable()?;
         let reflow = is_reflowable.then_some(reflow);
-        let (bounds, bounds_approximate) =
-            page_boxes_initial(&mupdf, page_box, is_reflowable || is_markdown, is_pdf)?;
+        let probe = if is_reflowable || is_markdown {
+            PageBoxProbe::Uniform
+        } else if is_pdf {
+            PageBoxProbe::PdfPrefix
+        } else {
+            PageBoxProbe::FirstOnly
+        };
+        let (bounds, bounds_approximate) = page_boxes_initial(&mupdf, page_box, probe)?;
         let right_to_left = mupdf.reads_right_to_left().unwrap_or_else(|err| {
             log::warn!("cannot read the reading direction: {err}");
             false
@@ -3890,14 +4012,21 @@ mod tests {
             "unchanged viewport must not re-emit margin"
         );
 
-        // Scrolling changes transforms -> emits exactly one updated margin event.
+        // Scrolling changes transforms -> emits updated margin synchronously BEFORE paint() so
+        // overlays move in same-frame lockstep, and paint() deduplicates with zero extra events.
         canvas.scroll_by(0.0, 120.0);
-        canvas.paint();
         let events = canvas.host().take_events();
         assert_eq!(
             events.iter().filter(|(name, _)| name == "margin").count(),
             1,
-            "scrolled viewport emits updated margin"
+            "scroll_by must emit updated margin synchronously before paint"
+        );
+        canvas.paint();
+        let events = canvas.host().take_events();
+        assert_eq!(
+            events.iter().filter(|(name, _)| name == "margin").count(),
+            0,
+            "paint after synchronous scroll_by margin sync must not emit a duplicate event"
         );
 
         // During active pen drawing, paint skips report_margin completely (0-latency ink path).

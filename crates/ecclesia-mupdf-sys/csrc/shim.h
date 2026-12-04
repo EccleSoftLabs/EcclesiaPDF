@@ -56,6 +56,27 @@ typedef int (*ex_system_font_lookup)(const char *name, int bold, int italic,
 /* Sets the process-wide resolver for system-installed fonts (used by HTML/EPUB/Markdown/MOBI/FB2). */
 void ex_set_system_font_lookup(ex_system_font_lookup lookup);
 
+/* Result returned by EcclesiaPDF's pure-Rust JPEG XL decoder callback. */
+typedef struct ex_jxl_result {
+	int width;
+	int height;
+	int channels;
+	int has_alpha;
+	int premultiplied;
+	unsigned char *pixels;
+	size_t pixels_len;
+	unsigned char *icc;
+	size_t icc_len;
+} ex_jxl_result;
+
+/* Decodes a JPEG XL codestream header (decode_pixels == 0) or header + interleaved 8-bit pixels
+ * (decode_pixels != 0). Returns 1 on success, 0 on invalid/corrupt input. Must never longjmp. */
+typedef int (*ex_jxl_decoder)(const unsigned char *data, size_t size, int decode_pixels, ex_jxl_result *out);
+typedef void (*ex_jxl_free)(ex_jxl_result *res);
+
+/* Sets the process-wide pure-Rust JPEG XL decoder used by MuPDF's image loader and /JXLDecode. */
+void ex_set_jxl_decoder(ex_jxl_decoder decoder, ex_jxl_free free_fn);
+
 /* Contexts. ex_new_context makes a base context: the default store size, every document handler registered, and real
  * locks, so clones of it may be used on other threads at the same time (one clone per thread). Every context, base
  * or clone, is dropped with ex_drop_context; the locks go with the last one. */
@@ -544,6 +565,13 @@ int ex_pdf_redact_and_save(fz_context *ctx, const unsigned char *data, size_t le
  * `key\0value\0` pairs in `*out` (UTF-8), for post-redaction verification. */
 int ex_pdf_info_entries(fz_context *ctx, const unsigned char *data, size_t len, fz_buffer **out, ex_error *err);
 
+/* Reads comprehensive PDF properties directly from an already-open document (zero disk re-read):
+ * PDF version, linearization status, Page 0 crop box size in points, permissions, /Info entries,
+ * and every font referenced across page resources and nested Form XObjects.
+ * Emits UTF-8 newline-delimited, tab-separated records into `*out`; sets `*out` to an empty buffer
+ * when `doc` is not a PDF. */
+int ex_pdf_document_properties(fz_context *ctx, fz_document *doc, fz_buffer **out, ex_error *err);
+
 /* Compression options for ex_pdf_compress_bytes. */
 typedef struct ex_compress_flags {
 	/* 0 = no downsampling; >0 = max pixel dimension for 8-bpc DeviceRGB/DeviceGray images. */
@@ -626,6 +654,11 @@ int ex_pdf_set_page_labels_bytes(fz_context *ctx, const unsigned char *data, siz
 int ex_pdf_set_page_boxes_bytes(fz_context *ctx, const unsigned char *data, size_t len,
 	int box_kind, const ex_page_box_edit *edits, int edit_count, int uncrop,
 	fz_buffer **out, ex_error *err);
+
+/* Hyphenates a UTF-8 word using MuPDF's built-in Typst-parity Liang-Knuth English hyphenator,
+ * writing UTF-8 with U+00AD soft hyphens into `out_buf` (NUL-terminated). */
+int ex_hyphenate_word(fz_context *ctx, const char *word, int word_len, char *out_buf, int out_cap,
+	ex_error *err);
 
 #ifdef __cplusplus
 }

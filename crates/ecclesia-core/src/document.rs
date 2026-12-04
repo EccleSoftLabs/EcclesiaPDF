@@ -82,6 +82,35 @@ impl From<MuError> for Error {
 /// The result of a document operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Progress step published by a background progressive Markdown upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownUpgradeStep {
+    /// Monotonic generation counter incremented whenever a milestone or final PDF is installed.
+    pub generation: u64,
+    /// `true` once the background upgrade has finished (successfully or after failure).
+    pub done: bool,
+}
+
+/// Opaque waiter for an active progressive Markdown upgrade that does not keep [`Document`] alive.
+#[derive(Clone)]
+pub struct MarkdownUpgradeWaiter(Arc<MarkdownUpgrade>);
+
+impl fmt::Debug for MarkdownUpgradeWaiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MarkdownUpgradeWaiter")
+            .finish_non_exhaustive()
+    }
+}
+
+impl MarkdownUpgradeWaiter {
+    /// Blocks until the active progressive Markdown upgrade publishes a new milestone beyond
+    /// `after_gen` or finishes, returning `Some(step)`, or `None` if cancelled.
+    #[must_use]
+    pub fn wait_step(&self, after_gen: u64) -> Option<MarkdownUpgradeStep> {
+        self.0.wait_step(after_gen)
+    }
+}
+
 #[derive(Debug, Default)]
 struct UpgradeProgress {
     generation: u64,
@@ -106,14 +135,23 @@ impl MarkdownUpgrade {
 
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
-        let mut p = self.progress.lock().expect("upgrade lock poisoned");
-        p.done = true;
+        if let Ok(mut p) = self.progress.lock() {
+            p.done = true;
+        }
         self.cv.notify_all();
     }
 
     fn is_running(&self) -> bool {
         let p = self.progress.lock().expect("upgrade lock poisoned");
         !p.done && !self.cancel.load(Ordering::Acquire)
+    }
+
+    fn needs_sync(&self, seen_gen: u64) -> bool {
+        let p = self.progress.lock().expect("upgrade lock poisoned");
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        !p.done || p.generation > seen_gen
     }
 
     fn bump(&self, done: bool) {
@@ -126,12 +164,13 @@ impl MarkdownUpgrade {
     }
 
     fn finish_without_bump(&self) {
-        let mut p = self.progress.lock().expect("upgrade lock poisoned");
-        p.done = true;
+        if let Ok(mut p) = self.progress.lock() {
+            p.done = true;
+        }
         self.cv.notify_all();
     }
 
-    fn wait_step(&self, after_gen: u64) -> Option<(u64, bool)> {
+    fn wait_step(&self, after_gen: u64) -> Option<MarkdownUpgradeStep> {
         let mut p = self.progress.lock().expect("upgrade lock poisoned");
         while p.generation <= after_gen && !p.done && !self.cancel.load(Ordering::Acquire) {
             p = self.cv.wait(p).expect("upgrade condvar poisoned");
@@ -139,7 +178,10 @@ impl MarkdownUpgrade {
         if self.cancel.load(Ordering::Acquire) {
             return None;
         }
-        Some((p.generation, p.done))
+        Some(MarkdownUpgradeStep {
+            generation: p.generation,
+            done: p.done,
+        })
     }
 }
 
@@ -419,10 +461,32 @@ impl Document {
             .is_some_and(|u| u.is_running())
     }
 
+    /// Returns whether a canvas last synced at `seen_gen` still needs to watch or pull a newer
+    /// progressive Markdown upgrade (including an upgrade that already completed before the canvas
+    /// attached its watcher).
+    #[must_use]
+    pub fn needs_markdown_upgrade_sync(&self, seen_gen: u64) -> bool {
+        self.lock()
+            .markdown_upgrade
+            .as_ref()
+            .is_some_and(|u| u.needs_sync(seen_gen))
+    }
+
+    /// Returns an opaque waiter for the active progressive Markdown upgrade that does not retain
+    /// a strong reference to this [`Document`], or `None` if no upgrade is attached.
+    #[must_use]
+    pub fn markdown_upgrade_waiter(&self) -> Option<MarkdownUpgradeWaiter> {
+        self.lock()
+            .markdown_upgrade
+            .clone()
+            .map(MarkdownUpgradeWaiter)
+    }
+
     /// Blocks until the active progressive Markdown upgrade publishes a new milestone beyond
-    /// `after_gen` or finishes, returning `Some((generation, done))`, or `None` if cancelled /
-    /// no upgrade is active.
-    pub fn wait_for_markdown_upgrade_step(&self, after_gen: u64) -> Option<(u64, bool)> {
+    /// `after_gen` or finishes, returning `Some(step)`, or `None` if cancelled or no upgrade is
+    /// active.
+    #[must_use]
+    pub fn wait_for_markdown_upgrade_step(&self, after_gen: u64) -> Option<MarkdownUpgradeStep> {
         let upgrade = self.lock().markdown_upgrade.clone()?;
         upgrade.wait_step(after_gen)
     }
@@ -491,6 +555,10 @@ impl Document {
         if state.unsaved() {
             return Err(Error::UnsavedChanges);
         }
+        if let Some(prev) = state.markdown_upgrade.take() {
+            prev.cancel();
+        }
+        state.pending_upgrade = None;
         state.lists.clear();
         state.mupdf = None;
         // Everything is saved, and the journal goes with the document.
@@ -605,22 +673,43 @@ impl Document {
                 (source.open_mupdf()?, None, None)
             };
             let pages = reopened.page_count()?;
+            let mut reopened = reopened;
             let shared = self.mupdf()?;
-            let mut mupdf = shared.lock().expect("document lock poisoned");
-            *mupdf = reopened;
-            drop(mupdf);
-            {
+            // Preserve strict lock ordering (MuPDF mutex before `self.state`) and drop the
+            // swapped-out MuPDF handle outside both locks.
+            let (swapped, prev_upgrade) = {
+                let mut mupdf = shared.lock().expect("document lock poisoned");
                 let mut state = self.lock();
+                let active_same = state
+                    .mupdf
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &shared));
+                if active_same {
+                    std::mem::swap(&mut *mupdf, &mut reopened);
+                }
                 state.reflow = Some(Reflow {
                     font_size: target_size,
                     ..reflow
                 });
                 state.reflow_style = style.clone();
-                state.markdown_upgrade = next_upgrade;
+                let prev = state.markdown_upgrade.take();
+                if active_same {
+                    state.markdown_upgrade = next_upgrade;
+                }
+                state.pending_upgrade = None;
                 state.all_pages_changed();
+                (active_same, prev)
+            };
+            if let Some(prev) = prev_upgrade {
+                prev.cancel();
             }
+            drop(reopened);
             if let Some(pending) = pending_upgrade {
-                spawn_markdown_upgrade(self_weak, pending);
+                if swapped {
+                    spawn_markdown_upgrade(self_weak, pending);
+                } else {
+                    pending.upgrade.cancel();
+                }
             }
             return Ok(keep.map(|page| page.min(pages.saturating_sub(1))));
         }
@@ -963,6 +1052,10 @@ impl Document {
 
     /// Applies the metadata, log, and cache invalidation shared by awake and hibernating reloads.
     fn finish_reload(state: &mut State, new_id: FileId) {
+        if let Some(prev) = state.markdown_upgrade.take() {
+            prev.cancel();
+        }
+        state.pending_upgrade = None;
         let fingerprint = new_id.fingerprint();
         state.id = new_id;
         if let Some(log) = state.log.as_mut() {
@@ -1008,6 +1101,16 @@ fn is_pdf_file(path: &Path) -> io::Result<bool> {
 /// Runs the Stage-2 parallel chunked Markdown compilation on a dedicated background thread and
 /// swaps milestone / final PDFs into `doc_weak` without keeping the document alive after close.
 fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgrade) {
+    struct FinishOnExit(Option<Arc<MarkdownUpgrade>>);
+
+    impl Drop for FinishOnExit {
+        fn drop(&mut self) {
+            if let Some(upgrade) = self.0.take() {
+                upgrade.finish_without_bump();
+            }
+        }
+    }
+
     fn apply_pdf(
         doc_weak: &Weak<Document>,
         upgrade: &Arc<MarkdownUpgrade>,
@@ -1023,16 +1126,27 @@ fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgr
             upgrade.cancel();
             return false;
         };
-        let Ok(reopened) = pdf_source.open_mupdf() else {
+        let Ok(mut reopened) = pdf_source.open_mupdf() else {
             return false;
         };
         drop(pdf_source);
-        let shared = {
-            let state = doc.lock();
-            let active_same = state
-                .markdown_upgrade
-                .as_ref()
-                .is_some_and(|u| Arc::ptr_eq(u, upgrade));
+        let Some(shared) = doc.lock().mupdf.clone() else {
+            return false;
+        };
+        // Preserve strict lock ordering (MuPDF mutex before `doc.state`) and re-validate under
+        // both locks so a cancelled upgrade can never overwrite a concurrent reflow or reload.
+        {
+            let mut mupdf = shared.lock().expect("document lock poisoned");
+            let mut state = doc.lock();
+            let active_same = !upgrade.cancel.load(Ordering::Acquire)
+                && state
+                    .markdown_upgrade
+                    .as_ref()
+                    .is_some_and(|u| Arc::ptr_eq(u, upgrade))
+                && state
+                    .mupdf
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &shared));
             let current_size = state
                 .reflow
                 .map_or(crate::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT, |r| {
@@ -1044,19 +1158,11 @@ fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgr
             {
                 return false;
             }
-            state.mupdf.clone()
-        };
-        let Some(shared) = shared else {
-            return false;
-        };
-        {
-            let mut mupdf = shared.lock().expect("document lock poisoned");
-            *mupdf = reopened;
-        }
-        {
-            let mut state = doc.lock();
+            std::mem::swap(&mut *mupdf, &mut reopened);
             state.all_pages_changed();
         }
+        // Drop the replaced MuPDF handle outside both locks.
+        drop(reopened);
         upgrade.bump(is_final);
         true
     }
@@ -1072,6 +1178,7 @@ fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgr
     let spawned = std::thread::Builder::new()
         .name("markdown-upgrade".to_owned())
         .spawn(move || {
+            let mut finish_guard = FinishOnExit(Some(Arc::clone(&upgrade)));
             let result = crate::markdown_pdf::render_markdown_full_progressive_source_with_style(
                 &markdown,
                 font_size,
@@ -1084,18 +1191,17 @@ fn spawn_markdown_upgrade(doc_weak: Weak<Document>, pending: PendingMarkdownUpgr
             );
             match result {
                 Ok(Some(full_pdf)) => {
-                    if !apply_pdf(&doc_weak, &upgrade, font_size, &style, full_pdf, true) {
-                        upgrade.finish_without_bump();
+                    if apply_pdf(&doc_weak, &upgrade, font_size, &style, full_pdf, true) {
+                        // `apply_pdf` already bumped generation with `done = true`.
+                        finish_guard.0 = None;
                     }
                 }
-                Ok(None) => {
-                    upgrade.finish_without_bump();
-                }
+                Ok(None) => {}
                 Err(err) => {
                     log::warn!("markdown background upgrade failed: {err}");
-                    upgrade.finish_without_bump();
                 }
             }
+            // `finish_guard` drops here on normal exit, cancellation, error, or panic unwind.
         });
     if let Err(err) = spawned {
         log::warn!("cannot spawn markdown-upgrade thread: {err}");
@@ -1697,5 +1803,58 @@ mod tests {
             large_pages,
             "reloading from disk keeps the configured Markdown font size/style"
         );
+    }
+
+    #[test]
+    fn markdown_upgrade_needs_sync_catches_completed_upgrade_before_watcher_attaches() {
+        let upgrade = MarkdownUpgrade::new();
+        assert!(upgrade.is_running());
+        assert!(upgrade.needs_sync(0));
+
+        // Simulate Stage-2 finishing completely before the UI watcher attaches (`seen_gen = 0`).
+        upgrade.bump(true);
+        assert!(
+            !upgrade.is_running(),
+            "finished upgrade is no longer running"
+        );
+        assert!(
+            upgrade.needs_sync(0),
+            "canvas at gen 0 must still sync the completed gen 1 upgrade"
+        );
+        assert_eq!(
+            upgrade.wait_step(0),
+            Some(MarkdownUpgradeStep {
+                generation: 1,
+                done: true,
+            })
+        );
+        assert!(
+            !upgrade.needs_sync(1),
+            "canvas already at gen 1 needs no further sync"
+        );
+        upgrade.cancel();
+        assert!(
+            !upgrade.needs_sync(0),
+            "cancelled upgrade never asks a canvas to sync"
+        );
+        assert_eq!(upgrade.wait_step(0), None);
+    }
+
+    #[test]
+    fn markdown_upgrade_waiter_unblocks_when_document_drops() {
+        let document = Arc::new(Document::open(&corpus("zlib-manual.pdf")).expect("open"));
+        let upgrade = MarkdownUpgrade::new();
+        {
+            let mut state = document.lock();
+            state.markdown_upgrade = Some(Arc::clone(&upgrade));
+        }
+        let waiter = document
+            .markdown_upgrade_waiter()
+            .expect("upgrade waiter attached");
+        let handle = std::thread::spawn(move || waiter.wait_step(0));
+        // Dropping the only strong `Arc<Document>` cancels the upgrade and unblocks the waiter.
+        drop(document);
+        assert_eq!(handle.join().expect("waiter thread"), None);
+        assert!(!upgrade.is_running());
     }
 }

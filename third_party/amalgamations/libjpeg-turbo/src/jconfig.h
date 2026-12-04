@@ -1,6 +1,6 @@
 /* jconfig.h
  *
- * SumatraPDF: hand-generated from jconfig.h.in (normally produced by CMake).
+ * EcclesiaPDF: static build configuration generated from jconfig.h.in.
  * Emulates the libjpeg v8 API (JPEG_LIB_VERSION 80) with arithmetic coding,
  * in-memory source/destination managers, and x86/x86-64 SIMD.
  */
@@ -26,7 +26,7 @@
 #define MEM_SRCDST_SUPPORTED  1
 
 /* Use accelerated SIMD routines when using 8-bit samples.
- * SumatraPDF: only available on x86/x86-64 (NASM); not on arm64.
+ * EcclesiaPDF: enabled on x86/x86-64 when NASM is available; pure-C fallback otherwise.
  * Define WITHOUT_SIMD to force the pure-C build (e.g. the mingw build, which
  * does not assemble the NASM SIMD sources).
  */

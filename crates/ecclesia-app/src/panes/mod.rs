@@ -166,6 +166,8 @@ pub(crate) struct Pane {
     pub(crate) attachments: AttachmentState,
     /// Watches the active document for external disk modifications (SumatraPDF-style auto-reload).
     pub(crate) autoreload: AutoReloadState,
+    /// Native virtualized Markdown reader and rope-backed editor for `.md` / `.markdown` tabs.
+    pub(crate) markdown: crate::markdown_view::MarkdownState,
 }
 
 impl Pane {
@@ -194,6 +196,7 @@ impl Pane {
         let annotate = AnnotateState::new(editing, live);
         let outline = OutlineState::new(tabs, pages, editing);
         let autoreload = AutoReloadState::new(tabs, editing, live, canvas);
+        let markdown = crate::markdown_view::MarkdownState::new(tabs);
         Self {
             cell,
             canvas,
@@ -216,6 +219,7 @@ impl Pane {
             snapshot: SnapshotState::new(editing),
             attachments: AttachmentState::new(editing),
             autoreload,
+            markdown,
         }
     }
 

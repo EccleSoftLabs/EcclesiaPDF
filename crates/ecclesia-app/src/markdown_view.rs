@@ -1,0 +1,4333 @@
+//! Native virtualized Markdown reader and rope-backed editor powered by NSH's `TextView`
+//! (with RaTeX pure-Rust KaTeX Direct2D vector math outlines) and `Editor`.
+//!
+//! Markdown files open directly in memory without converting to PDF first: the document is
+//! split into clean top-level ~6 KB sections and mounted inside a `virtual_list` so even
+//! multi-megabyte scientific files with tens of thousands of equations open in milliseconds
+//! and scroll at native frame rates. `ecclesia_core::markdown_pdf` is repurposed for on-demand
+//! A4 PDF export and printing.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write as _;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ecclesia_core::darkmode::themes::{contrast as wcag_contrast, is_dark as rgb_is_dark};
+use ecclesia_core::markdown_pdf::{is_markdown_path, render_markdown_to_a4_pdf_with_style};
+use nsh_base::text_view::PartStyle;
+use nsh_base::{
+    CodeHighlighter, Editor, EditorApi, TextViewLinks, TextViewPart, TextViewParts,
+    TextViewStyles, editor, h_resizable, resizable_panel, text_view, theme,
+};
+use nsh_core::LineHeight;
+use nsh_core::element::{Style, StyleRefinement};
+use nsh_core::element::desktop::on_app_quit;
+use nsh_core::file_dialog::{FileFilter, SaveDialog};
+use nsh_core::prelude::*;
+
+use crate::commands::MarkdownCommand;
+use crate::reading::{
+    MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
+    MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
+    MARKDOWN_PREVIEW_FONT_FAMILY, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY,
+    REFLOW_MONO_FONT_SIZE, Reading, clamp_markdown_font_size, clamp_mono_font_size, parse_hex,
+};
+use crate::tabs::TabState;
+
+/// Target byte size per virtualized Markdown section (~6 KB keeps each mounted `TextView`
+/// row fast to parse and measure while never splitting inside fences, math blocks, or tables).
+const VIRTUAL_CHUNK_BYTES: usize = 6 * 1024;
+
+/// Size above which Split-mode live preview re-chunking and line/word stats are debounced to keep
+/// typing zero-lag.
+const LIVE_PREVIEW_DEBOUNCE_THRESHOLD: usize = 32 * 1024;
+
+/// Debounce interval for live preview re-chunking and stats on large Markdown files.
+const LIVE_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(220);
+
+/// Bare LaTeX display math environments wrapped into `$$...$$` for RaTeX rendering and kept
+/// intact across virtualized chunk boundaries.
+const LATEX_DISPLAY_ENVS: [(&str, &str); 6] = [
+    ("\\begin{align}", "\\end{align}"),
+    ("\\begin{align*}", "\\end{align*}"),
+    ("\\begin{equation}", "\\end{equation}"),
+    ("\\begin{equation*}", "\\end{equation*}"),
+    ("\\begin{gather}", "\\end{gather}"),
+    ("\\begin{gather*}", "\\end{gather*}"),
+];
+
+/// An unsaved in-memory Markdown buffer preserved across tab switches, pop-out, and docking.
+#[derive(Debug, Clone)]
+struct MarkdownDraft {
+    path: PathBuf,
+    source: SharedString,
+    saved_source: SharedString,
+}
+
+impl MarkdownDraft {
+    fn is_dirty(&self) -> bool {
+        !shared_str_eq(&self.source, &self.saved_source)
+    }
+}
+
+/// Process-wide store of unsaved Markdown drafts keyed by normalized path.
+fn drafts() -> &'static Mutex<HashMap<String, MarkdownDraft>> {
+    static DRAFTS: OnceLock<Mutex<HashMap<String, MarkdownDraft>>> = OnceLock::new();
+    DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Normalized lookup key for `path` (case-insensitive on Windows, exact elsewhere).
+fn draft_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+/// Whether two paths refer to the same draft slot.
+fn same_draft_path(a: &Path, b: &Path) -> bool {
+    draft_key(a) == draft_key(b)
+}
+
+/// O(1) pointer-equality fast path before falling back to full string equality.
+fn shared_str_eq(a: &SharedString, b: &SharedString) -> bool {
+    let (a, b) = (a.as_str(), b.as_str());
+    (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a == b
+}
+
+/// Stores or removes the unsaved draft for `path` based on whether `source` differs from `saved_source`.
+fn upsert_draft(path: &Path, source: &SharedString, saved_source: &SharedString) {
+    let key = draft_key(path);
+    let mut map = drafts().lock().expect("markdown drafts lock poisoned");
+    if shared_str_eq(source, saved_source) {
+        map.remove(&key);
+    } else {
+        map.insert(
+            key,
+            MarkdownDraft {
+                path: path.to_path_buf(),
+                source: source.clone(),
+                saved_source: saved_source.clone(),
+            },
+        );
+    }
+}
+
+/// Returns the stored unsaved draft for `path`, if any.
+fn get_draft(path: &Path) -> Option<MarkdownDraft> {
+    let key = draft_key(path);
+    drafts()
+        .lock()
+        .expect("markdown drafts lock poisoned")
+        .get(&key)
+        .cloned()
+}
+
+/// Updates the shared draft store after `written` has been persisted to `path`.
+fn mark_draft_saved(path: &Path, written: &SharedString) {
+    let key = draft_key(path);
+    let mut map = drafts().lock().expect("markdown drafts lock poisoned");
+    if let Some(entry) = map.get_mut(&key) {
+        if shared_str_eq(&entry.source, written) {
+            map.remove(&key);
+        } else {
+            // Newer edits arrived while the background save was in flight.
+            entry.saved_source = written.clone();
+        }
+    }
+}
+
+/// Returns whether `path` currently has an unsaved Markdown draft in memory.
+pub(crate) fn has_unsaved_draft(path: &Path) -> bool {
+    get_draft(path).is_some_and(|draft| draft.is_dirty())
+}
+
+/// Discards any unsaved Markdown draft stored for `path`.
+pub(crate) fn discard_draft(path: &Path) {
+    let key = draft_key(path);
+    drafts()
+        .lock()
+        .expect("markdown drafts lock poisoned")
+        .remove(&key);
+}
+
+/// Synchronously saves the unsaved Markdown draft for `path` (if any) atomically to disk.
+///
+/// Returns `true` when the path is clean or was saved successfully, and `false` on I/O error
+/// (keeping the draft in memory so edits are not lost).
+pub(crate) fn save_draft_sync(path: &Path) -> bool {
+    let Some(draft) = get_draft(path) else {
+        return true;
+    };
+    if !draft.is_dirty() {
+        discard_draft(path);
+        return true;
+    }
+    match write_markdown_atomic(&draft.path, &draft.source) {
+        Ok(()) => {
+            mark_draft_saved(&draft.path, &draft.source);
+            true
+        }
+        Err(err) => {
+            log::error!(
+                "markdown: cannot flush draft {}: {err}",
+                draft.path.display()
+            );
+            false
+        }
+    }
+}
+
+/// Synchronously flushes every unsaved Markdown draft in the process to disk (used on app quit).
+pub(crate) fn save_all_drafts_sync() {
+    let snapshot: Vec<MarkdownDraft> = {
+        let map = drafts().lock().expect("markdown drafts lock poisoned");
+        map.values().cloned().collect()
+    };
+    for draft in snapshot {
+        if !draft.is_dirty() {
+            discard_draft(&draft.path);
+            continue;
+        }
+        match write_markdown_atomic(&draft.path, &draft.source) {
+            Ok(()) => mark_draft_saved(&draft.path, &draft.source),
+            Err(err) => {
+                log::error!(
+                    "markdown: cannot save draft at quit {}: {err}",
+                    draft.path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Synchronously saves all unsaved Markdown drafts belonging to tabs currently open in `tabs`.
+pub(crate) fn flush_pane_markdown_drafts(tabs: TabState) {
+    let paths: Vec<PathBuf> = untracked(|| tabs.open_places())
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| is_markdown_path(path))
+        .collect();
+    for path in paths {
+        if save_draft_sync(&path) {
+            tabs.set_dirty_resolved(&path, false);
+        }
+    }
+}
+
+/// Runs `close_fn` on `tabs` and synchronously saves any unsaved Markdown drafts whose tabs were
+/// closed by `close_fn`.
+pub(crate) fn flush_markdown_on_close(tabs: TabState, close_fn: impl FnOnce()) {
+    let before: Vec<PathBuf> = untracked(|| tabs.open_places())
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| is_markdown_path(path))
+        .collect();
+    close_fn();
+    for path in before {
+        if !tabs.has_file(&path) {
+            let _ = save_draft_sync(&path);
+        }
+    }
+}
+
+/// Ensures tab dirty indicators in `tabs` reflect any in-memory unsaved Markdown drafts (e.g.
+/// after popping out or docking tabs between windows).
+pub(crate) fn sync_dirty_flags(tabs: TabState) {
+    let paths: Vec<PathBuf> = untracked(|| tabs.open_places())
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| is_markdown_path(path))
+        .collect();
+    for path in paths {
+        if has_unsaved_draft(&path) {
+            tabs.set_dirty_resolved(&path, true);
+        }
+    }
+}
+
+/// Display / editing mode for a Markdown tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MarkdownMode {
+    /// Virtualized native reader (default).
+    #[default]
+    Read,
+    /// Side-by-side rope source editor and live virtualized preview.
+    Split,
+    /// Full-width rope source editor.
+    Edit,
+}
+
+/// Page layout for the native Markdown reader, mirroring PDF `Ctrl+6` / `Ctrl+7` / `Ctrl+8` / `Ctrl+9`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MarkdownLayout {
+    /// Single centered column (`Ctrl+6`).
+    #[default]
+    Single,
+    /// Two side-by-side facing pages (`Ctrl+7`).
+    Facing,
+    /// Cover page alone, then two-page facing spreads (`Ctrl+8`).
+    Book,
+    /// Three-column multi-page grid overview (`Ctrl+9`).
+    Grid,
+}
+
+/// Target chunk size used when a short Markdown document switches into multi-page (`Facing`,
+/// `Book`, or `Grid`) layout so even 2-6 KB files split cleanly across side-by-side columns.
+const MULTI_COLUMN_CHUNK_BYTES: usize = 1800;
+/// Vertical scroll step for `ArrowUp` / `ArrowDown` / `j` / `k` in Markdown Read mode (points).
+const MD_LINE_SCROLL_STEP: f32 = 72.0;
+/// Horizontal scroll step for `ArrowLeft` / `ArrowRight` / `h` / `l` in Markdown Read mode (points).
+const MD_HORIZONTAL_SCROLL_STEP: f32 = 120.0;
+/// Share of the viewport height scrolled by `PageUp` / `PageDown` / `Space` in Markdown Read mode.
+const MD_SCREEN_SCROLL_FRACTION: f32 = 0.88;
+/// Minimum screen-scroll distance when viewport metrics have not arrived yet (points).
+const MD_MIN_SCREEN_SCROLL: f32 = 240.0;
+/// Live scroll metrics for one axis `(offset, content_size, viewport_size)` in logical points.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollMetrics {
+    offset: f32,
+    content: f32,
+    viewport: f32,
+}
+
+impl ScrollMetrics {
+    /// Maximum reachable scroll offset along this axis.
+    fn max_offset(self) -> f32 {
+        (self.content - self.viewport).max(0.0)
+    }
+
+    /// Computes the next clamped scroll offset after stepping by `delta` points.
+    fn stepped(self, delta: f32) -> f32 {
+        let max = self.max_offset();
+        if max > 0.0 {
+            (self.offset + delta).clamp(0.0, max)
+        } else {
+            (self.offset + delta).max(0.0)
+        }
+    }
+}
+
+/// Computes the minimum horizontal content width (points) for the Markdown reader so that
+/// multi-column layouts, enlarged zoomed pages, or wide custom CSS pages expand past narrow
+/// windows and become horizontally scrollable without adding horizontal scrollbars at normal size.
+pub(crate) fn markdown_min_content_width(
+    layout: MarkdownLayout,
+    font_pt: f32,
+    css_max_width_px: Option<f32>,
+) -> f32 {
+    let font_scale = (font_pt / 14.0).clamp(1.0, 3.0);
+    let base = match layout {
+        MarkdownLayout::Single => {
+            if font_pt > 15.0 {
+                (680.0 * font_scale).round()
+            } else {
+                0.0
+            }
+        }
+        MarkdownLayout::Facing | MarkdownLayout::Book => (960.0 * font_scale).round(),
+        MarkdownLayout::Grid => (1180.0 * font_scale).round(),
+    };
+    let css_floor = css_max_width_px
+        .filter(|w| w.is_finite() && *w > 900.0)
+        .unwrap_or(0.0);
+    base.max(css_floor)
+}
+
+/// Reactive state of the native Markdown reader and editor inside one [`crate::panes::Pane`].
+#[derive(Clone, Copy)]
+pub(crate) struct MarkdownState {
+    owner: Owner,
+    tabs: TabState,
+    editor_ref: ComponentRef<Editor>,
+    focus_ref: ElementRef,
+    list_ref: ElementRef,
+    hscroll_ref: ElementRef,
+    v_scroll: Stored<ScrollMetrics>,
+    h_scroll: Stored<ScrollMetrics>,
+    path: Signal<Option<PathBuf>>,
+    source: Signal<SharedString>,
+    saved_source: Signal<SharedString>,
+    chunks: Signal<Arc<Vec<SharedString>>>,
+    stats: Signal<(usize, usize)>,
+    mode: Signal<MarkdownMode>,
+    layout: Signal<MarkdownLayout>,
+    continuous: Signal<bool>,
+    full_width: Signal<bool>,
+    editor_rev: Signal<u64>,
+    loading: Signal<bool>,
+    exporting: Signal<bool>,
+    notice: Signal<Option<String>>,
+    load_error: Signal<Option<String>>,
+    load_gen: Stored<u64>,
+    load_task: Stored<Option<Spawned<()>>>,
+    chunks_dirty: Stored<bool>,
+    debounce_timer: Stored<Option<Spawned<()>>>,
+    notice_timer: Stored<Option<Spawned<()>>>,
+}
+
+impl MarkdownState {
+    /// Creates an empty Markdown state synchronized with `tabs`.
+    pub(crate) fn new(tabs: TabState) -> Self {
+        let state = Self {
+            owner: Owner::current(),
+            tabs,
+            editor_ref: component_ref::<Editor>(),
+            focus_ref: element_ref(),
+            list_ref: element_ref(),
+            hscroll_ref: element_ref(),
+            v_scroll: stored(ScrollMetrics::default()),
+            h_scroll: stored(ScrollMetrics::default()),
+            path: signal(None),
+            source: signal(SharedString::default()),
+            saved_source: signal(SharedString::default()),
+            chunks: signal(Arc::new(Vec::new())),
+            stats: signal((0, 0)),
+            mode: signal(MarkdownMode::Read),
+            layout: signal(MarkdownLayout::Single),
+            continuous: signal(true),
+            full_width: signal(false),
+            editor_rev: signal(0),
+            loading: signal(false),
+            exporting: signal(false),
+            notice: signal(None),
+            load_error: signal(None),
+            load_gen: stored(0),
+            load_task: stored(None),
+            chunks_dirty: stored(false),
+            debounce_timer: stored(None),
+            notice_timer: stored(None),
+        };
+        // Memoize the active Markdown path so unrelated tab-strip mutations (dirty dot, order,
+        // other tabs) never re-run the loader effect.
+        let target_md = computed(move || tabs.shown_path().filter(|p| is_markdown_path(p)));
+        effect(move || {
+            let target = target_md.get();
+            if untracked(|| state.path.get()) != target {
+                state.load_path(target, false, false);
+            }
+        });
+        // Reflect unsaved Markdown edits on the active tab's dirty indicator.
+        effect(move || {
+            let dirty = state.is_dirty();
+            if let Some(path) = state.path.get() {
+                tabs.set_dirty_resolved(&path, dirty);
+            }
+        });
+        on_app_quit(move || {
+            save_all_drafts_sync();
+            async {}
+        });
+        state
+    }
+
+    /// Returns a zero-copy clone of the active Markdown buffer (including unsaved edits).
+    pub(crate) fn current_source(self) -> SharedString {
+        untracked(|| self.source.get())
+    }
+
+    /// Whether the active Markdown buffer has unsaved edits compared to disk.
+    pub(crate) fn is_dirty(self) -> bool {
+        if self.path.with(Option::is_none) {
+            return false;
+        }
+        self.source
+            .with(|cur| self.saved_source.with(|saved| !shared_str_eq(cur, saved)))
+    }
+
+    /// Current display/editing mode (`Read`, `Split`, or `Edit`).
+    pub(crate) fn mode(self) -> MarkdownMode {
+        self.mode.get()
+    }
+
+    /// Current page layout mode (`Single`, `Facing`, `Book`, or `Grid`).
+    pub(crate) fn layout(self) -> MarkdownLayout {
+        self.layout.get()
+    }
+
+    /// Whether the reader uses continuous flow (`true`) or framed discrete page cards (`false`).
+    pub(crate) fn is_continuous(self) -> bool {
+        self.continuous.get()
+    }
+
+    /// Focusable reader surface handle used to take keyboard focus and clear sidebar focus flags.
+    pub(crate) fn focus_ref(self) -> ElementRef {
+        self.focus_ref
+    }
+
+    /// Scrolls the Markdown reader vertically by `delta` points, clamping to content bounds.
+    fn scroll_vertical_by(self, delta: f32) {
+        let next = self
+            .v_scroll
+            .try_with(|m| {
+                let target = m.stepped(delta);
+                m.offset = target;
+                target
+            })
+            .unwrap_or(0.0);
+        self.list_ref.scroll_to_offset(px(next), false);
+    }
+
+    /// Scrolls the Markdown reader horizontally by `delta` points, clamping to content bounds.
+    fn scroll_horizontal_by(self, delta: f32) {
+        let next = self
+            .h_scroll
+            .try_with(|m| {
+                let target = m.stepped(delta);
+                m.offset = target;
+                target
+            })
+            .unwrap_or(0.0);
+        self.hscroll_ref.scroll_to(point(px(next), px(0.0)), false);
+    }
+
+    /// Handles PDF-style canvas layout, zoom, and scroll navigation shortcuts when a Markdown
+    /// document is active. Returns `true` if handled.
+    pub(crate) fn handle_canvas_command(self, name: &str, reading: Reading) -> bool {
+        let set_layout = |layout: MarkdownLayout, label_key: &str| {
+            self.layout.set(layout);
+            if untracked(|| self.mode.get()) == MarkdownMode::Edit {
+                self.set_mode(MarkdownMode::Split);
+            }
+            self.flash_notice(t!(label_key));
+        };
+        match name {
+            "lineDown" => {
+                self.scroll_vertical_by(MD_LINE_SCROLL_STEP);
+                true
+            }
+            "lineUp" => {
+                self.scroll_vertical_by(-MD_LINE_SCROLL_STEP);
+                true
+            }
+            "screenDown" | "autoScrollPause" => {
+                let step = self
+                    .v_scroll
+                    .try_with(|m| (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL))
+                    .unwrap_or(MD_MIN_SCREEN_SCROLL);
+                self.scroll_vertical_by(step);
+                true
+            }
+            "screenUp" => {
+                let step = self
+                    .v_scroll
+                    .try_with(|m| (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL))
+                    .unwrap_or(MD_MIN_SCREEN_SCROLL);
+                self.scroll_vertical_by(-step);
+                true
+            }
+            "firstPage" => {
+                let _ = self.v_scroll.try_with(|m| m.offset = 0.0);
+                self.list_ref.scroll_to_offset(px(0.0), false);
+                true
+            }
+            "lastPage" => {
+                let _ = self.v_scroll.try_with(|m| m.offset = m.max_offset());
+                self.list_ref.scroll_to_end(false);
+                true
+            }
+            "stepLeft" => {
+                self.scroll_horizontal_by(-MD_HORIZONTAL_SCROLL_STEP);
+                true
+            }
+            "stepRight" => {
+                self.scroll_horizontal_by(MD_HORIZONTAL_SCROLL_STEP);
+                true
+            }
+            "layoutSingle" => {
+                set_layout(MarkdownLayout::Single, "command.layout_single");
+                true
+            }
+            "layoutFacing" | "layoutHorizontal" => {
+                set_layout(MarkdownLayout::Facing, "command.layout_facing");
+                true
+            }
+            "layoutBook" => {
+                set_layout(MarkdownLayout::Book, "command.layout_book");
+                true
+            }
+            "layoutGrid" => {
+                set_layout(MarkdownLayout::Grid, "command.layout_grid");
+                true
+            }
+            "toggleContinuous" => {
+                let next = !untracked(|| self.continuous.get());
+                self.continuous.set(next);
+                self.flash_notice(t!("command.toggle_continuous"));
+                true
+            }
+            "zoomIn" => {
+                let next = reading.step_markdown_font_size(1.0);
+                self.flash_notice(format!("{} pt", next.round() as u32));
+                true
+            }
+            "zoomOut" => {
+                let next = reading.step_markdown_font_size(-1.0);
+                self.flash_notice(format!("{} pt", next.round() as u32));
+                true
+            }
+            "actualSize" => {
+                let pt = reading.reset_markdown_font_size();
+                self.full_width.set(false);
+                self.flash_notice(format!("{} pt", pt.round() as u32));
+                true
+            }
+            "fitWidth" => {
+                self.full_width.set(true);
+                self.flash_notice(t!("command.fit_width"));
+                true
+            }
+            "fitPage" | "fitHeight" => {
+                self.full_width.set(false);
+                self.flash_notice(t!("command.fit_page"));
+                true
+            }
+            "toggleZoom" => {
+                let next = !untracked(|| self.full_width.get());
+                self.full_width.set(next);
+                self.flash_notice(if next {
+                    t!("command.fit_width")
+                } else {
+                    t!("command.fit_page")
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Current `(lines, words)` counts for the active Markdown buffer.
+    pub(crate) fn stats(self) -> (usize, usize) {
+        self.stats.get()
+    }
+
+    /// Transient status notice shown for the active Markdown buffer (if any).
+    pub(crate) fn notice(self) -> Option<String> {
+        self.notice.get()
+    }
+
+    /// Whether a background PDF export of the active Markdown buffer is in progress.
+    pub(crate) fn is_exporting(self) -> bool {
+        self.exporting.get()
+    }
+
+    /// Switches between `Read`, `Split`, and `Edit`.
+    pub(crate) fn set_mode(self, mode: MarkdownMode) {
+        self.mode.set(mode);
+        if mode != MarkdownMode::Edit && self.chunks_dirty.replace(false) {
+            // Re-chunk only when edits occurred while the reader preview was hidden.
+            let text = untracked(|| self.source.get());
+            self.chunks.set(Arc::new(chunk_markdown_for_view(&text)));
+        }
+    }
+
+    /// Dispatches a Markdown toolbar or command-palette action against the active Markdown pane.
+    pub(crate) fn run_command(self, cmd: MarkdownCommand, reading: Reading) {
+        use MarkdownCommand as M;
+        match cmd {
+            M::ModeRead => self.set_mode(MarkdownMode::Read),
+            M::ModeSplit => self.set_mode(MarkdownMode::Split),
+            M::ModeEdit => self.set_mode(MarkdownMode::Edit),
+            M::FontDecrease => {
+                let next = reading.step_markdown_font_size(-1.0);
+                self.flash_notice(format!("{} pt", next.round() as u32));
+            }
+            M::FontIncrease => {
+                let next = reading.step_markdown_font_size(1.0);
+                self.flash_notice(format!("{} pt", next.round() as u32));
+            }
+            M::Save => {
+                let _ = self.save_now();
+            }
+            M::SaveAs => {
+                let _ = self.save_as_copy();
+            }
+            M::Reload => {
+                let _ = self.reload_from_disk();
+            }
+            M::ExportPdf => self.export_to_pdf(reading),
+            M::FormatBold
+            | M::FormatItalic
+            | M::FormatHeading
+            | M::FormatCode
+            | M::FormatCodeBlock
+            | M::FormatList
+            | M::FormatQuote
+            | M::FormatMath
+            | M::FormatLink
+            | M::FormatTable => {
+                if untracked(|| self.path.with(Option::is_none)) {
+                    return;
+                }
+                if untracked(|| self.mode.get()) == MarkdownMode::Read {
+                    self.set_mode(MarkdownMode::Split);
+                }
+                self.apply_markdown_format(cmd);
+            }
+        }
+    }
+
+    /// Attempts to apply `cmd` directly through the mounted NSH `EditorApi`, returning `false`
+    /// when the editor component has not finished mounting yet.
+    fn try_apply_editor_format(self, cmd: MarkdownCommand) -> bool {
+        let Some(api) = untracked(|| self.editor_ref.api::<EditorApi>()) else {
+            return false;
+        };
+        let selected = api.selected_text();
+        let Some(snippet) = format_markdown_snippet(cmd, &selected) else {
+            return true;
+        };
+        api.insert(snippet);
+        api.focus();
+        true
+    }
+
+    /// Inserts or wraps Markdown formatting at the editor selection, retrying across frames if
+    /// the editor was just mounted from `Read -> Split`.
+    fn apply_markdown_format(self, cmd: MarkdownCommand) {
+        if self.try_apply_editor_format(cmd) {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                next_frame().await;
+                if untracked(|| self.path.with(Option::is_none)) {
+                    return;
+                }
+                if self.try_apply_editor_format(cmd) {
+                    return;
+                }
+                next_frame().await;
+                if untracked(|| self.path.with(Option::is_none)) {
+                    return;
+                }
+                if self.try_apply_editor_format(cmd) {
+                    return;
+                }
+                let Some(snippet) = format_markdown_snippet(cmd, "") else {
+                    return;
+                };
+                let current = untracked(|| self.source.get());
+                let mut next = String::with_capacity(current.len() + snippet.len());
+                next.push_str(&current);
+                next.push_str(&snippet);
+                self.apply_edit(SharedString::from(next));
+                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+            });
+        });
+    }
+
+    /// Loads `path` (or clears state when `None`).
+    ///
+    /// When `ignore_draft` is `false`, any unsaved in-memory draft for `path` is restored
+    /// immediately without touching disk. Otherwise, disk reading and chunking run on a background
+    /// thread guarded by a monotonic generation counter so rapid tab switches drop stale results.
+    fn load_path(self, path: Option<PathBuf>, ignore_draft: bool, flash_reloaded: bool) {
+        let load_seq = self.load_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        if let Some(prev) = self.load_task.replace(None) {
+            prev.cancel();
+        }
+        self.cancel_debounce_timer();
+        self.notice.set(None);
+        self.load_error.set(None);
+
+        let Some(path) = path else {
+            batch(|| {
+                self.loading.set(false);
+                self.path.set(None);
+                self.source.set(SharedString::default());
+                self.saved_source.set(SharedString::default());
+                self.chunks.set(Arc::new(Vec::new()));
+                self.stats.set((0, 0));
+                self.chunks_dirty.replace(false);
+                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+            });
+            return;
+        };
+
+        if !ignore_draft && let Some(draft) = get_draft(&path) {
+            let chunks = Arc::new(chunk_markdown_for_view(&draft.source));
+            let stats = compute_stats(&draft.source);
+            let dirty = draft.is_dirty();
+            batch(|| {
+                self.loading.set(false);
+                self.path.set(Some(path.clone()));
+                self.source.set(draft.source);
+                self.saved_source.set(draft.saved_source);
+                self.chunks.set(chunks);
+                self.stats.set(stats);
+                self.chunks_dirty.replace(false);
+                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+            });
+            self.tabs.set_dirty_resolved(&path, dirty);
+            return;
+        }
+
+        // Clear stale content from the previous document while the new file loads off-thread.
+        let switching_file = untracked(|| self.path.get())
+            .as_deref()
+            .is_none_or(|prev| !same_draft_path(prev, &path));
+        batch(|| {
+            self.loading.set(true);
+            self.path.set(Some(path.clone()));
+            if switching_file {
+                self.source.set(SharedString::default());
+                self.saved_source.set(SharedString::default());
+                self.chunks.set(Arc::new(Vec::new()));
+                self.stats.set((0, 0));
+                self.chunks_dirty.replace(false);
+                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+            }
+        });
+
+        let path_bg = path.clone();
+        // Spawn under the pane's long-lived `self.owner` rather than the caller's transient effect
+        // scope so re-running the effect or mutating tabs cannot cancel an in-flight disk load.
+        let task = self.owner.run(|| {
+            spawn(async move {
+                let loaded = blocking(
+                    move || -> std::io::Result<(SharedString, Vec<SharedString>, (usize, usize))> {
+                        let content = fs::read_to_string(&path_bg)?;
+                        let chunks = chunk_markdown_for_view(&content);
+                        let stats = compute_stats(&content);
+                        Ok((SharedString::from(content), chunks, stats))
+                    },
+                )
+                .await;
+                if self.load_gen.with(|cur| *cur) != load_seq {
+                    return;
+                }
+                self.load_task.replace(None);
+                match loaded {
+                    Ok(Ok((shared, chunks, stats))) => {
+                        batch(|| {
+                            self.loading.set(false);
+                            self.source.set(shared.clone());
+                            self.saved_source.set(shared);
+                            self.chunks.set(Arc::new(chunks));
+                            self.stats.set(stats);
+                            self.load_error.set(None);
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                        self.tabs.set_dirty_resolved(&path, false);
+                        if flash_reloaded {
+                            self.flash_notice(t!("markdown.status.reloaded"));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("markdown: cannot read {}: {err}", path.display());
+                        batch(|| {
+                            self.loading.set(false);
+                            self.source.set(SharedString::default());
+                            self.saved_source.set(SharedString::default());
+                            self.chunks.set(Arc::new(Vec::new()));
+                            self.stats.set((0, 0));
+                            self.load_error.set(Some(err.to_string()));
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("markdown: load task failed for {}: {err}", path.display());
+                        batch(|| {
+                            self.loading.set(false);
+                            self.load_error.set(Some(err.to_string()));
+                        });
+                    }
+                }
+            })
+        });
+        self.load_task.replace(Some(task));
+    }
+
+    /// Applies an interactive edit from the rope `Editor`, storing the zero-copy `SharedString`
+    /// in both reactive state and the shared draft map, and updating chunks/stats (debounced on
+    /// large files with prior timer cancellation).
+    fn apply_edit(self, next: SharedString) {
+        let len = next.len();
+        self.source.set(next.clone());
+        if let Some(path) = untracked(|| self.path.get()) {
+            let saved = untracked(|| self.saved_source.get());
+            upsert_draft(&path, &next, &saved);
+        }
+        let mode = untracked(|| self.mode.get());
+        if len <= LIVE_PREVIEW_DEBOUNCE_THRESHOLD {
+            self.cancel_debounce_timer();
+            self.stats.set(compute_stats(&next));
+            if mode == MarkdownMode::Edit {
+                self.chunks_dirty.replace(true);
+            } else {
+                self.chunks.set(Arc::new(chunk_markdown_for_view(&next)));
+                self.chunks_dirty.replace(false);
+            }
+            return;
+        }
+        if mode == MarkdownMode::Edit {
+            self.chunks_dirty.replace(true);
+        }
+        self.cancel_debounce_timer();
+        let handle = self.owner.run(|| {
+            set_timeout(LIVE_PREVIEW_DEBOUNCE, move || {
+                self.debounce_timer.replace(None);
+                let latest = untracked(|| self.source.get());
+                self.stats.set(compute_stats(&latest));
+                if untracked(|| self.mode.get()) != MarkdownMode::Edit {
+                    self.chunks.set(Arc::new(chunk_markdown_for_view(&latest)));
+                    self.chunks_dirty.replace(false);
+                } else {
+                    self.chunks_dirty.replace(true);
+                }
+            })
+        });
+        self.debounce_timer.replace(Some(handle));
+    }
+
+    /// Saves the active Markdown buffer back to its file on disk (`Ctrl+S`).
+    ///
+    /// Returns `true` if this pane handled the save (whether clean or dirty).
+    pub(crate) fn save_now(self) -> bool {
+        let Some(path) = untracked(|| self.path.get()) else {
+            return false;
+        };
+        self.save_path(path);
+        true
+    }
+
+    /// Saves the Markdown buffer for `path` (active or stored draft) asynchronously via atomic write.
+    pub(crate) fn save_path(self, path: PathBuf) {
+        let is_active = untracked(|| self.path.get())
+            .as_deref()
+            .is_some_and(|cur| same_draft_path(cur, &path));
+        let (content, saved) = if is_active {
+            untracked(|| (self.source.get(), self.saved_source.get()))
+        } else if let Some(draft) = get_draft(&path) {
+            (draft.source, draft.saved_source)
+        } else {
+            self.tabs.set_dirty_resolved(&path, false);
+            return;
+        };
+        if shared_str_eq(&content, &saved) {
+            self.tabs.set_dirty_resolved(&path, false);
+            if is_active {
+                self.flash_notice(t!("markdown.status.saved"));
+            }
+            return;
+        }
+        let path_bg = path.clone();
+        let content_bg = content.clone();
+        self.owner.run(|| {
+            spawn(async move {
+                let written = blocking(move || write_markdown_atomic(&path_bg, &content_bg)).await;
+                match flatten_task_result(written) {
+                    Ok(()) => {
+                        mark_draft_saved(&path, &content);
+                        let still_active = untracked(|| self.path.get())
+                            .as_deref()
+                            .is_some_and(|cur| same_draft_path(cur, &path));
+                        if still_active {
+                            self.saved_source.set(content.clone());
+                            let still_dirty =
+                                untracked(|| !shared_str_eq(&self.source.get(), &content));
+                            self.tabs.set_dirty_resolved(&path, still_dirty);
+                            self.flash_notice(t!("markdown.status.saved"));
+                        } else {
+                            self.tabs
+                                .set_dirty_resolved(&path, has_unsaved_draft(&path));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("markdown: cannot save {}: {err}", path.display());
+                        self.flash_notice(t!("markdown.status.save_failed", error = err));
+                    }
+                }
+            });
+        });
+    }
+
+    /// Saves a copy of the active Markdown buffer to a new `.md` path (`Ctrl+Shift+S`).
+    pub(crate) fn save_as_copy(self) -> bool {
+        let Some(original) = untracked(|| self.path.get()) else {
+            return false;
+        };
+        self.save_as_copy_path(original);
+        true
+    }
+
+    /// Saves a copy of `original` (using live unsaved edits if any) to a user-chosen `.md` path.
+    pub(crate) fn save_as_copy_path(self, original: PathBuf) {
+        let stem = file_stem_or_default(&original);
+        let dialog = SaveDialog::new()
+            .title(t!("markdown.save_as.title"))
+            .file_name(format!("{stem}.md"))
+            .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+        let in_memory = if untracked(|| self.path.get())
+            .as_deref()
+            .is_some_and(|cur| same_draft_path(cur, &original))
+        {
+            Some(untracked(|| self.source.get()))
+        } else {
+            get_draft(&original).map(|draft| draft.source)
+        };
+        let answer = pick_save_path(dialog);
+        self.owner.run(|| {
+            spawn(async move {
+                let Ok(Some(target)) = answer.await else {
+                    return;
+                };
+                let target_bg = target.clone();
+                let written = blocking(move || -> std::io::Result<()> {
+                    match in_memory {
+                        Some(content) => write_markdown_atomic(&target_bg, &content),
+                        None => {
+                            let content = fs::read_to_string(&original)?;
+                            write_markdown_atomic(&target_bg, &content)
+                        }
+                    }
+                })
+                .await;
+                match flatten_task_result(written) {
+                    Ok(()) => {
+                        let name = file_name_or_empty(&target);
+                        self.flash_notice(t!("markdown.status.saved_as", name = name));
+                    }
+                    Err(err) => {
+                        self.flash_notice(t!("markdown.status.save_failed", error = err));
+                    }
+                }
+            });
+        });
+    }
+
+    /// Discards unsaved edits for `path`, reverting the active buffer if `path` is currently shown.
+    pub(crate) fn discard_path(self, path: PathBuf) {
+        discard_draft(&path);
+        self.tabs.set_dirty_resolved(&path, false);
+        let is_active = untracked(|| self.path.get())
+            .as_deref()
+            .is_some_and(|cur| same_draft_path(cur, &path));
+        if is_active {
+            self.cancel_debounce_timer();
+            let saved = untracked(|| self.saved_source.get());
+            let chunks = Arc::new(chunk_markdown_for_view(&saved));
+            let stats = compute_stats(&saved);
+            batch(|| {
+                self.source.set(saved);
+                self.chunks.set(chunks);
+                self.stats.set(stats);
+                self.chunks_dirty.replace(false);
+                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+            });
+        }
+    }
+
+    /// Reloads the active Markdown file from disk (`Ctrl+R`), flashing `"Reloaded"` only on success.
+    pub(crate) fn reload_from_disk(self) -> bool {
+        let Some(path) = untracked(|| self.path.get()) else {
+            return false;
+        };
+        discard_draft(&path);
+        self.load_path(Some(path), true, true);
+        true
+    }
+
+    /// Exports the current Markdown buffer (including any unsaved edits) to a paginated ISO A4
+    /// PDF using `ecclesia_core::markdown_pdf` on a background thread.
+    pub(crate) fn export_to_pdf(self, reading: Reading) {
+        if untracked(|| self.exporting.get()) {
+            return;
+        }
+        let Some(original) = untracked(|| self.path.get()) else {
+            return;
+        };
+        self.exporting.set(true);
+        let stem = file_stem_or_default(&original);
+        let dialog = SaveDialog::new()
+            .title(t!("markdown.export_pdf.title"))
+            .file_name(format!("{stem}.pdf"))
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
+        let content = untracked(|| self.source.get());
+        let (font_size, style) = untracked(|| reading.markdown_export_config());
+        let answer = pick_save_path(dialog);
+        self.owner.run(|| {
+            spawn(async move {
+                let Ok(Some(target)) = answer.await else {
+                    self.exporting.set(false);
+                    return;
+                };
+                self.notice.set(Some(t!("markdown.status.exporting")));
+                let target_bg = target.clone();
+                let result = blocking(move || -> Result<(), String> {
+                    let pdf = render_markdown_to_a4_pdf_with_style(&content, font_size, &style)
+                        .map_err(|err| err.to_string())?;
+                    write_bytes_atomic(&target_bg, &pdf).map_err(|err| err.to_string())
+                })
+                .await;
+                self.exporting.set(false);
+                match flatten_task_result(result) {
+                    Ok(()) => {
+                        let name = file_name_or_empty(&target);
+                        self.flash_notice(t!("markdown.status.exported", name = name));
+                    }
+                    Err(err) => {
+                        log::warn!("markdown export pdf failed: {err}");
+                        self.flash_notice(t!("markdown.status.export_failed", error = err));
+                    }
+                }
+            });
+        });
+    }
+
+    fn cancel_debounce_timer(self) {
+        if let Some(prev) = self.debounce_timer.replace(None) {
+            prev.cancel();
+        }
+    }
+
+    fn flash_notice(self, message: String) {
+        if let Some(prev) = self.notice_timer.replace(None) {
+            prev.cancel();
+        }
+        self.notice.set(Some(message));
+        let handle = self.owner.run(|| {
+            set_timeout(Duration::from_secs(3), move || {
+                self.notice_timer.replace(None);
+                self.notice.set(None);
+            })
+        });
+        self.notice_timer.replace(Some(handle));
+    }
+}
+
+/// Builds the Markdown replacement text for a formatting command given the currently selected
+/// text (`""` when the caret is collapsed). Returns `None` for non-formatting commands.
+fn format_markdown_snippet(cmd: MarkdownCommand, selected: &str) -> Option<String> {
+    use MarkdownCommand as M;
+    let inline = |prefix: &str, suffix: &str, placeholder: &str| {
+        let inner = if selected.is_empty() {
+            placeholder
+        } else {
+            selected
+        };
+        format!("{prefix}{inner}{suffix}")
+    };
+    let snippet = match cmd {
+        M::FormatBold => inline("**", "**", "bold text"),
+        M::FormatItalic => inline("*", "*", "italic text"),
+        M::FormatCode => inline("`", "`", "code"),
+        M::FormatMath => inline("$$", "$$", "x^2 + y^2"),
+        M::FormatLink => inline("[", "](https://)", "link text"),
+        M::FormatHeading => {
+            if selected.is_empty() {
+                "\n## Heading\n".to_owned()
+            } else {
+                format!("\n## {selected}\n")
+            }
+        }
+        M::FormatCodeBlock => {
+            if selected.is_empty() {
+                "\n```\ncode\n```\n".to_owned()
+            } else {
+                format!("\n```\n{selected}\n```\n")
+            }
+        }
+        M::FormatList => {
+            if selected.is_empty() {
+                "\n- item".to_owned()
+            } else {
+                selected
+                    .lines()
+                    .map(|line| format!("- {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        M::FormatQuote => {
+            if selected.is_empty() {
+                "\n> quote".to_owned()
+            } else {
+                selected
+                    .lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        M::FormatTable => {
+            "\n| Column 1 | Column 2 |\n| --- | --- |\n| Value 1 | Value 2 |\n".to_owned()
+        }
+        M::ModeRead
+        | M::ModeSplit
+        | M::ModeEdit
+        | M::FontDecrease
+        | M::FontIncrease
+        | M::Save
+        | M::SaveAs
+        | M::Reload
+        | M::ExportPdf => return None,
+    };
+    Some(snippet)
+}
+
+fn file_stem_or_default(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_owned())
+}
+
+fn file_name_or_empty(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn flatten_task_result<T, E, J>(outcome: Result<Result<T, E>, J>) -> Result<T, String>
+where
+    E: std::fmt::Display,
+    J: std::fmt::Display,
+{
+    match outcome {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn compute_stats(src: &str) -> (usize, usize) {
+    let lines = src.lines().count();
+    let words = src.split_whitespace().count();
+    (lines, words)
+}
+
+/// Detects a CommonMark fenced code block opening (`>= 3` backticks or tildes).
+///
+/// Per CommonMark §4.5, backtick fence info strings cannot contain `` ` ``, so inline spans such
+/// as ```` ```foo``` is inline ```` are never misread as opening a code fence.
+fn detect_opening_fence(line: &str) -> Option<(char, usize)> {
+    let tstart = line.trim_start();
+    let first = tstart.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = tstart.chars().take_while(|&c| c == first).count();
+    if count >= 3 && (first == '~' || !tstart[count..].contains('`')) {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+/// Returns whether `trimmed` closes an active fenced code block started with `(fch, flen)`.
+fn is_closing_fence_line(trimmed: &str, fch: char, flen: usize) -> bool {
+    let leading = trimmed.chars().take_while(|&c| c == fch).count();
+    leading >= flen && trimmed[leading..].trim().is_empty()
+}
+
+/// Returns whether `trimmed` is a Markdown thematic break (`---`, `***`, or `___`).
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == first {
+            count += 1;
+        } else if !ch.is_ascii_whitespace() {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// Returns whether `trimmed` is a GFM pipe-table separator row (`| --- | :--- | ---: |`).
+fn is_gfm_table_separator(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches('|').trim();
+    if inner.is_empty() || !trimmed.contains('|') || !inner.contains('-') {
+        return false;
+    }
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let c = cell.trim();
+        let core = c.trim_start_matches(':').trim_end_matches(':');
+        if core.is_empty() || !core.chars().all(|ch| ch == '-') {
+            return false;
+        }
+        cols += 1;
+    }
+    cols >= 2
+}
+
+/// Splits a GFM pipe-table row into trimmed cell strings.
+fn split_table_row_cells(trimmed: &str) -> Vec<&str> {
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    inner.split('|').map(str::trim).collect()
+}
+
+/// Returns whether `chunk` contains a GFM pipe table (header + separator row).
+pub(crate) fn chunk_has_gfm_table(chunk: &str) -> bool {
+    let mut prev_has_pipe = false;
+    let mut in_fence: Option<(char, usize)> = None;
+    for raw in chunk.lines() {
+        let trimmed = raw.trim();
+        if let Some((fch, flen)) = in_fence {
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            prev_has_pipe = false;
+            continue;
+        }
+        if let Some(fence) = detect_opening_fence(raw) {
+            in_fence = Some(fence);
+            prev_has_pipe = false;
+            continue;
+        }
+        if prev_has_pipe && is_gfm_table_separator(trimmed) {
+            return true;
+        }
+        prev_has_pipe = !trimmed.is_empty() && trimmed.contains('|');
+    }
+    false
+}
+
+/// Computes proportional CSS grid tracks for a Markdown table inside `chunk` so wide tables wrap
+/// cleanly within the available pane width instead of being clipped by `TextView`'s `30 rem`
+/// per-column minimum. For tables with 7+ columns, enforces a `96 px` floor per column so the
+/// horizontal scrollbar activates cleanly.
+pub(crate) fn markdown_table_grid_tracks(chunk: &str) -> Option<String> {
+    let lines: Vec<&str> = chunk.lines().collect();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut sep_idx = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if let Some((fch, flen)) = in_fence {
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = detect_opening_fence(raw) {
+            in_fence = Some(fence);
+            continue;
+        }
+        if idx > 0 && is_gfm_table_separator(trimmed) && lines[idx - 1].trim().contains('|') {
+            sep_idx = Some(idx);
+            break;
+        }
+    }
+    let sep = sep_idx?;
+    let col_count = split_table_row_cells(lines[sep].trim()).len();
+    if col_count < 2 {
+        return None;
+    }
+    let mut col_max_chars = vec![6usize; col_count];
+    let mut measure_row = |line: &str| {
+        for (i, cell) in split_table_row_cells(line.trim()).into_iter().take(col_count).enumerate() {
+            let len = cell.chars().count();
+            if len > col_max_chars[i] {
+                col_max_chars[i] = len;
+            }
+        }
+    };
+    measure_row(lines[sep - 1]);
+    for raw in lines.iter().skip(sep + 1) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.contains('|') {
+            break;
+        }
+        measure_row(trimmed);
+    }
+    // Use sqrt-compressed weights so short label columns stay compact while wide description
+    // columns share the remaining width proportionally without starving narrow columns.
+    let weights: Vec<f32> = col_max_chars
+        .iter()
+        .map(|&n| (n.clamp(6, 120) as f32).sqrt())
+        .collect();
+    let min_w = weights.iter().copied().fold(f32::INFINITY, f32::min).max(1.0);
+    let min_track = if col_count <= 6 { "0px" } else { "96px" };
+    let tracks = weights
+        .into_iter()
+        .map(|w| {
+            let fr = (w / min_w).clamp(1.0, 3.2);
+            format!("minmax({min_track}, {fr:.2}fr)")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(tracks)
+}
+
+/// Builds per-chunk [`TextViewStyles`] overriding `TableGrid` with proportional fit-to-pane column
+/// tracks whenever `chunk` contains a GFM table.
+fn markdown_table_styles(chunk: Option<&str>) -> TextViewStyles {
+    let mut styles = TextViewStyles::default();
+    if let Some(tracks) = chunk.and_then(markdown_table_grid_tracks) {
+        let col_count = tracks.matches("minmax(").count();
+        let min_width = if col_count <= 6 {
+            px(0.0)
+        } else {
+            px((col_count as f32) * 96.0)
+        };
+        let grid_style = Style::from(
+            StyleRefinement::default()
+                .w_full()
+                .min_w(min_width)
+                .grid_template_columns(SharedString::from(tracks)),
+        );
+        styles.table_grid = Some(PartStyle(grid_style));
+    }
+    styles
+}
+
+/// Splits `markdown` into clean top-level slices (~`chunk_bytes` each) without ever splitting
+/// inside fenced code blocks, `$$...$$` display math, `\[...\]` display math, bare LaTeX display
+/// environments (`\begin{align}...\end{align}`, etc.), or contiguous GFM pipe tables.
+///
+/// Standalone GFM pipe tables are isolated into their own chunks so prose paragraphs keep a
+/// comfortable reading width while wide tables automatically expand to use the full pane width.
+pub(crate) fn split_markdown_for_reader(markdown: &str, chunk_bytes: usize) -> Vec<&str> {
+    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    if source.trim().is_empty() {
+        return Vec::new();
+    }
+    let target = chunk_bytes.max(1024);
+    if source.len() <= target.saturating_add(target / 3) && !chunk_has_gfm_table(source) {
+        return vec![source];
+    }
+
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_dollar_block = false;
+    let mut in_bracket_math = false;
+    let mut active_env_end: Option<&'static str> = None;
+    let mut in_table = false;
+    let mut prev_line_start = 0usize;
+    let mut prev_line_has_pipe = false;
+    let mut offset = 0usize;
+
+    for raw_line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        let at_safe_boundary =
+            in_fence.is_none() && !in_dollar_block && !in_bracket_math && active_env_end.is_none();
+
+        if at_safe_boundary {
+            // Isolate GFM pipe tables into their own chunk: split right before the header line
+            // when a separator row confirms a table has started, and split right after the table ends.
+            if !in_table && prev_line_has_pipe && is_gfm_table_separator(trimmed) {
+                if prev_line_start > chunk_start {
+                    let slice = &source[chunk_start..prev_line_start];
+                    if !slice.trim().is_empty() {
+                        chunks.push(slice);
+                    }
+                    chunk_start = prev_line_start;
+                }
+                in_table = true;
+                prev_line_start = line_start;
+                prev_line_has_pipe = true;
+                continue;
+            }
+            if in_table && (trimmed.is_empty() || !trimmed.contains('|')) {
+                if line_start > chunk_start {
+                    let slice = &source[chunk_start..line_start];
+                    if !slice.trim().is_empty() {
+                        chunks.push(slice);
+                    }
+                    chunk_start = line_start;
+                }
+                in_table = false;
+            }
+        }
+
+        if at_safe_boundary && !in_table && line_start > chunk_start {
+            let cur_len = line_start - chunk_start;
+            let is_heading = trimmed.starts_with('#')
+                && trimmed
+                    .trim_start_matches('#')
+                    .starts_with(char::is_whitespace);
+            let is_rule = is_thematic_break(trimmed);
+            let is_blank = trimmed.is_empty();
+            let preferred_break = (is_heading || is_rule) && cur_len >= target / 2;
+            let blank_break = is_blank && cur_len >= (target * 2) / 3;
+            let hard_break = cur_len >= target.saturating_mul(2);
+            if preferred_break || blank_break || hard_break {
+                let slice = &source[chunk_start..line_start];
+                if !slice.trim().is_empty() {
+                    chunks.push(slice);
+                }
+                chunk_start = line_start;
+            }
+        }
+
+        if let Some((fch, flen)) = in_fence {
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if !in_dollar_block
+            && !in_bracket_math
+            && active_env_end.is_none()
+            && let Some(fence) = detect_opening_fence(line)
+        {
+            in_fence = Some(fence);
+            in_table = false;
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if in_dollar_block {
+            if trimmed.ends_with("$$") {
+                in_dollar_block = false;
+            }
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if in_bracket_math {
+            if trimmed.contains("\\]") {
+                in_bracket_math = false;
+            }
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if let Some(end_tag) = active_env_end {
+            if trimmed.contains(end_tag) {
+                active_env_end = None;
+            }
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if let Some(after_open) = trimmed.strip_prefix("$$") {
+            let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with("$$");
+            if !closed_same_line && !after_open.contains("$$") {
+                in_dollar_block = true;
+            }
+            in_table = false;
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if trimmed.starts_with("\\[") {
+            if !trimmed.contains("\\]") {
+                in_bracket_math = true;
+            }
+            in_table = false;
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        if trimmed.starts_with("\\begin{")
+            && let Some((_, end_tag)) = LATEX_DISPLAY_ENVS
+                .iter()
+                .copied()
+                .find(|(begin, _)| trimmed.starts_with(begin))
+        {
+            if !trimmed.contains(end_tag) {
+                active_env_end = Some(end_tag);
+            }
+            in_table = false;
+            prev_line_start = line_start;
+            prev_line_has_pipe = false;
+            continue;
+        }
+        prev_line_start = line_start;
+        prev_line_has_pipe = !trimmed.is_empty() && trimmed.contains('|');
+    }
+
+    if chunk_start < source.len() {
+        let tail = &source[chunk_start..];
+        if !tail.trim().is_empty() || chunks.is_empty() {
+            chunks.push(tail);
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push(source);
+    }
+    chunks
+}
+
+/// Splits `markdown` into clean ~6 KB top-level chunks and normalizes bare LaTeX math
+/// environments (`\begin{align}...\end{align}`) into `$$...$$` blocks for RaTeX.
+pub(crate) fn chunk_markdown_for_view(markdown: &str) -> Vec<SharedString> {
+    if markdown.trim().is_empty() {
+        return Vec::new();
+    }
+    split_markdown_for_reader(markdown, VIRTUAL_CHUNK_BYTES)
+        .into_iter()
+        .map(|slice| SharedString::from(normalize_latex_environments(slice)))
+        .collect()
+}
+
+/// Wraps bare top-level LaTeX display environments (`\begin{align}`, `\begin{equation}`,
+/// `\begin{gather}`, and their starred forms) in `$$...$$` so NSH's RaTeX math parser
+/// renders them cleanly while leaving fenced code blocks and existing `$$...$$` untouched.
+pub(crate) fn normalize_latex_environments(chunk: &str) -> String {
+    if !chunk.contains("\\begin{") {
+        return chunk.to_owned();
+    }
+    let mut out = String::with_capacity(chunk.len() + 32);
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_dollar_block = false;
+    let mut active_end: Option<&'static str> = None;
+
+    for raw_line in chunk.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+
+        if let Some((fch, flen)) = in_fence {
+            out.push_str(raw_line);
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if active_end.is_none()
+            && !in_dollar_block
+            && let Some(fence) = detect_opening_fence(line)
+        {
+            in_fence = Some(fence);
+            out.push_str(raw_line);
+            continue;
+        }
+        if in_dollar_block {
+            out.push_str(raw_line);
+            if trimmed.ends_with("$$") {
+                in_dollar_block = false;
+            }
+            continue;
+        }
+        if active_end.is_none()
+            && let Some(after_open) = trimmed.strip_prefix("$$")
+        {
+            let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with("$$");
+            if !closed_same_line && !after_open.contains("$$") {
+                in_dollar_block = true;
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+        if let Some(end_tag) = active_end {
+            out.push_str(raw_line);
+            if trimmed.contains(end_tag) {
+                if !raw_line.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("$$\n");
+                active_end = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("\\begin{")
+            && let Some((_, end_tag)) = LATEX_DISPLAY_ENVS
+                .iter()
+                .copied()
+                .find(|(begin, _)| trimmed.starts_with(begin))
+        {
+            out.push_str("$$\n");
+            out.push_str(raw_line);
+            if trimmed.contains(end_tag) {
+                if !raw_line.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("$$\n");
+            } else {
+                active_end = Some(end_tag);
+            }
+            continue;
+        }
+        out.push_str(raw_line);
+    }
+    if active_end.is_some() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("$$\n");
+    }
+    out
+}
+
+fn write_markdown_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_bytes_atomic(path, content.as_bytes())
+}
+
+/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file (`create_new`, `sync_all`,
+/// then rename with brief Windows `PermissionDenied` retries). Never falls back to truncating
+/// `path` in place so disk-full or permission errors preserve existing file contents.
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document");
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5u8 {
+        match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 4 =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&temp);
+    Err(last_err.expect("rename loop exited without error"))
+}
+
+/// Full native Markdown panel mounted inside a pane whenever the active tab is `.md` / `.markdown`.
+pub(crate) fn markdown_panel(state: MarkdownState, reading: Reading) -> impl IntoElement {
+    let live = reading.live();
+    let mode = move || state.mode();
+    // Mount the rope editor lazily on first entry into Edit or Split, then keep both editor and
+    // reader alive inside `h_resizable` panels so toggling Read <-> Split <-> Edit preserves undo
+    // history, caret position, and reader scroll offset.
+    let editor_mounted = signal(untracked(mode) != MarkdownMode::Read);
+    effect(move || {
+        if mode() != MarkdownMode::Read && !untracked(|| editor_mounted.get()) {
+            editor_mounted.set(true);
+        }
+    });
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .overflow_hidden()
+        .bg(move || theme().background)
+        .child(when(
+            move || state.load_error.with(Option::is_some),
+            move || {
+                view().px_4().py_2().bg(move || theme().destructive).child(
+                    text(move || state.load_error.get().unwrap_or_default())
+                        .text_size(px(12.5))
+                        .text_color(move || theme().primary_foreground),
+                )
+            },
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(
+                    h_resizable()
+                        .handle_class("bg-border hover:bg-ring active:bg-ring")
+                        .child(
+                            resizable_panel()
+                                .visible(move || mode() != MarkdownMode::Read)
+                                .min_size(px(220.0))
+                                .child(when(editor_mounted, move || markdown_editor(state, live))),
+                        )
+                        .child(
+                            resizable_panel()
+                                .visible(move || mode() != MarkdownMode::Edit)
+                                .min_size(px(240.0))
+                                .child(markdown_reader(state, reading)),
+                        ),
+                ),
+        )
+}
+
+/// Groups `chunk_count` sections into visual rows for `layout`:
+/// - [`MarkdownLayout::Single`]: 1 section per row (`Ctrl+6`)
+/// - [`MarkdownLayout::Facing`]: 2 side-by-side pages per row (`Ctrl+7`)
+/// - [`MarkdownLayout::Book`]: cover page (`0`) alone, then 2-page facing spreads (`Ctrl+8`)
+/// - [`MarkdownLayout::Grid`]: 3-column multi-page grid (`Ctrl+9`)
+pub(crate) fn layout_rows(chunk_count: usize, layout: MarkdownLayout) -> Vec<Vec<usize>> {
+    if chunk_count == 0 {
+        return Vec::new();
+    }
+    match layout {
+        MarkdownLayout::Single => (0..chunk_count).map(|i| vec![i]).collect(),
+        MarkdownLayout::Facing => (0..chunk_count)
+            .step_by(2)
+            .map(|i| (i..(i + 2).min(chunk_count)).collect())
+            .collect(),
+        MarkdownLayout::Book => {
+            let mut rows = Vec::with_capacity(1 + chunk_count / 2);
+            rows.push(vec![0]);
+            for i in (1..chunk_count).step_by(2) {
+                rows.push((i..(i + 2).min(chunk_count)).collect());
+            }
+            rows
+        }
+        MarkdownLayout::Grid => (0..chunk_count)
+            .step_by(3)
+            .map(|i| (i..(i + 3).min(chunk_count)).collect())
+            .collect(),
+    }
+}
+
+/// CSS text alignment parsed from a user stylesheet for the native Markdown view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CssTextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// Subset of user stylesheet rules (`.css`) applied natively to the Markdown `TextView` reader.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct MarkdownUserCss {
+    pub(crate) body_font: Option<SharedString>,
+    pub(crate) mono_font: Option<SharedString>,
+    pub(crate) body_size_px: Option<f32>,
+    pub(crate) line_height_multiple: Option<f32>,
+    pub(crate) text_color: Option<[u8; 3]>,
+    pub(crate) bg_color: Option<[u8; 3]>,
+    pub(crate) heading_color: Option<[u8; 3]>,
+    pub(crate) body_align: Option<CssTextAlign>,
+    pub(crate) para_align: Option<CssTextAlign>,
+    pub(crate) table_align: Option<CssTextAlign>,
+    pub(crate) max_width_px: Option<f32>,
+    pub(crate) page_margins_pt: ecclesia_core::formats::ReflowMargins,
+}
+
+fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
+    let val = raw.trim().trim_end_matches("!important").trim();
+    if let Some(rgb) = parse_hex(val) {
+        return Some(rgb);
+    }
+    if let Some(short) = val.strip_prefix('#')
+        && short.len() == 3
+        && short.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let b = short.as_bytes();
+        let expanded = format!(
+            "#{}{}{}{}{}{}",
+            b[0] as char, b[0] as char, b[1] as char, b[1] as char, b[2] as char, b[2] as char
+        );
+        return parse_hex(&expanded);
+    }
+    match val.to_ascii_lowercase().as_str() {
+        "black" => Some([0x00, 0x00, 0x00]),
+        "white" => Some([0xff, 0xff, 0xff]),
+        "gray" | "grey" => Some([0x80, 0x80, 0x80]),
+        "navy" => Some([0x00, 0x00, 0x80]),
+        "darkred" => Some([0x8b, 0x00, 0x00]),
+        "darkgreen" => Some([0x00, 0x64, 0x00]),
+        "darkblue" => Some([0x00, 0x00, 0x8b]),
+        "ivory" => Some([0xff, 0xff, 0xf0]),
+        "linen" => Some([0xfa, 0xf0, 0xe6]),
+        "beige" => Some([0xf5, 0xf5, 0xdc]),
+        _ => None,
+    }
+}
+
+fn parse_css_length_px(raw: &str, base_px: f32) -> Option<f32> {
+    let val = raw.trim().trim_end_matches("!important").trim();
+    if let Some(v) = val.strip_suffix("rem").and_then(|n| n.trim().parse::<f32>().ok()) {
+        return (v.is_finite() && v > 0.0).then_some(v * base_px);
+    }
+    if let Some(v) = val.strip_suffix("em").and_then(|n| n.trim().parse::<f32>().ok()) {
+        return (v.is_finite() && v > 0.0).then_some(v * base_px);
+    }
+    if let Some(v) = val.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+        return (v.is_finite() && v > 0.0).then_some(base_px * (v / 100.0));
+    }
+    ecclesia_core::formats::parse_length_to_points(val, ecclesia_core::formats::LengthUnit::Px)
+        .map(|pt| pt * (96.0 / 72.0))
+}
+
+fn parse_css_font_family(raw: &str) -> Option<SharedString> {
+    let val = raw.trim().trim_end_matches("!important").trim();
+    let first = val.split(',').next()?.trim();
+    let unquoted = first.trim_matches(|c| c == '"' || c == '\'').trim();
+    if unquoted.is_empty()
+        || matches!(
+            unquoted.to_ascii_lowercase().as_str(),
+            "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+        )
+    {
+        return None;
+    }
+    Some(SharedString::from(unquoted.to_owned()))
+}
+
+fn parse_css_align(raw: &str) -> Option<CssTextAlign> {
+    match raw
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "left" | "start" => Some(CssTextAlign::Left),
+        "center" => Some(CssTextAlign::Center),
+        "right" | "end" => Some(CssTextAlign::Right),
+        "justify" => Some(CssTextAlign::Justify),
+        _ => None,
+    }
+}
+
+fn parse_css_margin_shorthand(raw: &str, out: &mut ecclesia_core::formats::ReflowMargins) {
+    let cleaned = raw.trim().trim_end_matches("!important").trim();
+    let tokens: Vec<Option<f32>> = cleaned
+        .split_whitespace()
+        .take(4)
+        .map(|tok| {
+            ecclesia_core::formats::parse_margin_to_points(
+                tok,
+                ecclesia_core::formats::LengthUnit::Px,
+            )
+        })
+        .collect();
+    match tokens.as_slice() {
+        [Some(a)] => {
+            out.top_pt = Some(*a);
+            out.right_pt = Some(*a);
+            out.bottom_pt = Some(*a);
+            out.left_pt = Some(*a);
+        }
+        [v, h] => {
+            if v.is_some() {
+                out.top_pt = *v;
+                out.bottom_pt = *v;
+            }
+            if h.is_some() {
+                out.right_pt = *h;
+                out.left_pt = *h;
+            }
+        }
+        [t, h, b] => {
+            if t.is_some() {
+                out.top_pt = *t;
+            }
+            if h.is_some() {
+                out.right_pt = *h;
+                out.left_pt = *h;
+            }
+            if b.is_some() {
+                out.bottom_pt = *b;
+            }
+        }
+        [t, r, b, l] => {
+            if t.is_some() {
+                out.top_pt = *t;
+            }
+            if r.is_some() {
+                out.right_pt = *r;
+            }
+            if b.is_some() {
+                out.bottom_pt = *b;
+            }
+            if l.is_some() {
+                out.left_pt = *l;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses common typography, color, alignment, width, and margin rules from a user `.css` file so
+/// custom stylesheets take immediate visual effect in the native Markdown reader.
+pub(crate) fn parse_markdown_user_css(css: &str) -> MarkdownUserCss {
+    let mut stripped = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        stripped.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
+
+    let mut out = MarkdownUserCss::default();
+    let mut cursor = stripped.as_str();
+    while let Some(open) = cursor.find('{') {
+        let sel_str = cursor[..open].trim();
+        let after_open = &cursor[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        let body = &after_open[..close];
+        cursor = &after_open[close + 1..];
+
+        let selectors: Vec<String> = sel_str
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is_page = selectors.iter().any(|s| s == "@page" || s.starts_with("@page "));
+        let is_body = selectors
+            .iter()
+            .any(|s| matches!(s.as_str(), "body" | "html" | "*" | ":root"));
+        let is_para = selectors
+            .iter()
+            .any(|s| matches!(s.as_str(), "p" | "li" | "blockquote" | "div"));
+        let is_table = selectors
+            .iter()
+            .any(|s| matches!(s.as_str(), "td" | "th" | "table"));
+        let is_code = selectors
+            .iter()
+            .any(|s| matches!(s.as_str(), "code" | "pre" | "pre code" | "tt" | "kbd"));
+        let is_heading = selectors
+            .iter()
+            .any(|s| matches!(s.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"));
+
+        for decl in body.split(';') {
+            let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+                continue;
+            };
+            let prop = raw_prop.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match prop.as_str() {
+                "font-family" => {
+                    if let Some(fam) = parse_css_font_family(val) {
+                        if is_code {
+                            out.mono_font = Some(fam.clone());
+                        }
+                        if is_body || is_para {
+                            out.body_font = Some(fam);
+                        }
+                    }
+                }
+                "font-size" if is_body || is_para => {
+                    if let Some(px_val) = parse_css_length_px(val, 16.0) {
+                        out.body_size_px = Some(px_val.clamp(10.0, 48.0));
+                    }
+                }
+                "line-height" if is_body || is_para => {
+                    let cleaned = val.trim_end_matches("!important").trim();
+                    if let Ok(mult) = cleaned.parse::<f32>()
+                        && mult.is_finite()
+                        && (1.0..=3.0).contains(&mult)
+                    {
+                        out.line_height_multiple = Some(mult);
+                    }
+                }
+                "color" => {
+                    if let Some(rgb) = parse_css_color(val) {
+                        if is_heading {
+                            out.heading_color = Some(rgb);
+                        }
+                        if is_body || is_para {
+                            out.text_color = Some(rgb);
+                        }
+                    }
+                }
+                "background-color" | "background" if is_body => {
+                    if let Some(rgb) = parse_css_color(val) {
+                        out.bg_color = Some(rgb);
+                    }
+                }
+                "text-align" => {
+                    if let Some(align) = parse_css_align(val) {
+                        if is_body {
+                            out.body_align = Some(align);
+                        }
+                        if is_para {
+                            out.para_align = Some(align);
+                        }
+                        if is_table {
+                            out.table_align = Some(align);
+                        }
+                    }
+                }
+                "max-width" if is_body || is_para => {
+                    if let Some(mw) = parse_css_length_px(val, 16.0) {
+                        out.max_width_px = Some(mw.clamp(320.0, 2400.0));
+                    }
+                }
+                "margin" if is_page || is_body => {
+                    parse_css_margin_shorthand(val, &mut out.page_margins_pt);
+                }
+                "margin-top" if is_page || is_body => {
+                    let cleaned = val.trim_end_matches("!important").trim();
+                    if let Some(pt) = ecclesia_core::formats::parse_margin_to_points(
+                        cleaned,
+                        ecclesia_core::formats::LengthUnit::Px,
+                    ) {
+                        out.page_margins_pt.top_pt = Some(pt);
+                    }
+                }
+                "margin-right" if is_page || is_body => {
+                    let cleaned = val.trim_end_matches("!important").trim();
+                    if let Some(pt) = ecclesia_core::formats::parse_margin_to_points(
+                        cleaned,
+                        ecclesia_core::formats::LengthUnit::Px,
+                    ) {
+                        out.page_margins_pt.right_pt = Some(pt);
+                    }
+                }
+                "margin-bottom" if is_page || is_body => {
+                    let cleaned = val.trim_end_matches("!important").trim();
+                    if let Some(pt) = ecclesia_core::formats::parse_margin_to_points(
+                        cleaned,
+                        ecclesia_core::formats::LengthUnit::Px,
+                    ) {
+                        out.page_margins_pt.bottom_pt = Some(pt);
+                    }
+                }
+                "margin-left" if is_page || is_body => {
+                    let cleaned = val.trim_end_matches("!important").trim();
+                    if let Some(pt) = ecclesia_core::formats::parse_margin_to_points(
+                        cleaned,
+                        ecclesia_core::formats::LengthUnit::Px,
+                    ) {
+                        out.page_margins_pt.left_pt = Some(pt);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Inserts Unicode soft hyphens (`\u{00AD}`) into Markdown prose words using MuPDF's Typst-parity
+/// Liang-Knuth hyphenator while leaving code blocks, inline code, LaTeX math, HTML tags, URLs,
+/// link targets, headings, and table separators untouched.
+pub(crate) fn hyphenate_markdown_prose(chunk: &str) -> String {
+    let mut out = String::with_capacity(chunk.len() + chunk.len() / 8);
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_dollar_block = false;
+    let mut in_bracket_math = false;
+    let mut active_env_end: Option<&'static str> = None;
+
+    for raw_line in chunk.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let line_ending = &raw_line[line.len()..];
+        let trimmed = line.trim();
+
+        if let Some((fch, flen)) = in_fence {
+            out.push_str(raw_line);
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if !in_dollar_block
+            && !in_bracket_math
+            && active_env_end.is_none()
+            && let Some(fence) = detect_opening_fence(line)
+        {
+            in_fence = Some(fence);
+            out.push_str(raw_line);
+            continue;
+        }
+        if in_dollar_block {
+            out.push_str(raw_line);
+            if trimmed == "$$" || trimmed.ends_with("$$") {
+                in_dollar_block = false;
+            }
+            continue;
+        }
+        if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
+            in_dollar_block = true;
+            out.push_str(raw_line);
+            continue;
+        }
+        if in_bracket_math {
+            out.push_str(raw_line);
+            if trimmed.contains("\\]") {
+                in_bracket_math = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("\\[") && !trimmed.contains("\\]") {
+            in_bracket_math = true;
+            out.push_str(raw_line);
+            continue;
+        }
+        if let Some(end_tag) = active_env_end {
+            out.push_str(raw_line);
+            if trimmed.contains(end_tag) {
+                active_env_end = None;
+            }
+            continue;
+        }
+        if let Some(&(_, end_tag)) = LATEX_DISPLAY_ENVS
+            .iter()
+            .find(|&&(open, _)| trimmed.starts_with(open))
+        {
+            if !trimmed.contains(end_tag) {
+                active_env_end = Some(end_tag);
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+
+        let is_heading = trimmed.starts_with('#')
+            && trimmed
+                .trim_start_matches('#')
+                .starts_with(char::is_whitespace);
+        if is_heading || is_gfm_table_separator(trimmed) || is_thematic_break(trimmed) {
+            out.push_str(raw_line);
+            continue;
+        }
+
+        hyphenate_inline_markdown_line(line, &mut out);
+        out.push_str(line_ending);
+    }
+    out
+}
+
+fn hyphenate_inline_markdown_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let rest = &line[i..];
+
+        // Inline code spans: match exact backtick run length.
+        if bytes[i] == b'`' {
+            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let after_open = i + tick_count;
+            let mut j = after_open;
+            let mut found_end = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                    if run == tick_count {
+                        found_end = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            let end = found_end.unwrap_or(len);
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Inline math `$...$` or `$$...$$`.
+        if bytes[i] == b'$' {
+            let delim_len = if i + 1 < len && bytes[i + 1] == b'$' {
+                2
+            } else {
+                1
+            };
+            let delim = &line[i..i + delim_len];
+            if let Some(rel) = line[i + delim_len..].find(delim) {
+                let end = i + delim_len + rel + delim_len;
+                out.push_str(&line[i..end]);
+                i = end;
+            } else {
+                out.push_str(delim);
+                i += delim_len;
+            }
+            continue;
+        }
+
+        // Inline LaTeX `\(...\)`, `\[...\]`, or backslash command `\cmd`.
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'('
+                && let Some(rel) = line[i + 2..].find("\\)")
+            {
+                let end = i + 2 + rel + 2;
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            if next == b'['
+                && let Some(rel) = line[i + 2..].find("\\]")
+            {
+                let end = i + 2 + rel + 2;
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            let mut j = i + 1;
+            if bytes[j].is_ascii_alphabetic() {
+                while j < len && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+            } else {
+                j += line[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str(&line[i..j]);
+            i = j;
+            continue;
+        }
+
+        // Markdown link/image destination `](...)`.
+        if bytes[i] == b']' && i + 1 < len && bytes[i + 1] == b'(' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < len && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push_str(&line[i..j]);
+            i = j;
+            continue;
+        }
+
+        // HTML tags or autolinks `<...>`.
+        if bytes[i] == b'<'
+            && let Some(rel) = line[i + 1..].find('>')
+        {
+            let end = i + 1 + rel + 1;
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Bare URLs.
+        if rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.starts_with("mailto:")
+            || rest.starts_with("ftp://")
+        {
+            let mut j = i;
+            while j < len && !bytes[j].is_ascii_whitespace() && !matches!(bytes[j], b')' | b']' | b'>') {
+                j += 1;
+            }
+            out.push_str(&line[i..j]);
+            i = j;
+            continue;
+        }
+
+        // Plain ASCII alphabetic prose word.
+        if bytes[i].is_ascii_alphabetic() {
+            let prev_is_ident = i > 0 && (bytes[i - 1] == b'_' || bytes[i - 1].is_ascii_digit());
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let next_is_ident = j < len && (bytes[j] == b'_' || bytes[j].is_ascii_digit());
+            let word = &line[i..j];
+            let all_caps = word.bytes().all(|b| b.is_ascii_uppercase());
+            if word.len() >= 5 && !prev_is_ident && !next_is_ident && !all_caps {
+                out.push_str(&ecclesia_mupdf::hyphenate_word(word));
+            } else {
+                out.push_str(word);
+            }
+            i = j;
+            continue;
+        }
+
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn apply_text_align(s: StyleRefinement, align: Option<CssTextAlign>) -> StyleRefinement {
+    match align {
+        Some(CssTextAlign::Left) => s.text_left(),
+        Some(CssTextAlign::Center) => s.text_center(),
+        Some(CssTextAlign::Right) => s.text_right(),
+        Some(CssTextAlign::Justify) => s.text_justify(),
+        None => s,
+    }
+}
+
+fn chunk_table_column_count(chunk: &str) -> usize {
+    markdown_table_grid_tracks(chunk)
+        .map_or(0, |tracks| tracks.matches("minmax(").count())
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        let (from, to) = (f32::from(a[i]), f32::from(b[i]));
+        (from + (to - from) * t).round().clamp(0.0, 255.0) as u8
+    })
+}
+
+fn rgb_to_hsla(c: [u8; 3]) -> Hsla {
+    let value = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+    Hsla::from(rgb(value))
+}
+
+/// Wraps an explicit RGB color as a single-polarity `AdaptiveColor` so outer app `color_scheme`
+/// changes never invert colors that belong to the Markdown paper surface.
+fn rgb_to_adaptive(c: [u8; 3]) -> AdaptiveColor {
+    AdaptiveColor::from(rgb_to_hsla(c))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeTokenKind {
+    Comment,
+    StringLit,
+    Number,
+    Keyword,
+    TypeName,
+    Function,
+}
+
+/// Complete surface-derived color system for the native Markdown reader.
+///
+/// Every token (links, list markers, blockquotes, borders, code blocks, tables, alerts, task
+/// checkboxes, and cross-polarity syntax highlights) is derived strictly from the active Markdown
+/// paper and ink so cross-polarity combinations (such as a dark App theme with a light Reading
+/// theme, or a light App theme with a dark Reading theme) remain fully legible and WCAG AA safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkdownSurfacePalette {
+    pub(crate) is_dark: bool,
+    pub(crate) paper: [u8; 3],
+    pub(crate) ink: [u8; 3],
+    pub(crate) heading_ink: [u8; 3],
+    pub(crate) muted_ink: [u8; 3],
+    pub(crate) blockquote_ink: [u8; 3],
+    pub(crate) link: [u8; 3],
+    pub(crate) on_link: [u8; 3],
+    pub(crate) surface_muted: [u8; 3],
+    pub(crate) code_pill_bg: [u8; 3],
+    pub(crate) border: [u8; 3],
+    pub(crate) strong_border: [u8; 3],
+    pub(crate) sheet_backdrop: [u8; 3],
+    pub(crate) highlight_bg: [u8; 3],
+    pub(crate) alert_note: [u8; 3],
+    pub(crate) alert_tip: [u8; 3],
+    pub(crate) alert_important: [u8; 3],
+    pub(crate) alert_warning: [u8; 3],
+    pub(crate) alert_caution: [u8; 3],
+    pub(crate) syntax_comment: [u8; 3],
+    pub(crate) syntax_string: [u8; 3],
+    pub(crate) syntax_number: [u8; 3],
+    pub(crate) syntax_keyword: [u8; 3],
+    pub(crate) syntax_type: [u8; 3],
+    pub(crate) syntax_function: [u8; 3],
+}
+
+impl MarkdownSurfacePalette {
+    pub(crate) fn from_paper_ink(
+        paper: [u8; 3],
+        ink: [u8; 3],
+        explicit_link: Option<[u8; 3]>,
+        heading_override: Option<[u8; 3]>,
+    ) -> Self {
+        let is_dark = rgb_is_dark(paper);
+        let lift_dark = |c: [u8; 3], min_ch: u8| -> [u8; 3] {
+            if is_dark {
+                [c[0].max(min_ch), c[1].max(min_ch), c[2].max(min_ch)]
+            } else {
+                c
+            }
+        };
+
+        let surface_muted = if is_dark {
+            lift_dark(mix_rgb(paper, ink, 0.065), 20)
+        } else {
+            mix_rgb(paper, ink, 0.045)
+        };
+        let code_pill_bg = if is_dark {
+            lift_dark(mix_rgb(paper, ink, 0.10), 26)
+        } else {
+            mix_rgb(paper, ink, 0.075)
+        };
+        let border = if is_dark {
+            lift_dark(mix_rgb(paper, ink, 0.20), 42)
+        } else {
+            mix_rgb(paper, ink, 0.16)
+        };
+        let strong_border = if is_dark {
+            lift_dark(mix_rgb(paper, ink, 0.28), 58)
+        } else {
+            mix_rgb(paper, ink, 0.24)
+        };
+
+        let muted_ink =
+            crate::theme::readable(mix_rgb(ink, paper, 0.30), &[paper, surface_muted], ink);
+        let blockquote_ink = crate::theme::readable(mix_rgb(ink, paper, 0.18), &[paper], ink);
+
+        let raw_link = explicit_link.unwrap_or(if is_dark {
+            [0x8a, 0xb4, 0xf8]
+        } else {
+            [0x09, 0x69, 0xda]
+        });
+        let link = crate::theme::readable(raw_link, &[paper, surface_muted], ink);
+        let on_link = if wcag_contrast(link, [0xff, 0xff, 0xff])
+            >= wcag_contrast(link, [0x11, 0x11, 0x11])
+        {
+            [0xff, 0xff, 0xff]
+        } else {
+            [0x11, 0x11, 0x11]
+        };
+
+        let heading_ink =
+            heading_override.map_or(ink, |c| crate::theme::readable(c, &[paper], ink));
+
+        let sheet_backdrop = if is_dark {
+            if paper[0].max(paper[1]).max(paper[2]) < 20 {
+                [18, 18, 18]
+            } else {
+                mix_rgb(paper, [0, 0, 0], 0.28)
+            }
+        } else {
+            mix_rgb(paper, ink, 0.075)
+        };
+
+        let highlight_bg = if is_dark {
+            [0xa1, 0x62, 0x07]
+        } else {
+            [0xfd, 0xe0, 0x47]
+        };
+
+        let (raw_note, raw_tip, raw_important, raw_warning, raw_caution) = if is_dark {
+            (
+                [0x58, 0xa6, 0xff],
+                [0x3f, 0xb9, 0x50],
+                [0xb3, 0x92, 0xf0],
+                [0xe3, 0xb3, 0x41],
+                [0xf8, 0x51, 0x49],
+            )
+        } else {
+            (
+                [0x09, 0x69, 0xda],
+                [0x1a, 0x7f, 0x37],
+                [0x82, 0x50, 0xdf],
+                [0x9a, 0x67, 0x00],
+                [0xcf, 0x22, 0x2e],
+            )
+        };
+        let alert_note = crate::theme::readable(raw_note, &[paper], ink);
+        let alert_tip = crate::theme::readable(raw_tip, &[paper], ink);
+        let alert_important = crate::theme::readable(raw_important, &[paper], ink);
+        let alert_warning = crate::theme::readable(raw_warning, &[paper], ink);
+        let alert_caution = crate::theme::readable(raw_caution, &[paper], ink);
+
+        let (raw_comment, raw_string, raw_number, raw_keyword, raw_type, raw_function) = if is_dark
+        {
+            (
+                [0x8b, 0x94, 0x9e],
+                [0xa5, 0xd6, 0xff],
+                [0x79, 0xc0, 0xff],
+                [0xff, 0x7b, 0x72],
+                [0xd2, 0xa8, 0xff],
+                [0xff, 0xa6, 0x57],
+            )
+        } else {
+            (
+                [0x57, 0x60, 0x6a],
+                [0x0a, 0x30, 0x69],
+                [0x05, 0x50, 0xae],
+                [0xcf, 0x22, 0x2e],
+                [0x82, 0x50, 0xdf],
+                [0x95, 0x38, 0x00],
+            )
+        };
+        let syntax_comment = crate::theme::readable(raw_comment, &[surface_muted], ink);
+        let syntax_string = crate::theme::readable(raw_string, &[surface_muted], ink);
+        let syntax_number = crate::theme::readable(raw_number, &[surface_muted], ink);
+        let syntax_keyword = crate::theme::readable(raw_keyword, &[surface_muted], ink);
+        let syntax_type = crate::theme::readable(raw_type, &[surface_muted], ink);
+        let syntax_function = crate::theme::readable(raw_function, &[surface_muted], ink);
+
+        Self {
+            is_dark,
+            paper,
+            ink,
+            heading_ink,
+            muted_ink,
+            blockquote_ink,
+            link,
+            on_link,
+            surface_muted,
+            code_pill_bg,
+            border,
+            strong_border,
+            sheet_backdrop,
+            highlight_bg,
+            alert_note,
+            alert_tip,
+            alert_important,
+            alert_warning,
+            alert_caution,
+            syntax_comment,
+            syntax_string,
+            syntax_number,
+            syntax_keyword,
+            syntax_type,
+            syntax_function,
+        }
+    }
+
+    fn paper_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.paper)
+    }
+
+    fn ink_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.ink)
+    }
+
+    fn heading_ink_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.heading_ink)
+    }
+
+    fn muted_ink_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.muted_ink)
+    }
+
+    fn blockquote_ink_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.blockquote_ink)
+    }
+
+    fn link_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.link)
+    }
+
+    fn link_underline_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.link).opacity(0.45)
+    }
+
+    fn on_link_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.on_link)
+    }
+
+    fn surface_muted_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.surface_muted)
+    }
+
+    fn code_pill_bg_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.code_pill_bg)
+    }
+
+    fn border_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.border)
+    }
+
+    fn strong_border_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.strong_border)
+    }
+
+    fn sheet_backdrop_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.sheet_backdrop)
+    }
+
+    fn highlight_bg_color(self) -> AdaptiveColor {
+        rgb_to_adaptive(self.highlight_bg).opacity(if self.is_dark { 0.42 } else { 0.40 })
+    }
+
+    fn alert_border_color(self, accent: [u8; 3]) -> AdaptiveColor {
+        rgb_to_adaptive(accent).opacity(if self.is_dark { 0.40 } else { 0.32 })
+    }
+
+    fn alert_bg_color(self, accent: [u8; 3]) -> AdaptiveColor {
+        rgb_to_adaptive(accent).opacity(if self.is_dark { 0.12 } else { 0.08 })
+    }
+
+    pub(crate) fn syntax_rgb(self, kind: CodeTokenKind) -> [u8; 3] {
+        match kind {
+            CodeTokenKind::Comment => self.syntax_comment,
+            CodeTokenKind::StringLit => self.syntax_string,
+            CodeTokenKind::Number => self.syntax_number,
+            CodeTokenKind::Keyword => self.syntax_keyword,
+            CodeTokenKind::TypeName => self.syntax_type,
+            CodeTokenKind::Function => self.syntax_function,
+        }
+    }
+
+    fn syntax_color(self, kind: CodeTokenKind) -> AdaptiveColor {
+        rgb_to_adaptive(self.syntax_rgb(kind))
+    }
+}
+
+fn is_hash_comment_lang(lang: &str) -> bool {
+    matches!(
+        lang,
+        "py" | "python"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "shell"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "rb"
+            | "ruby"
+            | "r"
+            | "perl"
+            | "makefile"
+            | "dockerfile"
+            | "ps1"
+            | "powershell"
+            | "ini"
+            | "conf"
+    )
+}
+
+fn is_dash_comment_lang(lang: &str) -> bool {
+    matches!(lang, "sql" | "lua" | "hs" | "haskell")
+}
+
+fn is_code_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "crate"
+            | "def"
+            | "default"
+            | "del"
+            | "do"
+            | "dyn"
+            | "elif"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "extern"
+            | "false"
+            | "finally"
+            | "fn"
+            | "for"
+            | "from"
+            | "func"
+            | "function"
+            | "go"
+            | "if"
+            | "impl"
+            | "import"
+            | "in"
+            | "interface"
+            | "is"
+            | "lambda"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "new"
+            | "nil"
+            | "none"
+            | "not"
+            | "null"
+            | "or"
+            | "package"
+            | "pass"
+            | "private"
+            | "protected"
+            | "pub"
+            | "public"
+            | "raise"
+            | "ref"
+            | "return"
+            | "self"
+            | "static"
+            | "struct"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "typeof"
+            | "unsafe"
+            | "use"
+            | "var"
+            | "void"
+            | "where"
+            | "while"
+            | "with"
+            | "yield"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "JOIN"
+            | "ORDER"
+            | "GROUP"
+            | "BY"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "None"
+            | "True"
+            | "False"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "Self"
+    )
+}
+
+/// Lightweight lexical tokenizer used only when the Markdown paper polarity differs from the app's
+/// global `color_scheme` (where NSH's built-in syntect palette would render inverted colors).
+pub(crate) fn tokenize_code_for_highlight(
+    source: &str,
+    language: Option<&str>,
+) -> Vec<(Range<usize>, CodeTokenKind)> {
+    let lang = language
+        .map(|l| l.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lang.is_empty() || matches!(lang.as_str(), "text" | "txt" | "plain" | "plaintext") {
+        return Vec::new();
+    }
+    let hash_comments = is_hash_comment_lang(&lang);
+    let dash_comments = is_dash_comment_lang(&lang);
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment (`//`, `#`, or `--`).
+        if (b == b'/' && i + 1 < len && bytes[i + 1] == b'/')
+            || (hash_comments && b == b'#')
+            || (dash_comments && b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+        {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push((start..i, CodeTokenKind::Comment));
+            continue;
+        }
+        // Block comment (`/* ... */`).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push((start..i, CodeTokenKind::Comment));
+            continue;
+        }
+        // Quoted string literal (`"..."`, `'...'`, `` `...` ``).
+        if b == b'"' || b == b'\'' || b == b'`' {
+            // Skip Rust lifetime tokens like `'a` or `'static`.
+            if b == b'\''
+                && i + 1 < len
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                && (i + 2 >= len || bytes[i + 2] != b'\'')
+            {
+                i += 1;
+                continue;
+            }
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if quote != b'`' && bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            out.push((start..i, CodeTokenKind::StringLit));
+            continue;
+        }
+        // Numeric literal.
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            out.push((start..i, CodeTokenKind::Number));
+            continue;
+        }
+        // Identifier / keyword / type / function call.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &source[start..i];
+            if is_code_keyword(word) {
+                out.push((start..i, CodeTokenKind::Keyword));
+            } else if i < len && bytes[i] == b'(' {
+                out.push((start..i, CodeTokenKind::Function));
+            } else if b.is_ascii_uppercase()
+                && word.bytes().any(|c| c.is_ascii_lowercase())
+            {
+                out.push((start..i, CodeTokenKind::TypeName));
+            }
+            continue;
+        }
+        // Advance to next UTF-8 char boundary.
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn cross_polarity_code_highlighter(
+    surface_palette: Memo<MarkdownSurfacePalette>,
+) -> CodeHighlighter {
+    CodeHighlighter::new(move |code| {
+        tokenize_code_for_highlight(code.code.as_str(), code.language.as_deref())
+            .into_iter()
+            .map(|(range, kind)| {
+                let style = StyleRefinement::default()
+                    .text_color(move || surface_palette.get().syntax_color(kind));
+                (range, style)
+            })
+            .collect()
+    })
+}
+
+/// Virtualized native Markdown reader using NSH `virtual_list` + `TextView` (RaTeX math).
+fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
+    let live = reading.live();
+    let user_css = computed(move || {
+        reading
+            .read_custom_css()
+            .map(|css| parse_markdown_user_css(&css))
+            .unwrap_or_default()
+    });
+    let typography_flags = computed(move || {
+        live.read(|s| {
+            (
+                s.flag(MARKDOWN_JUSTIFY_DOCUMENT).unwrap_or(false),
+                s.flag(MARKDOWN_JUSTIFY_PARAGRAPHS).unwrap_or(false),
+                s.flag(MARKDOWN_JUSTIFY_TABLES).unwrap_or(false),
+                s.flag(MARKDOWN_HYPHENATE).unwrap_or(false),
+                s.flag(MARKDOWN_LANDSCAPE_WIDE_TABLES).unwrap_or(false),
+            )
+        })
+    });
+    let md_margins = computed(move || reading.markdown_margins());
+
+    let surface_palette = computed(move || {
+        let base = reading.markdown_palette();
+        let css = user_css.get();
+        let paper = css.bg_color.unwrap_or(base.paper);
+        let ink = css.text_color.unwrap_or(base.ink);
+        let explicit_link = if css.bg_color.is_some() {
+            None
+        } else {
+            base.link
+        };
+        MarkdownSurfacePalette::from_paper_ink(paper, ink, explicit_link, css.heading_color)
+    });
+    let paper_bg = move || surface_palette.get().paper_color();
+    let ink_fg = move || surface_palette.get().ink_color();
+    let heading_fg = move || surface_palette.get().heading_ink_color();
+    let muted_fg = move || surface_palette.get().muted_ink_color();
+    let blockquote_fg = move || surface_palette.get().blockquote_ink_color();
+    let link_fg = move || surface_palette.get().link_color();
+    let link_underline_fg = move || surface_palette.get().link_underline_color();
+    let on_link_fg = move || surface_palette.get().on_link_color();
+    let surface_muted_bg = move || surface_palette.get().surface_muted_color();
+    let code_pill_bg = move || surface_palette.get().code_pill_bg_color();
+    let border_col = move || surface_palette.get().border_color();
+    let strong_border_col = move || surface_palette.get().strong_border_color();
+    let highlight_bg = move || surface_palette.get().highlight_bg_color();
+    let cross_polarity_code = computed(move || {
+        let app_scheme_is_dark = rgb_is_dark(crate::theme::rgb(AdaptiveColor::rgb(
+            0xffffff, 0x000000,
+        )));
+        let paper_is_dark = surface_palette.with(|p| p.is_dark);
+        paper_is_dark != app_scheme_is_dark
+    });
+    let body_font_px = move || {
+        // Keep Markdown document typography independent of the UI font-size scale so changing UI font
+        // size scales interface chrome without distorting explicit document point sizes.
+        let ui_scale = nsh_core::prelude::font_scale().max(0.25);
+        if let Some(css_px) = user_css.with(|c| c.body_size_px) {
+            return css_px / ui_scale;
+        }
+        let pt = clamp_markdown_font_size(live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        // Convert typographic points (72 pt/in) to 96-DPI logical pixels for crisp screen reading.
+        (pt * (96.0 / 72.0)) / ui_scale
+    };
+    let body_font_size = move || px(body_font_px());
+    let mono_font_px = move || {
+        if let Some(raw) = live
+            .read(|s| s.number(REFLOW_MONO_FONT_SIZE))
+            .filter(|v| v.is_finite())
+        {
+            let ui_scale = nsh_core::prelude::font_scale().max(0.25);
+            return (clamp_mono_font_size(raw) * (96.0 / 72.0)) / ui_scale;
+        }
+        body_font_px() * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
+    };
+    let mono_font_size = move || px(mono_font_px());
+    let table_font_size = move || px((body_font_px() * (14.0 / 15.0)).max(9.0));
+    let table_header_font_size = move || px((body_font_px() * (13.5 / 15.0)).max(9.0));
+    let small_font_size = move || px((body_font_px() * (13.0 / 15.0)).max(9.0));
+    let h1_font_size = move || px((body_font_px() * 1.80).max(14.0));
+    let h2_font_size = move || px((body_font_px() * 1.33).max(12.0));
+    let h3_font_size = move || px((body_font_px() * 1.13).max(11.0));
+    let body_line_height = move || {
+        LineHeight::Multiple(user_css.with(|c| c.line_height_multiple).unwrap_or(1.65))
+    };
+    let body_font_family = move || {
+        if let Some(fam) = user_css.with(|c| c.body_font.clone()) {
+            return Some(fam);
+        }
+        live.read(|s| {
+            s.text(MARKDOWN_PREVIEW_FONT_FAMILY)
+                .or_else(|| s.text(REFLOW_FONT_FAMILY))
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| SharedString::from(f.to_owned()))
+        })
+    };
+    let mono_font_family = move || {
+        if let Some(fam) = user_css.with(|c| c.mono_font.clone()) {
+            return Some(fam);
+        }
+        live.read(|s| {
+            s.text(REFLOW_MONO_FONT_FAMILY)
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| SharedString::from(f.to_owned()))
+        })
+    };
+    // Memoize font families and typography settings so unrelated settings changes never remount
+    // `virtual_list` or reset scroll position.
+    let font_families = computed(move || (body_font_family(), mono_font_family()));
+    // Reactive closure (not a static `SharedString`) so it runs AFTER NSH `TextView`'s built-in
+    // reactive `mono_font` binding on `CodeBlockCode`, `Code`, and `Keyboard` and always wins.
+    let mono_font_for_parts = move || {
+        font_families
+            .get()
+            .1
+            .or_else(|| theme().font_mono.clone())
+            .unwrap_or_else(|| SharedString::from("monospace"))
+    };
+    let parts = TextViewParts::new()
+        .part(TextViewPart::Root, move |s| {
+            let (justify_doc, _, _, _, _) = typography_flags.get();
+            let css = user_css.get();
+            let mut s = s
+                .text_size(body_font_size)
+                .line_height(body_line_height)
+                .text_color(ink_fg);
+            if let Some(family) = font_families.get().0 {
+                s = s.font_family(move || family.clone());
+            }
+            let align = if justify_doc {
+                Some(CssTextAlign::Justify)
+            } else {
+                css.body_align
+            };
+            apply_text_align(s, align)
+        })
+        .part(TextViewPart::Paragraph, move |s| {
+            let (justify_doc, justify_para, _, _, _) = typography_flags.get();
+            let align = if justify_doc || justify_para {
+                Some(CssTextAlign::Justify)
+            } else {
+                user_css.with(|c| c.para_align)
+            };
+            apply_text_align(s, align)
+        })
+        .part(TextViewPart::ListItemContent, move |s| {
+            let (justify_doc, justify_para, _, _, _) = typography_flags.get();
+            let align = if justify_doc || justify_para {
+                Some(CssTextAlign::Justify)
+            } else {
+                user_css.with(|c| c.para_align)
+            };
+            apply_text_align(s, align)
+        })
+        .part(TextViewPart::ListMarker, move |s| s.text_color(muted_fg))
+        .part(TextViewPart::TaskMarker, move |s| {
+            s.border_color(muted_fg)
+        })
+        .part(TextViewPart::TaskMarkerChecked, move |s| {
+            s.bg(link_fg)
+                .border_color(link_fg)
+                .text_color(on_link_fg)
+        })
+        .part(TextViewPart::Blockquote, move |s| {
+            let (justify_doc, justify_para, _, _, _) = typography_flags.get();
+            let align = if justify_doc || justify_para {
+                Some(CssTextAlign::Justify)
+            } else {
+                user_css.with(|c| c.para_align)
+            };
+            apply_text_align(
+                s.text_color(blockquote_fg).border_color(strong_border_col),
+                align,
+            )
+        })
+        .part(TextViewPart::Alert, move |s| s.text_color(ink_fg))
+        .part(TextViewPart::AlertNote, move |s| {
+            s.border_color(move || {
+                let p = surface_palette.get();
+                p.alert_border_color(p.alert_note)
+            })
+            .bg(move || {
+                let p = surface_palette.get();
+                p.alert_bg_color(p.alert_note)
+            })
+        })
+        .part(TextViewPart::AlertTip, move |s| {
+            s.border_color(move || {
+                let p = surface_palette.get();
+                p.alert_border_color(p.alert_tip)
+            })
+            .bg(move || {
+                let p = surface_palette.get();
+                p.alert_bg_color(p.alert_tip)
+            })
+        })
+        .part(TextViewPart::AlertImportant, move |s| {
+            s.border_color(move || {
+                let p = surface_palette.get();
+                p.alert_border_color(p.alert_important)
+            })
+            .bg(move || {
+                let p = surface_palette.get();
+                p.alert_bg_color(p.alert_important)
+            })
+        })
+        .part(TextViewPart::AlertWarning, move |s| {
+            s.border_color(move || {
+                let p = surface_palette.get();
+                p.alert_border_color(p.alert_warning)
+            })
+            .bg(move || {
+                let p = surface_palette.get();
+                p.alert_bg_color(p.alert_warning)
+            })
+        })
+        .part(TextViewPart::AlertCaution, move |s| {
+            s.border_color(move || {
+                let p = surface_palette.get();
+                p.alert_border_color(p.alert_caution)
+            })
+            .bg(move || {
+                let p = surface_palette.get();
+                p.alert_bg_color(p.alert_caution)
+            })
+        })
+        .part(TextViewPart::Rule, move |s| {
+            s.border_color(strong_border_col)
+        })
+        .part(TextViewPart::Link, move |s| {
+            s.text_color(link_fg)
+                .text_decoration_color(link_underline_fg)
+        })
+        .part(TextViewPart::FootnoteReference, move |s| {
+            s.text_color(link_fg)
+        })
+        .part(TextViewPart::FootnoteLabel, move |s| s.text_color(muted_fg))
+        .part(TextViewPart::Highlight, move |s| s.bg(highlight_bg))
+        .part(TextViewPart::Table, move |s| {
+            s.text_size(table_font_size)
+                .line_height(LineHeight::Multiple(1.55))
+        })
+        .part(TextViewPart::TableGrid, move |s| s.border_color(border_col))
+        .part(TextViewPart::TableHead, move |s| s.bg(surface_muted_bg))
+        .part(TextViewPart::TableCell, move |s| {
+            let (justify_doc, _, justify_tables, _, _) = typography_flags.get();
+            let align = if justify_doc || justify_tables {
+                Some(CssTextAlign::Justify)
+            } else {
+                user_css.with(|c| c.table_align)
+            };
+            apply_text_align(
+                s.border_color(border_col)
+                    .text_color(ink_fg)
+                    .text_size(table_font_size)
+                    .line_height(LineHeight::Multiple(1.55)),
+                align,
+            )
+        })
+        .part(TextViewPart::TableHeaderCell, move |s| {
+            let (justify_doc, _, justify_tables, _, _) = typography_flags.get();
+            let align = if justify_doc || justify_tables {
+                Some(CssTextAlign::Justify)
+            } else {
+                user_css.with(|c| c.table_align)
+            };
+            apply_text_align(
+                s.border_color(border_col)
+                    .text_color(muted_fg)
+                    .text_size(table_header_font_size)
+                    .line_height(LineHeight::Multiple(1.45)),
+                align,
+            )
+        })
+        .part(TextViewPart::Heading, move |s| s.text_color(heading_fg))
+        .part(TextViewPart::Heading1, move |s| {
+            s.text_size(h1_font_size)
+                .line_height(LineHeight::Multiple(1.25))
+        })
+        .part(TextViewPart::Heading2, move |s| {
+            s.text_size(h2_font_size)
+                .line_height(LineHeight::Multiple(1.35))
+        })
+        .part(TextViewPart::Heading3, move |s| {
+            s.text_size(h3_font_size)
+                .line_height(LineHeight::Multiple(1.35))
+        })
+        .part(TextViewPart::Heading4, move |s| {
+            s.text_size(body_font_size)
+                .line_height(LineHeight::Multiple(1.35))
+        })
+        .part(TextViewPart::Heading5, move |s| {
+            s.text_size(body_font_size)
+                .line_height(LineHeight::Multiple(1.35))
+        })
+        .part(TextViewPart::Heading6, move |s| {
+            s.text_size(body_font_size)
+                .line_height(LineHeight::Multiple(1.35))
+        })
+        .part(TextViewPart::CodeBlock, move |s| {
+            s.bg(surface_muted_bg)
+                .border_color(border_col)
+                .text_size(mono_font_size)
+                .line_height(LineHeight::Multiple(1.6))
+                .font_family(mono_font_for_parts)
+        })
+        .part(TextViewPart::CodeBlockCode, move |s| {
+            s.text_left()
+                .text_color(ink_fg)
+                .text_size(mono_font_size)
+                .line_height(LineHeight::Multiple(1.6))
+                .font_family(mono_font_for_parts)
+        })
+        .part(TextViewPart::Code, move |s| {
+            s.text_left()
+                .bg(code_pill_bg)
+                .text_color(ink_fg)
+                .text_size(mono_font_size)
+                .font_family(mono_font_for_parts)
+        })
+        .part(TextViewPart::Keyboard, move |s| {
+            s.bg(code_pill_bg)
+                .text_color(ink_fg)
+                .text_size(mono_font_size)
+                .font_family(mono_font_for_parts)
+        })
+        .part(TextViewPart::Summary, move |s| s.text_color(ink_fg))
+        .part(TextViewPart::SummaryMarker, move |s| {
+            s.text_color(muted_fg)
+        })
+        .part(TextViewPart::MathBlock, move |s| s.text_color(ink_fg))
+        .part(TextViewPart::Footnotes, move |s| {
+            s.text_color(muted_fg)
+                .text_size(small_font_size)
+                .line_height(LineHeight::Multiple(1.6))
+        })
+        .part(TextViewPart::Small, move |s| s.text_size(small_font_size));
+
+    let effective_margins_px = computed(move || {
+        let m = md_margins.get();
+        let css_m = user_css.with(|c| c.page_margins_pt);
+        let to_px = |opt: Option<f32>, fallback_px: f32| {
+            opt.map_or(fallback_px, |pt| pt * (96.0 / 72.0))
+        };
+        let top_opt = m.top_pt.or(css_m.top_pt);
+        let right_opt = m.right_pt.or(css_m.right_pt);
+        let bottom_opt = m.bottom_pt.or(css_m.bottom_pt);
+        let left_opt = m.left_pt.or(css_m.left_pt);
+        let has_custom_h = left_opt.is_some() || right_opt.is_some();
+        (
+            to_px(top_opt, 20.0),
+            to_px(right_opt, 28.0),
+            to_px(bottom_opt, 48.0),
+            to_px(left_opt, 28.0),
+            has_custom_h,
+        )
+    });
+
+    let reader_pages = computed(move || {
+        let layout = state.layout();
+        let hyphenate = typography_flags.get().3;
+        let base_chunks = {
+            let chunks = state.chunks.get();
+            if layout == MarkdownLayout::Single || chunks.len() >= 2 {
+                chunks
+            } else {
+                let src = state.source.get();
+                if src.trim().is_empty() {
+                    chunks
+                } else {
+                    let split: Vec<SharedString> =
+                        split_markdown_for_reader(&src, MULTI_COLUMN_CHUNK_BYTES)
+                            .into_iter()
+                            .map(|slice| SharedString::from(normalize_latex_environments(slice)))
+                            .collect();
+                    Arc::new(split)
+                }
+            }
+        };
+        if !hyphenate {
+            return base_chunks;
+        }
+        let hyphenated: Vec<SharedString> = base_chunks
+            .iter()
+            .map(|c| SharedString::from(hyphenate_markdown_prose(c.as_str())))
+            .collect();
+        Arc::new(hyphenated)
+    });
+    let rows = computed(move || {
+        let layout = state.layout();
+        let len = reader_pages.with(|pages| pages.len());
+        Arc::new(layout_rows(len, layout))
+    });
+    let count = move || rows.with(|r| r.len());
+    let sheet_backdrop = move || {
+        let multi = state.layout() != MarkdownLayout::Single;
+        if multi || !state.is_continuous() {
+            surface_palette.get().sheet_backdrop_color()
+        } else {
+            paper_bg()
+        }
+    };
+
+    let min_content_w = computed(move || {
+        let font_pt = clamp_markdown_font_size(live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        let css_max = user_css.with(|c| c.max_width_px);
+        markdown_min_content_width(state.layout.get(), font_pt, css_max)
+    });
+
+    // Provide reactive `TextViewParts` (and cross-polarity `CodeHighlighter` when paper polarity
+    // differs from the outer app appearance) scoped cleanly to this reader subtree.
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .focusable(true)
+        .element_ref(&state.focus_ref)
+        .bg(sheet_backdrop)
+        .child(dynamic(move || {
+            // Re-provide `TextViewParts` whenever fonts, justification, hyphenation, landscape-table,
+            // custom CSS, or paper-vs-app polarity changes so the live Markdown document updates
+            // immediately without remounting on same-polarity theme switches.
+            let _ = font_families.get();
+            let _ = typography_flags.get();
+            let _ = user_css.get();
+            let cross_polarity = cross_polarity_code.get();
+            provide_context(parts.clone());
+            if cross_polarity {
+                provide_context(cross_polarity_code_highlighter(surface_palette));
+            }
+            let is_framed_sheet = move || {
+                state.layout.get() != MarkdownLayout::Single || !state.continuous.get()
+            };
+            let list_ref = state.list_ref;
+            let hscroll_ref = state.hscroll_ref;
+            watch_scroll(
+                move || list_ref.node(),
+                move |e: &ScrollEvent| {
+                    let _ = state.v_scroll.try_with(|m| {
+                        m.offset = e.offset.y.0;
+                        if e.content_size.height.0 > 0.0 {
+                            m.content = e.content_size.height.0;
+                        }
+                        if e.size.height.0 > 0.0 {
+                            m.viewport = e.size.height.0;
+                        }
+                    });
+                },
+            );
+            watch_scroll(
+                move || hscroll_ref.node(),
+                move |e: &ScrollEvent| {
+                    let _ = state.h_scroll.try_with(|m| {
+                        m.offset = e.offset.x.0;
+                        if e.content_size.width.0 > 0.0 {
+                            m.content = e.content_size.width.0;
+                        }
+                        if e.size.width.0 > 0.0 {
+                            m.viewport = e.size.width.0;
+                        }
+                    });
+                },
+            );
+            let list = virtual_list(count, move |pos| {
+                let slot_chunk = move |slot: usize| {
+                    computed(move || {
+                        let row_idx = pos.index();
+                        let chunk_idx = rows.with(|r| {
+                            r.get(row_idx).and_then(|cols| cols.get(slot).copied())
+                        })?;
+                        reader_pages.with(|pages| pages.get(chunk_idx).cloned())
+                    })
+                };
+                let col0 = slot_chunk(0);
+                let col1 = slot_chunk(1);
+                let col2 = slot_chunk(2);
+                let has_col1 = move || col1.with(Option::is_some);
+                let has_col2 = move || col2.with(Option::is_some);
+                let is_framed = move || {
+                    state.layout.get() != MarkdownLayout::Single || !state.continuous.get()
+                };
+                let page_cell = move |chunk: Memo<Option<SharedString>>| {
+                    let styles = computed(move || {
+                        chunk.with(|c| markdown_table_styles(c.as_deref()))
+                    });
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .bg(paper_bg)
+                        .rounded(move || px(if is_framed() { 6.0 } else { 0.0 }))
+                        .border(move || px(if is_framed() { 1.0 } else { 0.0 }))
+                        .border_color(border_col)
+                        .pt(move || {
+                            px(if is_framed() {
+                                effective_margins_px.get().0
+                            } else {
+                                0.0
+                            })
+                        })
+                        .pr(move || {
+                            px(if is_framed() {
+                                effective_margins_px.get().1
+                            } else {
+                                0.0
+                            })
+                        })
+                        .pb(move || {
+                            px(if is_framed() {
+                                effective_margins_px.get().2.min(288.0)
+                            } else {
+                                0.0
+                            })
+                        })
+                        .pl(move || {
+                            px(if is_framed() {
+                                effective_margins_px.get().3
+                            } else {
+                                0.0
+                            })
+                        })
+                        .child(
+                            text_view()
+                                .markdown(move || chunk.get())
+                                .styles(move || styles.get())
+                                .selectable(true)
+                                .links(TextViewLinks::Open),
+                        )
+                };
+                let row_table_cols = computed(move || {
+                    let c0 = col0.with(|c| c.as_deref().map_or(0, chunk_table_column_count));
+                    let c1 = col1.with(|c| c.as_deref().map_or(0, chunk_table_column_count));
+                    let c2 = col2.with(|c| c.as_deref().map_or(0, chunk_table_column_count));
+                    c0.max(c1).max(c2)
+                });
+                let row_max_w = move || {
+                    let (_, _, _, _, has_custom_h) = effective_margins_px.get();
+                    let landscape_wide = typography_flags.get().4;
+                    let table_cols = row_table_cols.get();
+                    if state.full_width.get() {
+                        return Length::Auto;
+                    }
+                    if table_cols > 0 {
+                        if landscape_wide || has_custom_h || table_cols >= 5 {
+                            return Length::Auto;
+                        }
+                        return match state.layout.get() {
+                            MarkdownLayout::Single => Length::from(px(860.0)),
+                            MarkdownLayout::Facing | MarkdownLayout::Book => {
+                                Length::from(px(1440.0))
+                            }
+                            MarkdownLayout::Grid => Length::Auto,
+                        };
+                    }
+                    if let Some(css_mw) = user_css.with(|c| c.max_width_px) {
+                        return Length::from(px(css_mw));
+                    }
+                    if has_custom_h && !is_framed() {
+                        return Length::Auto;
+                    }
+                    match state.layout.get() {
+                        MarkdownLayout::Single => Length::from(px(860.0)),
+                        MarkdownLayout::Facing | MarkdownLayout::Book => Length::from(px(1440.0)),
+                        MarkdownLayout::Grid => Length::Auto,
+                    }
+                };
+                view()
+                    .w_full()
+                    .items_center()
+                    .pl(move || {
+                        px(if is_framed() {
+                            20.0
+                        } else {
+                            effective_margins_px.get().3
+                        })
+                    })
+                    .pr(move || {
+                        px(if is_framed() {
+                            20.0
+                        } else {
+                            effective_margins_px.get().1
+                        })
+                    })
+                    .py(move || px(if is_framed() { 10.0 } else { 6.0 }))
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(row_max_w)
+                            .flex_row()
+                            .items_stretch()
+                            .gap(px(16.0))
+                            .child(page_cell(col0))
+                            .child(when(has_col1, move || page_cell(col1)))
+                            .child(when(has_col2, move || page_cell(col2))),
+                    )
+            })
+            .element_ref(&list_ref)
+            .scrollbar(false)
+            .header(view().h(move || {
+                px(if is_framed_sheet() {
+                    12.0
+                } else {
+                    effective_margins_px.get().0
+                })
+            }))
+            .footer(view().h(move || {
+                px(if is_framed_sheet() {
+                    24.0
+                } else {
+                    effective_margins_px.get().2
+                })
+            }))
+            .empty(
+                view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_8()
+                    .child(when(
+                        move || !state.loading.get(),
+                        move || {
+                            text(move || t!("markdown.empty"))
+                                .text_size(px(14.0))
+                                .text_color(muted_fg)
+                        },
+                    )),
+            )
+            .flex_1()
+            .size_full();
+            let h_scroller = scroll()
+                .horizontal()
+                .scrollbar(false)
+                .element_ref(&hscroll_ref)
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(move || px(min_content_w.get()))
+                        .h_full()
+                        .min_h(px(0.0))
+                        .child(list),
+                );
+            view()
+                .relative()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(h_scroller)
+                .child(crate::scroll_bar::surface_vertical_scrollbar(
+                    list_ref,
+                    move || surface_palette.with(|p| p.is_dark),
+                ))
+                .child(crate::scroll_bar::surface_horizontal_scrollbar(
+                    hscroll_ref,
+                    move || surface_palette.with(|p| p.is_dark),
+                ))
+        }))
+}
+
+/// Rope-backed Markdown source editor using NSH `Editor` with soft-wrap and system font support.
+fn markdown_editor(state: MarkdownState, live: crate::settings::Live) -> impl IntoElement {
+    let editor_font = move || {
+        live.read(|s| {
+            s.text(MARKDOWN_EDITOR_FONT_FAMILY)
+                .or_else(|| s.text(REFLOW_MONO_FONT_FAMILY))
+                .or_else(|| s.text(REFLOW_FONT_FAMILY))
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(|f| SharedString::from(f.to_owned()))
+        })
+    };
+    let editor_font_size = move || {
+        let ui_scale = nsh_core::prelude::font_scale().max(0.25);
+        let pt = live.read(|s| {
+            if let Some(raw) = s.number(REFLOW_MONO_FONT_SIZE).filter(|v| v.is_finite()) {
+                clamp_mono_font_size(raw)
+            } else {
+                clamp_markdown_font_size(s.number(REFLOW_FONT_SIZE))
+                    * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
+            }
+        });
+        px((pt * (96.0 / 72.0)) / ui_scale)
+    };
+    let editor_line_height = move || {
+        let sz = editor_font_size().0;
+        px((sz * 1.55).round())
+    };
+    view()
+        .flex_1()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(move || theme().background)
+        .child(dynamic(move || {
+            let _rev = state.editor_rev.get();
+            let initial = untracked(|| state.source.get());
+            editor()
+                .component_ref(&state.editor_ref)
+                .default_value(Some(initial))
+                .language(Some(SharedString::from("markdown")))
+                .soft_wrap(true)
+                .line_numbers(true)
+                .font_family(editor_font)
+                .font_size(editor_font_size)
+                .line_height(editor_line_height)
+                .on_change(move |value: &SharedString| state.apply_edit(value.clone()))
+                .flex_1()
+                .size_full()
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_latex_environments_wraps_bare_align_and_skips_code_fences() {
+        let input = concat!(
+            "Intro $x^2$.\n\n",
+            "\\begin{align}\n",
+            "a &= b + c \\\\\n",
+            "d &= e\n",
+            "\\end{align}\n\n",
+            "```latex\n",
+            "\\begin{align}\n",
+            "raw = 1\n",
+            "\\end{align}\n",
+            "```\n\n",
+            "$$\n\\begin{equation}\ny = 2\n\\end{equation}\n$$\n",
+        );
+        let out = normalize_latex_environments(input);
+        assert!(out.contains("$$\n\\begin{align}\na &= b + c \\\\\nd &= e\n\\end{align}\n$$"));
+        assert!(out.contains("```latex\n\\begin{align}\nraw = 1\n\\end{align}\n```"));
+        assert!(!out.contains("$$\n$$\n\\begin{equation}"));
+    }
+
+    #[test]
+    fn normalize_latex_environments_handles_line_end_dollars_inline_backticks_and_single_line() {
+        let input = concat!(
+            "$$\\begin{align}\n",
+            "u &= 1\n",
+            "\\end{align}$$\n\n",
+            "```foo``` is an inline code span, not a fence.\n\n",
+            "\\begin{equation}x = 1\\end{equation}\n\n",
+            "$$\n",
+            "v = 2 $$\n\n",
+            "\\begin{gather*}\n",
+            "w = 3\n",
+            "\\end{gather*}\n",
+        );
+        let out = normalize_latex_environments(input);
+        // Existing $$...$$ block closed at end of line stays intact and closes cleanly.
+        assert!(out.contains("$$\\begin{align}\nu &= 1\n\\end{align}$$"));
+        assert!(!out.contains("$$\n$$\\begin{align}"));
+        // Single-line bare environment after inline triple-backticks is wrapped.
+        assert!(out.contains("$$\n\\begin{equation}x = 1\\end{equation}\n$$\n"));
+        // Bare environment after `v = 2 $$` is wrapped (dollar block properly closed).
+        assert!(out.contains("$$\n\\begin{gather*}\nw = 3\n\\end{gather*}\n$$\n"));
+    }
+
+    #[test]
+    fn normalize_latex_environments_closes_unclosed_environment() {
+        let input = "\\begin{align}\na = b";
+        let out = normalize_latex_environments(input);
+        assert_eq!(out, "$$\n\\begin{align}\na = b\n$$\n");
+    }
+
+    #[test]
+    fn split_markdown_for_reader_keeps_bare_latex_and_bracket_math_intact() {
+        let mut md = String::new();
+        // Pad past the 1024-byte chunk target before opening a bare align block with blank lines.
+        for i in 0..40 {
+            md.push_str(&format!(
+                "Paragraph line {i} with enough text to exceed the target.\n"
+            ));
+        }
+        md.push_str("\n\\begin{align}\n");
+        for i in 0..30 {
+            md.push_str(&format!("x_{i} &= y_{i} + z_{i} \\\\\n\n"));
+        }
+        md.push_str("\\end{align}\n\n");
+        md.push_str("\\[\n");
+        for i in 0..30 {
+            md.push_str(&format!("a_{i} + b_{i} = c_{i}\n\n"));
+        }
+        md.push_str("\\]\n\nAfter math.\n");
+
+        let slices = split_markdown_for_reader(&md, 1024);
+        assert!(
+            slices.len() >= 2,
+            "expected multiple chunks, got {}",
+            slices.len()
+        );
+        for slice in &slices {
+            assert_eq!(
+                slice.matches("\\begin{align}").count(),
+                slice.matches("\\end{align}").count(),
+                "split mid-align block: {slice}"
+            );
+            assert_eq!(
+                slice.matches("\\[").count(),
+                slice.matches("\\]").count(),
+                "split mid-bracket-math block: {slice}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_markdown_for_view_splits_large_source_rapidly_without_breaking_blocks() {
+        let mut md = String::with_capacity(200 * 1024);
+        for i in 0..400 {
+            md.push_str(&format!(
+                "## Section {i}\n\nInline math $x_{i}^2 + y_{i}^2 = z_{i}^2$ and prose.\n\n$$\n\\sum_{{k=1}}^{{{i}}} k = \\frac{{{i}({i}+1)}}{{2}}\n$$\n\n"
+            ));
+        }
+        let chunks = chunk_markdown_for_view(&md);
+        assert!(
+            chunks.len() >= 10,
+            "expected >= 10 virtual chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let opens = chunk.matches("$$").count();
+            assert_eq!(
+                opens % 2,
+                0,
+                "chunk split inside $$ display math block: {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_bytes_atomic_writes_cleanly_and_leaves_no_tmp_on_error() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesiapdf-md-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+
+        let target = dir.join("note.md");
+        write_bytes_atomic(&target, b"# Hello\n").expect("initial atomic write");
+        assert_eq!(fs::read(&target).expect("read initial"), b"# Hello\n");
+
+        write_bytes_atomic(&target, b"# Updated\n").expect("overwrite atomic write");
+        assert_eq!(fs::read(&target).expect("read updated"), b"# Updated\n");
+
+        // No leftover `.tmp` files in `dir`.
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+
+        // Writing into a non-existent directory fails cleanly without panicking.
+        let bad = dir.join("missing_subdir").join("fail.md");
+        assert!(write_bytes_atomic(&bad, b"data").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_draft_store_preserves_saves_and_discards() {
+        let dir =
+            std::env::temp_dir().join(format!("ecclesiapdf-md-draft-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("draft.md");
+        fs::write(&path, "original").expect("seed file");
+
+        let saved = SharedString::from("original");
+        let edited = SharedString::from("edited content");
+        upsert_draft(&path, &edited, &saved);
+        assert!(has_unsaved_draft(&path));
+        assert_eq!(
+            get_draft(&path).expect("draft").source.as_str(),
+            "edited content"
+        );
+
+        assert!(save_draft_sync(&path));
+        assert!(!has_unsaved_draft(&path));
+        assert_eq!(
+            fs::read_to_string(&path).expect("saved disk"),
+            "edited content"
+        );
+
+        let edited2 = SharedString::from("discard me");
+        upsert_draft(&path, &edited2, &edited);
+        assert!(has_unsaved_draft(&path));
+        discard_draft(&path);
+        assert!(!has_unsaved_draft(&path));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_markdown_snippet_wraps_selection_and_provides_templates() {
+        use MarkdownCommand as M;
+
+        assert_eq!(
+            format_markdown_snippet(M::FormatBold, "").as_deref(),
+            Some("**bold text**")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatBold, "theorem").as_deref(),
+            Some("**theorem**")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatItalic, "").as_deref(),
+            Some("*italic text*")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatItalic, "emphasis").as_deref(),
+            Some("*emphasis*")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatCode, "").as_deref(),
+            Some("`code`")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatCode, "fn main()").as_deref(),
+            Some("`fn main()`")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatMath, "").as_deref(),
+            Some("$$x^2 + y^2$$")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatMath, "E = mc^2").as_deref(),
+            Some("$$E = mc^2$$")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatLink, "").as_deref(),
+            Some("[link text](https://)")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatLink, "EcclesiaPDF").as_deref(),
+            Some("[EcclesiaPDF](https://)")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatHeading, "").as_deref(),
+            Some("\n## Heading\n")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatHeading, "Overview").as_deref(),
+            Some("\n## Overview\n")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatCodeBlock, "").as_deref(),
+            Some("\n```\ncode\n```\n")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatCodeBlock, "let x = 1;").as_deref(),
+            Some("\n```\nlet x = 1;\n```\n")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatList, "").as_deref(),
+            Some("\n- item")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatList, "alpha\nbeta").as_deref(),
+            Some("- alpha\n- beta")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatQuote, "").as_deref(),
+            Some("\n> quote")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatQuote, "line 1\nline 2").as_deref(),
+            Some("> line 1\n> line 2")
+        );
+        assert_eq!(
+            format_markdown_snippet(M::FormatTable, "").as_deref(),
+            Some("\n| Column 1 | Column 2 |\n| --- | --- |\n| Value 1 | Value 2 |\n")
+        );
+
+        for non_format in [
+            M::ModeRead,
+            M::ModeSplit,
+            M::ModeEdit,
+            M::Save,
+            M::SaveAs,
+            M::Reload,
+            M::ExportPdf,
+        ] {
+            assert_eq!(format_markdown_snippet(non_format, "abc"), None);
+        }
+    }
+
+    #[test]
+    fn markdown_state_loads_real_file_even_when_tabs_mutate() {
+        static TEST_MD_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-md-headless-load-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("regression.md");
+        fs::write(&file, "# Heading\n\nBody paragraph with $E = mc^2$.\n")
+            .expect("seed markdown file");
+        discard_draft(&file);
+
+        *TEST_MD_PATH
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("test md path lock") = Some(file.clone());
+
+        #[nsh_core::prelude::component]
+        fn Probe() -> impl IntoElement {
+            let path = TEST_MD_PATH
+                .get()
+                .expect("test md path initialized")
+                .lock()
+                .expect("test md path lock")
+                .clone()
+                .expect("test md path set");
+            let live = crate::settings::Live::new();
+            let recent = crate::recent::RecentState::new();
+            let pages = crate::goto::PageState::new();
+            let tabs = TabState::new(crate::tabs::Tabs::default(), pages, live, recent);
+            let md = MarkdownState::new(tabs);
+            tabs.open_at(path.clone(), 0);
+            // Mutate tab dirty state immediately and again on the next frame while the off-thread
+            // disk read is in flight to verify the load task is not cancelled by tab mutations.
+            tabs.set_dirty_resolved(&path, true);
+            let owner = Owner::current();
+            let path_next = path.clone();
+            owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    tabs.set_dirty_resolved(&path_next, true);
+                });
+            });
+            view().child(text(move || {
+                let chunks = md.chunks.with(|c| c.len());
+                let (lines, words) = md.stats();
+                let loading = md.loading.get();
+                format!("loaded chunks={chunks} stats={lines}/{words} loading={loading}")
+            }))
+        }
+
+        let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(400.0), nsh_core::geometry::px(120.0));
+        let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
+        app.wait_for_within(
+            "text:loaded chunks=1 stats=3/8 loading=false",
+            Duration::from_secs(5),
+        )
+        .expect("markdown file should finish loading with non-empty chunks and stats (3, 8)");
+
+        drop(app);
+        discard_draft(&file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_rows_groups_single_facing_book_and_grid_correctly() {
+        assert_eq!(
+            layout_rows(5, MarkdownLayout::Single),
+            vec![vec![0], vec![1], vec![2], vec![3], vec![4]]
+        );
+        assert_eq!(
+            layout_rows(5, MarkdownLayout::Facing),
+            vec![vec![0, 1], vec![2, 3], vec![4]]
+        );
+        assert_eq!(
+            layout_rows(5, MarkdownLayout::Book),
+            vec![vec![0], vec![1, 2], vec![3, 4]]
+        );
+        assert_eq!(
+            layout_rows(5, MarkdownLayout::Grid),
+            vec![vec![0, 1, 2], vec![3, 4]]
+        );
+        assert!(layout_rows(0, MarkdownLayout::Facing).is_empty());
+    }
+
+    #[test]
+    fn wide_markdown_tables_isolate_into_own_chunk_and_compute_proportional_tracks() {
+        let md = concat!(
+            "Intro paragraph before the table.\n\n",
+            "| Form section | Paper 1 | Paper 2 |\n",
+            "| --- | --- | --- |\n",
+            "| Title | Code and data for a Jacobian-free global stability method | Code and data for Wall effect of a liquid thread in a light viscous fluid |\n",
+            "| Licenses | MIT | MIT |\n\n",
+            "Closing paragraph after the table.\n"
+        );
+        let chunks = split_markdown_for_reader(md, VIRTUAL_CHUNK_BYTES);
+        assert_eq!(chunks.len(), 3, "expected intro, isolated table, and outro: {chunks:?}");
+        assert!(!chunk_has_gfm_table(chunks[0]));
+        assert!(chunk_has_gfm_table(chunks[1]));
+        assert!(!chunk_has_gfm_table(chunks[2]));
+
+        let tracks = markdown_table_grid_tracks(chunks[1]).expect("table tracks");
+        assert_eq!(tracks.matches("minmax(0px,").count(), 3, "tracks={tracks}");
+
+        // Ultra-wide 8-column table gets 96px floor so horizontal scrolling stays readable.
+        let wide_8 = "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| a | b | c | d | e | f | g | h |\n";
+        let tracks_8 = markdown_table_grid_tracks(wide_8).expect("8-col tracks");
+        assert_eq!(tracks_8.matches("minmax(96px,").count(), 8, "tracks_8={tracks_8}");
+    }
+
+    #[test]
+    fn hyphenate_markdown_prose_hyphenates_words_and_preserves_code_math_and_urls() {
+        let src = concat!(
+            "# Internationalization Heading\n\n",
+            "Automatic internationalization with `inline_internationalization` and $internationalization + x$ ",
+            "plus [implementation](https://example.com/internationalization) and https://example.org/justification.\n\n",
+            "```rust\n",
+            "let internationalization = 1;\n",
+            "```\n"
+        );
+        let out = hyphenate_markdown_prose(src);
+        // Heading line left untouched.
+        assert!(out.starts_with("# Internationalization Heading\n\n"));
+        // Prose word gets soft hyphens and strips cleanly back to the original word.
+        assert!(
+            out.contains('\u{00AD}'),
+            "expected soft hyphens in prose: {out:?}"
+        );
+        // Inline code, inline math, link destination, bare URL, and code fence left untouched.
+        assert!(out.contains("`inline_internationalization`"));
+        assert!(out.contains("$internationalization + x$"));
+        assert!(out.contains("](https://example.com/internationalization)"));
+        assert!(out.contains("https://example.org/justification"));
+        assert!(out.contains("let internationalization = 1;"));
+        assert_eq!(out.replace('\u{00AD}', ""), src);
+    }
+
+    #[test]
+    fn parse_markdown_user_css_extracts_typography_colors_alignment_and_margins() {
+        let css = r#"
+            /* User reading sheet */
+            @page { margin: 1in 20mm; }
+            body {
+                font-family: "Georgia", serif !important;
+                font-size: 15pt;
+                line-height: 1.65;
+                color: #222;
+                background-color: #faf6ed;
+                text-align: justify;
+                max-width: 720px;
+            }
+            code { font-family: 'Cascadia Code', monospace; }
+            h1 { color: navy; }
+            td, th { text-align: right; }
+        "#;
+        let parsed = parse_markdown_user_css(css);
+        assert_eq!(parsed.body_font.as_deref(), Some("Georgia"));
+        assert_eq!(parsed.mono_font.as_deref(), Some("Cascadia Code"));
+        assert!((parsed.body_size_px.unwrap() - 20.0).abs() < 0.05);
+        assert_eq!(parsed.line_height_multiple, Some(1.65));
+        assert_eq!(parsed.text_color, Some([0x22, 0x22, 0x22]));
+        assert_eq!(parsed.bg_color, Some([0xfa, 0xf6, 0xed]));
+        assert_eq!(parsed.heading_color, Some([0x00, 0x00, 0x80]));
+        assert_eq!(parsed.body_align, Some(CssTextAlign::Justify));
+        assert_eq!(parsed.table_align, Some(CssTextAlign::Right));
+        assert_eq!(parsed.max_width_px, Some(720.0));
+        assert!((parsed.page_margins_pt.top_pt.unwrap() - 72.0).abs() < 0.05);
+        assert!((parsed.page_margins_pt.bottom_pt.unwrap() - 72.0).abs() < 0.05);
+        assert!((parsed.page_margins_pt.left_pt.unwrap() - 56.69).abs() < 0.1);
+        assert!((parsed.page_margins_pt.right_pt.unwrap() - 56.69).abs() < 0.1);
+    }
+
+    #[test]
+    fn markdown_surface_palette_passes_wcag_aa_across_all_23_app_themes_and_all_reading_themes() {
+        use ecclesia_core::darkmode::{Palette, ReadingTheme};
+
+        let hsla_to_rgb = |c: Hsla| -> [u8; 3] {
+            let Rgba { r, g, b, .. } = c.to_rgb();
+            [r, g, b].map(|ch| (ch.clamp(0.0, 1.0) * 255.0).round() as u8)
+        };
+
+        let mut failures = Vec::new();
+        let mut checked = 0usize;
+
+        for family in &crate::theme::FAMILIES {
+            for contrast in [crate::theme::Contrast::Standard, crate::theme::Contrast::High] {
+                let app_theme = crate::theme::theme_of(family, contrast);
+                for (side, is_dark_side) in [("light", false), ("dark", true)] {
+                    let pick = |c: AdaptiveColor| -> [u8; 3] {
+                        hsla_to_rgb(if is_dark_side { c.dark } else { c.light })
+                    };
+                    let app_paper = pick(app_theme.background);
+                    let app_ink = pick(app_theme.foreground);
+                    let app_primary = pick(app_theme.primary);
+                    let app_ring = pick(app_theme.ring);
+                    let app_palette =
+                        Reading::resolve_app_palette(app_paper, app_ink, app_primary, app_ring);
+
+                    let cases: Vec<(&str, Palette)> = ReadingTheme::ALL
+                        .into_iter()
+                        .flat_map(|rt| match rt {
+                            ReadingTheme::App => vec![("app", app_palette)],
+                            ReadingTheme::Custom => vec![
+                                (
+                                    "custom_light",
+                                    Palette::custom([0x1a, 0x1a, 0x1a], [0xfd, 0xfb, 0xf5]),
+                                ),
+                                (
+                                    "custom_dark",
+                                    Palette::custom([0xe6, 0xe6, 0xe6], [0x14, 0x18, 0x1e]),
+                                ),
+                            ],
+                            other => vec![(other.id(), other.palette().expect("built-in palette"))],
+                        })
+                        .collect();
+
+                    for (rt_name, pal) in cases {
+                        let surface = MarkdownSurfacePalette::from_paper_ink(
+                            pal.paper, pal.ink, pal.link, None,
+                        );
+                        checked += 1;
+                        let tag = format!("{} {contrast:?} {side} + {rt_name}", family.id);
+
+                        // Body, headings, muted markers, blockquotes, and links must pass AA on paper.
+                        for (label, fg) in [
+                            ("ink", surface.ink),
+                            ("heading_ink", surface.heading_ink),
+                            ("muted_ink", surface.muted_ink),
+                            ("blockquote_ink", surface.blockquote_ink),
+                            ("link", surface.link),
+                            ("alert_note", surface.alert_note),
+                            ("alert_tip", surface.alert_tip),
+                            ("alert_important", surface.alert_important),
+                            ("alert_warning", surface.alert_warning),
+                            ("alert_caution", surface.alert_caution),
+                        ] {
+                            let ratio = wcag_contrast(fg, surface.paper);
+                            if ratio < 4.5 {
+                                failures.push(format!("{tag}: {label} on paper = {ratio:.2}:1"));
+                            }
+                        }
+
+                        // Code blocks and table headers (`surface_muted`) must keep ink, muted_ink,
+                        // links, and every cross-polarity syntax token AA readable.
+                        for (label, fg) in [
+                            ("ink", surface.ink),
+                            ("muted_ink", surface.muted_ink),
+                            ("link", surface.link),
+                            ("syntax_comment", surface.syntax_comment),
+                            ("syntax_string", surface.syntax_string),
+                            ("syntax_number", surface.syntax_number),
+                            ("syntax_keyword", surface.syntax_keyword),
+                            ("syntax_type", surface.syntax_type),
+                            ("syntax_function", surface.syntax_function),
+                        ] {
+                            let ratio = wcag_contrast(fg, surface.surface_muted);
+                            if ratio < 4.5 {
+                                failures.push(format!(
+                                    "{tag}: {label} on surface_muted = {ratio:.2}:1"
+                                ));
+                            }
+                        }
+
+                        // Checked task box glyph must pass AA on link fill.
+                        let on_link_ratio = wcag_contrast(surface.on_link, surface.link);
+                        if on_link_ratio < 4.5 {
+                            failures.push(format!(
+                                "{tag}: on_link on link = {on_link_ratio:.2}:1"
+                            ));
+                        }
+
+                        // Elevated surfaces must visibly separate from paper (including OLED black).
+                        if surface.surface_muted == surface.paper {
+                            failures.push(format!("{tag}: surface_muted equals paper"));
+                        }
+                        if surface.code_pill_bg == surface.paper {
+                            failures.push(format!("{tag}: code_pill_bg equals paper"));
+                        }
+                        if surface.border == surface.paper {
+                            failures.push(format!("{tag}: border equals paper"));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(checked >= 900, "expected >= 900 theme pairs, got {checked}");
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn tokenize_code_for_highlight_emits_ordered_valid_ranges() {
+        let rust_src = "// comment\npub fn demo(x: usize) -> Vec<String> {\n    let s = \"hi\";\n    42\n}\n";
+        let tokens = tokenize_code_for_highlight(rust_src, Some("rust"));
+        assert!(!tokens.is_empty());
+        let mut prev_end = 0usize;
+        for (range, _kind) in &tokens {
+            assert!(range.start >= prev_end, "overlapping range: {range:?}");
+            assert!(range.end > range.start);
+            assert!(rust_src.is_char_boundary(range.start));
+            assert!(rust_src.is_char_boundary(range.end));
+            prev_end = range.end;
+        }
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Comment));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Keyword));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::StringLit));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Number));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::TypeName));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Function));
+
+        // Plaintext fences stay unstyled.
+        assert!(tokenize_code_for_highlight("hello 123", Some("text")).is_empty());
+        assert!(tokenize_code_for_highlight("hello 123", None).is_empty());
+    }
+
+    #[test]
+    fn scroll_metrics_stepped_clamps_within_document_bounds() {
+        let m = ScrollMetrics {
+            offset: 100.0,
+            content: 1000.0,
+            viewport: 400.0,
+        };
+        assert!((m.max_offset() - 600.0).abs() < 1e-3);
+        assert!((m.stepped(72.0) - 172.0).abs() < 1e-3);
+        assert!((m.stepped(-250.0) - 0.0).abs() < 1e-3);
+        assert!((m.stepped(900.0) - 600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn markdown_min_content_width_expands_on_zoom_and_multicolumn() {
+        assert_eq!(
+            markdown_min_content_width(MarkdownLayout::Single, 14.0, None),
+            0.0
+        );
+        assert!(markdown_min_content_width(MarkdownLayout::Single, 22.0, None) > 1000.0);
+        assert!(markdown_min_content_width(MarkdownLayout::Facing, 14.0, None) >= 960.0);
+        assert!(markdown_min_content_width(MarkdownLayout::Book, 14.0, None) >= 960.0);
+        assert!(markdown_min_content_width(MarkdownLayout::Grid, 14.0, None) >= 1180.0);
+        assert_eq!(
+            markdown_min_content_width(MarkdownLayout::Single, 14.0, Some(1200.0)),
+            1200.0
+        );
+    }
+
+    #[test]
+    #[ignore = "local benchmark: set ECCLESIA_MD_BENCH_PATH to a large .md corpus file"]
+    fn bench_native_markdown_open_on_corpus_file() {
+        let Some(raw_path) = std::env::var_os("ECCLESIA_MD_BENCH_PATH") else {
+            return;
+        };
+        let path = PathBuf::from(raw_path);
+        if !path.exists() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let raw = fs::read_to_string(&path).expect("read benchmark markdown file");
+        let t_read = t0.elapsed();
+        let chunks = chunk_markdown_for_view(&raw);
+        let t_chunk = t0.elapsed();
+        let parser = nsh_base::text_view::Parser::new();
+        // Parse the first 3 visible virtual rows (simulating initial viewport mount).
+        let mut parsed_blocks = 0usize;
+        for chunk in chunks.iter().take(3) {
+            let doc = parser.markdown(chunk);
+            parsed_blocks += doc.blocks.len();
+        }
+        let t_first_screen = t0.elapsed();
+        eprintln!(
+            "[native markdown bench] bytes={} chunks={} read={:.2}ms chunk={:.2}ms first_3_chunks_parsed={:.2}ms (blocks={})",
+            raw.len(),
+            chunks.len(),
+            t_read.as_secs_f64() * 1000.0,
+            t_chunk.as_secs_f64() * 1000.0,
+            t_first_screen.as_secs_f64() * 1000.0,
+            parsed_blocks
+        );
+        assert!(!chunks.is_empty());
+        assert!(parsed_blocks > 0);
+    }
+}

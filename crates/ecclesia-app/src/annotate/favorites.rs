@@ -329,7 +329,8 @@ fn pen_button(
         .child(content);
     context_menu()
         .trigger(content)
-        .popup_class("w-48 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(192.0, 360.0))
         .child(menu_entry(CommandId::EditPen, move || {
             state.editing_pen.set(Some(index))
         }))

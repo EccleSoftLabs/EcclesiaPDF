@@ -121,7 +121,7 @@ static fz_link *load_link_box(fz_context *ctx, fz_html_box *box, fz_link *head, 
 
 	while (box)
 	{
-		/* SumatraPDF: a laid out block or flow box encloses its lines, so one
+		/* EcclesiaPDF: a laid out block or flow box encloses its lines, so one
 		 * entirely above or below the page has no link on it. Without this
 		 * every page walked the whole document. */
 		if ((box->type == BOX_FLOW || fz_html_box_has_boxes(box)) &&

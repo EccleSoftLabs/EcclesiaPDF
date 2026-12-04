@@ -109,7 +109,7 @@ typedef struct metatext_t
 	char *text;
 	fz_rect bounds;
 	struct metatext_t *prev;
-	/* SumatraPDF: right-to-left text, and whether a char of it was sent yet */
+	/* EcclesiaPDF: right-to-left text, and whether a char of it was sent yet */
 	int rtl;
 	int emitted;
 } metatext_t;
@@ -136,6 +136,7 @@ typedef struct
 	int maybe_bullet;
 	fz_point lag_pen;
 	fz_matrix trm;
+	float lag_size;
 	int lastchar;
 	fz_stext_line *lastline;
 	int lastbidi;
@@ -447,7 +448,7 @@ add_line_to_block(fz_context *ctx, fz_stext_page *page, fz_stext_block *block, c
 #define NON_ACCURATE_GLYPH_ADDED_SPACE (-2)
 #define NON_ACCURATE_GLYPH (-1)
 
-/* SumatraPDF: char continues the previous char's cluster: the rest of a glyph's
+/* EcclesiaPDF: char continues the previous char's cluster: the rest of a glyph's
  * multi-char unicode ("لا", "يْن") or of an ActualText. Its chars are in logical
  * order, so reversing a visual-order RTL run must keep them together and in
  * order. Cleared once the line is reordered. */
@@ -564,7 +565,7 @@ add_char_to_line(fz_context *ctx, fz_stext_page *page, fz_stext_line *line, fz_m
 	return ch;
 }
 
-/* SumatraPDF: reverse the clusters of curr..tail, keeping each cluster's chars in order */
+/* EcclesiaPDF: reverse the clusters of curr..tail, keeping each cluster's chars in order */
 static fz_stext_char *reverse_bidi_span(fz_stext_char *curr, fz_stext_char *tail)
 {
 	fz_stext_char *prev, *next, *last;
@@ -597,7 +598,7 @@ static void reverse_bidi_line(fz_stext_line *line)
 			if (a != b)
 			{
 				*prev = reverse_bidi_span(a, tail);
-				/* SumatraPDF: continue after the run, wherever its first char went */
+				/* EcclesiaPDF: continue after the run, wherever its first char went */
 				for (a = *prev; a->next != tail; a = a->next)
 					;
 			}
@@ -828,7 +829,7 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 	int new_line = 1;
 	int add_space = 0;
 	fz_point dir, ndir, p, q;
-	float size;
+	float size, lag_size;
 	fz_point delta;
 	float spacing = 0;
 	float base_offset = 0;
@@ -852,6 +853,9 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 	ndir = fz_normalize_vector(dir);
 
 	size = fz_matrix_expansion(trm);
+	/* lag_size is the minimum of the current chars size, and the previous chars
+	 * size. We use this when considering baseline deviations. */
+	lag_size = dev->lag_size > 0 ? fz_min(dev->lag_size, size) : size;
 
 	/* We need to identify where glyphs 'start' (p) and 'stop' (q).
 	 * Each glyph holds its 'start' position, and the next glyph in the
@@ -913,7 +917,7 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 	if (cur_line && (glyph == -1 || ucdn_get_general_category(c) == UCDN_GENERAL_CATEGORY_MN))
 	{
 		add_char_to_line(ctx, page, cur_line, trm, font, size, c, glyph, &dev->pen, &dev->pen, bidi, dev->color, 0, flags, dev->flags);
-		/* SumatraPDF: a cluster's base glyph can carry one of its marks from the
+		/* EcclesiaPDF: a cluster's base glyph can carry one of its marks from the
 		 * ActualText; the glyph still has its width */
 		if ((flags & STEXT_CLUSTER_CONT) && glyph >= 0 && adv > 0)
 		{
@@ -954,7 +958,7 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 		 * baseline we are, together with how far along the baseline
 		 * we are from the expected position. */
 		spacing = (ndir.x * delta.x + ndir.y * delta.y) / size;
-		base_offset = (-ndir.y * delta.x + ndir.x * delta.y) / size;
+		base_offset = (-ndir.y * delta.x + ndir.x * delta.y) / lag_size;
 
 		/* Only a small amount off the baseline - we'll take this */
 		if (fabsf(base_offset) < BASE_MAX_DIST)
@@ -1096,7 +1100,7 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 		glyph = -1;
 
 	/* Add synthetic space */
-	/* SumatraPDF: an RTL ActualText cluster starts at its mark glyph, offset from
+	/* EcclesiaPDF: an RTL ActualText cluster starts at its mark glyph, offset from
 	 * the base letter, which looks like a word gap. Its real spaces are glyphs. */
 	if (add_space && !(dev->opts.flags & FZ_STEXT_IGNORE_ACTUALTEXT))
 	{
@@ -1113,6 +1117,7 @@ fz_add_stext_char_imp(fz_context *ctx, fz_stext_device *dev, fz_font *font, int 
 	dev->lastbidi = bidi;
 	dev->lastline = cur_line;
 	dev->lag_pen = p;
+	dev->lag_size = size;
 	dev->pen = q;
 
 	dev->trm = trm;
@@ -1406,7 +1411,7 @@ do_extract_within_actualtext(fz_context *ctx, fz_stext_device *dev, fz_text_span
 		return;
 	}
 
-	/* SumatraPDF: the glyphs can spell the whole actualtext and go on; send the
+	/* EcclesiaPDF: the glyphs can spell the whole actualtext and go on; send the
 	 * rest as plain text rather than assert. */
 	if (z == 0)
 	{
@@ -1452,7 +1457,7 @@ do_extract_within_actualtext(fz_context *ctx, fz_stext_device *dev, fz_text_span
 		tm.e = item->x;
 		tm.f = item->y;
 		dev->last.trm = fz_concat(tm, ctm);
-		/* SumatraPDF: a mark glyph whose unicode is bogus ('B') must not split the RTL run */
+		/* EcclesiaPDF: a mark glyph whose unicode is bogus ('B') must not split the RTL run */
 		dev->last.bidi_level = mt->rtl ? (span->bidi_level | 1) : span->bidi_level;
 		dev->last.wmode = span->wmode;
 		if (font != dev->last.font)
@@ -1502,7 +1507,7 @@ do_extract_within_actualtext(fz_context *ctx, fz_stext_device *dev, fz_text_span
 
 	/* We found a matching postfix. It seems likely that this is going to be the only
 	 * text object we get, so send any remaining actualtext now. */
-	/* SumatraPDF: count runes, not bytes, or a multi-byte postfix is sent twice */
+	/* EcclesiaPDF: count runes, not bytes, or a multi-byte postfix is sent twice */
 	flush_actualtext(ctx, dev, actualtext, i, i + fz_utflen(actualtext) - (span->len - end));
 
 	/* Send the postfix */
@@ -1614,7 +1619,7 @@ fz_stext_ignore_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_ma
 	tdev->lasttext = fz_keep_text(ctx, text);
 }
 
-/* SumatraPDF: the first strong char decides: the right-to-left scripts against
+/* EcclesiaPDF: the first strong char decides: the right-to-left scripts against
  * Latin, Greek and Cyrillic letters. */
 static int
 utf8_is_rtl(const char *s)

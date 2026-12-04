@@ -69,6 +69,7 @@ impl Windows {
             return;
         };
         panes.dock(popped.pane.tabs.take_all());
+        crate::markdown_view::sync_dirty_flags(panes.active().tabs);
         popped.window.close();
     }
 
@@ -88,7 +89,8 @@ impl Windows {
         let mut all = Vec::new();
         self.open.update(|open| all = std::mem::take(open));
         for popped in all {
-            // Taking the tabs out saves their edits, as closing a pane's does (K.15).
+            // Flush any unsaved Markdown drafts and PDF edits before discarding the window's tabs.
+            crate::markdown_view::flush_pane_markdown_drafts(popped.pane.tabs);
             popped.pane.tabs.take_all();
             popped.window.close();
         }
@@ -113,6 +115,7 @@ pub(crate) fn pop_out(panes: Panes, shared: Shared) {
     let windows = panes.windows();
     let pane = panes.new_pane();
     pane.tabs.adopt(vec![tab]);
+    crate::markdown_view::sync_dirty_flags(pane.tabs);
     let id = windows.last.with(|last| {
         *last += 1;
         *last
@@ -152,10 +155,20 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
         };
         window.with(|w| w.set_mode(next));
     };
+    let showing_markdown = move || {
+        pane.tabs.shown_missing().is_none()
+            && pane
+                .tabs
+                .shown_path()
+                .as_deref()
+                .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+    };
     let run = move |command: CommandId| match command {
-        CommandId::Tab(action) => pane.tabs.run(action),
+        CommandId::Tab(action) => crate::markdown_view::flush_markdown_on_close(pane.tabs, || {
+            pane.tabs.run(action);
+        }),
         CommandId::Canvas(name) => {
-            if !pane.annotate.selection_command(name) {
+            if !untracked(showing_markdown) && !pane.annotate.selection_command(name) {
                 pane.canvas.command(name, JsonValue::Null);
             }
         }
@@ -177,9 +190,44 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
         CommandId::PasteAnnotations => pane.annotate.paste(pane.pages.current()),
         CommandId::DeleteAnnotations => pane.annotate.delete_selected(),
         CommandId::OpenFile => tabs::pick_documents(move |paths| pane.tabs.open_paths(paths)),
-        CommandId::Undo => pane.editing.undo(),
-        CommandId::Redo => pane.editing.redo(),
-        CommandId::Save => pane.editing.save_now(),
+        CommandId::Undo => {
+            if !untracked(showing_markdown) {
+                pane.editing.undo();
+            }
+        }
+        CommandId::Redo => {
+            if !untracked(showing_markdown) {
+                pane.editing.redo();
+            }
+        }
+        CommandId::Save => {
+            if !pane.markdown.save_now() {
+                pane.editing.save_now();
+            }
+        }
+        CommandId::SaveAs => {
+            if !pane.markdown.save_as_copy() {
+                pane.editing.save_as_copy();
+            }
+        }
+        CommandId::ReloadDocument => {
+            if pane.markdown.reload_from_disk() {
+                return;
+            }
+            if let Some(path) = untracked(|| pane.tabs.shown_path()) {
+                let resolved = crate::expdf::resolve_open_path(&path);
+                match ecclesia_core::shared::registry().reload(&resolved) {
+                    Ok(_) => {
+                        pane.editing.on_external_reload(&resolved);
+                        pane.canvas.command("reload", JsonValue::Null);
+                    }
+                    Err(err) => {
+                        log::warn!("reload: cannot reload {}: {err}", resolved.display());
+                        pane.canvas.command("reload", JsonValue::Null);
+                    }
+                }
+            }
+        }
         CommandId::Pane(PaneAction::PopOut) => windows.dock(id, panes),
         // The rest are the main window's: its dialogs, its sidebar and its panes.
         _ => {}
@@ -187,6 +235,13 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
     let page_key_state = computed(move || {
         if pane.covers_pages() {
             return commands::PageKeyState::Inactive;
+        }
+        if showing_markdown() {
+            return if is_full_screen() {
+                commands::PageKeyState::FullScreenEscapeOnly
+            } else {
+                commands::PageKeyState::Inactive
+            };
         }
         if pane.tabs.has_shown() && !pane.home_open.get() {
             commands::PageKeyState::Active
@@ -212,20 +267,17 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
             untracked(|| windows.dock(id, panes));
         }
     });
-    let pages = pages_view(
-        pane,
-        shared,
-        move || pane.covers_pages(),
-        move |event: &NativeEvent| {
-            // V.9's Ctrl+click goes where the link goes here: this window has no other pane.
-            if &*event.name == "openElsewhere"
-                && let Some(place) = Place::from_json(&event.data)
-            {
-                let (name, data) = place.command();
-                pane.canvas.command(name, data);
-            }
-        },
-    );
+    let pages_mounted = signal(false);
+    effect(move || {
+        let has_non_md = pane
+            .tabs
+            .shown_path()
+            .as_deref()
+            .is_some_and(|p| !ecclesia_core::markdown_pdf::is_markdown_path(p));
+        if has_non_md && !untracked(|| pages_mounted.get()) {
+            pages_mounted.set(true);
+        }
+    });
     let root = view()
         .flex_1()
         .w_full()
@@ -260,6 +312,7 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
                             panes,
                             pane.home_open,
                             pane.editing,
+                            pane.markdown,
                             shared.workspaces,
                             run,
                         )),
@@ -273,7 +326,25 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .child(pages),
+                .child(when(pages_mounted, move || {
+                    pages_view(
+                        pane,
+                        shared,
+                        move || pane.covers_pages() || showing_markdown(),
+                        move |event: &NativeEvent| {
+                            // V.9's Ctrl+click goes where the link goes here: this window has no other pane.
+                            if &*event.name == "openElsewhere"
+                                && let Some(place) = Place::from_json(&event.data)
+                            {
+                                let (name, data) = place.command();
+                                pane.canvas.command(name, data);
+                            }
+                        },
+                    )
+                }))
+                .child(when(showing_markdown, move || {
+                    crate::markdown_view::markdown_panel(pane.markdown, shared.reading)
+                })),
         )
         .child(when(
             move || pane.tabs.editing().is_some(),
@@ -319,6 +390,7 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
                     if let Some(shortcut) = commands::OsShortcut::from_event(&event.data) {
                         match shortcut {
                             commands::OsShortcut::Quit => {
+                                crate::markdown_view::save_all_drafts_sync();
                                 pane.editing.save_now();
                                 for slot in panes.slots() {
                                     slot.editing.save_now();

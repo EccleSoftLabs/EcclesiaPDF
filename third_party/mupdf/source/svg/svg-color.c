@@ -242,7 +242,7 @@ svg_parse_color(fz_context *ctx, svg_document *doc, const char *str, float *rgb)
 	}
 
 	/* rgb(X,Y,Z) -- whitespace allowed around numbers */
-	/* SumatraPDF: also rgba(X,Y,Z,A); svg_parse_color_alpha() reads A (#6339) */
+	/* EcclesiaPDF: also rgba(X,Y,Z,A); svg_parse_color_alpha() reads A (#6339) */
 
 	else if (strstr(str, "rgb(") || strstr(str, "rgba("))
 	{
@@ -313,7 +313,7 @@ svg_parse_color(fz_context *ctx, svg_document *doc, const char *str, float *rgb)
 	}
 }
 
-/* SumatraPDF: the alpha of an rgba() color, 1 for any other color (#6339) */
+/* EcclesiaPDF: the alpha of an rgba() color, 1 for any other color (#6339) */
 float
 svg_parse_color_alpha(const char *str)
 {

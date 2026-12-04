@@ -14,7 +14,7 @@ use nsh_core::element::AdaptiveColor;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
-use crate::commands::{self, COMMANDS, CommandId};
+use crate::commands::{self, COMMANDS, CommandId, MarkdownCommand};
 use crate::find::FindAction;
 use crate::links::{Tone, dialog_button};
 use crate::list_dialog::{card, list_dialog};
@@ -225,6 +225,30 @@ fn default_words(mode: Mode) -> &'static [&'static str] {
             "view.reading_ruler",
             "view.auto_scroll",
         ],
+        Mode::Markdown => &[
+            "markdown.mode.read",
+            "markdown.mode.split",
+            "markdown.mode.edit",
+            "|",
+            "markdown.font_decrease",
+            "markdown.font_increase",
+            "|",
+            "markdown.format.bold",
+            "markdown.format.italic",
+            "markdown.format.heading",
+            "markdown.format.code",
+            "markdown.format.code_block",
+            "markdown.format.list",
+            "markdown.format.quote",
+            "markdown.format.math",
+            "markdown.format.link",
+            "markdown.format.table",
+            "|",
+            "markdown.save",
+            "markdown.save_as",
+            "markdown.reload",
+            "markdown.export_pdf",
+        ],
     }
 }
 
@@ -246,6 +270,7 @@ pub(crate) fn mode_name(mode: Mode) -> String {
         Mode::Write => "mode.write",
         Mode::Study => "mode.study",
         Mode::Present => "mode.present",
+        Mode::Markdown => "mode.markdown",
     })
 }
 
@@ -350,9 +375,12 @@ impl Modes {
     }
 
     /// Switches to the next offered mode (`back`: the previous one).
-    pub(crate) fn step(self, back: bool) {
+    /// When `include_markdown` is `false`, `Mode::Markdown` is skipped during keyboard cycling.
+    pub(crate) fn step(self, back: bool, include_markdown: bool) {
         untracked(|| {
-            let next = self.current().step(back, |mode| self.offered(mode));
+            let next = self.current().step(back, |mode| {
+                self.offered(mode) && (include_markdown || mode != Mode::Markdown)
+            });
             self.set(next);
         });
     }
@@ -517,6 +545,7 @@ pub(crate) fn mode_bar<F, G>(
     run: impl Fn(CommandId) + Copy + 'static,
     toggle_day_night: impl Fn() + Copy + 'static,
     pens: impl Fn() -> AnyElement + Copy + 'static,
+    trailing: impl Fn() -> AnyElement + Copy + 'static,
 ) -> impl IntoElement
 where
     F: Fn() -> f32 + Copy + 'static,
@@ -589,6 +618,7 @@ where
                         .child(shown_tools),
                 ),
         )
+        .child(trailing())
         .child(day_night_button(modes, toggle_day_night))
         .child(customize_bar_button(modes, run))
         .child(sidebar_toggle_button(
@@ -939,7 +969,12 @@ where
                         | CommandId::MarginNotes
                         | CommandId::CadView
                         | CommandId::MeasureTool
-                        | CommandId::ScreencastRecord),
+                        | CommandId::ScreencastRecord
+                        | CommandId::Markdown(
+                            MarkdownCommand::ModeRead
+                            | MarkdownCommand::ModeSplit
+                            | MarkdownCommand::ModeEdit,
+                        )),
                     ) => row.child(choice_button(
                         id,
                         name,
@@ -1176,6 +1211,11 @@ fn short_label(name: &str) -> Option<&'static str> {
         "ink.eraser_area" => Some("toolbar.short.eraser_area"),
         "ink.eraser_highlighter" => Some("toolbar.short.eraser_highlighter"),
         "go.screen_down" => Some("toolbar.short.screen_down"),
+        "markdown.mode.read" => Some("markdown.mode.read"),
+        "markdown.mode.split" => Some("markdown.mode.split"),
+        "markdown.mode.edit" => Some("markdown.mode.edit"),
+        "markdown.save" => Some("markdown.action.save"),
+        "markdown.export_pdf" => Some("markdown.action.export_pdf"),
         _ => None,
     }
 }
@@ -1416,8 +1456,8 @@ pub(crate) fn toolbar_style_picker(live: Live) -> impl IntoElement {
     )
 }
 
-/// Six-pack icon style switcher (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`),
-/// each button showing a live preview icon from that pack alongside its name.
+/// Eight-pack icon style switcher (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`,
+/// `Cupertino`, `Cupertino Filled`), each button showing a live preview icon from that pack.
 pub(crate) fn toolbar_pack_picker(live: Live) -> impl IntoElement {
     IconPack::ALL.into_iter().fold(
         toggle_group()
@@ -2032,5 +2072,7 @@ mod tests {
         assert!(write.contains("ink.eraser_stroke") && !write.contains("view.zoom_in"));
         let study = default_toolbar(Mode::Study);
         assert!(study.contains("study.daily_review") && !study.contains("view.zoom_in"));
+        let markdown = default_toolbar(Mode::Markdown);
+        assert!(markdown.contains("markdown.mode.read") && !markdown.contains("view.zoom_in"));
     }
 }

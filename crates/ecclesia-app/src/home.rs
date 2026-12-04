@@ -823,7 +823,7 @@ pub(crate) fn home_page(
                     .hover(|s| s.bg(move || theme().muted))
                     .child(
                         text(move || t!("home.tip_next"))
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(move || theme().foreground),
                     ),
             )
@@ -2091,14 +2091,16 @@ fn home_document_context_menu(
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(30.0))
+            .min_h(px(30.0))
+            .py(px(5.0))
             .px_2p5()
             .rounded(px(6.0))
             .hover(|s| s.bg(move || theme().accent))
             .focus(|s| s.bg(move || theme().accent))
             .child(
                 text(label)
-                    .flex_1()
+                    .flex_auto()
+                    .min_w(px(0.0))
                     .text_size(px(13.0))
                     .text_color(move || {
                         if destructive {
@@ -2123,15 +2125,21 @@ fn home_document_context_menu(
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(30.0))
+            .min_h(px(30.0))
+            .py(px(5.0))
             .px_2p5()
             .rounded(px(6.0))
             .hover(|s| s.bg(move || theme().accent))
             .focus(|s| s.bg(move || theme().accent))
-            .child(pin_mark_sized(14.0, move || theme().popover_foreground))
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .child(pin_mark_sized(14.0, move || theme().popover_foreground)),
+            )
             .child(
                 text(label)
-                    .flex_1()
+                    .flex_auto()
+                    .min_w(px(0.0))
                     .text_size(px(13.0))
                     .text_color(move || theme().popover_foreground),
             )
@@ -2148,7 +2156,8 @@ fn home_document_context_menu(
     context_menu()
         .trigger(trigger)
         .on_open(move || props.selected_path.set(Some(path_select.clone())))
-        .popup_class("w-64 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(240.0, 400.0))
         .child(item_row(
             t!("home.menu.open"),
             false,
@@ -2361,7 +2370,7 @@ fn workspace_chip(workspaces: Workspaces, workspace: ReadSignal<Workspace>) -> i
             text(count)
                 .flex_shrink(0.0)
                 .tabular_nums()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(move || theme().muted_foreground),
         )
 }

@@ -24,7 +24,7 @@
 
 #if FZ_ENABLE_PDF
 #include "mupdf/pdf.h"
-#include "pkcs7-windows.h"
+#include "mupdf/helpers/pkcs7-openssl.h"
 #endif
 
 #if FZ_ENABLE_JS
@@ -35,9 +35,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
-
-/* SumatraPDF: console line input for REPL (mudraw.c) */
-int fz_console_readline(char *buf, size_t size);
 
 #define PS1 "> "
 
@@ -194,8 +191,12 @@ static void jsB_read(js_State *J)
 static void jsB_readline(js_State *J)
 {
 	char line[256];
-	if (!fz_console_readline(line, sizeof line))
+	size_t n;
+	if (!fgets(line, sizeof line, stdin))
 		js_error(J, "cannot read line from stdin");
+	n = strlen(line);
+	if (n > 0 && line[n-1] == '\n')
+		line[n-1] = 0;
 	js_pushstring(J, line);
 }
 
@@ -547,7 +548,7 @@ static const char *postfix_js =
 	"mupdf.PDFDocument.prototype.getEmbeddedFiles = function () {\n"
 	"	function _getEmbeddedFilesRec(result, N) {\n"
 	"		var i, n\n"
-	"		if (N && N.isDictionary()) {\n"
+	"		if (N.isDictionary()) {\n"
 	"			var NN = N.get('Names')\n"
 	"			if (NN)\n"
 	"				for (i = 0, n = NN.length; i < n; i += 2)\n"
@@ -575,7 +576,7 @@ static const char *postfix_js =
 	"	var efs_keys = Object.keys(efs)\n"
 	"	var root = this.getTrailer().get('Root')\n"
 	"	var root_names = root.get('Names')\n"
-	"	if (!root_names || !root_names.isDictionary())\n"
+	"	if (!root_names.isDictionary())\n"
 	"		root_names = root.put('Names', this.newDictionary(1))\n"
 	"	var root_names_efs = root_names.put('EmbeddedFiles', this.newDictionary(1))\n"
 	"	var root_names_efs_names = root_names_efs.put('Names', this.newArray(efs_keys.length * 2))\n"
@@ -585,7 +586,7 @@ static const char *postfix_js =
 	"	}\n"
 	"}\n"
 	"mupdf.PDFDocument.prototype.loadNameTree = function loadNameTree(treeName) {\n"
-	"	var root = this.getTrailer().get('Root', 'Names', treeName)\n"
+	"	var root = this.getTrailer().get('Root').get('Names').get(treeName)\n"
 	"	var dict = {}\n"
 	"	if (root && root.isDictionary())\n"
 	"		this._loadNameTreeRec(dict, root)\n"
@@ -595,7 +596,7 @@ static const char *postfix_js =
 	"	var kids = node.get('Kids')\n"
 	"	if (kids && kids.isArray())\n"
 	"		for (var i = 0; i < kids.length; i += 1)\n"
-	"			this._loadNameTreeRec(dict, kids[i])\n"
+	"			loadNameTreeRec(dict, kids[i])\n"
 	"	var names = node.get('Names')\n"
 	"	if (names && names.isArray())\n"
 	"		for (var i = 0; i < names.length; i += 2)\n"
@@ -9132,7 +9133,7 @@ static pdf_obj *ffi_PDFObject_get_imp(js_State *J, int inheritable)
 
 	for (i = 1; i < n && obj; ++i) {
 		if (pdf_is_array(ctx, obj)) {
-			int key = js_tointeger(J, i);
+			int key = js_tointeger(J, 1);
 			fz_try(ctx)
 				obj = val = pdf_array_get(ctx, obj, key);
 			fz_catch(ctx)
@@ -11959,7 +11960,7 @@ static void ffi_PDFWidget_checkCertificate(js_State *J)
 	fz_var(verifier);
 	fz_try(ctx)
 	{
-		verifier = pkcs7_windows_new_verifier(ctx);
+		verifier = pkcs7_openssl_new_verifier(ctx);
 		val = pdf_check_widget_certificate(ctx, verifier, widget);
 	}
 	fz_always(ctx)
@@ -11978,7 +11979,7 @@ static void ffi_PDFWidget_checkDigest(js_State *J)
 	fz_var(verifier);
 	fz_try(ctx)
 	{
-		verifier = pkcs7_windows_new_verifier(ctx);
+		verifier = pkcs7_openssl_new_verifier(ctx);
 		val = pdf_check_widget_digest(ctx, verifier, widget);
 	}
 	fz_always(ctx)
@@ -12011,7 +12012,7 @@ static void ffi_PDFWidget_getSignatory(js_State *J)
 	fz_var(dn);
 	fz_try(ctx)
 	{
-		verifier = pkcs7_windows_new_verifier(ctx);
+		verifier = pkcs7_openssl_new_verifier(ctx);
 		dn = pdf_signature_get_widget_signatory(ctx, verifier, widget);
 		if (dn)
 		{
@@ -12324,7 +12325,7 @@ static void ffi_new_PDFPKCS7Signer(js_State *J)
 	{
 		fz_buffer *buf = ffi_tonewbuffer(J, 1);
 		fz_try(ctx)
-			signer = pkcs7_windows_read_pfx_from_buffer(ctx, buf, password);
+			signer = pkcs7_openssl_read_pfx_from_buffer(ctx, buf, password);
 		fz_always(ctx)
 			fz_drop_buffer(ctx, buf);
 		fz_catch(ctx)
@@ -12334,7 +12335,7 @@ static void ffi_new_PDFPKCS7Signer(js_State *J)
 	{
 		const char *filename = js_tostring(J, 1);
 		fz_try(ctx)
-			signer = pkcs7_windows_read_pfx(ctx, filename, password);
+			signer = pkcs7_openssl_read_pfx(ctx, filename, password);
 		fz_catch(ctx)
 			rethrow(J);
 	}
@@ -13598,7 +13599,7 @@ int murun_main(int argc, char **argv)
 	} else {
 		char line[256];
 		fputs(PS1, stdout);
-		while (fz_console_readline(line, sizeof line)) {
+		while (fgets(line, sizeof line, stdin)) {
 			eval_print(J, line);
 			fputs(PS1, stdout);
 		}

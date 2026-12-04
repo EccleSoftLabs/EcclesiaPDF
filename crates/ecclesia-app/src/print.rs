@@ -101,6 +101,43 @@ impl Printing {
         });
     }
 
+    /// Renders `markdown` (including unsaved edits) to a temporary ISO A4 PDF using `font_size`
+    /// and `style`, opens the system print dialog with the true page count, prints it, and removes
+    /// the temporary PDF once done. Does nothing while a job is under way.
+    pub(crate) fn start_markdown(
+        self,
+        name: String,
+        markdown: SharedString,
+        font_size: f32,
+        style: ecclesia_mupdf::ReflowStyle,
+        live: Live,
+    ) {
+        if untracked(|| {
+            self.status
+                .with(|status| status.as_ref().is_some_and(Status::is_busy))
+        }) {
+            return;
+        }
+        let job = untracked(|| {
+            live.read(|s| Options {
+                scaling: Scaling::parse(s.text(PRINT_SCALING)),
+                annotations: s.flag(PRINT_ANNOTATIONS).unwrap_or(true),
+            })
+        });
+        self.name.set(name.clone());
+        self.status.set(Some(Status::Asking));
+        let task = spawn(async move {
+            let status = self
+                .run_markdown(name, markdown, font_size, style, job)
+                .await;
+            self.finish(status);
+        });
+        self.tasks.with(|tasks| {
+            tasks.clear();
+            tasks.push(task);
+        });
+    }
+
     /// Stops the job under way: the page being drawn is dropped and the printer's document cancelled.
     pub(crate) fn cancel(self) {
         self.progress.with(|progress| {
@@ -178,6 +215,114 @@ impl Printing {
         Some(sent.unwrap_or_else(|err| Status::Failed(err.to_string())))
     }
 
+    /// Renders live Markdown to a temporary ISO A4 PDF, runs the print dialog with the resulting
+    /// page count, and sends the selected pages to the printer without polluting the shared registry.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    async fn run_markdown(
+        self,
+        name: String,
+        markdown: SharedString,
+        font_size: f32,
+        style: ecclesia_mupdf::ReflowStyle,
+        options: Options,
+    ) -> Option<Status> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use ecclesia_core::print::{self, Job};
+        use ecclesia_platform::print::{self as platform, Range};
+
+        struct TempPdfGuard(PathBuf);
+        impl Drop for TempPdfGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        static PRINT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let prepared = blocking(move || -> Result<(TempPdfGuard, usize), String> {
+            let pdf = ecclesia_core::markdown_pdf::render_markdown_to_a4_pdf_with_style(
+                &markdown, font_size, &style,
+            )
+            .map_err(|err| err.to_string())?;
+            let seq = PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp_path = std::env::temp_dir().join(format!(
+                "ecclesia-md-print-{}-{seq}.pdf",
+                std::process::id()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|err| err.to_string())?;
+            if let Err(err) = file.write_all(&pdf) {
+                drop(file);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err.to_string());
+            }
+            drop(file);
+            let guard = TempPdfGuard(temp_path);
+            let document =
+                ecclesia_core::document::Document::open(&guard.0).map_err(|err| err.to_string())?;
+            let mupdf = document.mupdf().map_err(|err| err.to_string())?;
+            let pages = mupdf
+                .lock()
+                .expect("document lock poisoned")
+                .page_count()
+                .map_err(|err| err.to_string())?;
+            Ok((guard, pages))
+        })
+        .await;
+        let (guard, pages) = match prepared {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Some(Status::Failed(err)),
+            Err(err) => return Some(Status::Failed(err.to_string())),
+        };
+        if pages == 0 {
+            return Some(Status::Failed(t!("print.no_pages").to_string()));
+        }
+
+        let owner = platform::owner();
+        let count = u32::try_from(pages).unwrap_or(u32::MAX);
+        let choice = match blocking(move || platform::ask(owner, count)).await {
+            Ok(Ok(Some(choice))) => choice,
+            Ok(Ok(None)) => return None,
+            Ok(Err(err)) => return Some(Status::Failed(err.to_string())),
+            Err(err) => return Some(Status::Failed(err.to_string())),
+        };
+        let chosen = match choice.range {
+            Range::All => (0..pages).collect(),
+            Range::Current => vec![0],
+            Range::Pages(ranges) => print::pages_in(&ranges, pages),
+        };
+        let total = chosen.len();
+        if total == 0 {
+            return Some(Status::Failed(t!("print.no_pages").to_string()));
+        }
+        let job = Job {
+            pages: chosen,
+            scaling: options.scaling,
+            annotations: options.annotations,
+        };
+        let progress = Progress::new();
+        self.progress.replace(Some(Arc::clone(&progress)));
+        self.status.set(Some(Status::Printing { done: 0, total }));
+        let watched = Arc::clone(&progress);
+        let ticker = set_interval(POLL, move || {
+            let done = watched.printed();
+            self.status.set(Some(Status::Printing { done, total }));
+        });
+        let printer = choice.printer;
+        let pdf_path = guard.0.clone();
+        let sent =
+            blocking(move || job::send_standalone(&pdf_path, &name, printer, &job, &progress))
+                .await;
+        drop(ticker);
+        drop(guard);
+        Some(sent.unwrap_or_else(|err| Status::Failed(err.to_string())))
+    }
+
     /// Printing comes to tablets with their phase (plan O.22).
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     async fn run(
@@ -186,6 +331,18 @@ impl Printing {
         _name: String,
         _pages: usize,
         _current: usize,
+        _options: Options,
+    ) -> Option<Status> {
+        Some(Status::Failed(t!("print.unsupported").to_string()))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    async fn run_markdown(
+        self,
+        _name: String,
+        _markdown: SharedString,
+        _font_size: f32,
+        _style: ecclesia_mupdf::ReflowStyle,
         _options: Options,
     ) -> Option<Status> {
         Some(Status::Failed(t!("print.unsupported").to_string()))
@@ -240,7 +397,7 @@ mod job {
     pub(super) fn send(
         path: &Path,
         name: &str,
-        mut printer: Printer,
+        printer: Printer,
         job: &Job,
         progress: &Progress,
     ) -> Status {
@@ -251,6 +408,34 @@ mod job {
             Ok(opened) => opened,
             Err(err) => return Status::Failed(err.to_string()),
         };
+        send_opened(&document, &mupdf, name, printer, job, progress)
+    }
+
+    /// Prints `job` from a temporary standalone PDF at `path` without adding it to the shared registry.
+    pub(super) fn send_standalone(
+        path: &Path,
+        name: &str,
+        printer: Printer,
+        job: &Job,
+        progress: &Progress,
+    ) -> Status {
+        let opened = ecclesia_core::document::Document::open(path)
+            .and_then(|document| Ok((document.mupdf()?, document)));
+        let (mupdf, document) = match opened {
+            Ok(opened) => opened,
+            Err(err) => return Status::Failed(err.to_string()),
+        };
+        send_opened(&document, &mupdf, name, printer, job, progress)
+    }
+
+    fn send_opened(
+        document: &ecclesia_core::document::Document,
+        mupdf: &ecclesia_core::document::SharedMupdf,
+        name: &str,
+        mut printer: Printer,
+        job: &Job,
+        progress: &Progress,
+    ) -> Status {
         let area = printer.area();
         let paper = Paper {
             width: area.width,
@@ -263,7 +448,7 @@ mod job {
         }
         let mut sheet = Sheet(printer);
         // Dropping the printer before it finishes cancels its document.
-        match print::print(&document, &mupdf, job, paper, &mut sheet, progress) {
+        match print::print(document, mupdf, job, paper, &mut sheet, progress) {
             Ok(()) => match sheet.0.finish() {
                 Ok(()) => Status::Printed(job.pages.len()),
                 Err(err) => Status::Failed(err.to_string()),

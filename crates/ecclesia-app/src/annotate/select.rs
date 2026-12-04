@@ -183,11 +183,14 @@ impl AnnotateState {
             "stepRight" => (edit::NUDGE, 0.0),
             _ => return false,
         };
-        let changes = self
+        let changes: Vec<_> = self
             .selection()
             .iter()
             .filter_map(|a| edit::change(a, edit::moved(a, dx, dy)?))
             .collect();
+        if changes.is_empty() {
+            return false;
+        }
         self.apply(t!("select.nudge"), changes);
         true
     }

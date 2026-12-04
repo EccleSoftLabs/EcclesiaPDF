@@ -1,0 +1,809 @@
+diff --git a/include/mupdf/fitz/display-list.h b/include/mupdf/fitz/display-list.h
+index 957efe4..df12b40 100644
+--- a/include/mupdf/fitz/display-list.h
++++ b/include/mupdf/fitz/display-list.h
+@@ -130,6 +130,20 @@ fz_rect fz_bound_display_list(fz_context *ctx, fz_display_list *list);
+ */
+ fz_image *fz_new_image_from_display_list(fz_context *ctx, float w, float h, fz_display_list *list);
+ 
++/**
++	EcclesiaPDF: the single raster a display-list image draws, or NULL.
++	ctm maps the raster's unit square to the display-list image's.
++*/
++fz_image *fz_unwrap_display_list_image(fz_context *ctx, fz_image *image, fz_matrix *ctm);
++
++/**
++	EcclesiaPDF: if `image` wraps a vector display list (e.g. an inline SVG),
++	replay its display list directly into `dev` mapped onto the unit square
++	transformed by `ctm`, keeping native vector text and paths instead of
++	rasterizing to a bitmap. Returns 1 if handled, 0 for normal images.
++*/
++int fz_run_display_list_image(fz_context *ctx, fz_device *dev, fz_image *image, fz_matrix ctm, float alpha);
++
+ /**
+ 	Check for a display list being empty
+ 
+diff --git a/include/mupdf/fitz/font.h b/include/mupdf/fitz/font.h
+index 5e52583..9c50e72 100644
+--- a/include/mupdf/fitz/font.h
++++ b/include/mupdf/fitz/font.h
+@@ -40,6 +40,8 @@ FZ_DATA extern const char *fz_glyph_name_from_koi8u[256];
+ FZ_DATA extern const char *fz_glyph_name_from_mac_expert[256];
+ FZ_DATA extern const char *fz_glyph_name_from_mac_roman[256];
+ FZ_DATA extern const char *fz_glyph_name_from_win_ansi[256];
++/* EcclesiaPDF: expose for the CP-1250 form-field appearance path (#5404) */
++FZ_DATA extern const char *fz_glyph_name_from_windows_1250[256];
+ FZ_DATA extern const char *fz_glyph_name_from_windows_1252[256];
+ 
+ FZ_DATA extern const unsigned short fz_unicode_from_iso8859_1[256];
+@@ -160,6 +162,8 @@ typedef struct
+ 
+ 	unsigned int embed : 1;
+ 	unsigned int never_embed : 1;
++
++	unsigned int html_generic : 1; /* EcclesiaPDF: html default for a generic family (serif, sans-serif, monospace) */
+ } fz_font_flags_t;
+ 
+ /**
+diff --git a/include/mupdf/fitz/shade.h b/include/mupdf/fitz/shade.h
+index 9fcc5d8..fec4c9d 100644
+--- a/include/mupdf/fitz/shade.h
++++ b/include/mupdf/fitz/shade.h
+@@ -96,6 +96,8 @@ typedef struct
+ 			int ydivs;
+ 			float domain[2][2];
+ 			float *fn_vals;
++			float *xs; /* xdivs+1 grid line positions in the domain, not evenly spaced */
++			float *ys; /* ydivs+1 */
+ 		} f;
+ 	} u;
+ 
+diff --git a/scripts/freetype/slimftoptions.h b/scripts/freetype/slimftoptions.h
+index 395eb1d..ddd4bae 100644
+--- a/scripts/freetype/slimftoptions.h
++++ b/scripts/freetype/slimftoptions.h
+@@ -2,8 +2,10 @@
+ 
+ #include <freetype/config/ftoption.h>
+ 
++#define FT_CONFIG_OPTION_USE_ZLIB
++#define FT_CONFIG_OPTION_USE_BROTLI
++
+ #undef FT_CONFIG_OPTION_USE_LZW
+-#undef FT_CONFIG_OPTION_USE_ZLIB
+ #undef FT_CONFIG_OPTION_USE_BZIP2
+ #undef FT_CONFIG_OPTION_USE_PNG
+ #undef FT_CONFIG_OPTION_USE_HARFBUZZ
+diff --git a/source/fitz/bidi.c b/source/fitz/bidi.c
+index 6210f8c..70ce1de 100644
+--- a/source/fitz/bidi.c
++++ b/source/fitz/bidi.c
+@@ -684,6 +684,32 @@ classify_quoted_blocks(const uint32_t *text,
+  * given text. Also determines the base level and returns it in
+  * *baseDir if *baseDir does not initially contain a valid direction.
+  */
++/* EcclesiaPDF: without these types, all of the text at base level 0 resolves to level 0 */
++static int
++has_rtl_or_explicit_types(const fz_bidi_chartype *types, size_t len)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++)
++	{
++		switch (types[i])
++		{
++		case BDI_R:
++		case BDI_AL:
++		case BDI_AN:
++		case BDI_RLO:
++		case BDI_RLE:
++		case BDI_LRO:
++		case BDI_LRE:
++		case BDI_PDF:
++			return TRUE;
++		default:
++			break;
++		}
++	}
++	return FALSE;
++}
++
+ static fz_bidi_level *
+ create_levels(fz_context *ctx,
+ 		const uint32_t *text,
+@@ -722,6 +748,12 @@ create_levels(fz_context *ctx,
+ 			baseLevel = (fz_bidi_level)*baseDir;
+ 		}
+ 
++		if (baseLevel == 0 && !has_rtl_or_explicit_types(types, len))
++		{
++			memset(levels, 0, len * sizeof(*levels));
++			break;
++		}
++
+ 		{
+ 			/* Replace tab with base direction, i.e. make tab appear as
+ 			 * 'strong left' if the base direction is left-to-right and
+diff --git a/source/fitz/font.c b/source/fitz/font.c
+index 963bdae..fbb0e28 100644
+--- a/source/fitz/font.c
++++ b/source/fitz/font.c
+@@ -305,7 +305,7 @@ struct fz_font_context
+ 	/* Cached fallback fonts */
+ 	fz_font *base14[14];
+ 	fz_font *cjk[4];
+-	struct { fz_font *serif, *sans; } fallback[256];
++	struct { fz_font *serif, *sans, *serif_bold, *sans_bold; } fallback[256];
+ 	fz_font *symbol1, *symbol2, *math, *music, *boxes;
+ 	fz_font *emoji;
+ };
+@@ -412,6 +412,8 @@ void fz_drop_font_context(fz_context *ctx)
+ 		{
+ 			fz_drop_font(ctx, ctx->font->fallback[i].serif);
+ 			fz_drop_font(ctx, ctx->font->fallback[i].sans);
++			fz_drop_font(ctx, ctx->font->fallback[i].serif_bold);
++			fz_drop_font(ctx, ctx->font->fallback[i].sans_bold);
+ 		}
+ 		fz_drop_font(ctx, ctx->font->symbol1);
+ 		fz_drop_font(ctx, ctx->font->symbol2);
+@@ -498,6 +500,7 @@ fz_font *fz_load_system_fallback_font(fz_context *ctx, int script, int language,
+ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int serif, int bold, int italic)
+ {
+ 	fz_font **fontp;
++	fz_font **boldp = NULL;
+ 	const unsigned char *data;
+ 	int ordering = FZ_ADOBE_JAPAN;
+ 	int index;
+@@ -507,7 +510,7 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
+ 	if (script < 0 || script >= (int)nelem(ctx->font->fallback))
+ 		return NULL;
+ 
+-	/* TODO: bold and italic */
++	/* TODO: italic */
+ 
+ 	index = script;
+ 	if (script == UCDN_SCRIPT_HAN)
+@@ -531,9 +534,21 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
+ 	else
+ 		fontp = &ctx->font->fallback[index].sans;
+ 
++	/* EcclesiaPDF: cache bold apart, or the first bold heading makes all later
++	   regular text in that script bold (#6420). Without a bold system font it
++	   shares the regular one. */
++	if (bold)
++	{
++		boldp = serif ? &ctx->font->fallback[index].serif_bold : &ctx->font->fallback[index].sans_bold;
++		if (!*boldp)
++			*boldp = fz_load_system_fallback_font(ctx, script, language, serif, bold, italic);
++		if (*boldp)
++			fontp = boldp;
++	}
++
+ 	if (!*fontp)
+ 	{
+-		*fontp = fz_load_system_fallback_font(ctx, script, language, serif, bold, italic);
++		*fontp = fz_load_system_fallback_font(ctx, script, language, serif, 0, italic);
+ 		if (!*fontp)
+ 		{
+ 			data = fz_lookup_noto_font(ctx, script, language, &size, &subfont);
+@@ -545,6 +560,8 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
+ 			}
+ 		}
+ 	}
++	if (boldp && !*boldp)
++		*boldp = fz_keep_font(ctx, *fontp);
+ 
+ 	switch (script)
+ 	{
+diff --git a/source/fitz/harfbuzz.c b/source/fitz/harfbuzz.c
+index 6de62a6..f1df0b3 100644
+--- a/source/fitz/harfbuzz.c
++++ b/source/fitz/harfbuzz.c
+@@ -124,7 +124,25 @@
+  * problems that for now, we'll just forbid it.
+  */
+ 
+-static fz_context *fz_hb_secret = NULL;
++#if 1 /* EcclesiaPDF */
++/* opening multiple epub files will crash because different threads will clobber
++* fz_hb_secret. Locking is not good enough
++*/
++#if defined(_MSC_VER)
++#define FZ_THREAD_LOCAL __declspec(thread)
++#else
++#define FZ_THREAD_LOCAL __thread
++#endif
++static FZ_THREAD_LOCAL fz_context *fz_hb_secret = NULL;
++
++/* fz_hb_lock can nest on a thread: an allocation made under
++* fz_hb_lock can fail and trigger store scavenging, which can drop the last
++* reference to a font and re-enter fz_hb_lock via destroy_hb_shaper_data.
++* fz_ft_lock is a recursive critical section so the locking itself is fine,
++* but the inner fz_hb_unlock must not clear fz_hb_secret while the outer
++* harfbuzz call still needs it, so only clear it when the outermost
++* fz_hb_unlock is called. */
++static FZ_THREAD_LOCAL int fz_hb_lock_depth = 0;
+ 
+ static void set_hb_context(fz_context *ctx)
+ {
+@@ -140,15 +158,41 @@ void fz_hb_lock(fz_context *ctx)
+ {
+ 	fz_ft_lock(ctx);
+ 
++	fz_hb_lock_depth++;
+ 	set_hb_context(ctx);
+ }
+ 
+ void fz_hb_unlock(fz_context *ctx)
+ {
+-	set_hb_context(NULL);
++	fz_hb_lock_depth--;
++	if (fz_hb_lock_depth == 0)
++		set_hb_context(NULL);
+ 
+ 	fz_ft_unlock(ctx);
+ }
++#else /* original mupdf code, unchanged, to make updating mupdf easier */
++static fz_context* fz_hb_secret = NULL;
++
++static void set_hb_context(fz_context* ctx) {
++    fz_hb_secret = ctx;
++}
++
++static fz_context* get_hb_context(void) {
++    return fz_hb_secret;
++}
++
++void fz_hb_lock(fz_context* ctx) {
++    fz_ft_lock(ctx);
++
++    set_hb_context(ctx);
++}
++
++void fz_hb_unlock(fz_context* ctx) {
++    set_hb_context(NULL);
++
++    fz_ft_unlock(ctx);
++}
++#endif
+ 
+ void *fz_hb_malloc(size_t size)
+ {
+diff --git a/source/fitz/load-jpx.c b/source/fitz/load-jpx.c
+index 2219481..319da22 100644
+--- a/source/fitz/load-jpx.c
++++ b/source/fitz/load-jpx.c
+@@ -99,7 +99,15 @@ typedef struct
+  * threading systems.
+  */
+ 
+-static fz_context *fz_opj_secret = NULL;
++/* EcclesiaPDF: opening multiple PDF files with jpx imags will crash because different
++ * threads will clobber opj_secret. Locking is not good enough
++*/
++#if defined(_MSC_VER)
++#define FZ_THREAD_LOCAL __declspec(thread)
++#else
++#define FZ_THREAD_LOCAL __thread
++#endif
++static FZ_THREAD_LOCAL fz_context *fz_opj_secret = NULL;
+ 
+ static void set_opj_context(fz_context *ctx)
+ {
+diff --git a/source/fitz/pixmap.c b/source/fitz/pixmap.c
+index 8c3f397..c6f01ab 100644
+--- a/source/fitz/pixmap.c
++++ b/source/fitz/pixmap.c
+@@ -1826,6 +1826,91 @@ fz_subsample_pixmap(fz_context *ctx, fz_pixmap *tile, int factor)
+ 	tile->samples = fz_realloc(ctx, tile->samples, (size_t)tile->h * tile->w * tile->n);
+ }
+ 
++#ifndef ARCH_ARM
++#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
++#include <emmintrin.h>
++#define SUBSAMPLE_GRAY_SSE2 1
++#endif
++
++/* EcclesiaPDF: a one component image (a bitonal scan unpacked to gray) spends
++ * most of a downsampled decode in fz_subsample_pixblock. Plain indexed row
++ * sums instead of the pointer walk below: the same results, with the common
++ * 2x2 case done 8 output pixels at a time in SSE2. */
++static void
++subsample_pixblock_gray(unsigned char *s, int w, int h, int factor, ptrdiff_t stride)
++{
++	int f = 1 << factor;
++	int bw = w >> factor;		/* full block columns */
++	int sx = w - (bw << factor);	/* stray columns at the right */
++	unsigned char *d = s;
++	int y;
++
++	for (y = 0; y < h; y += f)
++	{
++		int rows = h - y < f ? h - y : f;
++		const unsigned char *row = s + (ptrdiff_t)y * stride;
++		int x, yy, xx;
++
++		if (rows == f && f == 2)
++		{
++			const unsigned char *r0 = row;
++			const unsigned char *r1 = row + stride;
++			x = 0;
++#ifdef SUBSAMPLE_GRAY_SSE2
++			{
++				/* 32 source bytes per row -> 16 outputs: the even and odd bytes of
++				 * each row as 16-bit lanes, summed, shifted and packed */
++				const __m128i lomask = _mm_set1_epi16(0x00ff);
++				for (; x + 16 <= bw; x += 16)
++				{
++					__m128i a0 = _mm_loadu_si128((const __m128i *)(r0 + 2*x));
++					__m128i a1 = _mm_loadu_si128((const __m128i *)(r0 + 2*x + 16));
++					__m128i b0 = _mm_loadu_si128((const __m128i *)(r1 + 2*x));
++					__m128i b1 = _mm_loadu_si128((const __m128i *)(r1 + 2*x + 16));
++					__m128i s0 = _mm_add_epi16(_mm_add_epi16(_mm_and_si128(a0, lomask), _mm_srli_epi16(a0, 8)),
++								_mm_add_epi16(_mm_and_si128(b0, lomask), _mm_srli_epi16(b0, 8)));
++					__m128i s1 = _mm_add_epi16(_mm_add_epi16(_mm_and_si128(a1, lomask), _mm_srli_epi16(a1, 8)),
++								_mm_add_epi16(_mm_and_si128(b1, lomask), _mm_srli_epi16(b1, 8)));
++					__m128i v = _mm_packus_epi16(_mm_srli_epi16(s0, 2), _mm_srli_epi16(s1, 2));
++					_mm_storeu_si128((__m128i *)(d + x), v);
++				}
++			}
++#endif
++			for (; x < bw; x++)
++				d[x] = (unsigned char)((r0[2*x] + r0[2*x+1] + r1[2*x] + r1[2*x+1]) >> 2);
++		}
++		else
++		{
++			int shift = factor * 2;
++			int div = rows * f;
++			for (x = 0; x < bw; x++)
++			{
++				unsigned int v = 0;
++				for (yy = 0; yy < rows; yy++)
++				{
++					const unsigned char *r = row + (ptrdiff_t)yy * stride + ((ptrdiff_t)x << factor);
++					for (xx = 0; xx < f; xx++)
++						v += r[xx];
++				}
++				d[x] = (unsigned char)(rows == f ? v >> shift : v / div);
++			}
++		}
++		if (sx)
++		{
++			unsigned int v = 0;
++			for (yy = 0; yy < rows; yy++)
++			{
++				const unsigned char *r = row + (ptrdiff_t)yy * stride + ((ptrdiff_t)bw << factor);
++				for (xx = 0; xx < sx; xx++)
++					v += r[xx];
++			}
++			d[bw] = (unsigned char)(v / (sx * rows));
++		}
++		d += bw + (sx ? 1 : 0);
++	}
++}
++#endif
++
+ void
+ fz_subsample_pixblock(unsigned char *s, int w, int h, int n, int factor, ptrdiff_t stride)
+ {
+@@ -1833,6 +1918,12 @@ fz_subsample_pixblock(unsigned char *s, int w, int h, int n, int factor, ptrdiff
+ 	unsigned char *d;
+ #ifndef ARCH_ARM
+ 	int x, y, xx, yy, nn;
++
++	if (n == 1)
++	{
++		subsample_pixblock_gray(s, w, h, factor, stride);
++		return;
++	}
+ #endif
+ 
+ 	d = s;
+diff --git a/source/fitz/shade.c b/source/fitz/shade.c
+index 35bd2b0..599670d 100644
+--- a/source/fitz/shade.c
++++ b/source/fitz/shade.c
+@@ -93,18 +93,27 @@ fz_prepare_vertex(fz_context *ctx, fz_mesh_processor *painter, fz_vertex *v, fz_
+ 	}
+ }
+ 
++/* index of the next grid line to draw after k: the farthest one at most 2 device pixels away (#6402) */
++static int
++type1_next_line(const float *pos, int last, int k, float scale)
++{
++	int j = k + 1;
++	while (j < last && fabsf(pos[j + 1] - pos[k]) * scale <= 2)
++		j++;
++	return j;
++}
++
+ static void
+ fz_process_shade_type1(fz_context *ctx, fz_shade *shade, fz_matrix ctm, fz_mesh_processor *painter)
+ {
+ 	float *p = shade->u.f.fn_vals;
++	const float *xs = shade->u.f.xs;
++	const float *ys = shade->u.f.ys;
+ 	int xdivs = shade->u.f.xdivs;
+ 	int ydivs = shade->u.f.ydivs;
+-	float x0 = shade->u.f.domain[0][0];
+-	float y0 = shade->u.f.domain[0][1];
+-	float x1 = shade->u.f.domain[1][0];
+-	float y1 = shade->u.f.domain[1][1];
+-	int xx, yy;
+-	float y, yn, x;
++	int xx, yy, xn, yn;
++	float xscale, yscale;
++	int row;
+ 	fz_vertex vs[2][2];
+ 	fz_vertex *v = vs[0];
+ 	fz_vertex *vn = vs[1];
+@@ -112,29 +121,31 @@ fz_process_shade_type1(fz_context *ctx, fz_shade *shade, fz_matrix ctm, fz_mesh_
+ 
+ 	ctm = fz_concat(shade->u.f.matrix, ctm);
+ 
+-	y = y0;
+-	for (yy = 0; yy < ydivs; yy++)
++	xscale = sqrtf(ctm.a * ctm.a + ctm.b * ctm.b);
++	yscale = sqrtf(ctm.c * ctm.c + ctm.d * ctm.d);
++	row = (xdivs + 1) * n;
++
++	for (yy = 0; yy < ydivs; yy = yn)
+ 	{
+-		yn = y0 + (y1 - y0) * (yy + 1) / ydivs;
++		float *r0, *r1;
+ 
+-		x = x0;
++		yn = type1_next_line(ys, ydivs, yy, yscale);
++		r0 = p + yy * row;
++		r1 = p + yn * row;
+ 
+-		fz_prepare_vertex(ctx, painter, &v[0], ctm, x, y, p);
+-		p += n;
+-		fz_prepare_vertex(ctx, painter, &v[1], ctm, x, yn, p + xdivs * n);
++		fz_prepare_vertex(ctx, painter, &v[0], ctm, xs[0], ys[yy], r0);
++		fz_prepare_vertex(ctx, painter, &v[1], ctm, xs[0], ys[yn], r1);
+ 
+-		for (xx = 0; xx < xdivs; xx++)
++		for (xx = 0; xx < xdivs; xx = xn)
+ 		{
+-			x = x0 + (x1 - x0) * (xx + 1) / xdivs;
++			xn = type1_next_line(xs, xdivs, xx, xscale);
+ 
+-			fz_prepare_vertex(ctx, painter, &vn[0], ctm, x, y, p);
+-			p += n;
+-			fz_prepare_vertex(ctx, painter, &vn[1], ctm, x, yn, p + xdivs * n);
++			fz_prepare_vertex(ctx, painter, &vn[0], ctm, xs[xn], ys[yy], r0 + xn * n);
++			fz_prepare_vertex(ctx, painter, &vn[1], ctm, xs[xn], ys[yn], r1 + xn * n);
+ 
+ 			paint_quad(ctx, painter, &v[0], &vn[0], &vn[1], &v[1]);
+ 			SWAP(v,vn);
+ 		}
+-		y = yn;
+ 	}
+ }
+ 
+@@ -1112,7 +1123,11 @@ fz_drop_shade_imp(fz_context *ctx, fz_storable *shade_)
+ 
+ 	fz_drop_colorspace(ctx, shade->colorspace);
+ 	if (shade->type == FZ_FUNCTION_BASED)
++	{
+ 		fz_free(ctx, shade->u.f.fn_vals);
++		fz_free(ctx, shade->u.f.xs);
++		fz_free(ctx, shade->u.f.ys);
++	}
+ 	fz_drop_compressed_buffer(ctx, shade->buffer);
+ 	fz_free(ctx, shade->function);
+ 	fz_free(ctx, shade);
+diff --git a/source/fitz/xml.c b/source/fitz/xml.c
+index c0783e7..93145d1 100644
+--- a/source/fitz/xml.c
++++ b/source/fitz/xml.c
+@@ -620,6 +620,7 @@ static void xml_emit_cdata(fz_context *ctx, struct parser *parser, const char *a
+ 	xml_emit_close_tag(ctx, parser);
+ }
+ 
++#if 0
+ static int close_tag(fz_context *ctx, struct parser *parser, const char *mark, const char *p)
+ {
+ 	const char *ns, *tag;
+@@ -637,6 +638,39 @@ static int close_tag(fz_context *ctx, struct parser *parser, const char *mark, c
+ 	}
+ 	return 1;
+ }
++#else /* EcclesiaPDF: recover from mismatched closers (FB2 #5792) */
++static int close_tag(fz_context *ctx, struct parser *parser, const char *mark, const char *p)
++{
++	const char *ns, *tag;
++	fz_xml *node;
++
++	/* skip namespace prefix */
++	for (ns = mark; ns < p - 1; ++ns)
++		if (*ns == ':')
++			mark = ns + 1;
++
++	/* Well-formed: current open tag matches. Mismatched closers (common in
++	 * real-world FB2/HTML, e.g. <b><i>x</b></i>) used to abort the parse;
++	 * recover by closing intermediate open tags until a match.
++	 * A closer with no matching open tag is ignored (HTML-style recovery)
++	 * so the leftover </i> after fixing </b> does not kill the document. */
++	for (node = parser->head; node; node = node->up)
++	{
++		tag = fz_xml_tag(node);
++		if (tag && strncmp(tag, mark, p-mark) == 0 && tag[p-mark] == 0)
++		{
++			while (parser->head && parser->head != node)
++				xml_emit_close_tag(ctx, parser);
++			xml_emit_close_tag(ctx, parser);
++			return 0;
++		}
++		/* Do not walk past the document root into the sentinel head. */
++		if (!node->up || !fz_xml_tag(node->up))
++			break;
++	}
++	return 0; /* ignore unmatched closer */
++}
++#endif
+ 
+ static char *xml_parse_document_imp(fz_context *ctx, struct parser *parser, const char *p) /* lgtm [cpp/use-of-goto] */
+ {
+diff --git a/source/pdf/pdf-shade.c b/source/pdf/pdf-shade.c
+index 822da16..f5ca2c3 100644
+--- a/source/pdf/pdf-shade.c
++++ b/source/pdf/pdf-shade.c
+@@ -78,19 +78,129 @@ make_sampled_shade_function(fz_context *ctx, fz_shade *shade, int funcs, pdf_fun
+ 
+ /* Type 1-3 -- Function-based, linear and radial shadings */
+ 
+-#define FUNSEGS 256 /* size of sampled mesh for function-based shadings */
++#define FUNSEGS 64 /* size of sampled mesh for function-based shadings (256 was slow, #6402) */
++#define FUNSEG_DEPTH 6 /* how many times a cell is halved where the function jumps */
++#define FUNSEG_EXTRA 256 /* most grid lines added per axis */
++#define FUNSEG_JUMP 0.125f /* color difference between neighbouring samples that adds a line */
++
++/* grid lines along one axis: positions and, per line, samples across the other axis */
++typedef struct
++{
++	float *pos;
++	float *vals;
++	int count, cap, stride;
++	int added;
++} fun_lines;
++
++static void
++eval_fun_point(fz_context *ctx, int funcs, pdf_function **func, float x, float y, float *out, int n)
++{
++	float fv[2];
++	int i;
++
++	fv[0] = x;
++	fv[1] = y;
++	if (funcs == 1)
++	{
++		pdf_eval_function(ctx, func[0], fv, 2, out, n);
++		return;
++	}
++	for (i = 0; i < n; i++)
++		pdf_eval_function(ctx, func[i], fv, 2, out + i, 1);
++}
++
++/* samples of the line at t on axis (0: x, 1: y), at other[0..m) on the other axis */
++static void
++eval_fun_line(fz_context *ctx, int funcs, pdf_function **func, int n, int axis, float t, const float *other, int m, float *out)
++{
++	int i;
++
++	for (i = 0; i < m; i++, out += n)
++	{
++		if (axis == 0)
++			eval_fun_point(ctx, funcs, func, t, other[i], out, n);
++		else
++			eval_fun_point(ctx, funcs, func, other[i], t, out, n);
++	}
++}
++
++/* append a line at t and return its samples for the caller to fill */
++static float *
++add_fun_line(fz_context *ctx, fun_lines *lines, float t)
++{
++	if (lines->count == lines->cap)
++	{
++		int cap = lines->cap ? lines->cap * 2 : FUNSEGS + 1;
++		lines->pos = fz_realloc_array(ctx, lines->pos, cap, float);
++		lines->vals = fz_realloc_array(ctx, lines->vals, (size_t)cap * lines->stride, float);
++		lines->cap = cap;
++	}
++	lines->pos[lines->count] = t;
++	return lines->vals + (size_t)lines->count++ * lines->stride;
++}
++
++static int
++fun_lines_jump(const float *a, const float *b, int len)
++{
++	int i;
++
++	for (i = 0; i < len; i++)
++		if (fabsf(a[i] - b[i]) > FUNSEG_JUMP)
++			return 1;
++	return 0;
++}
++
++/* add lines strictly between a and b, halving the gap while neighbouring samples jump (#6402) */
++static void
++refine_fun_lines(fz_context *ctx, int funcs, pdf_function **func, int n, int axis, const float *other,
++	float a, const float *va, float b, const float *vb, int depth, float *scratch, fun_lines *out)
++{
++	int stride = out->stride;
++	float mid = (a + b) / 2;
++	float *vm = scratch + (size_t)depth * stride;
++
++	if (depth >= FUNSEG_DEPTH || out->added >= FUNSEG_EXTRA || !fun_lines_jump(va, vb, stride))
++		return;
++
++	eval_fun_line(ctx, funcs, func, n, axis, mid, other, stride / n, vm);
++	refine_fun_lines(ctx, funcs, func, n, axis, other, a, va, mid, vm, depth + 1, scratch, out);
++	memcpy(add_fun_line(ctx, out, mid), vm, stride * sizeof(float));
++	out->added++;
++	refine_fun_lines(ctx, funcs, func, n, axis, other, mid, vm, b, vb, depth + 1, scratch, out);
++}
++
++/* copy the lines of in to out, adding refined lines where the function jumps */
++static void
++refine_fun_axis(fz_context *ctx, int funcs, pdf_function **func, int n, int axis, const float *other,
++	fun_lines *in, float *scratch, fun_lines *out)
++{
++	int stride = in->stride;
++	int i;
++
++	for (i = 0; i < in->count; i++)
++	{
++		float *v = in->vals + (size_t)i * stride;
++		if (i > 0)
++			refine_fun_lines(ctx, funcs, func, n, axis, other, in->pos[i - 1], v - stride, in->pos[i], v, 0, scratch, out);
++		memcpy(add_fun_line(ctx, out, in->pos[i]), v, stride * sizeof(float));
++	}
++}
+ 
+ static void
+ pdf_load_function_based_shading(fz_context *ctx, pdf_document *doc, fz_shade *shade, pdf_obj *dict, int funcs, pdf_function **func)
+ {
+ 	pdf_obj *obj;
+ 	float x0, y0, x1, y1;
+-	float fv[2];
+-	int xx, yy, zz;
+-	int xdivs, ydivs;
++	float xs0[FUNSEGS + 1];
++	fun_lines rows = { 0 }, ys = { 0 }, cols = { 0 }, xs = { 0 };
++	float *scratch = NULL;
+ 	float *p;
++	int xx, yy, nx, ny;
+ 	int n = fz_colorspace_n(ctx, shade->colorspace);
+ 
++	if (funcs != 1 && funcs != n)
++		fz_throw(ctx, FZ_ERROR_SYNTAX, "Expected 1 2in, n-out function, or n 2 in, 1-out functions");
++
+ 	x0 = y0 = 0;
+ 	x1 = y1 = 1;
+ 	obj = pdf_dict_get(ctx, dict, PDF_NAME(Domain));
+@@ -102,55 +212,77 @@ pdf_load_function_based_shading(fz_context *ctx, pdf_document *doc, fz_shade *sh
+ 		y1 = pdf_array_get_real(ctx, obj, 3);
+ 	}
+ 
+-	xdivs = FUNSEGS;
+-	ydivs = FUNSEGS;
+-
+ 	shade->u.f.matrix = pdf_dict_get_matrix(ctx, dict, PDF_NAME(Matrix));
+-	shade->u.f.xdivs = xdivs;
+-	shade->u.f.ydivs = ydivs;
+-	shade->u.f.fn_vals = Memento_label(fz_malloc(ctx, (xdivs+1)*(ydivs+1)*n*sizeof(float)), "shade_fn_vals");
+ 	shade->u.f.domain[0][0] = x0;
+ 	shade->u.f.domain[0][1] = y0;
+ 	shade->u.f.domain[1][0] = x1;
+ 	shade->u.f.domain[1][1] = y1;
+ 
+-	p = shade->u.f.fn_vals;
+-	if (funcs == 1)
++	for (xx = 0; xx <= FUNSEGS; xx++)
++		xs0[xx] = x0 + (x1 - x0) * xx / FUNSEGS;
++
++	/* sample a coarse grid, then add rows and columns where the function jumps:
++	 * a jump smeared over a coarse cell shows as a dark border (#6402) */
++	fz_var(scratch);
++	fz_var(rows.pos);
++	fz_var(rows.vals);
++	fz_var(ys.pos);
++	fz_var(ys.vals);
++	fz_var(cols.pos);
++	fz_var(cols.vals);
++	fz_var(xs.pos);
++	fz_var(xs.vals);
++	fz_try(ctx)
+ 	{
+-		for (yy = 0; yy <= ydivs; yy++)
++		rows.stride = ys.stride = (FUNSEGS + 1) * n;
++		for (yy = 0; yy <= FUNSEGS; yy++)
+ 		{
+-			fv[1] = y0 + (y1 - y0) * yy / ydivs;
+-
+-			for (xx = 0; xx <= xdivs; xx++)
+-			{
+-				fv[0] = x0 + (x1 - x0) * xx / xdivs;
+-
+-				pdf_eval_function(ctx, func[0], fv, 2, p, n);
+-				p += n;
+-			}
++			float y = y0 + (y1 - y0) * yy / FUNSEGS;
++			eval_fun_line(ctx, funcs, func, n, 1, y, xs0, FUNSEGS + 1, add_fun_line(ctx, &rows, y));
+ 		}
+-	}
+-	else
+-	{
+-		if (funcs != n)
+-			fz_throw(ctx, FZ_ERROR_SYNTAX, "Expected 1 2in, n-out function, or n 2 in, 1-out functions");
++		scratch = fz_malloc_array(ctx, (size_t)FUNSEG_DEPTH * rows.stride, float);
++		refine_fun_axis(ctx, funcs, func, n, 1, xs0, &rows, scratch, &ys);
++		ny = ys.count;
+ 
+-		for (yy = 0; yy <= ydivs; yy++)
++		/* columns across all rows */
++		cols.stride = xs.stride = ny * n;
++		for (xx = 0; xx <= FUNSEGS; xx++)
+ 		{
+-			fv[1] = y0 + (y1 - y0) * yy / ydivs;
+-
+-			for (xx = 0; xx <= xdivs; xx++)
+-			{
+-				fv[0] = x0 + (x1 - x0) * xx / xdivs;
+-
+-				for (zz = 0; zz < n; zz++)
+-				{
+-					pdf_eval_function(ctx, func[zz], fv, 2, p, 1);
+-					p ++;
+-				}
+-			}
++			float *c = add_fun_line(ctx, &cols, xs0[xx]);
++			for (yy = 0; yy < ny; yy++)
++				memcpy(c + yy * n, ys.vals + (size_t)yy * ys.stride + xx * n, n * sizeof(float));
+ 		}
++		scratch = fz_realloc_array(ctx, scratch, (size_t)FUNSEG_DEPTH * cols.stride, float);
++		refine_fun_axis(ctx, funcs, func, n, 0, ys.pos, &cols, scratch, &xs);
++		nx = xs.count;
++
++		shade->u.f.fn_vals = Memento_label(fz_malloc_array(ctx, (size_t)nx * ny * n, float), "shade_fn_vals");
++		p = shade->u.f.fn_vals;
++		for (yy = 0; yy < ny; yy++)
++			for (xx = 0; xx < nx; xx++, p += n)
++				memcpy(p, xs.vals + (size_t)xx * xs.stride + yy * n, n * sizeof(float));
++
++		shade->u.f.xdivs = nx - 1;
++		shade->u.f.ydivs = ny - 1;
++		shade->u.f.xs = xs.pos;
++		shade->u.f.ys = ys.pos;
++		xs.pos = NULL;
++		ys.pos = NULL;
+ 	}
++	fz_always(ctx)
++	{
++		fz_free(ctx, scratch);
++		fz_free(ctx, rows.pos);
++		fz_free(ctx, rows.vals);
++		fz_free(ctx, ys.pos);
++		fz_free(ctx, ys.vals);
++		fz_free(ctx, cols.pos);
++		fz_free(ctx, cols.vals);
++		fz_free(ctx, xs.pos);
++		fz_free(ctx, xs.vals);
++	}
++	fz_catch(ctx)
++		fz_rethrow(ctx);
+ }
+ 
+ static void
+@@ -486,7 +618,7 @@ fz_shade_size(fz_context *ctx, fz_shade *s)
+ 	if (s->function_stride)
+ 		f = sizeof(float) * s->function_stride * 256;
+ 	if (s->type == FZ_FUNCTION_BASED)
+-		return sizeof(*s) + sizeof(float) * s->u.f.xdivs * s->u.f.ydivs * fz_colorspace_n(ctx, s->colorspace) + f;
++		return sizeof(*s) + sizeof(float) * ((s->u.f.xdivs + 1) * (s->u.f.ydivs + 1) * fz_colorspace_n(ctx, s->colorspace) + s->u.f.xdivs + s->u.f.ydivs + 2) + f;
+ 	return sizeof(*s) + fz_compressed_buffer_size(s->buffer) + f;
+ }
+ 

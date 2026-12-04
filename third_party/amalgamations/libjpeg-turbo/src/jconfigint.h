@@ -1,6 +1,6 @@
 /* jconfigint.h
  *
- * SumatraPDF: hand-generated from jconfigint.h.in (normally produced by CMake).
+ * EcclesiaPDF: static build configuration generated from jconfigint.h.in.
  */
 
 /* libjpeg-turbo build number */
@@ -96,7 +96,7 @@
 #define D_ARITH_CODING_SUPPORTED 1
 
 /* Use accelerated SIMD routines.
- * SumatraPDF: only available on x86/x86-64 (NASM); not on arm64.
+ * EcclesiaPDF: enabled on x86/x86-64 when NASM is available; pure-C fallback otherwise.
  * Define WITHOUT_SIMD to force the pure-C build (e.g. the mingw build, which
  * does not assemble the NASM SIMD sources).
  */

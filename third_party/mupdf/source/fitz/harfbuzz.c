@@ -124,7 +124,7 @@
  * problems that for now, we'll just forbid it.
  */
 
-#if 1 /* SumatraPDF */
+#if 1 /* EcclesiaPDF */
 /* opening multiple epub files will crash because different threads will clobber
 * fz_hb_secret. Locking is not good enough
 */

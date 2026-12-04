@@ -135,7 +135,7 @@ fz_load_html_font(fz_context *ctx, fz_html_font_set *set,
 		font = fz_load_system_font(ctx, family, is_bold, is_italic, 0);
 		if (font)
 		{
-			/* SumatraPDF: the system can map a generic family too ("serif" to Times New Roman) */
+			/* EcclesiaPDF: the system can map a generic family too ("serif" to Times New Roman) */
 			if (!strcmp(family, "monospace") || !strcmp(family, "sans-serif") || !strcmp(family, "serif"))
 				fz_font_flags(font)->html_generic = 1;
 			fz_try(ctx)

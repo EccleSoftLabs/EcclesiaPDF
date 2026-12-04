@@ -1,4 +1,4 @@
-//! Raw bindings to EcclesiaPDF's C shim around SumatraPDF's MuPDF 1.28.5 tree (plan §6.1, §6.3, ADR 0004).
+//! Raw bindings to EcclesiaPDF's C shim around upstream Artifex MuPDF 1.28.7 (ADR 0003, ADR 0004).
 //!
 //! Only the `ex_*` functions of `csrc/shim.h` are exposed. Each runs its MuPDF calls inside `fz_try` / `fz_catch`,
 //! so no `longjmp` crosses a Rust frame; failures come back as an `FZ_ERROR_*` code and an [`ex_error`]. MuPDF's own
@@ -25,3 +25,22 @@ mod bindings;
 
 pub use bindings::*;
 pub use opaque::*;
+
+#[allow(missing_docs, reason = "C shim FFI binding matching csrc/shim.h")]
+unsafe extern "C" {
+    pub fn ex_pdf_document_properties(
+        ctx: *mut fz_context,
+        doc: *mut fz_document,
+        out: *mut *mut fz_buffer,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+
+    pub fn ex_hyphenate_word(
+        ctx: *mut fz_context,
+        word: *const ::core::ffi::c_char,
+        word_len: ::core::ffi::c_int,
+        out_buf: *mut ::core::ffi::c_char,
+        out_cap: ::core::ffi::c_int,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+}

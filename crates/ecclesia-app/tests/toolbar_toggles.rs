@@ -28,7 +28,7 @@ use nsh_testing::Headless;
 
 const DIALOG_WAIT: Duration = Duration::from_secs(5);
 const MODE_TOOLBAR_SELECTOR: &str = "role:toolbar[Mode and tools]";
-const MODE_NAMES: [&str; 5] = ["Read", "Annotate", "Write", "Study", "Present"];
+const MODE_NAMES: [&str; 6] = ["Read", "Annotate", "Write", "Study", "Present", "Markdown"];
 
 /// Exact ordered `test_id` inventory of the Read toolbar (`default_words(Mode::Read)` plus the
 /// inline `toolbar.zoom_box` between `view.zoom_out` and `view.zoom_in`).
@@ -400,7 +400,7 @@ fn collect_toolbar_buttons(app: &Headless) -> Vec<(Option<String>, Option<Checke
 /// - Every ID in `expected_toggles` is rendered as an enabled toggle (`pressed: Some(...)`).
 /// - Every other ID in `expected_ids` is rendered as an enabled non-toggle (`pressed: None`).
 /// - The total number of rendered buttons inside `role:toolbar[Mode and tools]` equals
-///   `5 (mode switcher) + extra_non_testid_buttons + expected_ids.len()`.
+///   `6 (mode switcher) + extra_non_testid_buttons + expected_ids.len()`.
 fn assert_toolbar_inventory(
     app: &Headless,
     mode: &str,
@@ -452,7 +452,8 @@ fn assert_toolbar_inventory(
     assert_eq!(
         buttons.len(),
         expected_button_count,
-        "{mode} toolbar button count mismatch (5 mode toggles + {extra_non_testid_buttons} extra + {} command buttons)",
+        "{mode} toolbar button count mismatch ({} mode toggles + {extra_non_testid_buttons} extra + {} command buttons)",
+        MODE_NAMES.len(),
         expected_ids.len()
     );
 }

@@ -116,10 +116,12 @@ impl AnnotateState {
             })
             .collect();
         let pages: Vec<usize> = maps.iter().map(|(page, ..)| *page).collect();
-        if untracked(|| self.shown_pages.with(|shown| *shown != pages)) {
-            self.shown_pages.set(pages);
-        }
-        self.page_maps.set(maps);
+        batch(move || {
+            if untracked(|| self.shown_pages.with(|shown| *shown != pages)) {
+                self.shown_pages.set(pages);
+            }
+            self.page_maps.set(maps);
+        });
     }
 
     /// The notes on `pages`, in page order, each page's in the order the page lists them.

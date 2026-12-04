@@ -1,4 +1,4 @@
-/* SumatraPDF: support JPEG-XR images using built-in windows codec */
+/* EcclesiaPDF: support JPEG-XR images using built-in windows codec */
 
 #include "mupdf/fitz.h"
 

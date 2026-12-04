@@ -9,7 +9,7 @@ use std::fs;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ecclesia_mupdf::{
     A4_HEIGHT_PT, A4_WIDTH_PT, ReflowStyle, Result, html_to_a4_pdf_chunk,
@@ -42,6 +42,9 @@ const MAX_MATH_WIDTH_PT: f32 = DEFAULT_DISPLAY_MAX_WIDTH_PT;
 
 /// Default body font size in points for rendered Markdown PDF documents.
 pub const DEFAULT_MARKDOWN_FONT_SIZE_PT: f32 = 12.0;
+
+/// Default monospace / code font size relative to the main Markdown / e-book body font (`0.93em`, i.e. 93%).
+pub const DEFAULT_MONO_FONT_SCALE: f32 = 0.93;
 
 /// Minimum allowed Markdown body font size in points.
 pub const MIN_MARKDOWN_FONT_SIZE_PT: f32 = 8.0;
@@ -111,7 +114,7 @@ blockquote p {
 }
 code {
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 0.90em;
+    font-size: 0.93em;
     background-color: #f1f3f6;
     color: #1f2328;
     padding: 0 2.5pt;
@@ -121,7 +124,7 @@ code {
 }
 pre {
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 0.82em;
+    font-size: 0.93em;
     line-height: 1.42;
     background-color: #f4f6f8;
     border: 0.6pt solid #dce1e8;
@@ -290,17 +293,9 @@ pub fn render_markdown_to_a4_pdf(markdown: &str) -> Result<Vec<u8>> {
     )
 }
 
-/// Renders UTF-8 Markdown source into a multi-page A4 PDF (`595.28 × 841.89 pt`, or A4 Landscape
-/// `841.89 × 595.28 pt` when `style.markdown_landscape_wide_tables` is `true` and the document
-/// contains a wide table) at `font_size` points (clamped to `8.0..=32.0`) with centered `1/n` page
-/// footers and optional user CSS / font-family overrides from `style`.
-///
-/// # Errors
-///
-/// Returns an error if MuPDF fails to lay out or serialize the generated PDF.
 /// Cache format version: bump whenever math/typography/font-dedup rendering changes so stale disk
 /// PDFs invalidate cleanly.
-const MARKDOWN_DISK_CACHE_VERSION: u32 = 5;
+const MARKDOWN_DISK_CACHE_VERSION: u32 = 6;
 
 /// Target byte size for Chunk 0 (instant Stage-1 preview, ~2-4 A4 pages).
 const FIRST_CHUNK_BYTES: usize = 10 * 1024;
@@ -308,9 +303,13 @@ const FIRST_CHUNK_BYTES: usize = 10 * 1024;
 /// Baseline target byte size for parallel background chunks.
 const PARALLEL_CHUNK_BYTES: usize = 36 * 1024;
 
-/// Upper bound on adaptive chunk byte size for multi-megabyte Markdown files so CPU cores stay
-/// balanced without generating dozens of tiny chunks and redundant font streams.
-const MAX_ADAPTIVE_CHUNK_BYTES: usize = 256 * 1024;
+/// Upper bound on adaptive chunk byte size for multi-megabyte Markdown files so each worker's
+/// live MuPDF story DOM + inline SVG heap stays compact and responsive to cancellation.
+const MAX_ADAPTIVE_CHUNK_BYTES: usize = 96 * 1024;
+
+/// Maximum concurrent heavy MuPDF `fz_story` chunk renders allowed across the entire process so
+/// opening multiple large Markdown files never multiplies peak RAM or thrashes the OS pagefile.
+const MAX_CONCURRENT_MD_CHUNKS: usize = 4;
 
 /// Threshold above which synchronous rendering also switches to parallel multi-core chunking.
 const PARALLEL_SYNC_THRESHOLD_BYTES: usize = 48 * 1024;
@@ -337,6 +336,15 @@ pub enum CachedMarkdownPdf {
     File(PathBuf),
     /// In-memory PDF bytes (used for ephemeral previews or when the disk cache is unavailable).
     Bytes(Vec<u8>),
+}
+
+impl std::fmt::Debug for CachedMarkdownPdf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Bytes(bytes) => f.debug_struct("Bytes").field("len", &bytes.len()).finish(),
+        }
+    }
 }
 
 impl CachedMarkdownPdf {
@@ -752,7 +760,8 @@ pub fn should_use_progressive_preview(markdown: &str) -> bool {
 }
 
 /// Splits `markdown` into clean top-level slices without ever cutting inside a fenced code block,
-/// multi-line `$$...$$` display math block, or contiguous GFM pipe table.
+/// multi-line display math block (`$$...$$`, `\[...\]`, or `\begin{env}...\end{env}`), or
+/// contiguous GFM pipe table.
 ///
 /// Chunk 0 targets `first_chunk_bytes` (~2-4 A4 pages for instant Stage-1 preview); subsequent
 /// chunks target `chunk_bytes` (~12-18 A4 pages each for balanced multi-core parallelism).
@@ -762,6 +771,12 @@ pub fn split_markdown_chunks(
     first_chunk_bytes: usize,
     chunk_bytes: usize,
 ) -> Vec<&str> {
+    enum DisplayMathState {
+        DollarDollar,
+        Bracket,
+        EnvEnd(String),
+    }
+
     let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     if source.trim().is_empty() {
         return vec![source];
@@ -775,7 +790,7 @@ pub fn split_markdown_chunks(
     let mut chunks: Vec<&str> = Vec::new();
     let mut chunk_start = 0usize;
     let mut in_fence: Option<(char, usize)> = None;
-    let mut in_display_math = false;
+    let mut in_display_math: Option<DisplayMathState> = None;
     let mut in_table = false;
     let mut offset = 0usize;
 
@@ -784,7 +799,7 @@ pub fn split_markdown_chunks(
         offset += raw_line.len();
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim();
-        let at_safe_boundary = in_fence.is_none() && !in_display_math;
+        let at_safe_boundary = in_fence.is_none() && in_display_math.is_none();
 
         // Check whether starting a new chunk right BEFORE this line is clean and desirable.
         if at_safe_boundary && line_start > chunk_start {
@@ -801,7 +816,9 @@ pub fn split_markdown_chunks(
             let is_rule = is_thematic_break(trimmed);
             let is_blank = trimmed.is_empty();
             let preferred_break = (is_heading || is_rule) && cur_len >= target / 2;
-            let blank_break = is_blank && !in_table && cur_len >= (target * 2) / 3;
+            // A blank line always terminates a GFM table, so breaking right before it keeps the
+            // table intact in the preceding chunk and avoids suppressing splits after inline `|`.
+            let blank_break = is_blank && cur_len >= target.saturating_mul(2) / 3;
             let hard_break = !in_table && cur_len >= target.saturating_mul(2);
             if preferred_break || blank_break || hard_break {
                 let slice = &source[chunk_start..line_start];
@@ -813,28 +830,51 @@ pub fn split_markdown_chunks(
             }
         }
 
-        // Track block state so we never split inside fences, `$$...$$`, or pipe tables.
+        // Track block state so we never split inside fences, display math, or pipe tables.
         if let Some((fch, flen)) = in_fence {
             if is_closing_fence(line.trim_start(), fch, flen) {
                 in_fence = None;
             }
             continue;
         }
-        if !in_display_math && let Some((fch, flen, _)) = opening_fence(line.trim_start()) {
+        if in_display_math.is_none()
+            && let Some((fch, flen, _)) = opening_fence(line.trim_start())
+        {
             in_fence = Some((fch, flen));
             in_table = false;
             continue;
         }
-        if in_display_math {
-            if trimmed.ends_with("$$") {
-                in_display_math = false;
+        if let Some(ref math_state) = in_display_math {
+            let closed = match math_state {
+                DisplayMathState::DollarDollar => trimmed.ends_with("$$"),
+                DisplayMathState::Bracket => trimmed.ends_with(r"\]"),
+                DisplayMathState::EnvEnd(end_marker) => line.contains(end_marker.as_str()),
+            };
+            if closed {
+                in_display_math = None;
             }
             continue;
         }
         if let Some(after_open) = trimmed.strip_prefix("$$") {
             let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with("$$");
             if !closed_same_line && !after_open.contains("$$") {
-                in_display_math = true;
+                in_display_math = Some(DisplayMathState::DollarDollar);
+            }
+            in_table = false;
+            continue;
+        }
+        if let Some(after_open) = trimmed.strip_prefix(r"\[") {
+            let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with(r"\]");
+            if !closed_same_line && !after_open.contains(r"\]") {
+                in_display_math = Some(DisplayMathState::Bracket);
+            }
+            in_table = false;
+            continue;
+        }
+        if let Some(env_name) = detect_display_math_env(trimmed) {
+            let end_marker = format!(r"\end{{{env_name}}}");
+            if !line.contains(&end_marker) {
+                in_display_math = Some(DisplayMathState::EnvEnd(end_marker));
             }
             in_table = false;
             continue;
@@ -891,6 +931,7 @@ fn wrap_html_chunk(chunk_md: &str, size: f32, avail_w: f32, math_font: Option<&s
 }
 
 /// Stage-1 instant preview produced from Chunk 0 (~2-4 A4 pages) of a large Markdown document.
+#[non_exhaustive]
 pub struct MarkdownPreview {
     /// Complete viewable preview PDF with centered `1/P` footers (ready to open in <100 ms).
     pub preview_pdf: Vec<u8>,
@@ -900,10 +941,60 @@ pub struct MarkdownPreview {
     pub chunks_count: usize,
 }
 
+impl std::fmt::Debug for MarkdownPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkdownPreview")
+            .field("preview_pdf_len", &self.preview_pdf.len())
+            .field("chunk0_raw_pdf_len", &self.chunk0_raw_pdf.len())
+            .field("chunks_count", &self.chunks_count)
+            .finish()
+    }
+}
+
+/// Number of leading chunks compiled before publishing an early progressive milestone PDF.
+const WAVE1_MILESTONE_CHUNKS: usize = 3;
+
+static CHUNK_GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+fn chunk_gate() -> &'static (Mutex<usize>, Condvar) {
+    CHUNK_GATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct ChunkPermit;
+
+fn try_acquire_chunk_permit(cancel: &AtomicBool, failed: &AtomicBool) -> Option<ChunkPermit> {
+    let (lock, cv) = chunk_gate();
+    let mut active = lock.lock().expect("chunk semaphore lock");
+    while *active >= MAX_CONCURRENT_MD_CHUNKS {
+        if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let (guard, _) = cv
+            .wait_timeout(active, std::time::Duration::from_millis(50))
+            .expect("chunk semaphore condvar");
+        active = guard;
+    }
+    if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+        return None;
+    }
+    *active += 1;
+    Some(ChunkPermit)
+}
+
+impl Drop for ChunkPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = chunk_gate();
+        if let Ok(mut active) = lock.lock() {
+            *active = active.saturating_sub(1);
+            cv.notify_one();
+        }
+    }
+}
+
 fn markdown_worker_count() -> usize {
     std::thread::available_parallelism()
         .map_or(4, |n| n.get())
-        .clamp(1, 8)
+        .clamp(1, MAX_CONCURRENT_MD_CHUNKS)
 }
 
 fn split_markdown_adaptive(markdown: &str) -> Vec<&str> {
@@ -936,6 +1027,8 @@ pub fn render_markdown_preview_with_style(
         avail_w,
         style.markdown_math_font_family.as_deref(),
     );
+    // Intentionally bypasses CHUNK_GATE so Stage-1 preview stays sub-100 ms even when background
+    // Stage-2 jobs saturate the global chunk semaphore.
     let chunk0_raw_pdf = html_to_a4_pdf_chunk(&chunk0_html, &clean_css, size, landscape, true)?;
     let preview_pdf = merge_pdf_chunks_with_footers(
         &[chunk0_raw_pdf.as_slice()],
@@ -948,6 +1041,196 @@ pub fn render_markdown_preview_with_style(
         chunk0_raw_pdf,
         chunks_count: chunks.len(),
     })
+}
+
+struct RenderedMarkdownPdf {
+    bytes: Vec<u8>,
+    disk_path: Option<PathBuf>,
+}
+
+fn render_markdown_progressive_inner(
+    markdown: &str,
+    size: f32,
+    style: &ReflowStyle,
+    prebuilt_chunk0: Option<Vec<u8>>,
+    cancel: &AtomicBool,
+    on_milestone: Option<&mut dyn FnMut(Vec<u8>)>,
+) -> Result<Option<RenderedMarkdownPdf>> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
+    let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
+    let avail_w = if landscape {
+        LANDSCAPE_CONTENT_WIDTH_PT
+    } else {
+        PORTRAIT_CONTENT_WIDTH_PT
+    };
+    let chunks = split_markdown_adaptive(markdown);
+    let clean_css = build_markdown_css(size, style);
+
+    if chunks.len() <= 1 {
+        let clean_html = cached_markdown_html(
+            markdown,
+            size,
+            avail_w,
+            style.markdown_math_font_family.as_deref(),
+        );
+        let pdf_bytes = html_to_a4_pdf_with_options(
+            &clean_html,
+            &clean_css,
+            size,
+            landscape,
+            style.font_family.as_deref(),
+        )?;
+        let disk_path = store_cached_pdf(pdf_key, &pdf_bytes);
+        return Ok(Some(RenderedMarkdownPdf {
+            bytes: pdf_bytes,
+            disk_path,
+        }));
+    }
+
+    let total_chunks = chunks.len();
+    let mut results: Vec<Mutex<Option<Result<Vec<u8>>>>> =
+        (0..total_chunks).map(|_| Mutex::new(None)).collect();
+    let start_idx = if let Some(chunk0) = prebuilt_chunk0 {
+        *results[0].get_mut().expect("chunk slot lock") = Some(Ok(chunk0));
+        1
+    } else {
+        0
+    };
+
+    let max_workers = markdown_worker_count();
+    let math_font = style.markdown_math_font_family.as_deref();
+    let run_wave = |results: &mut [Mutex<Option<Result<Vec<u8>>>>],
+                    from: usize,
+                    to: usize|
+     -> Result<bool> {
+        if from >= to {
+            return Ok(!cancel.load(Ordering::Acquire));
+        }
+        let workers = max_workers.min(to - from);
+        let next = AtomicUsize::new(from);
+        let failed = AtomicBool::new(false);
+        {
+            let shared_results: &[Mutex<Option<Result<Vec<u8>>>>] = &*results;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let failed = &failed;
+                    let chunks = &chunks;
+                    let results = shared_results;
+                    let clean_css = &clean_css;
+                    scope.spawn(move || {
+                        struct AbortOnPanic<'a>(&'a AtomicBool, bool);
+                        impl Drop for AbortOnPanic<'_> {
+                            fn drop(&mut self) {
+                                if !self.1 {
+                                    self.0.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        let mut panic_guard = AbortOnPanic(failed, false);
+                        loop {
+                            if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= to {
+                                break;
+                            }
+                            // Acquire the global chunk permit before expanding Markdown/math into
+                            // HTML so cancelled or queued documents do not pile up inline SVGs.
+                            let Some(permit) = try_acquire_chunk_permit(cancel, failed) else {
+                                break;
+                            };
+                            let html = wrap_html_chunk(chunks[idx], size, avail_w, math_font);
+                            if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let res = html_to_a4_pdf_chunk(&html, clean_css, size, landscape, true);
+                            drop(permit);
+                            if res.is_err() {
+                                failed.store(true, Ordering::Release);
+                            }
+                            *results[idx].lock().expect("chunk slot lock") = Some(res);
+                        }
+                        panic_guard.1 = true;
+                    });
+                }
+            });
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        for slot in &mut results[from..to] {
+            let entry = slot.get_mut().expect("chunk slot lock");
+            let is_err = matches!(entry.as_ref(), Some(Err(_)));
+            if is_err && let Some(Err(err)) = entry.take() {
+                return Err(err);
+            }
+        }
+        Ok(true)
+    };
+
+    // Wave 1: for large multi-chunk documents with a milestone listener, publish an early
+    // ~100-150 page milestone once the first batch of chunks completes so the reader can scroll
+    // deep immediately while the rest compile. Synchronous callers skip the barrier and merge.
+    let milestone_end = if on_milestone.is_some() && total_chunks > WAVE1_MILESTONE_CHUNKS + 2 {
+        WAVE1_MILESTONE_CHUNKS
+    } else {
+        total_chunks
+    };
+    if !run_wave(&mut results, start_idx, milestone_end)? {
+        return Ok(None);
+    }
+
+    if milestone_end < total_chunks {
+        if let Some(on_milestone) = on_milestone
+            && !cancel.load(Ordering::Acquire)
+        {
+            let refs: Vec<&[u8]> = results[0..milestone_end]
+                .iter_mut()
+                .filter_map(|slot| match slot.get_mut().expect("chunk slot lock") {
+                    Some(Ok(bytes)) => Some(bytes.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            if refs.len() == milestone_end
+                && let Ok(milestone_pdf) =
+                    merge_pdf_chunks_with_footers(&refs, 60.0, true, style.font_family.as_deref())
+            {
+                on_milestone(milestone_pdf);
+            }
+        }
+        if !run_wave(&mut results, milestone_end, total_chunks)? {
+            return Ok(None);
+        }
+    }
+
+    let mut chunk_pdfs: Vec<Vec<u8>> = Vec::with_capacity(total_chunks);
+    for slot in &mut results {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(res) = slot.get_mut().expect("chunk slot lock").take() else {
+            return Ok(None);
+        };
+        chunk_pdfs.push(res?);
+    }
+
+    let pdf_bytes = {
+        let refs: Vec<&[u8]> = chunk_pdfs.iter().map(Vec::as_slice).collect();
+        merge_pdf_chunks_with_footers(&refs, 60.0, true, style.font_family.as_deref())?
+    };
+    // Release raw chunk buffers before persisting to disk and handing off to the caller.
+    drop(chunk_pdfs);
+    let disk_path = store_cached_pdf(pdf_key, &pdf_bytes);
+    Ok(Some(RenderedMarkdownPdf {
+        bytes: pdf_bytes,
+        disk_path,
+    }))
 }
 
 /// Compiles the full Markdown document into an A4 PDF across all available CPU cores, reusing
@@ -973,164 +1256,25 @@ where
     F: FnMut(CachedMarkdownPdf),
 {
     let size = clamp_markdown_font_size(font_size);
-    let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
     if let Some(cached) = try_cached_markdown_pdf_source(markdown, size, style) {
         return Ok(Some(cached));
     }
-    if cancel.load(Ordering::Acquire) {
+    let mut milestone_cb = |bytes: Vec<u8>| on_milestone(CachedMarkdownPdf::Bytes(bytes));
+    let Some(rendered) = render_markdown_progressive_inner(
+        markdown,
+        size,
+        style,
+        prebuilt_chunk0,
+        cancel,
+        Some(&mut milestone_cb),
+    )?
+    else {
         return Ok(None);
-    }
-
-    let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
-    let avail_w = if landscape {
-        LANDSCAPE_CONTENT_WIDTH_PT
-    } else {
-        PORTRAIT_CONTENT_WIDTH_PT
     };
-    let chunks = split_markdown_adaptive(markdown);
-    let clean_css = build_markdown_css(size, style);
-
-    if chunks.len() <= 1 {
-        let clean_html = cached_markdown_html(
-            markdown,
-            size,
-            avail_w,
-            style.markdown_math_font_family.as_deref(),
-        );
-        let pdf_bytes = html_to_a4_pdf_with_options(
-            &clean_html,
-            &clean_css,
-            size,
-            landscape,
-            style.font_family.as_deref(),
-        )?;
-        if let Some(path) = store_cached_pdf(pdf_key, &pdf_bytes) {
-            return Ok(Some(CachedMarkdownPdf::File(path)));
-        }
-        return Ok(Some(CachedMarkdownPdf::Bytes(pdf_bytes)));
-    }
-
-    let total_chunks = chunks.len();
-    let results: Vec<Mutex<Option<Result<Vec<u8>>>>> =
-        (0..total_chunks).map(|_| Mutex::new(None)).collect();
-    let start_idx = if let Some(chunk0) = prebuilt_chunk0 {
-        *results[0].lock().expect("chunk slot lock") = Some(Ok(chunk0));
-        1
-    } else {
-        0
-    };
-
-    let max_workers = markdown_worker_count();
-    let math_font = style.markdown_math_font_family.as_deref();
-    let run_wave = |from: usize, to: usize| -> Result<bool> {
-        if from >= to {
-            return Ok(!cancel.load(Ordering::Acquire));
-        }
-        let workers = max_workers.min(to - from);
-        let next = AtomicUsize::new(from);
-        let failed = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let next = &next;
-                let failed = &failed;
-                let chunks = &chunks;
-                let results = &results;
-                let clean_css = &clean_css;
-                scope.spawn(move || {
-                    loop {
-                        if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= to {
-                            break;
-                        }
-                        let html = wrap_html_chunk(chunks[idx], size, avail_w, math_font);
-                        let res = html_to_a4_pdf_chunk(&html, clean_css, size, landscape, true);
-                        if res.is_err() {
-                            failed.store(true, Ordering::Release);
-                        }
-                        *results[idx].lock().expect("chunk slot lock") = Some(res);
-                    }
-                });
-            }
-        });
-        if cancel.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        for slot in &results[from..to] {
-            let guard = slot.lock().expect("chunk slot lock");
-            if let Some(Err(_)) = guard.as_ref() {
-                drop(guard);
-                let err = slot
-                    .lock()
-                    .expect("chunk slot lock")
-                    .take()
-                    .expect("present")
-                    .expect_err("checked");
-                return Err(err);
-            }
-        }
-        Ok(true)
-    };
-
-    // Wave 1: for large multi-chunk documents, publish an early ~100-150 page milestone once the
-    // first batch of chunks completes so the reader can scroll deep immediately while the rest compile.
-    let wave1_target = (max_workers / 2).clamp(3, 5);
-    let milestone_end = if total_chunks > wave1_target + 2 {
-        wave1_target
-    } else {
-        total_chunks
-    };
-    if !run_wave(start_idx, milestone_end)? {
-        return Ok(None);
-    }
-
-    if milestone_end < total_chunks {
-        let partial_bytes: Vec<Vec<u8>> = (0..milestone_end)
-            .filter_map(|idx| {
-                results[idx]
-                    .lock()
-                    .expect("chunk slot lock")
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok().cloned())
-            })
-            .collect();
-        if partial_bytes.len() == milestone_end && !cancel.load(Ordering::Acquire) {
-            let refs: Vec<&[u8]> = partial_bytes.iter().map(Vec::as_slice).collect();
-            if let Ok(milestone_pdf) =
-                merge_pdf_chunks_with_footers(&refs, 60.0, true, style.font_family.as_deref())
-            {
-                on_milestone(CachedMarkdownPdf::Bytes(milestone_pdf));
-            }
-        }
-        drop(partial_bytes);
-        if !run_wave(milestone_end, total_chunks)? {
-            return Ok(None);
-        }
-    }
-
-    let mut chunk_pdfs: Vec<Vec<u8>> = Vec::with_capacity(total_chunks);
-    for slot in &results {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let Some(res) = slot.lock().expect("chunk slot lock").take() else {
-            return Ok(None);
-        };
-        chunk_pdfs.push(res?);
-    }
-
-    let pdf_bytes = {
-        let refs: Vec<&[u8]> = chunk_pdfs.iter().map(Vec::as_slice).collect();
-        merge_pdf_chunks_with_footers(&refs, 60.0, true, style.font_family.as_deref())?
-    };
-    // Release raw chunk buffers before persisting to disk and handing off to MuPDF.
-    drop(chunk_pdfs);
-    if let Some(path) = store_cached_pdf(pdf_key, &pdf_bytes) {
+    if let Some(path) = rendered.disk_path {
         return Ok(Some(CachedMarkdownPdf::File(path)));
     }
-    Ok(Some(CachedMarkdownPdf::Bytes(pdf_bytes)))
+    Ok(Some(CachedMarkdownPdf::Bytes(rendered.bytes)))
 }
 
 /// Compiles the full Markdown document into an A4 PDF byte buffer across all available CPU cores,
@@ -1153,32 +1297,22 @@ pub fn render_markdown_full_progressive_with_style<F>(
 where
     F: FnMut(Vec<u8>),
 {
-    let Some(source) = render_markdown_full_progressive_source_with_style(
+    let size = clamp_markdown_font_size(font_size);
+    if let Some(cached) = try_cached_markdown_pdf(markdown, size, style) {
+        return Ok(Some(cached));
+    }
+    let Some(rendered) = render_markdown_progressive_inner(
         markdown,
-        font_size,
+        size,
         style,
         prebuilt_chunk0,
         cancel,
-        |milestone| {
-            let bytes = match milestone {
-                CachedMarkdownPdf::Bytes(b) => Some(b),
-                CachedMarkdownPdf::File(p) => fs::read(p).ok(),
-            };
-            if let Some(b) = bytes {
-                on_milestone(b);
-            }
-        },
+        Some(&mut on_milestone),
     )?
     else {
         return Ok(None);
     };
-    match source {
-        CachedMarkdownPdf::Bytes(bytes) => Ok(Some(bytes)),
-        CachedMarkdownPdf::File(path) => match fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(_) => Ok(try_cached_markdown_pdf(markdown, font_size, style)),
-        },
-    }
+    Ok(Some(rendered.bytes))
 }
 
 /// Renders a Markdown document into a [`CachedMarkdownPdf`] source (preferring a zero-copy disk
@@ -1199,15 +1333,13 @@ pub fn render_markdown_source_with_style(
 
     if markdown.len() > PARALLEL_SYNC_THRESHOLD_BYTES {
         let never_cancel = AtomicBool::new(false);
-        if let Some(source) = render_markdown_full_progressive_source_with_style(
-            markdown,
-            size,
-            style,
-            None,
-            &never_cancel,
-            |_| {},
-        )? {
-            return Ok(source);
+        if let Some(rendered) =
+            render_markdown_progressive_inner(markdown, size, style, None, &never_cancel, None)?
+        {
+            if let Some(path) = rendered.disk_path {
+                return Ok(CachedMarkdownPdf::File(path));
+            }
+            return Ok(CachedMarkdownPdf::Bytes(rendered.bytes));
         }
     }
 
@@ -1239,43 +1371,56 @@ pub fn render_markdown_source_with_style(
     Ok(CachedMarkdownPdf::Bytes(pdf_bytes))
 }
 
-/// Renders a Markdown document into an A4 PDF byte buffer with the given base font size and reflow
-/// styling options (body font, monospace font, math font, justification, hyphenation).
+/// Renders UTF-8 Markdown source into a multi-page A4 PDF (`595.28 × 841.89 pt`, or A4 Landscape
+/// `841.89 × 595.28 pt` when `style.markdown_landscape_wide_tables` is `true` and the document
+/// contains a wide table) at `font_size` points (clamped to `8.0..=32.0`) with centered `1/n` page
+/// footers and optional user CSS / font-family overrides from `style`.
+///
+/// # Errors
+///
+/// Returns an error if MuPDF fails to lay out or serialize the generated PDF.
 pub fn render_markdown_to_a4_pdf_with_style(
     markdown: &str,
     font_size: f32,
     style: &ReflowStyle,
 ) -> Result<Vec<u8>> {
-    match render_markdown_source_with_style(markdown, font_size, style)? {
-        CachedMarkdownPdf::Bytes(bytes) => Ok(bytes),
-        CachedMarkdownPdf::File(path) => match fs::read(path) {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => {
-                let size = clamp_markdown_font_size(font_size);
-                let landscape =
-                    style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
-                let avail_w = if landscape {
-                    LANDSCAPE_CONTENT_WIDTH_PT
-                } else {
-                    PORTRAIT_CONTENT_WIDTH_PT
-                };
-                let clean_html = cached_markdown_html(
-                    markdown,
-                    size,
-                    avail_w,
-                    style.markdown_math_font_family.as_deref(),
-                );
-                let clean_css = build_markdown_css(size, style);
-                html_to_a4_pdf_with_options(
-                    &clean_html,
-                    &clean_css,
-                    size,
-                    landscape,
-                    style.font_family.as_deref(),
-                )
-            }
-        },
+    let size = clamp_markdown_font_size(font_size);
+    if let Some(cached) = try_cached_markdown_pdf(markdown, size, style) {
+        return Ok(cached);
     }
+
+    if markdown.len() > PARALLEL_SYNC_THRESHOLD_BYTES {
+        let never_cancel = AtomicBool::new(false);
+        if let Some(rendered) =
+            render_markdown_progressive_inner(markdown, size, style, None, &never_cancel, None)?
+        {
+            return Ok(rendered.bytes);
+        }
+    }
+
+    let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
+    let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
+    let avail_w = if landscape {
+        LANDSCAPE_CONTENT_WIDTH_PT
+    } else {
+        PORTRAIT_CONTENT_WIDTH_PT
+    };
+    let clean_html = cached_markdown_html(
+        markdown,
+        size,
+        avail_w,
+        style.markdown_math_font_family.as_deref(),
+    );
+    let clean_css = build_markdown_css(size, style);
+    let pdf_bytes = html_to_a4_pdf_with_options(
+        &clean_html,
+        &clean_css,
+        size,
+        landscape,
+        style.font_family.as_deref(),
+    )?;
+    let _ = store_cached_pdf(pdf_key, &pdf_bytes);
+    Ok(pdf_bytes)
 }
 
 /// Converts GFM Markdown source to clean semantic HTML suitable for MuPDF's story layout engine
@@ -3070,6 +3215,25 @@ mod tests {
             Document::from_bytes(&pdf_plain, "application/pdf").expect("open plain PDF");
         assert!(doc_hyph.page_count().expect("page count") >= 1);
         assert!(doc_plain.page_count().expect("page count") >= 1);
+        // Verify MuPDF HTML/EPUB hyphenation actually emits visible hyphenated breaks
+        // (encoded as soft-hyphen Unicode 0xAD with a visible '-' glyph in the PDF stream).
+        let html_narrow = concat!(
+            "<!doctype html><html><head><style>",
+            "body { width: 110pt; font-family: serif; font-size: 12pt; hyphens: auto; }",
+            "</style></head><body><p>",
+            "Internationalization and multidisciplinary documentation require unmistakable hyphenation.",
+            "</p></body></html>"
+        );
+        let html_doc = Document::from_bytes(html_narrow.as_bytes(), "text/html")
+            .expect("open narrow hyphenated HTML");
+        let page = html_doc.load_page(0).expect("page 0");
+        let stext = page.text(None).expect("extract stext");
+        let layout = stext.layout();
+        assert!(
+            layout.lines.iter().any(|l| l.joined),
+            "expected at least one hyphenated line join in narrow MuPDF HTML/EPUB layout: {:?}",
+            layout.lines
+        );
         // Second call with identical style hits the in-memory PDF cache instantaneously.
         let pdf_cached = render_markdown_to_a4_pdf_with_style(
             md,
@@ -3115,6 +3279,98 @@ mod tests {
                 "chunk {idx} split inside display math"
             );
         }
+    }
+
+    #[test]
+    fn split_markdown_chunks_preserves_bracket_and_latex_env_math_and_breaks_after_pipes() {
+        let mut md = String::new();
+        for section in 0..8 {
+            let _ = writeln!(md, "## Math Section {section}\n");
+            // Paragraph with inline `|x|` norm notation must still allow blank-line breaks after it.
+            for p in 0..6 {
+                let _ = writeln!(
+                    md,
+                    "Norm estimate {section}.{p}: $|u_n| + |\\psi\\rangle \\le C |x|$ over a long descriptive sentence with enough bytes to trigger chunk boundaries cleanly.\n"
+                );
+            }
+            // Multi-line `\[...\]` display math with internal blank lines.
+            md.push_str(
+                "\\[\n\\int_0^\\infty e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}\n\n+ \\sum_{k=1}^{n} \\frac{1}{k^2}\n\\]\n\n",
+            );
+            // Multi-line bare LaTeX display math environments.
+            md.push_str(
+                "\\begin{align}\na_1 + b_1 &= \\frac{\\alpha}{2} \\\\\n\na_2 + b_2 &= \\int_0^1 t\\,dt\n\\end{align}\n\n",
+            );
+            md.push_str(
+                "\\begin{align*}\ny_1 &= \\sum_{i=1}^{n} x_i \\\\\ny_2 &= \\frac{1}{n} y_1\n\\end{align*}\n\n",
+            );
+            md.push_str("\\begin{equation}\nE = \\frac{1}{2} m v^2 + m g h\n\\end{equation}\n\n");
+            md.push_str(
+                "\\begin{gather*}\n\\alpha + \\beta = \\gamma \\\\\n\\delta + \\epsilon = \\zeta\n\\end{gather*}\n\n",
+            );
+            // Contiguous GFM pipe table followed by a blank line.
+            md.push_str("| Term | Value |\n| --- | --- |\n| $|x|$ | 1 |\n| $|y|$ | 2 |\n\n");
+        }
+
+        let chunks = split_markdown_chunks(&md, 1024, 4096);
+        assert!(
+            chunks.len() >= 3,
+            "expected multiple chunks when breaking after pipe-heavy paragraphs and tables, got {}",
+            chunks.len()
+        );
+        assert_eq!(chunks.concat(), md);
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(
+                chunk.matches(r"\[").count(),
+                chunk.matches(r"\]").count(),
+                "chunk {idx} split inside \\[...\\] display math"
+            );
+            for env in ["align", "align*", "equation", "gather*"] {
+                let begin = format!(r"\begin{{{env}}}");
+                let end = format!(r"\end{{{env}}}");
+                assert_eq!(
+                    chunk.matches(&begin).count(),
+                    chunk.matches(&end).count(),
+                    "chunk {idx} split inside \\begin{{{env}}}...\\end{{{env}}}"
+                );
+            }
+        }
+
+        // Extreme chunk target must not overflow or panic.
+        let huge_target = split_markdown_chunks(&md, 1024, usize::MAX);
+        assert_eq!(huge_target.concat(), md);
+    }
+
+    #[test]
+    fn cached_markdown_pdf_and_preview_debug_omit_raw_bytes() {
+        let bytes = b"%PDF-1.7 secret-payload-bytes".to_vec();
+        let cached_bytes = CachedMarkdownPdf::Bytes(bytes.clone());
+        let cached_file = CachedMarkdownPdf::File(PathBuf::from("example.pdf"));
+        let preview = MarkdownPreview {
+            preview_pdf: bytes.clone(),
+            chunk0_raw_pdf: bytes,
+            chunks_count: 4,
+        };
+
+        let bytes_dbg = format!("{cached_bytes:?}");
+        assert!(bytes_dbg.contains("len: 29"), "got {bytes_dbg}");
+        assert!(!bytes_dbg.contains("secret-payload"), "got {bytes_dbg}");
+
+        let file_dbg = format!("{cached_file:?}");
+        assert!(file_dbg.contains("example.pdf"), "got {file_dbg}");
+
+        let preview_dbg = format!("{preview:?}");
+        assert!(
+            preview_dbg.contains("preview_pdf_len: 29"),
+            "got {preview_dbg}"
+        );
+        assert!(
+            preview_dbg.contains("chunk0_raw_pdf_len: 29"),
+            "got {preview_dbg}"
+        );
+        assert!(preview_dbg.contains("chunks_count: 4"), "got {preview_dbg}");
+        assert!(!preview_dbg.contains("secret-payload"), "got {preview_dbg}");
     }
 
     #[test]

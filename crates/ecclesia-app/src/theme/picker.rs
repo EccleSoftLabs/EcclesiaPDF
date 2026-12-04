@@ -142,9 +142,15 @@ fn row(item: &CommandEntry, swatch: bool, contrast: Contrast) -> impl IntoElemen
         )
 }
 
-/// A small window in `family`'s colours, light or dark as the window is: its chrome strip, its page and its accent.
+/// A small window in `family`'s colours, light or dark as the window is (or fixed to `family`'s
+/// preferred appearance when one is set): its chrome strip, its page and its accent.
 pub(crate) fn swatch_of(family: &'static Family, contrast: Contrast) -> impl IntoElement {
     let colours = theme_of(family, contrast);
+    let pick = |c: nsh_core::element::AdaptiveColor| match family.preferred_appearance {
+        Some(Appearance::Light) => nsh_core::element::AdaptiveColor::from(c.light),
+        Some(Appearance::Dark) => nsh_core::element::AdaptiveColor::from(c.dark),
+        _ => c,
+    };
     view()
         .w(px(32.0))
         .h(px(22.0))
@@ -153,16 +159,16 @@ pub(crate) fn swatch_of(family: &'static Family, contrast: Contrast) -> impl Int
         .rounded(px(5.0))
         .overflow_hidden()
         .border_1()
-        .border_color(colours.border)
-        .bg(colours.background)
-        .child(view().w(px(10.0)).h_full().bg(colours.sidebar))
+        .border_color(pick(colours.border))
+        .bg(pick(colours.background))
+        .child(view().w(px(10.0)).h_full().bg(pick(colours.sidebar)))
         .child(
             view().flex_1().items_center().justify_center().child(
                 view()
                     .w(px(9.0))
                     .h(px(9.0))
                     .rounded(px(4.5))
-                    .bg(colours.primary),
+                    .bg(pick(colours.primary)),
             ),
         )
 }
@@ -193,8 +199,10 @@ fn family_id(choice: ThemeChoice) -> String {
 }
 
 fn family_choice(id: &str, now: ThemeChoice) -> Option<ThemeChoice> {
+    let family = Family::find(id)?;
     Some(ThemeChoice {
-        family: Family::find(id)?,
+        family,
+        appearance: family.preferred_appearance.unwrap_or(now.appearance),
         ..now
     })
 }
@@ -227,10 +235,7 @@ pub(super) fn appearance_id(choice: ThemeChoice) -> String {
 
 pub(super) fn appearance_choice(id: &str, now: ThemeChoice) -> Option<ThemeChoice> {
     let (appearance, ..) = APPEARANCES.iter().find(|(_, row, _)| *row == id)?;
-    Some(ThemeChoice {
-        appearance: *appearance,
-        ..now
-    })
+    Some(now.with_appearance(*appearance))
 }
 
 fn appearance_items(now: ThemeChoice) -> Vec<CommandItem> {

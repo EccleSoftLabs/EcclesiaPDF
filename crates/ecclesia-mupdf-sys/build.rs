@@ -249,10 +249,6 @@ impl Target {
 struct Tree {
     mupdf: PathBuf,
     libs: PathBuf,
-    /// SumatraPDF's own MuPDF files (`src/shared/mupdf`).
-    sumatra: PathBuf,
-    /// SumatraPDF's non-Windows files (`src/ng`).
-    sumatra_ng: PathBuf,
     csrc: PathBuf,
     out: PathBuf,
     target: Target,
@@ -309,8 +305,6 @@ fn main() {
     let tree = Tree {
         mupdf: root.join("mupdf"),
         libs: root.join("amalgamations"),
-        sumatra: root.join("sumatra/shared/mupdf"),
-        sumatra_ng: root.join("sumatra/ng"),
         csrc: manifest_dir.join("csrc"),
         out: PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")),
         target: Target::from_env(),
@@ -358,7 +352,6 @@ fn main() {
         s.spawn(|| build_simple(tree, "a-mujs", "mujs.c", &[]));
         s.spawn(|| build_simple(tree, "a-gumbo", "gumbo.c", &[]));
         s.spawn(|| build_simple(tree, "a-libwebp", "libwebp.c", &[]));
-        s.spawn(|| build_simple(tree, "jxldec", "jxl.c", &[]));
     });
 
     link_system_libraries(tree.target);
@@ -435,11 +428,11 @@ fn build_harfbuzz(tree: &Tree) {
         .define("HAVE_FALLBACK", Some("1"))
         .define("HAVE_OT", None)
         .define("HAVE_FREETYPE", None)
-        // SumatraPDF routes HarfBuzz's allocations through mupdf_load_system_font.c.
-        .define("hb_malloc_impl", Some("sumatra_hb_malloc"))
-        .define("hb_calloc_impl", Some("sumatra_hb_calloc"))
-        .define("hb_realloc_impl", Some("sumatra_hb_realloc"))
-        .define("hb_free_impl", Some("sumatra_hb_free"));
+        // Route HarfBuzz allocations through EcclesiaPDF's teardown-safe C allocator.
+        .define("hb_malloc_impl", Some("ecclesia_hb_malloc"))
+        .define("hb_calloc_impl", Some("ecclesia_hb_calloc"))
+        .define("hb_realloc_impl", Some("ecclesia_hb_realloc"))
+        .define("hb_free_impl", Some("ecclesia_hb_free"));
     if !tree.target.msvc {
         // The amalgamation is ordered for a compiler without symbol visibility (MSVC); GCC and Clang need this.
         build.define("HB_NO_VISIBILITY", Some("1"));
@@ -557,8 +550,8 @@ fn build_libarchive(tree: &Tree) {
                 .include(tree.csrc.join("compat/libarchive"))
                 .include(tree.csrc.join("compat/liblzma").join(liblzma_config))
                 .define("PLATFORM_CONFIG_H", Some("\"config_posix.h\""))
-                // The POSIX entry points missing from the Windows-built amalgamation.
-                .file(tree.sumatra_ng.join("libarchive/libarchive_posix.c"));
+                // Minimal POSIX stubs for libarchive entry points unused by archive reading.
+                .file(tree.csrc.join("ecclesia/libarchive_posix.c"));
         }
     }
     build
@@ -706,7 +699,7 @@ fn build_zxing(tree: &Tree) {
         cpp.files(sources(&core.join(dir), ".cpp", &["ECI.cpp"]));
     }
     cpp.file(tree.mupdf.join("source/fitz/zxingbarcode.cpp"))
-        .file(tree.sumatra.join("zxing-eci.cpp"))
+        .file(tree.csrc.join("ecclesia/zxing_eci.cpp"))
         .compile("zxing");
 
     let mut c = library(target);
@@ -719,22 +712,13 @@ fn build_zxing(tree: &Tree) {
 
 fn mupdf_includes(tree: &Tree, build: &mut cc::Build) {
     build
-        .include(tree.csrc.join("compat"))
-        // Resolves noto_sumatra.c's SumatraPDF-relative include; see the header in csrc/compat/sumatra-layout.
-        .include(tree.csrc.join("compat/sumatra-layout/src/shared/mupdf"))
-        .include(&tree.sumatra)
-        // For `#include "mupdf/font_common.h"` in SumatraPDF's macOS font loader.
-        .include(
-            tree.sumatra
-                .parent()
-                .expect("sumatra/shared/mupdf has a parent"),
-        )
+        .include(&tree.csrc)
+        .include(tree.csrc.join("ecclesia"))
         .include(tree.mupdf.join("source/fitz"))
         .include(tree.mupdf.join("include"))
         .include(tree.mupdf.join("scripts/freetype"))
         .include(tree.mupdf.join("scripts/cmark-gfm"));
     for lib in [
-        "jxldec",
         "a-jbig2dec",
         "libjpeg-turbo/src",
         "a-openjpeg",
@@ -785,7 +769,7 @@ fn build_mupdf(tree: &Tree) {
     } else {
         "load-jxr-win.c"
     };
-    // noto.c: replaced by noto_sumatra.c. leptonica-wrap.c: in the leptonica library.
+    // noto.c: replaced by ecclesia/builtin_fonts.c. leptonica-wrap.c: in the leptonica library.
     build.files(sources(
         &source.join("fitz"),
         ".c",
@@ -794,61 +778,20 @@ fn build_mupdf(tree: &Tree) {
     for dir in ["cbz", "html", "pdf", "svg", "xps", "reflow"] {
         build.files(sources(&source.join(dir), ".c", &[]));
     }
-    // cmapdump.c is a build tool; mutool.c and muraster.c only hold main().
-    build.files(sources(
-        &source.join("tools"),
-        ".c",
-        &["cmapdump.c", "mutool.c", "muraster.c"],
-    ));
     build.file(source.join("helpers/mu-threads/mu-threads.c"));
     build.file(generate_hyph_std_c(tree));
 
-    // SumatraPDF's own files compiled into its mupdf library.
+    // EcclesiaPDF's own MuPDF extension modules (pure C, zero SumatraPDF code).
     for file in [
-        "fonts_map.c",
-        "noto_sumatra.c",
-        "ofd.c",
-        "ofd-crypto.c",
-        "ofd-decrypt.c",
-        "ofd-seal.c",
+        "ecclesia/hb_alloc.c",
+        "ecclesia/builtin_fonts.c",
+        "ecclesia/jxl_decode.c",
+        "ecclesia/ofd_doc.c",
     ] {
-        build.file(tree.sumatra.join(file));
-    }
-    let ng = tree.sumatra_ng.join("mupdf");
-    match target.os {
-        Os::Windows => {
-            build.file(tree.sumatra.join("pkcs7-windows.c"));
-        }
-        // The signing calls left in pdfsign.c and murun.c by patch 0003 report "unavailable".
-        _ => {
-            build.file(ng.join("pkcs7_stub_posix.c"));
-        }
-    }
-    match target.os {
-        Os::Linux => {
-            build.file(source.join("helpers/pkcs7/pkcs7-openssl.c"));
-        }
-        Os::Mac => {
-            build.file(ng.join("pkcs7_mac.c"));
-        }
-        _ => {}
-    }
-    if target.is_apple() {
-        build.file(ng.join("mupdf_load_system_font_mac.c"));
-    }
-    if target.os == Os::Android {
-        build_android_font_loader(tree);
-    } else {
-        build.file(tree.sumatra.join("mupdf_load_system_font.c"));
+        build.file(tree.csrc.join(file));
     }
     build.file(tree.csrc.join("shim.c"));
     build.compile("mupdf");
-
-    // load-jxl.cpp (patch 0047) is C++; it needs the same includes and defines.
-    let mut cpp = cpp_library(target, "c++17");
-    mupdf_includes(tree, &mut cpp);
-    cpp.file(tree.sumatra.join("load-jxl.cpp"))
-        .compile("mupdf-cpp");
 }
 
 /// Filters `third_party/mupdf/resources/hyphen/hyph-std.zip` to a compact set of TeX Liang-Knuth
@@ -961,17 +904,6 @@ fn filter_zip_entries(raw: &[u8], keep: &[&str]) -> Vec<u8> {
     out.extend_from_slice(&new_cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out
-}
-
-/// mupdf_load_system_font.c reads fonts through fontconfig wherever `__linux__` is defined, and Android, which has
-/// no fontconfig, defines it too. Built as a POSIX system without a font list, it keeps its HarfBuzz allocator.
-fn build_android_font_loader(tree: &Tree) {
-    let mut build = library(tree.target);
-    mupdf_includes(tree, &mut build);
-    build
-        .flag("-U__linux__")
-        .file(tree.sumatra.join("mupdf_load_system_font.c"))
-        .compile("mupdf-system-font");
 }
 
 #[cfg(feature = "regenerate-bindings")]

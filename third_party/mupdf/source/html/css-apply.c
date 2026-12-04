@@ -420,7 +420,7 @@ count_selector_names(fz_css_selector *sel)
 
 #define INLINE_SPECIFICITY 10000
 
-/* SumatraPDF: a user (settings) stylesheet's !important declarations must beat
+/* EcclesiaPDF: a user (settings) stylesheet's !important declarations must beat
  * the publisher's rules *and* inline style attributes, as they do in a browser
  * (in the CSS cascade user-origin !important wins over author-origin).
  * Above INLINE_SPECIFICITY but well inside the short of fz_css_match.spec */
@@ -1639,7 +1639,7 @@ hexlen(const char *data)
 }
 
 static fz_css_color
-hash_color(const char *data)
+hash_color(const char *data, fz_css_color initial)
 {
 	int r, g, b, a;
 	size_t n = hexlen(data);
@@ -1674,19 +1674,9 @@ hash_color(const char *data)
 	}
 	else
 	{
-		r = g = b = 0;
-		a = 255;
+		return initial;
 	}
 	return make_color(r, g, b, a);
-}
-
-/* SumatraPDF: an invalid color is ignored, not black: background-color:whi hid the text */
-static int
-is_hex_color(const char *data)
-{
-	size_t n = hexlen(data);
-
-	return data[n] == 0 && (n == 3 || n == 4 || n == 6 || n == 8);
 }
 
 static fz_css_color
@@ -1698,7 +1688,7 @@ color_from_value(fz_css_value *value, fz_css_color initial)
 	if (value->type == CSS_HASH)
 	{
 hex_color:
-		return is_hex_color(value->data) ? hash_color(value->data) : initial;
+		return hash_color(value->data, initial);
 	}
 
 	if (value->type == '(' && !strcmp(value->data, "rgb"))
@@ -1741,20 +1731,16 @@ hex_color:
 }
 
 fz_css_color
-fz_css_color_from_string(const char *str)
+fz_css_color_from_string(const char *str, fz_css_color initial)
 {
 	const fz_css_color *named;
-	fz_css_color transparent = { 0, 0, 0, 0 };
 
 	if (*str == '#')
-		str++;
-	else
-	{
-		named = lookup_named_color(str);
-		if (named)
-			return *named;
-	}
-	return is_hex_color(str) ? hash_color(str) : transparent;
+		return hash_color(str+1, initial);
+	named = lookup_named_color(str);
+	if (named)
+		return *named;
+	return hash_color(str, initial);
 }
 
 static fz_css_color
@@ -1984,7 +1970,7 @@ background_position_from_property(fz_css_match *match, fz_css_style *style)
 	style->background_position[1] = y ? background_position_edge(y) : make_number(50, N_PERCENT);
 }
 
-/* SumatraPDF: the n-th argument of a transform function, skipping commas. */
+/* EcclesiaPDF: the n-th argument of a transform function, skipping commas. */
 static fz_css_value *
 transform_arg(fz_css_value *fn, int n)
 {

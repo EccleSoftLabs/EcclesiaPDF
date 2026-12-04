@@ -422,6 +422,7 @@ impl<H: Host> PageCanvas<H> {
             }
         }
         self.keep_line_in_view();
+        self.sync_margin();
         self.invalidate();
     }
 

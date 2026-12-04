@@ -100,7 +100,7 @@ svg_build_id_map(fz_context *ctx, svg_document *doc, fz_xml *root)
 		svg_build_id_map(ctx, doc, node);
 }
 
-/* SumatraPDF: minimal CSS class support (#2155) */
+/* EcclesiaPDF: minimal CSS class support (#2155) */
 static int
 svg_is_class_char(int c)
 {
@@ -190,7 +190,7 @@ svg_add_rule(fz_context *ctx, svg_document *doc, const char *sel, const char *se
 	}
 }
 
-/* SumatraPDF: the value of "name: value;" in a declaration block, unquoted. */
+/* EcclesiaPDF: the value of "name: value;" in a declaration block, unquoted. */
 static int
 svg_css_value(const char *decl, const char *end, const char *name, char *buf, int size)
 {
@@ -222,7 +222,7 @@ svg_css_value(const char *decl, const char *end, const char *name, char *buf, in
 	return 0;
 }
 
-/* SumatraPDF: load "@font-face { font-family: f; src: url(data:...;base64,...) }" (#6339).
+/* EcclesiaPDF: load "@font-face { font-family: f; src: url(data:...;base64,...) }" (#6339).
  * The data URI holds ';', so src is found by its url( and not split on ';'. */
 static void
 svg_add_font_face(fz_context *ctx, svg_document *doc, const char *decl, const char *end)

@@ -591,13 +591,17 @@ static void generate_text(fz_context *ctx, fz_html_box *box, const char *text, i
 	if (flow == NULL)
 		return;
 
-	if (box->style->hyphens == HYP_AUTO && lang != FZ_LANG_UNSET)
+	if (box->style->hyphens == HYP_AUTO)
 	{
-		hyph = fz_lookup_hyphenator(ctx, lang);
+		fz_text_language en_lang = fz_text_language_from_string("en");
+		fz_text_language hyph_lang = lang != FZ_LANG_UNSET ? lang : en_lang;
+		hyph = fz_lookup_hyphenator(ctx, hyph_lang);
+		if (!hyph && hyph_lang != en_lang)
+			hyph = fz_lookup_hyphenator(ctx, en_lang);
 		if (!hyph)
 		{
 			char tmp[8];
-			fz_warn(ctx, "no hyphenation table for lang='%s'", fz_string_from_text_language(tmp, lang));
+			fz_warn(ctx, "no hyphenation table for lang='%s'", fz_string_from_text_language(tmp, hyph_lang));
 		}
 	}
 
@@ -1131,7 +1135,7 @@ apply_attributes_as_styles(fz_context *ctx, fz_css_style *style, fz_xml *node)
 
 	att = fz_xml_att(node, "bgcolor");
 	if (att)
-		style->background_color = fz_css_color_from_string(att);
+		style->background_color = fz_css_color_from_string(att, style->background_color);
 
 	att = fz_xml_att(node, "border");
 	if (att)
@@ -1364,32 +1368,10 @@ static fz_html_box *gen2_table_cell(fz_context *ctx, struct genstate *g, fz_html
 
 static void gen2_image_common(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, fz_image *img, int display, fz_css_style *style)
 {
+	fz_css_style local_style = *style;
 	fz_html_box *img_block_box;
 	fz_html_box *img_inline_box;
 
-	if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
-	{
-		root_box = find_inline_context(ctx, g, root_box);
-		img_inline_box = new_box(ctx, g, node, BOX_INLINE, style);
-		append_box(ctx, root_box, img_inline_box);
-		generate_image(ctx, img_inline_box, img, g);
-	}
-	else
-	{
-		root_box = find_block_context(ctx, root_box);
-		img_block_box = new_box(ctx, g, node, BOX_BLOCK, style);
-		append_box(ctx, root_box, img_block_box);
-
-		root_box = find_inline_context(ctx, g, img_block_box);
-		img_inline_box = new_box(ctx, g, NULL, BOX_INLINE, style);
-		append_box(ctx, root_box, img_inline_box);
-		generate_image(ctx, img_inline_box, img, g);
-	}
-}
-
-static void gen2_image_sized(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, fz_image *img, int display, fz_css_style *style)
-{
-	fz_css_style local_style = *style;
 	int w, h;
 	const char *w_att = fz_xml_att(node, "width");
 	const char *h_att = fz_xml_att(node, "height");
@@ -1405,18 +1387,37 @@ static void gen2_image_sized(fz_context *ctx, struct genstate *g, fz_html_box *r
 		local_style.height.unit = strchr(h_att, '%') ? N_PERCENT : N_LENGTH;
 	}
 
-	gen2_image_common(ctx, g, root_box, node, img, display, &local_style);
+	if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
+	{
+		root_box = find_inline_context(ctx, g, root_box);
+		img_inline_box = new_box(ctx, g, node, BOX_INLINE, &local_style);
+		append_box(ctx, root_box, img_inline_box);
+		generate_image(ctx, img_inline_box, img, g);
+	}
+	else
+	{
+		root_box = find_block_context(ctx, root_box);
+		img_block_box = new_box(ctx, g, node, BOX_BLOCK, &local_style);
+		append_box(ctx, root_box, img_block_box);
+
+		root_box = find_inline_context(ctx, g, img_block_box);
+		img_inline_box = new_box(ctx, g, NULL, BOX_INLINE, &local_style);
+		append_box(ctx, root_box, img_inline_box);
+		generate_image(ctx, img_inline_box, img, g);
+	}
 }
 
 static void gen2_image_html(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, int display, fz_css_style *style)
 {
 	const char *src = fz_xml_att(node, "src");
 	if (src)
-		gen2_image_sized(ctx, g, root_box, node, load_html_image(ctx, g->zip, g->base_uri, src), display, style);
+	{
+		fz_image *img = load_html_image(ctx, g->zip, g->base_uri, src);
+		gen2_image_common(ctx, g, root_box, node, img, display, style);
+	}
 }
 
-/* SumatraPDF: <video> / <audio> can't play on a page. Draw its poster or a
- * "[video: name]" label as a link to the media file, which the app opens (#6421). */
+/* EcclesiaPDF: draw <video>/<audio> poster or "[video: name]" link to the media file. */
 static const char *media_src(fz_xml *node)
 {
 	const char *src = fz_xml_att(node, "src");
@@ -1448,7 +1449,6 @@ static void gen2_media_label(fz_context *ctx, struct genstate *g, fz_html_box *r
 		fz_css_style text_style = *style;
 		fz_html_box *block_box;
 
-		/* the inner box inherits the block's font size, don't apply it twice */
 		text_style.font_size.value = 1;
 		text_style.font_size.unit = N_SCALE;
 
@@ -1489,7 +1489,7 @@ static void gen2_media(fz_context *ctx, struct genstate *g, fz_html_box *root_bo
 		img = load_html_image(ctx, g->zip, g->base_uri, poster);
 	if (img)
 	{
-		gen2_image_sized(ctx, g, root_box, node, img, display, style);
+		gen2_image_common(ctx, g, root_box, node, img, display, style);
 	}
 	else
 	{
@@ -1520,7 +1520,7 @@ static void gen2_image_svg(fz_context *ctx, struct genstate *g, fz_html_box *roo
 	const char *w_att = fz_xml_att(node, "width");
 	const char *h_att = fz_xml_att(node, "height");
 
-	/* SumatraPDF: resolve SVG percentages against the HTML page, not its intrinsic size (#6324). */
+	/* EcclesiaPDF: resolve SVG percentages against the HTML page, not its intrinsic size (#6324). */
 	if (local_style.width.unit == N_AUTO && w_att && strchr(w_att, '%'))
 	{
 		local_style.width.value = fz_atof(w_att);

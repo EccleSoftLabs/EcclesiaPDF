@@ -90,7 +90,7 @@ struct fz_css_rule_s
 	fz_css_property *declaration;
 	fz_css_rule *next;
 	int loaded;
-	/* SumatraPDF: rule comes from the user stylesheet (fz_style_document's
+	/* EcclesiaPDF: rule comes from the user stylesheet (fz_style_document's
 	 * user_css), which makes its !important declarations outrank both the
 	 * publisher's rules and inline style attributes */
 	int user;
@@ -205,7 +205,7 @@ enum
 	PRO_WIDOWS,
 	PRO_WIDTH,
 	PRO_WORD_SPACING,
-	PRO_TRANSFORM, /* SumatraPDF: not in css-properties.gperf, see fz_new_css_property */
+	PRO_TRANSFORM, /* EcclesiaPDF: not in css-properties.gperf, see fz_new_css_property */
 	PRO_TRANSFORM_ORIGIN,
 
 	/* Number of real properties. */
@@ -316,7 +316,7 @@ struct fz_css_style_s
 	const char *background_image;
 	fz_css_number background_size[2];
 	fz_css_number background_position[2];
-	float transform[6]; /* SumatraPDF: CSS transform as an fz_matrix (a b c d e f) */
+	float transform[6]; /* EcclesiaPDF: CSS transform as an fz_matrix (a b c d e f) */
 	fz_css_number transform_origin[2];
 
 	unsigned int rowspan : 10; /* Needs to be able to represent 1-1000 */
@@ -617,7 +617,7 @@ int fz_get_css_match_display(fz_css_match *node);
 const char *fz_get_css_match_content(fz_css_match *match);
 void fz_default_css_style(fz_context *ctx, fz_css_style *style);
 void fz_apply_css_style(fz_context *ctx, fz_html_font_set *set, fz_css_style *style, fz_css_match *match);
-fz_css_color fz_css_color_from_string(const char *str);
+fz_css_color fz_css_color_from_string(const char *str, fz_css_color initial);
 
 /*
 	Lookup style in the splay tree, returning a pointer

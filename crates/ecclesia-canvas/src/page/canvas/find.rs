@@ -260,6 +260,7 @@ impl<H: Host> PageCanvas<H> {
         self.viewport.scroll_to_point(id.page, x, y, &self.layout);
         self.viewport
             .scroll_by(0.0, -self.viewport.height() * SHOW_AT, &self.layout);
+        self.sync_margin();
         self.invalidate();
     }
 

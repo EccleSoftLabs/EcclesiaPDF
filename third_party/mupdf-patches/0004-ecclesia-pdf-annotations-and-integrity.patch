@@ -1,0 +1,1133 @@
+diff --git a/source/pdf/pdf-appearance.c b/source/pdf/pdf-appearance.c
+index 419f1d6..6964833 100644
+--- a/source/pdf/pdf-appearance.c
++++ b/source/pdf/pdf-appearance.c
+@@ -171,7 +171,10 @@ pdf_write_opacity_blend_mode(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ static void
+ pdf_write_opacity(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **res)
+ {
+-	pdf_write_opacity_blend_mode(ctx, annot, buf, res, FZ_BLEND_NORMAL);
++	int bm = pdf_name_eq(ctx, pdf_dict_get(ctx, annot->obj, PDF_NAME(BM)), PDF_NAME(Multiply))
++		? FZ_BLEND_MULTIPLY
++		: FZ_BLEND_NORMAL;
++	pdf_write_opacity_blend_mode(ctx, annot, buf, res, bm);
+ }
+ 
+ static void
+@@ -193,6 +196,9 @@ pdf_write_dash_pattern(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_ob
+ 			fz_append_printf(ctx, buf, " %g", length);
+ 	}
+ 	fz_append_printf(ctx, buf, "]0 d\n");
++	/* Zero-length dash segments need round caps to remain visible as dots. */
++	if (pdf_annot_border_dash_item(ctx, annot, 0) == 0)
++		fz_append_printf(ctx, buf, "1 J\n");
+ }
+ 
+ static float pdf_write_border_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf)
+@@ -310,15 +316,26 @@ static fz_point rotate_vector(float angle, float x, float y)
+ 	return fz_make_point(x*ca - y*sa, x*sa + y*ca);
+ }
+ 
+-static void pdf_write_arrow_appearance(fz_context *ctx, fz_buffer *buf, fz_rect *rect, float x, float y, float dx, float dy, float w, int close)
++static void pdf_write_arrow_appearance(fz_context *ctx, fz_buffer *buf, fz_rect *rect, float x, float y, float dx, float dy, float w, int close, float max_len)
+ {
+ 	float r = fz_max(1, w);
++	float len = fz_min(4.5f * r + 2.f, 12.f);
++	float half_w = len * 0.45f;
++	if (max_len > 0 && len > max_len)
++	{
++		float scale = max_len / len;
++		len = max_len;
++		half_w *= scale;
++	}
+ 	float angle = atan2f(dy, dx);
+ 	fz_point v, a, b;
+ 
+-	v = rotate_vector(angle, 8.8f*r, 4.5f*r);
++	/* Reset dash pattern and ensure sharp miter join for the arrowhead */
++	fz_append_string(ctx, buf, "[] 0 d\n0 j\n10 M\n0 J\n");
++
++	v = rotate_vector(angle, len, half_w);
+ 	a = fz_make_point(x + v.x, y + v.y);
+-	v = rotate_vector(angle, 8.8f*r, -4.5f*r);
++	v = rotate_vector(angle, len, -half_w);
+ 	b = fz_make_point(x + v.x, y + v.y);
+ 
+ 	*rect = fz_include_point_in_rect(*rect, a);
+@@ -341,9 +358,9 @@ static void include_cap(fz_rect *rect, float x, float y, float r)
+ }
+ 
+ static void
+-pdf_write_line_cap_appearance(fz_context *ctx, fz_buffer *buf, fz_rect *rect,
++pdf_write_line_cap_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect,
+ 		float x, float y, float dx, float dy, float w,
+-		int sc, int ic, pdf_obj *cap)
++		int sc, int ic, pdf_obj *cap, float max_len)
+ {
+ 	float l = sqrtf(dx*dx + dy*dy);
+ 	dx = dx / l;
+@@ -379,15 +396,12 @@ pdf_write_line_cap_appearance(fz_context *ctx, fz_buffer *buf, fz_rect *rect,
+ 		maybe_stroke_and_fill(ctx, buf, sc, ic);
+ 		include_cap(rect, x, y, r + w/sqrtf(2));
+ 	}
+-	else if (cap == PDF_NAME(OpenArrow))
++	else if (cap == PDF_NAME(OpenArrow) || cap == PDF_NAME(ClosedArrow))
+ 	{
+-		pdf_write_arrow_appearance(ctx, buf, rect, x, y, dx, dy, w, 0);
+-		maybe_stroke(ctx, buf, sc);
+-	}
+-	else if (cap == PDF_NAME(ClosedArrow))
+-	{
+-		pdf_write_arrow_appearance(ctx, buf, rect, x, y, dx, dy, w, 1);
+-		maybe_stroke_and_fill(ctx, buf, sc, ic);
++		pdf_write_arrow_appearance(ctx, buf, rect, x, y, dx, dy, w, 1, max_len);
++		if (!ic && annot)
++			pdf_write_fill_color_appearance(ctx, annot, buf);
++		maybe_stroke_and_fill(ctx, buf, sc, 1);
+ 	}
+ 	/* PDF 1.5 */
+ 	else if (cap == PDF_NAME(Butt))
+@@ -402,15 +416,12 @@ pdf_write_line_cap_appearance(fz_context *ctx, fz_buffer *buf, fz_rect *rect,
+ 		*rect = fz_include_point_in_rect(*rect, b);
+ 		*rect = fz_expand_rect(*rect, w);
+ 	}
+-	else if (cap == PDF_NAME(ROpenArrow))
++	else if (cap == PDF_NAME(ROpenArrow) || cap == PDF_NAME(RClosedArrow))
+ 	{
+-		pdf_write_arrow_appearance(ctx, buf, rect, x, y, -dx, -dy, w, 0);
+-		maybe_stroke(ctx, buf, sc);
+-	}
+-	else if (cap == PDF_NAME(RClosedArrow))
+-	{
+-		pdf_write_arrow_appearance(ctx, buf, rect, x, y, -dx, -dy, w, 1);
+-		maybe_stroke_and_fill(ctx, buf, sc, ic);
++		pdf_write_arrow_appearance(ctx, buf, rect, x, y, -dx, -dy, w, 1, max_len);
++		if (!ic && annot)
++			pdf_write_fill_color_appearance(ctx, annot, buf);
++		maybe_stroke_and_fill(ctx, buf, sc, 1);
+ 	}
+ 	/* PDF 1.6 */
+ 	else if (cap == PDF_NAME(Slash))
+@@ -525,8 +536,8 @@ pdf_write_line_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_
+ 	{
+ 		dx = b.x - a.x;
+ 		dy = b.y - a.y;
+-		pdf_write_line_cap_appearance(ctx, buf, rect, a.x, a.y, dx, dy, w, sc, ic, pdf_array_get(ctx, le, 0));
+-		pdf_write_line_cap_appearance(ctx, buf, rect, b.x, b.y, -dx, -dy, w, sc, ic, pdf_array_get(ctx, le, 1));
++		pdf_write_line_cap_appearance(ctx, annot, buf, rect, a.x, a.y, dx, dy, w, sc, ic, pdf_array_get(ctx, le, 0), 0);
++		pdf_write_line_cap_appearance(ctx, annot, buf, rect, b.x, b.y, -dx, -dy, w, sc, ic, pdf_array_get(ctx, le, 1), 0);
+ 	}
+ 	*rect = fz_expand_rect(*rect, fz_max(1, w));
+ }
+@@ -722,6 +733,11 @@ pdf_write_square_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, f
+ 	lw = pdf_write_border_appearance(ctx, annot, buf);
+ 	sc = pdf_write_stroke_color_appearance(ctx, annot, buf);
+ 	ic = pdf_write_interior_fill_color_appearance(ctx, annot, buf);
++	/* Width 0 and no fill is a hairline in some rasterizers (pdf.js issue14164). */
++	if (lw <= 0)
++		sc = 0;
++	if (!sc && !ic)
++		return;
+ 	orect = pdf_dict_get_rect(ctx, annot->obj, PDF_NAME(Rect));
+ 	rd = pdf_annot_rect_diff(ctx, annot);
+ 
+@@ -805,6 +821,11 @@ pdf_write_circle_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, f
+ 	lw = pdf_write_border_appearance(ctx, annot, buf);
+ 	sc = pdf_write_stroke_color_appearance(ctx, annot, buf);
+ 	ic = pdf_write_interior_fill_color_appearance(ctx, annot, buf);
++	/* Width 0 and no fill is a hairline in some rasterizers (pdf.js issue14164). */
++	if (lw <= 0)
++		sc = 0;
++	if (!sc && !ic)
++		return;
+ 	orect = pdf_dict_get_rect(ctx, annot->obj, PDF_NAME(Rect));
+ 	rd = pdf_annot_rect_diff(ctx, annot);
+ 
+@@ -1017,7 +1038,7 @@ pdf_write_polygon_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ 		dx = b.x - a.x;
+ 		dy = b.y - a.y;
+ 
+-		pdf_write_line_cap_appearance(ctx, buf, rect, a.x, a.y, dx, dy, lw, sc, ic, pdf_array_get(ctx, le, 0));
++		pdf_write_line_cap_appearance(ctx, annot, buf, rect, a.x, a.y, dx, dy, lw, sc, ic, pdf_array_get(ctx, le, 0), 0);
+ 
+ 		a.x = pdf_array_get_real(ctx, verts, (n-1)*2+0);
+ 		a.y = pdf_array_get_real(ctx, verts, (n-1)*2+1);
+@@ -1027,7 +1048,7 @@ pdf_write_polygon_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ 		dx = b.x - a.x;
+ 		dy = b.y - a.y;
+ 
+-		pdf_write_line_cap_appearance(ctx, buf, rect, a.x, a.y, dx, dy, lw, sc, ic, pdf_array_get(ctx, le, 1));
++		pdf_write_line_cap_appearance(ctx, annot, buf, rect, a.x, a.y, dx, dy, lw, sc, ic, pdf_array_get(ctx, le, 1), 0);
+ 	}
+ 
+ 	if (exp == 0)
+@@ -1044,8 +1065,10 @@ pdf_write_ink_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_r
+ 	float lw;
+ 	fz_point p;
+ 	int sc;
++	/* PDF 2.0's /BM on the annotation: a highlighter's ink multiplies, so the text under it stays as dark. */
++	int bm = pdf_name_eq(ctx, pdf_dict_get(ctx, annot->obj, PDF_NAME(BM)), PDF_NAME(Multiply)) ? FZ_BLEND_MULTIPLY : FZ_BLEND_NORMAL;
+ 
+-	pdf_write_opacity(ctx, annot, buf, res);
++	pdf_write_opacity_blend_mode(ctx, annot, buf, res, bm);
+ 	pdf_write_dash_pattern(ctx, annot, buf, res);
+ 	lw = pdf_write_border_appearance(ctx, annot, buf);
+ 	sc = pdf_write_stroke_color_appearance(ctx, annot, buf);
+@@ -1112,6 +1135,41 @@ extract_quad(fz_context *ctx, fz_point *quad, pdf_obj *obj, int i)
+ 	return sqrtf(dx * dx + dy * dy);
+ }
+ 
++/* Acrobat order: ul, ur, ll, lr. Used when QuadPoints is missing. */
++static float
++extract_quad_from_rect(fz_point *quad, fz_rect r)
++{
++	quad[UL].x = r.x0; quad[UL].y = r.y1;
++	quad[UR].x = r.x1; quad[UR].y = r.y1;
++	quad[LL].x = r.x0; quad[LL].y = r.y0;
++	quad[LR].x = r.x1; quad[LR].y = r.y0;
++	return r.y1 - r.y0;
++}
++
++/* n is the QuadPoints array length, or 8 when falling back to a single /Rect. */
++static int
++markup_quad_len(fz_context *ctx, pdf_annot *annot, fz_rect annot_rect, int *from_rect)
++{
++	int n = pdf_array_len(ctx, pdf_dict_get(ctx, annot->obj, PDF_NAME(QuadPoints)));
++	*from_rect = 0;
++	if (n >= 8)
++		return n;
++	if (annot_rect.x1 > annot_rect.x0 && annot_rect.y1 > annot_rect.y0)
++	{
++		*from_rect = 1;
++		return 8;
++	}
++	return 0;
++}
++
++static float
++load_markup_quad(fz_context *ctx, fz_point *quad, pdf_obj *qp, int i, int from_rect, fz_rect annot_rect)
++{
++	if (from_rect)
++		return extract_quad_from_rect(quad, annot_rect);
++	return extract_quad(ctx, quad, qp, i);
++}
++
+ static void
+ union_quad(fz_rect *rect, const fz_point quad[4], float lw)
+ {
+@@ -1133,52 +1191,51 @@ static void
+ pdf_write_highlight_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, pdf_obj **res)
+ {
+ 	pdf_obj *qp;
+-	fz_point quad[4], mquad[4], v;
+-	float h, m, dx, dy, vn;
+-	int i, n;
+-
+-	*rect = fz_empty_rect;
++	fz_rect annot_rect = *rect;
++	fz_point quad[4], corners[4], incoming[4], outgoing[4];
++	const float curve = 0.55228475f;
++	float h, radius;
++	int i, j, n, from_rect;
+ 
+ 	pdf_write_opacity_blend_mode(ctx, annot, buf, res, FZ_BLEND_MULTIPLY);
+-	pdf_write_fill_color_appearance(ctx, annot, buf);
++	if (!pdf_write_fill_color_appearance(ctx, annot, buf))
++		fz_append_string(ctx, buf, "1 1 0 rg\n"); /* Acrobat default yellow */
+ 
+ 	qp = pdf_dict_get(ctx, annot->obj, PDF_NAME(QuadPoints));
+-	n = pdf_array_len(ctx, qp);
+-	if (n > 0)
++	n = markup_quad_len(ctx, annot, annot_rect, &from_rect);
++	*rect = fz_empty_rect;
++	for (i = 0; i < n; i += 8)
+ 	{
+-		for (i = 0; i < n; i += 8)
++		h = load_markup_quad(ctx, quad, qp, i, from_rect, annot_rect);
++		radius = fz_min(h * 0.12f, 6.0f);
++		corners[0] = quad[LL];
++		corners[1] = quad[UL];
++		corners[2] = quad[UR];
++		corners[3] = quad[LR];
++		/* Round inside the quad; straight sides never bulge beyond the selection. */
++		for (j = 0; j < 4; ++j)
+ 		{
+-			h = extract_quad(ctx, quad, qp, i);
+-			m = h / 4.2425f; /* magic number that matches adobe's appearance */
+-			dx = quad[LR].x - quad[LL].x;
+-			dy = quad[LR].y - quad[LL].y;
+-			vn = sqrtf(dx * dx + dy * dy);
+-			v = fz_make_point(dx * m / vn, dy * m / vn);
+-
+-			mquad[LL].x = quad[LL].x - v.x - v.y;
+-			mquad[LL].y = quad[LL].y - v.y + v.x;
+-			mquad[UL].x = quad[UL].x - v.x + v.y;
+-			mquad[UL].y = quad[UL].y - v.y - v.x;
+-			mquad[LR].x = quad[LR].x + v.x - v.y;
+-			mquad[LR].y = quad[LR].y + v.y + v.x;
+-			mquad[UR].x = quad[UR].x + v.x + v.y;
+-			mquad[UR].y = quad[UR].y + v.y - v.x;
+-
+-			fz_append_printf(ctx, buf, "%g %g m\n", quad[LL].x, quad[LL].y);
+-			fz_append_printf(ctx, buf, "%g %g %g %g %g %g c\n",
+-				mquad[LL].x, mquad[LL].y,
+-				mquad[UL].x, mquad[UL].y,
+-				quad[UL].x, quad[UL].y);
+-			fz_append_printf(ctx, buf, "%g %g l\n", quad[UR].x, quad[UR].y);
++			fz_point corner = corners[j];
++			fz_point prev = corners[(j + 3) % 4];
++			fz_point next = corners[(j + 1) % 4];
++			float prev_len = hypotf(prev.x - corner.x, prev.y - corner.y);
++			float next_len = hypotf(next.x - corner.x, next.y - corner.y);
++			float r = fz_min(radius, fz_min(prev_len, next_len) * 0.5f);
++			incoming[j] = lerp_point(corner, prev, prev_len > 0 ? r / prev_len : 0);
++			outgoing[j] = lerp_point(corner, next, next_len > 0 ? r / next_len : 0);
++		}
++		fz_append_printf(ctx, buf, "%g %g m\n", outgoing[0].x, outgoing[0].y);
++		for (j = 1; j <= 4; ++j)
++		{
++			int c = j % 4;
++			fz_point a = lerp_point(incoming[c], corners[c], curve);
++			fz_point b = lerp_point(outgoing[c], corners[c], curve);
++			fz_append_printf(ctx, buf, "%g %g l\n", incoming[c].x, incoming[c].y);
+ 			fz_append_printf(ctx, buf, "%g %g %g %g %g %g c\n",
+-				mquad[UR].x, mquad[UR].y,
+-				mquad[LR].x, mquad[LR].y,
+-				quad[LR].x, quad[LR].y);
+-			fz_append_printf(ctx, buf, "f\n");
+-
+-			union_quad(rect, quad, h/16);
+-			union_quad(rect, mquad, 0);
++				a.x, a.y, b.x, b.y, outgoing[c].x, outgoing[c].y);
+ 		}
++		fz_append_string(ctx, buf, "h f\n");
++		union_quad(rect, quad, 0);
+ 	}
+ }
+ 
+@@ -1186,35 +1243,32 @@ static void
+ pdf_write_underline_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, pdf_obj **res)
+ {
+ 	fz_point quad[4], a, b;
++	fz_rect annot_rect = *rect;
+ 	float h;
+ 	pdf_obj *qp;
+-	int i, n;
+-
+-	*rect = fz_empty_rect;
++	int i, n, from_rect;
+ 
+ 	pdf_write_opacity(ctx, annot, buf, res);
+ 	pdf_write_stroke_color_appearance(ctx, annot, buf);
+ 
+ 	qp = pdf_dict_get(ctx, annot->obj, PDF_NAME(QuadPoints));
+-	n = pdf_array_len(ctx, qp);
+-	if (n > 0)
++	n = markup_quad_len(ctx, annot, annot_rect, &from_rect);
++	*rect = fz_empty_rect;
++	for (i = 0; i < n; i += 8)
+ 	{
+-		for (i = 0; i < n; i += 8)
+-		{
+-			/* Acrobat draws the line at 1/7 of the box width from the bottom
+-			 * of the box and 1/16 thick of the box width. */
++		/* Acrobat draws the line at 1/7 of the box width from the bottom
++		 * of the box and 1/16 thick of the box width. */
+ 
+-			h = extract_quad(ctx, quad, qp, i);
+-			a = lerp_point(quad[LL], quad[UL], 1/7.0f);
+-			b = lerp_point(quad[LR], quad[UR], 1/7.0f);
++		h = load_markup_quad(ctx, quad, qp, i, from_rect, annot_rect);
++		a = lerp_point(quad[LL], quad[UL], 1/7.0f);
++		b = lerp_point(quad[LR], quad[UR], 1/7.0f);
+ 
+-			fz_append_printf(ctx, buf, "%g w\n", h/16);
+-			fz_append_printf(ctx, buf, "%g %g m\n", a.x, a.y);
+-			fz_append_printf(ctx, buf, "%g %g l\n", b.x, b.y);
+-			fz_append_printf(ctx, buf, "S\n");
++		fz_append_printf(ctx, buf, "%g w\n", h/16);
++		fz_append_printf(ctx, buf, "%g %g m\n", a.x, a.y);
++		fz_append_printf(ctx, buf, "%g %g l\n", b.x, b.y);
++		fz_append_printf(ctx, buf, "S\n");
+ 
+-			union_quad(rect, quad, h/16);
+-		}
++		union_quad(rect, quad, h/16);
+ 	}
+ }
+ 
+@@ -1222,34 +1276,32 @@ static void
+ pdf_write_strike_out_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, pdf_obj **res)
+ {
+ 	fz_point quad[4], a, b;
++	fz_rect annot_rect = *rect;
+ 	float h;
+ 	pdf_obj *qp;
+-	int i, n;
++	int i, n, from_rect;
+ 
+ 	pdf_write_opacity(ctx, annot, buf, res);
+ 	pdf_write_stroke_color_appearance(ctx, annot, buf);
+ 
+ 	qp = pdf_dict_get(ctx, annot->obj, PDF_NAME(QuadPoints));
+-	n = pdf_array_len(ctx, qp);
+-	if (n > 0)
++	n = markup_quad_len(ctx, annot, annot_rect, &from_rect);
++	*rect = fz_empty_rect;
++	for (i = 0; i < n; i += 8)
+ 	{
+-		*rect = fz_empty_rect;
+-		for (i = 0; i < n; i += 8)
+-		{
+-			/* Acrobat draws the line at 3/7 of the box width from the bottom
+-			 * of the box and 1/16 thick of the box width. */
++		/* Acrobat draws the line at 3/7 of the box width from the bottom
++		 * of the box and 1/16 thick of the box width. */
+ 
+-			h = extract_quad(ctx, quad, qp, i);
+-			a = lerp_point(quad[LL], quad[UL], 3/7.0f);
+-			b = lerp_point(quad[LR], quad[UR], 3/7.0f);
++		h = load_markup_quad(ctx, quad, qp, i, from_rect, annot_rect);
++		a = lerp_point(quad[LL], quad[UL], 3/7.0f);
++		b = lerp_point(quad[LR], quad[UR], 3/7.0f);
+ 
+-			fz_append_printf(ctx, buf, "%g w\n", h/16);
+-			fz_append_printf(ctx, buf, "%g %g m\n", a.x, a.y);
+-			fz_append_printf(ctx, buf, "%g %g l\n", b.x, b.y);
+-			fz_append_printf(ctx, buf, "S\n");
++		fz_append_printf(ctx, buf, "%g w\n", h/16);
++		fz_append_printf(ctx, buf, "%g %g m\n", a.x, a.y);
++		fz_append_printf(ctx, buf, "%g %g l\n", b.x, b.y);
++		fz_append_printf(ctx, buf, "S\n");
+ 
+-			union_quad(rect, quad, h/16);
+-		}
++		union_quad(rect, quad, h/16);
+ 	}
+ }
+ 
+@@ -1257,47 +1309,48 @@ static void
+ pdf_write_squiggly_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, pdf_obj **res)
+ {
+ 	fz_point quad[4], a, b, c, v;
++	fz_rect annot_rect = *rect;
+ 	float h, x, w;
+ 	pdf_obj *qp;
+-	int i, n;
+-
+-	*rect = fz_empty_rect;
++	int i, n, from_rect;
+ 
+ 	pdf_write_opacity(ctx, annot, buf, res);
+ 	pdf_write_stroke_color_appearance(ctx, annot, buf);
+ 
+ 	qp = pdf_dict_get(ctx, annot->obj, PDF_NAME(QuadPoints));
+-	n = pdf_array_len(ctx, qp);
+-	if (n > 0)
++	n = markup_quad_len(ctx, annot, annot_rect, &from_rect);
++	*rect = fz_empty_rect;
++	for (i = 0; i < n; i += 8)
+ 	{
+-		for (i = 0; i < n; i += 8)
+-		{
+-			int up = 1;
+-			h = extract_quad(ctx, quad, qp, i);
+-			v = fz_make_point(quad[LR].x - quad[LL].x, quad[LR].y - quad[LL].y);
+-			w = sqrtf(v.x * v.x + v.y * v.y);
+-			x = 0;
++		int up = 1;
++		h = load_markup_quad(ctx, quad, qp, i, from_rect, annot_rect);
++		v = fz_make_point(quad[LR].x - quad[LL].x, quad[LR].y - quad[LL].y);
++		w = sqrtf(v.x * v.x + v.y * v.y);
++		if (w == 0)
++			continue;
++		x = 0;
+ 
+-			fz_append_printf(ctx, buf, "%g w\n", h/16);
+-			fz_append_printf(ctx, buf, "%g %g m\n", quad[LL].x, quad[LL].y);
+-			while (x < w)
++		fz_append_printf(ctx, buf, "%g w\n", h/16);
++		fz_append_printf(ctx, buf, "%g %g m\n", quad[LL].x, quad[LL].y);
++		while (x < w)
++		{
++			x += h/7;
++			if (h == 0)
++				break;
++			a = lerp_point(quad[LL], quad[LR], x/w);
++			if (up)
+ 			{
+-				x += h/7;
+-				a = lerp_point(quad[LL], quad[LR], x/w);
+-				if (up)
+-				{
+-					b = lerp_point(quad[UL], quad[UR], x/w);
+-					c = lerp_point(a, b, 1/7.0f);
+-					fz_append_printf(ctx, buf, "%g %g l\n", c.x, c.y);
+-				}
+-				else
+-					fz_append_printf(ctx, buf, "%g %g l\n", a.x, a.y);
+-				up = !up;
++				b = lerp_point(quad[UL], quad[UR], x/w);
++				c = lerp_point(a, b, 1/7.0f);
++				fz_append_printf(ctx, buf, "%g %g l\n", c.x, c.y);
+ 			}
+-			fz_append_printf(ctx, buf, "S\n");
+-
+-			union_quad(rect, quad, h/16);
++			else
++				fz_append_printf(ctx, buf, "%g %g l\n", a.x, a.y);
++			up = !up;
+ 		}
++		fz_append_printf(ctx, buf, "S\n");
++
++		union_quad(rect, quad, h/16);
+ 	}
+ }
+ 
+@@ -1356,6 +1409,23 @@ pdf_write_caret_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz
+ 	*bbox = fz_make_rect(0, 0, 20, 14);
+ }
+ 
++/* Original Enhanced pinned-paper artwork; retain standard Text/Note semantics. */
++static void
++pdf_write_pinned_note(fz_context *ctx, pdf_annot *annot, fz_buffer *buf)
++{
++	fz_append_string(ctx, buf, "% EnhancedPinnedNote\nq\n0.42105263 0 0 -0.42105263 1.2631579 16 cm\n1 j\n1.4 w\n");
++	if (!pdf_write_fill_color_appearance(ctx, annot, buf))
++		fz_append_string(ctx, buf, "1 0.941176 0.666667 rg\n");
++	fz_append_string(ctx, buf,
++		"0.447059 0.380392 0.211765 RG\n5 8 m 27 8 l 27 33 l 21 31 l 14 34 l 5 33 l h B\n"
++		"0.862745 0.780392 0.486275 rg\n21 31 m 27 33 l 24 27 l h f\n"
++		"0.780392 0.313725 0.25098 rg\n0.45098 0.207843 0.168627 RG\n1.2 w\n"
++		"10 15 m 13 6 l 18 7 l 17 17 l 14 20 l h B\n"
++		"0.901961 0.396078 0.313725 rg\n13 6 m 12 0 21 0 21 5 c 21 8 18 11 16 10 c h B\n"
++		"0.360784 0.329412 0.313725 RG\n1.4 w\n14 19 m 12 24 l S\n"
++		"0.705882 0.611765 0.32549 RG\n1.2 w\n9 27 m 21 27 l S\n9 30 m 17 30 l S\nQ\n");
++}
++
+ static void
+ pdf_write_icon_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_rect *rect, fz_rect *bbox, pdf_obj **res)
+ {
+@@ -1365,6 +1435,14 @@ pdf_write_icon_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, fz_
+ 	float y = rect->y1 - w;
+ 
+ 	pdf_write_opacity(ctx, annot, buf, res);
++	name = pdf_annot_icon_name(ctx, annot);
++	if (pdf_annot_type(ctx, annot) == PDF_ANNOT_TEXT && !strcmp(name, "Note"))
++	{
++		pdf_write_pinned_note(ctx, annot, buf);
++		*rect = fz_make_rect(x, y, x + w, y + w);
++		*bbox = fz_make_rect(0, 0, 16, 16);
++		return;
++	}
+ 
+ 	if (!pdf_write_fill_color_appearance(ctx, annot, buf))
+ 		fz_append_string(ctx, buf, "1 g\n");
+@@ -1593,6 +1671,7 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
+ 	char buf[40];
+ 
+ 	int add_latin = 0;
++	int add_latin2 = 0; /* EcclesiaPDF: CP-1250 fallback font, #5404 */
+ 	int add_greek = 0;
+ 	int add_cyrillic = 0;
+ 	int add_korean = 0;
+@@ -1611,7 +1690,13 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
+ 		default: add_latin = 1; /* for fallback bullet character */ break;
+ 		case UCDN_SCRIPT_COMMON: break;
+ 		case UCDN_SCRIPT_INHERITED: break;
+-		case UCDN_SCRIPT_LATIN: add_latin = 1; break;
++		case UCDN_SCRIPT_LATIN:
++			/* EcclesiaPDF: route CP-1250-only letters to the LATIN2 font (#5404) */
++			if (fz_windows_1252_from_unicode(c) < 0 && fz_windows_1250_from_unicode(c) >= 0)
++				add_latin2 = 1;
++			else
++				add_latin = 1;
++			break;
+ 		case UCDN_SCRIPT_GREEK: add_greek = 1; break;
+ 		case UCDN_SCRIPT_CYRILLIC: add_cyrillic = 1; break;
+ 		case UCDN_SCRIPT_HANGUL: add_korean = 1; break;
+@@ -1660,6 +1745,14 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
+ 			pdf_dict_puts_drop(ctx, res_font, fontname,
+ 				pdf_add_simple_font(ctx, doc, font, PDF_SIMPLE_ENCODING_LATIN));
+ 	}
++	/* EcclesiaPDF: "<font>CE" is the CP-1250 sibling of the Latin font (#5404) */
++	if (add_latin2)
++	{
++		fz_snprintf(buf, sizeof buf, "%sCE", fontname);
++		if (!pdf_dict_gets(ctx, res_font, buf))
++			pdf_dict_puts_drop(ctx, res_font, buf,
++				pdf_add_simple_font(ctx, doc, font, PDF_SIMPLE_ENCODING_LATIN2));
++	}
+ 	if (add_greek)
+ 	{
+ 		fz_snprintf(buf, sizeof buf, "%sGRK", fontname);
+@@ -1720,7 +1813,8 @@ static int find_initial_script(const char *text)
+ 	return script;
+ }
+ 
+-enum { ENC_LATIN = 1, ENC_GREEK, ENC_CYRILLIC, ENC_KOREAN, ENC_JAPANESE, ENC_HANT, ENC_HANS };
++/* EcclesiaPDF: ENC_LATIN2 (CP-1250 Central European Latin) added for #5404 */
++enum { ENC_LATIN = 1, ENC_LATIN2, ENC_GREEK, ENC_CYRILLIC, ENC_KOREAN, ENC_JAPANESE, ENC_HANT, ENC_HANS };
+ 
+ struct text_walk_state
+ {
+@@ -1774,8 +1868,21 @@ static int next_text_walk(fz_context *ctx, struct text_walk_state *state)
+ 		state->c = REPLACEMENT;
+ 		break;
+ 	case UCDN_SCRIPT_LATIN:
+-		state->enc = ENC_LATIN;
+ 		state->c = fz_windows_1252_from_unicode(state->u);
++		/* EcclesiaPDF: Central European Latin letters (Č, Ň, Ď, Ľ, ...) are not
++		 * in WinAnsi; fall back to a CP-1250 encoded font instead of dropping
++		 * the character (REPLACEMENT) (#5404) */
++		if (state->c < 0)
++		{
++			int c2 = fz_windows_1250_from_unicode(state->u);
++			if (c2 >= 0)
++			{
++				state->enc = ENC_LATIN2;
++				state->c = c2;
++				break;
++			}
++		}
++		state->enc = ENC_LATIN;
+ 		break;
+ 	case UCDN_SCRIPT_GREEK:
+ 		state->enc = ENC_GREEK;
+@@ -1893,6 +2000,7 @@ write_string(fz_context *ctx, fz_buffer *buf,
+ 			switch (state.enc)
+ 			{
+ 			case ENC_LATIN: fz_append_printf(ctx, buf, "/%s %g Tf\n", fontname, size); break;
++			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* EcclesiaPDF: #5404 */
+ 			case ENC_GREEK: fz_append_printf(ctx, buf, "/%sGRK %g Tf\n", fontname, size); break;
+ 			case ENC_CYRILLIC: fz_append_printf(ctx, buf, "/%sCYR %g Tf\n", fontname, size); break;
+ 			case ENC_KOREAN: fz_append_printf(ctx, buf, "/Batang %g Tf\n", size); break;
+@@ -1984,6 +2092,7 @@ write_comb_string(fz_context *ctx, fz_buffer *buf,
+ 			switch (state.enc)
+ 			{
+ 			case ENC_LATIN: fz_append_printf(ctx, buf, "/%s %g Tf\n", fontname, size); break;
++			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* EcclesiaPDF: #5404 */
+ 			case ENC_GREEK: fz_append_printf(ctx, buf, "/%sGRK %g Tf\n", fontname, size); break;
+ 			case ENC_CYRILLIC: fz_append_printf(ctx, buf, "/%sCYR %g Tf\n", fontname, size); break;
+ 			case ENC_KOREAN: fz_append_printf(ctx, buf, "/Batang %g Tf\n", size); break;
+@@ -2277,7 +2386,7 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
+ 	 * We know a clipping rectangle will have been set to the proper rectangle
+ 	 * so we can allow text to flow out the bottom of the rectangle rather than
+ 	 * just missing it out. This matches adobe. */
+-	fz_rect content_box = fz_make_rect(b, b, w - b*2, h + size * 2);
++	fz_rect content_box = fz_make_rect(b, b, w - b, h + size * 2);
+ 
+ 	fz_buffer *inbuf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)rc, strlen(rc)+1);
+ 	fz_story *story = NULL;
+@@ -2297,7 +2406,7 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
+ 	if (!multiline)
+ 	{
+ 		float gap = (h - b*2 - size) / 2;
+-		content_box = fz_make_rect(b, b + gap, w - b * 2, h + gap + size * 2);
++		content_box = fz_make_rect(b, b + gap, w - b, h + gap + size * 2);
+ 	}
+ 
+ 	fz_try(ctx)
+@@ -2327,53 +2436,65 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
+ 
+ #if FZ_ENABLE_HTML_ENGINE
+ 
++/* EcclesiaPDF: each line of plain text becomes its own <p dir="auto">, so a
++ * Persian or Hebrew line gets a right-to-left base direction (and its
++ * text-align:left becomes the start of the line, i.e. right) while a Latin
++ * line stays left-to-right. As one left-to-right block, a Persian sentence
++ * with a Latin word in it came out in the wrong order and left-aligned. An
++ * empty line keeps its height with a no-break space. */
+ static char *
+ escape_text(fz_context *ctx, const char *s)
+ {
+-	size_t len = 1;
+-	char c;
++	static const char p_open[] = "<p dir=\"auto\">";
++	static const char p_close[] = "</p>";
++	static const char nbsp[] = "&#160;";
++	size_t len = 1 + sizeof p_open + sizeof p_close + sizeof nbsp;
+ 	const char *s2;
+ 	char *d, *d2;
++	char c;
++	int empty = 1;
+ 
+ 	for (s2 = s; (c = *s2++) != 0; len++)
+ 	{
+-		if (c == '<')
+-			len += 3; /* &lt; */
+-		else if (c == '>')
+-			len += 3; /* &gt; */
++		if (c == '<' || c == '>')
++			len += 3; /* &lt; &gt; */
+ 		else if (c == '&')
+ 			len += 4; /* &amp; */
++		else if (c == '\n' || c == '\r')
++			len += sizeof p_close + sizeof p_open + sizeof nbsp;
+ 	}
+ 
+ 	d = d2 = fz_malloc(ctx, len);
+ 
++#define APPEND(str) (memcpy(d, str, sizeof str - 1), d += sizeof str - 1)
++	APPEND(p_open);
+ 	for (s2 = s; (c = *s2++) != 0; )
+ 	{
+-		if (c == '<')
++		if (c == '\r' || c == '\n')
+ 		{
+-			*d++ = '&';
+-			*d++ = 'l';
+-			*d++ = 't';
+-			*d++ = ';';
++			if (c == '\r' && *s2 == '\n')
++				s2++;
++			if (empty)
++				APPEND(nbsp);
++			APPEND(p_close);
++			APPEND(p_open);
++			empty = 1;
++			continue;
+ 		}
++		empty = 0;
++		if (c == '<')
++			APPEND("&lt;");
+ 		else if (c == '>')
+-		{
+-			*d++ = '&';
+-			*d++ = 'g';
+-			*d++ = 't';
+-			*d++ = ';';
+-		}
++			APPEND("&gt;");
+ 		else if (c == '&')
+-		{
+-			*d++ = '&';
+-			*d++ = 'a';
+-			*d++ = 'm';
+-			*d++ = 'p';
+-			*d++ = ';';
+-		}
++			APPEND("&amp;");
+ 		else
+ 			*d++ = c;
+ 	}
++	if (empty)
++		APPEND(nbsp);
++	APPEND(p_close);
++#undef APPEND
+ 	*d++ = 0;
+ 
+ 	return d2;
+@@ -2389,6 +2510,11 @@ static int text_needs_rich_layout(fz_context *ctx, const char *s)
+ 		// base 14 fonts
+ 		if (fz_windows_1252_from_unicode(c) > 0)
+ 			continue;
++		/* EcclesiaPDF: Central European Latin (Č, Ň, ...) is handled by the
++		 * base appearance path via ENC_LATIN2, so it does not need (and must
++		 * not take) the rich/HTML layout path which renders it blank (#5404) */
++		if (fz_windows_1250_from_unicode(c) > 0)
++			continue;
+ 		if (fz_iso8859_7_from_unicode(c) > 0)
+ 			continue;
+ 		if (fz_koi8u_from_unicode(c) > 0)
+@@ -2627,10 +2753,10 @@ pdf_write_free_text_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
+ 			fz_append_printf(ctx, buf, "S\n");
+ 
+ 			le = pdf_dict_get(ctx, annot->obj, PDF_NAME(LE));
+-			pdf_write_line_cap_appearance(ctx, buf, rect,
++			pdf_write_line_cap_appearance(ctx, annot, buf, rect,
+ 				xy[0], xy[1],
+ 				xy[2] - xy[0], xy[3] - xy[1], b,
+-				1, ic, le);
++				1, ic, le, 0);
+ 		}
+ 	}
+ 
+@@ -2983,6 +3109,104 @@ pdf_write_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ 	}
+ }
+ 
++/* ISO 32000-1 12.5.6.17: /Poster is a boolean or an image stream.
++ * true means extract a frame from the movie, which we cannot do. */
++static int
++pdf_write_movie_poster_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
++	fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
++{
++	pdf_obj *poster = pdf_dict_gets(ctx, annot->obj, "Poster");
++	pdf_obj *subtype;
++
++	if (!pdf_is_stream(ctx, poster) || !pdf_is_image_stream(ctx, poster))
++		return 0;
++
++	subtype = pdf_dict_get(ctx, poster, PDF_NAME(Subtype));
++	if (subtype && !pdf_name_eq(ctx, subtype, PDF_NAME(Image)))
++		return 0;
++	if (!subtype)
++		pdf_dict_put(ctx, poster, PDF_NAME(Subtype), PDF_NAME(Image));
++
++	pdf_write_stamp_appearance_image(ctx, annot, buf, rect, bbox, matrix, res, poster);
++	return 1;
++}
++
++/* Movie, Screen, 3D, RichMedia, Watermark, PrinterMark, TrapNet, Projection
++ * (and unknown subtypes) have no synthesised AP in stock MuPDF. Draw a
++ * placeholder box, labelled with /Contents when present, so they display
++ * instead of throwing FZ_ERROR_UNSUPPORTED. */
++static void
++pdf_write_unrendered_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
++	fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
++{
++	fz_font *font = NULL;
++	pdf_obj *res_font;
++	const char *text;
++	float x, y, w, h, fs, tw, tx, ty;
++	int sc;
++
++	x = rect->x0;
++	y = rect->y0;
++	w = rect->x1 - rect->x0;
++	h = rect->y1 - rect->y0;
++	if (w < 1)
++		w = 1;
++	if (h < 1)
++		h = 1;
++
++	pdf_write_opacity(ctx, annot, buf, res);
++	/* IC is only legal on Square/Circle/Line/Poly*; do not call
++	 * pdf_annot_interior_color here (it throws for Movie etc.). */
++	sc = pdf_write_stroke_color_appearance(ctx, annot, buf);
++	if (!sc)
++		fz_append_string(ctx, buf, "0.25 G\n");
++	fz_append_string(ctx, buf, "0.92 g\n");
++	fz_append_string(ctx, buf, "0.75 w\n");
++	fz_append_printf(ctx, buf, "%g %g %g %g re\nb\n", x, y, w, h);
++
++	text = pdf_annot_contents(ctx, annot);
++	if (text && text[0])
++	{
++		font = fz_new_base14_font(ctx, "Helvetica");
++		fz_try(ctx)
++		{
++			if (!*res)
++				*res = pdf_new_dict(ctx, annot->page->doc, 1);
++			res_font = pdf_dict_put_dict(ctx, *res, PDF_NAME(Font), 1);
++			pdf_dict_put_drop(ctx, res_font, PDF_NAME(Helv), pdf_add_simple_font(ctx, annot->page->doc, font, 0));
++
++			fs = h - 2;
++			if (fs > 10)
++				fs = 10;
++			if (fs < 4)
++				fs = 4;
++			tw = measure_stamp_string(ctx, font, text) * fs;
++			if (tw > w - 2 && tw > 0)
++			{
++				fs *= (w - 2) / tw;
++				if (fs < 3)
++					fs = 3;
++			}
++			tx = x + 1;
++			ty = y + (h - fs) * 0.35f;
++			if (ty < y)
++				ty = y;
++			fz_append_string(ctx, buf, "0 g\nBT\n");
++			fz_append_printf(ctx, buf, "/Helv %g Tf\n", fs);
++			fz_append_printf(ctx, buf, "%g %g Td\n", tx, ty);
++			write_stamp_string(ctx, buf, font, text);
++			fz_append_string(ctx, buf, " Tj\nET\n");
++		}
++		fz_always(ctx)
++			fz_drop_font(ctx, font);
++		fz_catch(ctx)
++			fz_rethrow(ctx);
++	}
++
++	*bbox = *rect;
++	*matrix = fz_identity;
++}
++
+ static void
+ pdf_write_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ 	fz_rect *rect, fz_rect *bbox, fz_matrix *matrix, pdf_obj **res)
+@@ -2990,8 +3214,12 @@ pdf_write_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
+ 	switch (pdf_annot_type(ctx, annot))
+ 	{
+ 	default:
+-		fz_throw(ctx, FZ_ERROR_UNSUPPORTED, "cannot create appearance stream for %s annotations",
+-			pdf_dict_get_name(ctx, annot->obj, PDF_NAME(Subtype)));
++		pdf_write_unrendered_appearance(ctx, annot, buf, rect, bbox, matrix, res);
++		break;
++	case PDF_ANNOT_MOVIE:
++		if (!pdf_write_movie_poster_appearance(ctx, annot, buf, rect, bbox, matrix, res))
++			pdf_write_unrendered_appearance(ctx, annot, buf, rect, bbox, matrix, res);
++		break;
+ 	case PDF_ANNOT_WIDGET:
+ 		pdf_write_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res);
+ 		break;
+diff --git a/source/pdf/pdf-clean-file.c b/source/pdf/pdf-clean-file.c
+index aa1e7a9..b0e0daf 100644
+--- a/source/pdf/pdf-clean-file.c
++++ b/source/pdf/pdf-clean-file.c
+@@ -287,6 +287,8 @@ static void pdf_rearrange_pages_imp(fz_context *ctx, pdf_document *doc, int coun
+ 		ostructparents = pdf_dict_get(ctx, structtreeroot, PDF_NAME(ParentTree));
+ 		if (structtreeroot)
+ 			structparents = pdf_new_dict(ctx, doc, 3);
++		/* Replaced in structtreeroot below, yet read by retainpage. */
++		pdf_keep_obj(ctx, ostructparents);
+ 	}
+ 
+ 	fz_var(root);
+@@ -447,6 +449,7 @@ static void pdf_rearrange_pages_imp(fz_context *ctx, pdf_document *doc, int coun
+ 		pdf_drop_obj(ctx, root);
+ 		pdf_drop_obj(ctx, kids);
+ 		pdf_drop_obj(ctx, structparents);
++		pdf_drop_obj(ctx, ostructparents);
+ 		pdf_drop_obj(ctx, olddests);
+ 	}
+ 	fz_catch(ctx)
+diff --git a/source/pdf/pdf-form.c b/source/pdf/pdf-form.c
+index d133b0d..0895073 100644
+--- a/source/pdf/pdf-form.c
++++ b/source/pdf/pdf-form.c
+@@ -2235,6 +2235,13 @@ void pdf_annot_event_page_invisible(fz_context *ctx, pdf_annot *annot)
+ 	annot_execute_action(ctx, annot, "AA/PI");
+ }
+ 
++/* EcclesiaPDF: the pdf_js_event_* results come back NULL when out of memory */
++static void throw_if_js_oom(fz_context *ctx, int oom)
++{
++	if (oom)
++		fz_throw(ctx, FZ_ERROR_SYSTEM, "out of memory reading a JavaScript event result");
++}
++
+ int pdf_field_event_keystroke(fz_context *ctx, pdf_document *doc, pdf_obj *field, pdf_keystroke_event *evt)
+ {
+ 	pdf_js *js = doc->js;
+@@ -2245,7 +2252,9 @@ int pdf_field_event_keystroke(fz_context *ctx, pdf_document *doc, pdf_obj *field
+ 		{
+ 			pdf_js_event_init_keystroke(js, field, evt);
+ 			pdf_execute_js_action(ctx, doc, field, "AA/K/JS", action);
+-			return pdf_js_event_result_keystroke(js, evt);
++			int rc = pdf_js_event_result_keystroke(js, evt);
++			throw_if_js_oom(ctx, rc && (!evt->newChange || !evt->newValue));
++			return rc;
+ 		}
+ 	}
+ 	evt->newChange = fz_strdup(ctx, evt->change);
+@@ -2280,7 +2289,9 @@ char *pdf_field_event_format(fz_context *ctx, pdf_document *doc, pdf_obj *field)
+ 			const char *value = pdf_field_value(ctx, field);
+ 			pdf_js_event_init(js, field, value, 1);
+ 			pdf_execute_js_action(ctx, doc, field, "AA/F/JS", action);
+-			return pdf_js_event_value(js);
++			char *formatted = pdf_js_event_value(js);
++			throw_if_js_oom(ctx, !formatted);
++			return formatted;
+ 		}
+ 	}
+ 	return NULL;
+@@ -2298,7 +2309,9 @@ int pdf_field_event_validate(fz_context *ctx, pdf_document *doc, pdf_obj *field,
+ 		{
+ 			pdf_js_event_init(js, field, value, 1);
+ 			pdf_execute_js_action(ctx, doc, field, "AA/V/JS", action);
+-			return pdf_js_event_result_validate(js, newvalue);
++			int rc = pdf_js_event_result_validate(js, newvalue);
++			throw_if_js_oom(ctx, rc && !*newvalue);
++			return rc;
+ 		}
+ 	}
+ 	return 1;
+@@ -2322,6 +2335,7 @@ void pdf_field_event_calculate(fz_context *ctx, pdf_document *doc, pdf_obj *fiel
+ 				if (pdf_js_event_result(js))
+ 				{
+ 					new_value = pdf_js_event_value(js);
++					throw_if_js_oom(ctx, !new_value);
+ 					if (strcmp(old_value, new_value))
+ 						pdf_set_field_value(ctx, doc, field, new_value, 0);
+ 				}
+diff --git a/source/pdf/pdf-js.c b/source/pdf/pdf-js.c
+index a209a3f..c397847 100644
+--- a/source/pdf/pdf-js.c
++++ b/source/pdf/pdf-js.c
+@@ -1086,6 +1086,18 @@ static pdf_js *pdf_new_js(fz_context *ctx, pdf_document *doc)
+ 	return js;
+ }
+ 
++/* EcclesiaPDF: js->ctx may have no fz_try on the calling thread, so the event
++ * results below must not throw. NULL means out of memory; the callers in
++ * pdf-form.c throw that on their own context. */
++static char *js_strdup_no_throw(pdf_js *js, const char *s)
++{
++	size_t n = strlen(s) + 1;
++	char *copy = fz_malloc_no_throw(js->ctx, n);
++	if (copy)
++		memcpy(copy, s, n);
++	return copy;
++}
++
+ static void pdf_js_load_document_level(pdf_js *js)
+ {
+ 	fz_context *ctx = js->ctx;
+@@ -1177,7 +1189,7 @@ int pdf_js_event_result_validate(pdf_js *js, char **newtext)
+ 		if (rc)
+ 		{
+ 			js_getproperty(js->imp, -1, "value");
+-			*newtext = fz_strdup(js->ctx, js_trystring(js->imp, -1, ""));
++			*newtext = js_strdup_no_throw(js, js_trystring(js->imp, -1, ""));
+ 			js_pop(js->imp, 1);
+ 		}
+ 		js_pop(js->imp, 1);
+@@ -1216,10 +1228,10 @@ int pdf_js_event_result_keystroke(pdf_js *js, pdf_keystroke_event *evt)
+ 			if (rc)
+ 			{
+ 				js_getproperty(js->imp, -1, "change");
+-				evt->newChange = fz_strdup(js->ctx, js_trystring(js->imp, -1, ""));
++				evt->newChange = js_strdup_no_throw(js, js_trystring(js->imp, -1, ""));
+ 				js_pop(js->imp, 1);
+ 				js_getproperty(js->imp, -1, "value");
+-				evt->newValue = fz_strdup(js->ctx, js_trystring(js->imp, -1, ""));
++				evt->newValue = js_strdup_no_throw(js, js_trystring(js->imp, -1, ""));
+ 				js_pop(js->imp, 1);
+ 				js_getproperty(js->imp, -1, "selStart");
+ 				evt->selStart = js_tryinteger(js->imp, -1, 0);
+@@ -1241,7 +1253,7 @@ char *pdf_js_event_value(pdf_js *js)
+ 	{
+ 		js_getglobal(js->imp, "event");
+ 		js_getproperty(js->imp, -1, "value");
+-		value = fz_strdup(js->ctx, js_trystring(js->imp, -1, "undefined"));
++		value = js_strdup_no_throw(js, js_trystring(js->imp, -1, "undefined"));
+ 		js_pop(js->imp, 2);
+ 	}
+ 	return value;
+@@ -1284,8 +1296,19 @@ void pdf_js_execute(pdf_js *js, const char *name, const char *source, char **res
+ 	}
+ 	fz_catch(ctx)
+ 	{
+-		pdf_abandon_operation(ctx, js->doc);
+-		fz_rethrow(ctx);
++		/* EcclesiaPDF: js->ctx is the context JS was enabled with. When a
++		 * render thread's clone got us here it has no fz_try, so a rethrow
++		 * would be uncaught. Abandoning throws inside a local xref. */
++		fz_report_error(ctx);
++		fz_try(ctx)
++		{
++			if (js->doc->local_xref_nesting == 0)
++				pdf_abandon_operation(ctx, js->doc);
++			else
++				pdf_end_operation(ctx, js->doc);
++		}
++		fz_catch(ctx)
++			fz_report_error(ctx);
+ 	}
+ }
+ 
+diff --git a/source/pdf/pdf-layer.c b/source/pdf/pdf-layer.c
+index 73f118a..fb1b1b0 100644
+--- a/source/pdf/pdf-layer.c
++++ b/source/pdf/pdf-layer.c
+@@ -767,6 +767,9 @@ pdf_is_ocg_hidden_imp(fz_context *ctx, pdf_document *doc, pdf_resource_stack *rd
+ 		es = pdf_dict_gets(ctx, obj2, event_state);
+ 		if (pdf_name_eq(ctx, es, PDF_NAME(OFF)))
+ 			return 1;
++		/* Usage event ON: visible even if the OCG is in the config OFF list. */
++		if (pdf_name_eq(ctx, es, PDF_NAME(ON)))
++			return 0;
+ 		return default_value;
+ 	}
+ 	else if (pdf_name_eq(ctx, type, PDF_NAME(OCMD)))
+diff --git a/source/pdf/pdf-link.c b/source/pdf/pdf-link.c
+index 3d36b40..2193d27 100644
+--- a/source/pdf/pdf-link.c
++++ b/source/pdf/pdf-link.c
+@@ -506,6 +506,7 @@ pdf_add_embedded_file(fz_context *ctx, pdf_document *doc,
+ 		}
+ 
+ 		filespec = pdf_add_filespec(ctx, doc, filename, file);
++		pdf_end_operation(ctx, doc);
+ 	}
+ 	fz_always(ctx)
+ 		pdf_drop_obj(ctx, file);
+diff --git a/source/pdf/pdf-write.c b/source/pdf/pdf-write.c
+index 98f82ea..434e17c 100644
+--- a/source/pdf/pdf-write.c
++++ b/source/pdf/pdf-write.c
+@@ -1146,7 +1146,7 @@ static int is_image_filter(pdf_obj *s)
+ 		s == PDF_NAME(DCTDecode) || s == PDF_NAME(DCT) ||
+ 		s == PDF_NAME(RunLengthDecode) || s == PDF_NAME(RL) ||
+ 		s == PDF_NAME(JBIG2Decode) ||
+-		s == PDF_NAME(JPXDecode);
++		s == PDF_NAME(JPXDecode) || s == PDF_NAME(JXLDecode);
+ }
+ 
+ static int filter_implies_image(fz_context *ctx, pdf_obj *o)
+@@ -1166,14 +1166,15 @@ static int filter_implies_image(fz_context *ctx, pdf_obj *o)
+ 
+ static int is_jpx_filter(fz_context *ctx, pdf_obj *o)
+ {
+-	if (o == PDF_NAME(JPXDecode))
++	if (o == PDF_NAME(JPXDecode) || o == PDF_NAME(JXLDecode))
+ 		return 1;
+ 	if (pdf_is_array(ctx, o))
+ 	{
+ 		int i, len;
+ 		len = pdf_array_len(ctx, o);
+ 		for (i = 0; i < len; i++)
+-			if (pdf_array_get(ctx, o, i) == PDF_NAME(JPXDecode))
++			if (pdf_array_get(ctx, o, i) == PDF_NAME(JPXDecode) ||
++			pdf_array_get(ctx, o, i) == PDF_NAME(JXLDecode))
+ 				return 1;
+ 	}
+ 	return 0;
+@@ -2078,7 +2079,7 @@ pdf_apply_write_options(fz_context *ctx, pdf_write_options *opts, fz_options *ar
+ 
+ 	fz_lookup_option_boolean(ctx, args, "decompress", &opts->do_decompress);
+ 
+-	if (fz_lookup_option_boolean(ctx, args, "compress", &opts->do_compress))
++	if (fz_lookup_option_boolean(ctx, args, "compress", &opts->do_compress) > 0)
+ 	{}
+ 	else if (fz_lookup_option_enum(ctx, args, "compress", &opts->do_compress, compressions) < 0)
+ 		fz_throw(ctx, FZ_ERROR_ARGUMENT, "unknown compression method in options");
+@@ -2882,8 +2883,9 @@ do_pdf_save_document(fz_context *ctx, pdf_document *doc, pdf_write_state *opts,
+ 
+ 		pdf_sync_open_pages(ctx, doc);
+ 
+-		// mark incremental sections as having been saved
+-		doc->num_incremental_sections = 0;
++		// A snapshot must leave the live incremental xref available for undo.
++		if (!in_opts->do_snapshot)
++			doc->num_incremental_sections = 0;
+ 
+ 		pdf_end_operation(ctx, doc);
+ 	}
+diff --git a/source/pdf/pdf-xref.c b/source/pdf/pdf-xref.c
+index 121f0b2..eb217ab 100644
+--- a/source/pdf/pdf-xref.c
++++ b/source/pdf/pdf-xref.c
+@@ -2953,7 +2953,7 @@ pdf_update_local_object(fz_context *ctx, pdf_document *doc, int num, pdf_obj *ne
+ void
+ pdf_update_object(fz_context *ctx, pdf_document *doc, int num, pdf_obj *newobj)
+ {
+-	pdf_xref_entry *x;
++	pdf_xref_entry *x, *old;
+ 
+ 	if (!doc)
+ 		return;
+@@ -2976,8 +2976,20 @@ pdf_update_object(fz_context *ctx, pdf_document *doc, int num, pdf_obj *newobj)
+ 		return;
+ 	}
+ 
++	old = pdf_get_xref_entry_no_change(ctx, doc, num);
+ 	x = pdf_get_incremental_xref_entry(ctx, doc, num);
+ 
++	/* A fresh incremental entry starts empty: carry the stream over
++	 * from the section that held the object, so replacing a stream's
++	 * dictionary keeps its data. */
++	if (old && old != x && old->type && x->type == 0)
++	{
++		x->stm_buf = old->stm_buf;
++		old->stm_buf = NULL;
++		x->stm_ofs = old->stm_ofs;
++		x->gen = old->gen;
++	}
++
+ 	pdf_drop_obj(ctx, x->obj);
+ 
+ 	x->type = 'n';

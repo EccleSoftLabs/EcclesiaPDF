@@ -434,7 +434,7 @@ pub(crate) fn new_notebook_dialog(
                 .label(t!("notebooks.new.name")),
         )
         .child(caption("notebooks.new.template"))
-        .child(scroll().max_h(px(120.0)).child(tmpl_chips))
+        .child(crate::scroll_bar::popup_scroll(tmpl_chips).max_h(px(120.0)))
         .child(caption("notebooks.new.size"))
         .child(
             view()
@@ -1344,7 +1344,7 @@ pub(crate) fn markdown_dialog(state: NotebooksState) -> impl IntoElement {
                             .text_size(px(11.0))
                             .text_color(move || theme().muted_foreground),
                         )
-                        .child(scroll().max_h(px(190.0)).child(toc_list))
+                        .child(crate::scroll_bar::popup_scroll(toc_list).max_h(px(190.0)))
                 }))),
         )
         .child(

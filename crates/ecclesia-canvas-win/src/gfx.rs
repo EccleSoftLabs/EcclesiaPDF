@@ -221,6 +221,7 @@ pub(crate) fn rounded_triangle_vertices(
     direction: TriangleDirection,
 ) -> [(f32, f32); 3] {
     let cx = (dest.left + dest.right) * 0.5;
+    let cy = (dest.top + dest.bottom) * 0.5;
     match direction {
         TriangleDirection::Up => [
             (cx, dest.top),
@@ -231,6 +232,16 @@ pub(crate) fn rounded_triangle_vertices(
             (dest.left, dest.top),
             (dest.right, dest.top),
             (cx, dest.bottom),
+        ],
+        TriangleDirection::Left => [
+            (dest.left, cy),
+            (dest.right, dest.top),
+            (dest.right, dest.bottom),
+        ],
+        TriangleDirection::Right => [
+            (dest.left, dest.top),
+            (dest.right, cy),
+            (dest.left, dest.bottom),
         ],
     }
 }
@@ -975,7 +986,12 @@ mod tests {
             bottom: h,
         };
 
-        for direction in [TriangleDirection::Up, TriangleDirection::Down] {
+        for direction in [
+            TriangleDirection::Up,
+            TriangleDirection::Down,
+            TriangleDirection::Left,
+            TriangleDirection::Right,
+        ] {
             // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
             unsafe {
                 dc.BeginDraw();

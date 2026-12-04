@@ -45,10 +45,10 @@ use self::app_menu::ChromeIcon;
 use crate::annotate::guides::GuideKind;
 use crate::annotate::{Kind, Placing};
 use crate::bookmarks::{self, BookmarkAction};
-use crate::commands::{self, CommandId};
+use crate::commands::{self, CommandId, MarkdownCommand};
 use crate::find::FindAction;
 use crate::full_screen::FullScreen;
-use crate::goto::{self, PageState};
+use crate::goto;
 use crate::links;
 use crate::list_dialog::{list_dialog, style};
 use crate::modes::{self, Modes};
@@ -198,7 +198,7 @@ pub(crate) const SIDEBAR_FAVORITES_LABEL: &str = "sidebar_favorites_label";
 /// embedded outline/TOC is shown as **Bookmarks**).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FavoritesLabelStyle {
-    /// Option 1 (default): "Favorites" (matches SumatraPDF, Acrobat, and Foxit).
+    /// Option 1 (default): "Favorites" (familiar default label for personal saved places).
     #[default]
     Favorites,
     /// Option 2: "Saved Places" (distinguishes saved pages inside a document from favorite files).
@@ -409,17 +409,20 @@ pub(crate) fn shell() -> impl IntoElement {
         main_settings: stored(None),
     };
     let theme_choice = app.theme_choice;
-    // An edit of the settings file changes the theme too.
+    // An edit of the settings file changes the theme and UI font too.
     effect(move || {
         let saved = live.read(themes::ThemeChoice::from_settings);
         let followed = live.read(themes::follow_system);
+        let font_changed = live.read(themes::sync_ui_font_family);
         if saved != untracked(|| theme_choice.get()) {
             theme_choice.set(saved);
             themes::apply(saved);
-        } else if followed {
+        } else if followed || font_changed {
             themes::apply(saved);
         }
     });
+    // Live UI font size and overall interface zoom (50%..=300%).
+    effect(move || live.read(themes::apply_ui_scaling));
     // The reader's language (U.7), from the settings file as it changes.
     effect(move || live.read(crate::l10n::apply));
     // Live Main App Icon (S1 default + App T1 / T1 Inscribed / G1 / G1 Inscribed) without restart.
@@ -456,6 +459,7 @@ pub(crate) fn shell() -> impl IntoElement {
                     settings_win.close();
                 }
                 for pane in panes.slots() {
+                    crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
                     pane.editing.save_now();
                 }
                 let remaining = app
@@ -466,6 +470,7 @@ pub(crate) fn shell() -> impl IntoElement {
                     })
                     .unwrap_or(0);
                 if remaining == 0 {
+                    crate::markdown_view::save_all_drafts_sync();
                     quit();
                 }
             }
@@ -599,6 +604,32 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     // K.18: the mode and its toolbar; the tab strip and the panes find it in the context (the accent, the pen).
     let modes = Modes::new(live);
     provide_context(modes);
+    // Auto-switch into Mode::Markdown whenever the active pane shows a Markdown document,
+    // and restore the prior non-Markdown mode when switching away or closing the Markdown tab.
+    let initial_non_md = untracked(|| {
+        let current = modes.current();
+        if current == Mode::Markdown {
+            Mode::Read
+        } else {
+            current
+        }
+    });
+    let last_non_md_mode = stored(initial_non_md);
+    let md_active = computed(move || pane_showing_markdown(panes.slots()[panes.active_cell()]));
+    let prev_md_active = stored(false);
+    effect(move || {
+        let active = md_active.get();
+        let was_active = prev_md_active.replace(active);
+        if active && !was_active {
+            let current = untracked(|| modes.current());
+            if current != Mode::Markdown {
+                last_non_md_mode.replace(current);
+                modes.set(Mode::Markdown);
+            }
+        } else if !active && was_active && untracked(|| modes.current()) == Mode::Markdown {
+            modes.set(last_non_md_mode.with(|m| *m));
+        }
+    });
     let sticky_markup = signal(None::<&'static str>);
     let reading_ruler_on = signal(false);
     let auto_scroll_on = signal(false);
@@ -668,16 +699,24 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             sidebars.left_drawer_focused.set(false);
             sidebars.right_sidebar_focused.set(false);
         });
+        pane.markdown.focus_ref().on_focus_in(move || {
+            sidebars.left_drawer_focused.set(false);
+            sidebars.right_sidebar_focused.set(false);
+        });
     }
     let sidebar_focused =
         move || sidebars.left_drawer_focused.get() || sidebars.right_sidebar_focused.get();
     let zoom_editing = signal(false);
-    // Move keyboard focus onto the active pane's pages whenever a document tab is shown (switching
-    // tabs, leaving Home, or closing a dialog/popover), deferred one tick so it lands after the
-    // clicked chrome button or closing modal settles.
+    // Move keyboard focus onto the active pane's document surface whenever a document tab is
+    // shown (switching tabs, leaving Home, or closing a dialog/popover), deferred one tick so it
+    // lands after the clicked chrome button or closing modal settles.
     effect(move || {
         let pane = panes.slots()[panes.active_cell()];
-        let shown = pane.tabs.shown_path().is_some() && !pane.home_open.get();
+        let showing_md = pane_showing_markdown(pane);
+        let md_read = showing_md && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read;
+        let shown = pane.tabs.shown_path().is_some()
+            && !pane.home_open.get()
+            && (!showing_md || md_read);
         let blocked = dialog_open()
             || reading_theme_open.get()
             || pane.find.is_open()
@@ -687,9 +726,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || pane.annotate.popup_comment_editing()
             || pane.annotate.is_margin_noting();
         if shown && !blocked && !untracked(sidebar_focused) {
-            let focus = pane.focus;
+            let focus = if md_read {
+                pane.markdown.focus_ref()
+            } else {
+                pane.focus
+            };
             drop(set_timeout(std::time::Duration::ZERO, move || {
-                if !untracked(dialog_open)
+                let still_md = untracked(|| pane_showing_markdown(pane));
+                let still_md_read = still_md
+                    && untracked(|| pane.markdown.mode())
+                        == crate::markdown_view::MarkdownMode::Read;
+                if (!still_md || still_md_read)
+                    && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
@@ -704,8 +752,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }));
         }
     });
-    // Reactive page-shortcut mode: mounts page bindings only while a document is shown outside
-    // dialogs, popovers, inline toolbar/comment inputs, and focused sidebar lists (or Escape-only while full screen on Home).
+    // Reactive page-shortcut mode: mounts page bindings only while a non-Markdown document is shown
+    // outside dialogs, popovers, inline toolbar/comment inputs, and focused sidebar lists (or
+    // Escape-only while full screen on Home or Markdown).
     let page_key_state = computed(move || {
         let pane = panes.slots()[panes.active_cell()];
         if dialog_open()
@@ -717,6 +766,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || pane.annotate.is_margin_noting()
         {
             return commands::PageKeyState::Inactive;
+        }
+        if pane_showing_markdown(pane) {
+            if pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read
+                && !sidebar_focused()
+            {
+                return commands::PageKeyState::Active;
+            }
+            return if full_screen.is_on() {
+                commands::PageKeyState::FullScreenEscapeOnly
+            } else {
+                commands::PageKeyState::Inactive
+            };
         }
         let showing_doc = pane.tabs.has_shown() && !pane.home_open.get();
         if showing_doc && !sidebar_focused() {
@@ -757,7 +818,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             }
             CommandId::StepMode(back) => {
                 let prev = untracked(|| modes.current());
-                modes.step(back);
+                let include_md = untracked(|| pane_showing_markdown(pane));
+                modes.step(back, include_md);
                 let next = untracked(|| modes.current());
                 if next != prev {
                     clear_all_canvas_tools();
@@ -801,12 +863,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 sidebars.right_open.update(|open| *open = !*open);
             }
             CommandId::GoToPage => {
-                if untracked(|| pane.tabs.has_shown()) {
+                if untracked(|| pane.tabs.has_shown() && !pane_showing_markdown(pane)) {
                     goto_open.set(true);
                 }
             }
             CommandId::CustomZoom => {
-                if untracked(|| pane.tabs.has_shown()) {
+                if untracked(|| pane.tabs.has_shown() && !pane_showing_markdown(pane)) {
                     custom_zoom_open.set(true);
                 }
             }
@@ -836,8 +898,15 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     rename_open.set(true);
                 }
             }
-            CommandId::SaveAs => pane.editing.save_as_copy(),
+            CommandId::SaveAs => {
+                if !pane.markdown.save_as_copy() {
+                    pane.editing.save_as_copy();
+                }
+            }
             CommandId::ReloadDocument => {
+                if pane.markdown.reload_from_disk() {
+                    return;
+                }
                 if let Some(path) = untracked(|| pane.tabs.shown_path()) {
                     let resolved = crate::expdf::resolve_open_path(&path);
                     match ecclesia_core::shared::registry().reload(&resolved) {
@@ -860,9 +929,30 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::NewWindow => workspaces.new_empty_window(),
             CommandId::TabList => tab_list_open.set(true),
             CommandId::SetDefaultViewer => crate::open::set_as_default_viewer(live),
-            CommandId::Tab(action) => pane.tabs.run(action),
+            CommandId::Tab(action) => {
+                crate::markdown_view::flush_markdown_on_close(pane.tabs, || {
+                    pane.tabs.run(action);
+                })
+            }
             // V.11: the window's pages need the shared state, which the shell holds.
             CommandId::Pane(PaneAction::PopOut) => crate::windows::pop_out(panes, shared),
+            CommandId::Pane(PaneAction::Close) => {
+                let md_paths: Vec<std::path::PathBuf> = untracked(|| pane.tabs.open_places())
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| ecclesia_core::markdown_pdf::is_markdown_path(p))
+                    .collect();
+                panes.run(PaneAction::Close);
+                for path in md_paths {
+                    if !panes
+                        .slots()
+                        .into_iter()
+                        .any(|slot| slot.tabs.has_file(&path))
+                    {
+                        let _ = crate::markdown_view::save_draft_sync(&path);
+                    }
+                }
+            }
             CommandId::Pane(action) => panes.run(action),
             CommandId::Workspace(action) => workspaces.run(action),
             CommandId::LeaveModes => {
@@ -888,6 +978,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             // A.13: with annotations selected, copy and the arrow keys are theirs. In Present mode,
             // navigation keys first step the curtain reveal or slide deck before scrolling the canvas.
             CommandId::Canvas(name) => {
+                if untracked(|| pane_showing_markdown(pane))
+                    && pane.markdown.handle_canvas_command(name, shared.reading)
+                {
+                    return;
+                }
                 if (untracked(|| modes.current()) == Mode::Present
                     || untracked(|| pane.present.is_active()))
                     && !untracked(dialog_open)
@@ -906,13 +1001,22 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     return;
                 }
                 if let Some(kind) = sticky_markup_key(name) {
-                    let has_text_selection = untracked(|| {
-                        pane.annotate
-                            .selection_popup_anchor()
-                            .is_some_and(|anchor| anchor.annotation.is_none())
-                    });
+                    let anchor = untracked(|| pane.annotate.selection_popup_anchor());
+                    let has_text_selection =
+                        anchor.as_ref().is_some_and(|a| a.annotation.is_none());
+                    let has_annot_selection =
+                        anchor.as_ref().is_some_and(|a| a.annotation.is_some());
                     if has_text_selection {
                         to_canvas(name);
+                    } else if kind == "insert"
+                        && (has_annot_selection || untracked(|| modes.current()) != Mode::Annotate)
+                    {
+                        // Do not silently arm sticky click-to-insert outside Annotate mode or
+                        // while an annotation is selected (e.g. accidental Insert keypress near
+                        // Delete).
+                        if untracked(|| sticky_markup.get()) == Some("insert") {
+                            sticky_markup.set(None);
+                        }
                     } else {
                         let next =
                             (untracked(|| sticky_markup.get()) != Some(kind)).then_some(kind);
@@ -973,13 +1077,21 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::Outline(action) => pane.outline.run(action, pane.canvas),
             CommandId::Bookmark(action) => pane.bookmarks.run(action, pane.canvas),
             CommandId::Find(FindAction::Open) => {
+                if untracked(|| pane_showing_markdown(pane)) {
+                    return;
+                }
                 if untracked(|| pane.find.is_open()) {
                     pane.find.run(FindAction::Close);
                 } else {
                     pane.find.run(FindAction::Open);
                 }
             }
-            CommandId::Find(action) => pane.find.run(action),
+            CommandId::Find(action) => {
+                if untracked(|| pane_showing_markdown(pane)) {
+                    return;
+                }
+                pane.find.run(action);
+            }
             CommandId::StickyNote
             | CommandId::TextBox
             | CommandId::Typewriter
@@ -1099,16 +1211,34 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::AnnotationColors => pane
                 .annotate
                 .pick(ecclesia_features::annotate::colors::Tool::Highlight),
-            CommandId::Undo => pane.editing.undo(),
-            CommandId::Redo => pane.editing.redo(),
-            // Every pane's edits.
-            CommandId::Save => panes
-                .slots()
-                .into_iter()
-                .for_each(|pane| pane.editing.save_now()),
+            CommandId::Undo => {
+                if !untracked(|| pane_showing_markdown(pane)) {
+                    pane.editing.undo();
+                }
+            }
+            CommandId::Redo => {
+                if !untracked(|| pane_showing_markdown(pane)) {
+                    pane.editing.redo();
+                }
+            }
+            // Every pane's edits (both PDF annotations and open Markdown buffers).
+            CommandId::Save => panes.slots().into_iter().for_each(|pane| {
+                let _ = pane.markdown.save_now();
+                pane.editing.save_now();
+            }),
             CommandId::Print => {
-                if let Some(path) = pane.tabs.shown_path() {
-                    printing.start(path, pane.pages.count(), pane.pages.current(), live);
+                if let Some(path) = untracked(|| pane.tabs.shown_path()) {
+                    if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let content = pane.markdown.current_source();
+                        let (font_size, style) = untracked(|| reading.markdown_export_config());
+                        printing.start_markdown(name, content, font_size, style, live);
+                    } else {
+                        printing.start(path, pane.pages.count(), pane.pages.current(), live);
+                    }
                 }
             }
             CommandId::StraightenInk => pane.annotate.straighten_ink_selection(),
@@ -1288,6 +1418,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::PluginsManager => {
                 ecosystem_ui.open_dialog(ecosystem_ui::EcoDialog::Plugins, panes);
             }
+            CommandId::Markdown(cmd) => {
+                pane.markdown.run_command(cmd, reading);
+            }
         }
     };
     let run_fn: Stored<std::rc::Rc<dyn Fn(CommandId)>> =
@@ -1306,17 +1439,20 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     | CommandId::Outline(_)
                     | CommandId::Bookmark(_)
                     | CommandId::Find(_)
+                    | CommandId::Markdown(_)
             ) {
                 let pane = panes.active();
-                if untracked(|| pane.tabs.has_shown() && !pane.home_open.get())
-                    && !untracked(dialog_open)
+                if untracked(|| {
+                    pane.tabs.has_shown() && !pane.home_open.get() && !pane_showing_markdown(pane)
+                }) && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
                 {
                     let focus = pane.focus;
                     drop(set_timeout(std::time::Duration::ZERO, move || {
-                        if !untracked(dialog_open)
+                        if !untracked(|| pane_showing_markdown(pane))
+                            && !untracked(dialog_open)
                             && !untracked(|| reading_theme_open.get())
                             && !untracked(sidebar_focused)
                             && !untracked(|| pane.find.is_open())
@@ -1525,6 +1661,13 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             || (id == CommandId::ScreencastRecord
                                 && pro_pdf_ui.is_screencast_active())
                             || (id == CommandId::Snapshot && pane.snapshot.is_on())
+                            || (id == CommandId::Markdown(MarkdownCommand::ModeRead)
+                                && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read)
+                            || (id == CommandId::Markdown(MarkdownCommand::ModeSplit)
+                                && pane.markdown.mode()
+                                    == crate::markdown_view::MarkdownMode::Split)
+                            || (id == CommandId::Markdown(MarkdownCommand::ModeEdit)
+                                && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Edit)
                     },
                     run,
                     move || {
@@ -1533,21 +1676,24 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                         } else {
                             Appearance::Dark
                         };
-                        let mut next = theme_choice.get_untracked();
-                        next.appearance = next_appearance;
+                        let next = theme_choice.get_untracked().with_appearance(next_appearance);
                         theme_choice.set(next);
                         themes::apply(next);
                         live.change(|s| next.store(s));
                         let pane = panes.active();
-                        if untracked(|| pane.tabs.has_shown() && !pane.home_open.get())
-                            && !untracked(dialog_open)
+                        if untracked(|| {
+                            pane.tabs.has_shown()
+                                && !pane.home_open.get()
+                                && !pane_showing_markdown(pane)
+                        }) && !untracked(dialog_open)
                             && !untracked(|| reading_theme_open.get())
                             && !untracked(sidebar_focused)
                             && !untracked(|| pane.find.is_open())
                         {
                             let focus = pane.focus;
                             drop(set_timeout(std::time::Duration::ZERO, move || {
-                                if !untracked(dialog_open)
+                                if !untracked(|| pane_showing_markdown(pane))
+                                    && !untracked(dialog_open)
                                     && !untracked(|| reading_theme_open.get())
                                     && !untracked(sidebar_focused)
                                     && !untracked(|| pane.find.is_open())
@@ -1564,6 +1710,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                         )
                         .into_element()
                     },
+                    move || markdown_bar_status(modes, panes, shared.reading),
                 )
             },
         ))
@@ -1684,7 +1831,14 @@ fn window_chrome_dialogs(args: ChromeDialogs, run: impl Fn(CommandId) + Copy + '
     } = args;
     let mut dialogs = view();
     dialogs = dialogs.child(when(palette_open, move || {
-        palette(palette_open, panes.active().pages, run)
+        palette(
+            palette_open,
+            move || {
+                let pane = panes.slots()[panes.active_cell()];
+                !pane.home_open.get() && (pane.tabs.has_shown() || pane.pages.count() > 0)
+            },
+            run,
+        )
     }));
     dialogs = dialogs.child(when(tab_list_open, move || {
         let pane = panes.active();
@@ -1798,6 +1952,7 @@ fn windows_bridge_element(
                 if let Some(shortcut) = commands::OsShortcut::from_event(&event.data) {
                     match shortcut {
                         commands::OsShortcut::Quit => {
+                            crate::markdown_view::save_all_drafts_sync();
                             for pane in panes.slots() {
                                 pane.editing.save_now();
                             }
@@ -2142,6 +2297,89 @@ fn library_dialogs(
     dialogs
 }
 
+/// Compact inline Markdown status (Modified pill, transient notice, font size, and line/word stats)
+/// rendered on the trailing right side of the mode bar while `Mode::Markdown` is active on a Markdown tab.
+fn markdown_bar_status(modes: Modes, panes: Panes, reading: Reading) -> AnyElement {
+    when(
+        move || {
+            modes.current() == Mode::Markdown
+                && pane_showing_markdown(panes.slots()[panes.active_cell()])
+        },
+        move || {
+            let active_md = move || panes.slots()[panes.active_cell()].markdown;
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .child(when(
+                    move || active_md().is_dirty(),
+                    move || {
+                        view()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(99.0))
+                            .bg(move || theme().accent)
+                            .child(
+                                text(move || t!("markdown.status.modified"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().accent_foreground),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || active_md().is_exporting() || active_md().notice().is_some(),
+                    move || {
+                        text(move || {
+                            let md = active_md();
+                            if let Some(msg) = md.notice() {
+                                msg
+                            } else if md.is_exporting() {
+                                t!("markdown.status.exporting")
+                            } else {
+                                String::new()
+                            }
+                        })
+                        .text_size(px(12.5))
+                        .text_color(move || theme().primary)
+                    },
+                ))
+                .child(
+                    text(move || {
+                        let pt = reading.markdown_font_size_pt().round() as u32;
+                        format!("{pt} pt")
+                    })
+                    .text_size(px(12.5))
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || {
+                        let (lines, words) = active_md().stats();
+                        t!("markdown.stats", lines = lines, words = words)
+                    })
+                    .text_size(px(12.5))
+                    .tabular_nums()
+                    .text_color(move || theme().muted_foreground),
+                )
+        },
+    )
+    .into_element()
+}
+
+/// Whether `pane` is currently showing a native Markdown document (and not Home or a missing file).
+fn pane_showing_markdown(pane: Pane) -> bool {
+    !pane.home_open.get()
+        && pane.tabs.shown_missing().is_none()
+        && pane
+            .tabs
+            .shown_path()
+            .as_deref()
+            .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+}
+
 /// Maps page-canvas navigation commands to the DOM key names [`crate::present_ui::PresentState::handle_key`]
 /// expects while Presentation mode is active.
 fn present_nav_key(command: &str) -> Option<&'static str> {
@@ -2259,6 +2497,7 @@ fn window_bar(
                                 panes,
                                 pane.home_open,
                                 pane.editing,
+                                pane.markdown,
                                 workspaces,
                                 run,
                             )
@@ -2268,9 +2507,9 @@ fn window_bar(
         )
         .child(
             view()
-                .flex_shrink(1.0)
-                .min_w(px(120.0))
+                .flex_shrink(0.0)
                 .flex_row()
+                .items_center()
                 .justify_center()
                 .child(when(
                     move || !reading_theme_open.get(),
@@ -2324,45 +2563,53 @@ fn tab_list_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement
     )
 }
 
-/// The command palette's place in the title bar, where a browser has its address bar.
-fn palette_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement {
-    view()
-        .window_drag(false)
-        .flex_shrink(1.0)
-        .w(px(220.0))
-        .min_w(px(120.0))
-        .max_w(px(260.0))
-        .child(
-            button()
-                .accessibility_label(t!("palette.title"))
-                .on_press(move || run(CommandId::OpenPalette))
-                .w_full()
-                .min_w(px(0.0))
-                .h(px(28.0))
-                .px_3()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .overflow_hidden()
-                .rounded(px(8.0))
-                .bg(move || theme().background)
-                .border_1()
-                .border_color(move || theme().border)
-                .hover(|s| s.border_color(move || theme().ring))
-                .child(
-                    text(move || t!("palette.placeholder"))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(move || commands::shortcut_label(CommandId::OpenPalette))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
+const HELP_CIRCLE_ICON_SVG: &[u8] = include_bytes!("../assets/icons/help-circle.svg");
+
+fn help_circle_icon_src() -> &'static str {
+    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SRC.get_or_init(|| {
+        use base64::Engine as _;
+        format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(HELP_CIRCLE_ICON_SVG)
         )
+    })
+    .as_str()
+}
+
+/// Top-right framed circled question-mark help button opening the command palette (`Ctrl+K`).
+fn palette_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement {
+    view().window_drag(false).flex_shrink(0.0).child(
+        button()
+            .accessibility_label(move || {
+                Some(SharedString::from(commands::label_with_shortcut(
+                    CommandId::OpenPalette,
+                )))
+            })
+            .on_press(move || run(CommandId::OpenPalette))
+            .w(px(32.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || theme().muted_foreground)
+            .bg(move || theme().secondary)
+            .items_center()
+            .justify_center()
+            .hover(|s| {
+                s.bg(move || theme().sidebar_accent)
+                    .border_color(move || theme().foreground)
+            })
+            .active(|s| s.opacity(0.7))
+            .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+            .child(
+                image(help_circle_icon_src())
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(move || theme().foreground)
+                    .accessibility_elements_hidden(true),
+            ),
+    )
 }
 
 /// Main workspace layout: Vivaldi thin left icon rail, optional expandable left drawer, center pane grid, and
@@ -2955,7 +3202,7 @@ pub(crate) fn empty_message(
 /// closes it.
 fn palette(
     open: Signal<bool>,
-    pages: PageState,
+    has_document: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let close = move || open.set(false);
@@ -2964,7 +3211,7 @@ fn palette(
         close,
         style(
             command()
-                .items(move || commands::palette_items(pages.count() > 0))
+                .items(move || commands::palette_items(has_document()))
                 .placeholder(t!("palette.placeholder"))
                 .accessibility_label(t!("palette.title"))
                 .auto_focus(true)

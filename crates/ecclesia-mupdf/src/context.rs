@@ -10,11 +10,11 @@ use std::sync::{Mutex, OnceLock};
 
 use ecclesia_mupdf_sys::{
     ex_clone_context, ex_drop_context, ex_error, ex_new_context, ex_set_font_loader,
-    ex_set_system_font_lookup, fz_context,
+    ex_set_jxl_decoder, ex_set_system_font_lookup, fz_context,
 };
 
 use crate::error::{MuError, Result};
-use crate::{fonts, system_fonts};
+use crate::{fonts, jxl, system_fonts};
 
 /// The base context. Only used under [`BASE`]'s mutex: to clone it, and for drops on a thread whose own context is
 /// already gone.
@@ -31,6 +31,7 @@ fn base() -> Result<&'static Mutex<Base>> {
         unsafe {
             ex_set_font_loader(Some(fonts::load));
             ex_set_system_font_lookup(Some(system_fonts::lookup));
+            ex_set_jxl_decoder(Some(jxl::decode_callback), Some(jxl::free_callback));
         }
         let mut raw = ptr::null_mut();
         // SAFETY: `raw` is a valid out-pointer; `check` gives the error on failure.
@@ -93,13 +94,24 @@ pub(crate) fn with_context<R>(f: impl FnOnce(*mut fz_context) -> Result<R>) -> R
     }
 }
 
-/// Releases a MuPDF object in `Drop`. Drops never fail: if no context can be had at all (MuPDF never started), the
-/// object is leaked.
+/// Releases a MuPDF object in `Drop`. Drops never fail: if no context can be had at all (MuPDF never started or the
+/// base context lock is poisoned), the object is leaked rather than panicking inside `Drop`.
 pub(crate) fn drop_with_context(f: impl FnOnce(*mut fz_context)) {
-    let _ = with_context(|ctx| {
-        f(ctx);
-        Ok(())
+    let mut f = Some(f);
+    let ran = CONTEXT.try_with(|context| {
+        if let Ok(context) = context
+            && let Some(f) = f.take()
+        {
+            f(context.0.as_ptr());
+        }
     });
+    if ran.is_err()
+        && let Some(f) = f.take()
+        && let Ok(base_lock) = base()
+        && let Ok(base) = base_lock.lock()
+    {
+        f(base.0.as_ptr());
+    }
 }
 
 /// Calls a shim function that reports failure as a non-zero code and an [`ex_error`].

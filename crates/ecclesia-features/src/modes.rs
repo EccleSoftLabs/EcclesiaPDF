@@ -1,4 +1,4 @@
-//! Modes and their toolbars (plan K.18, §10.2), the model: the five modes, each mode's toolbar as a list of command
+//! Modes and their toolbars (plan K.18, §10.2), the model: the six modes, each mode's toolbar as a list of command
 //! names, the edits the customize dialog makes, and presets as JSON a reader can share. Commands are named by their
 //! stable names (`view.zoom_in`), so this module knows nothing of the app's command table: the caller says which names
 //! exist, and unknown ones are left out wherever a toolbar is read.
@@ -21,16 +21,19 @@ pub enum Mode {
     Study,
     /// Laser, spotlight, magnifier, presenter view.
     Present,
+    /// Native Markdown reading, editing, formatting, and PDF export.
+    Markdown,
 }
 
 impl Mode {
     /// Every mode, in the switcher's order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Read,
         Self::Annotate,
         Self::Write,
         Self::Study,
         Self::Present,
+        Self::Markdown,
     ];
 
     /// Its stable id: its key in `settings.toml` and presets, and its accent's token (`mode-<id>`).
@@ -42,6 +45,7 @@ impl Mode {
             Self::Write => "write",
             Self::Study => "study",
             Self::Present => "present",
+            Self::Markdown => "markdown",
         }
     }
 
@@ -365,12 +369,13 @@ mod tests {
 
     #[test]
     fn modes_step_around_those_offered_and_the_pen_asks_for_write() {
-        let offered = |mode| mode != Mode::Study;
+        let offered = |mode| !matches!(mode, Mode::Study | Mode::Markdown);
         assert_eq!(Mode::Write.step(false, offered), Mode::Present);
         assert_eq!(Mode::Present.step(false, offered), Mode::Read);
         assert_eq!(Mode::Read.step(true, offered), Mode::Present);
         assert_eq!(Mode::Read.step(false, |m| m == Mode::Read), Mode::Read);
         assert_eq!(Mode::from_id("present"), Some(Mode::Present));
+        assert_eq!(Mode::from_id("markdown"), Some(Mode::Markdown));
         assert_eq!(after_pen_contact(Mode::Read, true, true), Mode::Write);
         assert_eq!(after_pen_contact(Mode::Read, false, true), Mode::Read);
         assert_eq!(after_pen_contact(Mode::Read, true, false), Mode::Read);

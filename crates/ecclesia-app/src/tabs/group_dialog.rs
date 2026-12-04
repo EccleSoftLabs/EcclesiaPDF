@@ -142,8 +142,10 @@ pub(crate) fn action_button(
     button()
         .accessibility_label(t!(key))
         .on_press(on_press)
-        .h(px(32.0))
+        .flex_shrink_0()
+        .min_h(px(32.0))
         .px_3()
+        .py(px(4.0))
         .rounded(px(8.0))
         .items_center()
         .justify_center()
@@ -153,6 +155,8 @@ pub(crate) fn action_button(
         .child(
             text(move || t!(key))
                 .text_size(px(13.0))
+                .whitespace_nowrap()
+                .number_of_lines(1u32)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || match tone {
                     Tone::Plain => theme().popover_foreground,

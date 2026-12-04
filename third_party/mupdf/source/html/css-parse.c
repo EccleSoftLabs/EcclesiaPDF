@@ -187,7 +187,7 @@ static fz_css_condition *fz_new_css_condition(fz_context *ctx, fz_pool *pool, in
 	return cond;
 }
 
-/* SumatraPDF: properties added without regenerating css-properties.h with gperf */
+/* EcclesiaPDF: properties added without regenerating css-properties.h with gperf */
 static struct css_property_info css_extra_properties[] = {
 	{ "transform", PRO_TRANSFORM },
 	{ "transform-origin", PRO_TRANSFORM_ORIGIN },
@@ -1213,7 +1213,7 @@ fz_css_property *fz_parse_css_properties(fz_context *ctx, fz_pool *pool, const c
 void fz_parse_css(fz_context *ctx, fz_css *css, const char *source, const char *file)
 {
 	struct lexbuf buf;
-	/* SumatraPDF: remember where the existing rules end so the ones parsed
+	/* EcclesiaPDF: remember where the existing rules end so the ones parsed
 	 * from the user stylesheet can be marked (see fz_css_rule_s.user) */
 	int is_user = !strcmp(file, "<user>");
 	fz_css_rule *tail = is_user ? css->rule : NULL;

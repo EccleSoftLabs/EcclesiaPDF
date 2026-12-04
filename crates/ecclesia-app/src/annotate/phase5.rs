@@ -481,33 +481,37 @@ pub(crate) fn history_timeline_dialog(state: AnnotateState) -> impl IntoElement 
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(scroll().max_h(px(240.0)).child(dynamic(move || {
-            let count = entries_len.get();
-            if count == 0 {
-                return view().p_3().child(
-                    text(move || t!("annotate.history.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            timeline.with(|slot| {
-                let Some(tl) = slot.as_ref() else {
-                    return view();
-                };
-                tl.entries()
-                    .iter()
-                    .enumerate()
-                    .fold(view().gap_1(), |col, (idx, e)| {
-                        let step_no = idx + 1;
-                        let label = format!("#{}: {} ({})", step_no, e.name, e.affected_ids.len());
-                        col.child(segment_owned(
-                            label,
-                            move || selected_step.get() == step_no,
-                            move || selected_step.set(step_no),
-                        ))
-                    })
-            })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let count = entries_len.get();
+                if count == 0 {
+                    return view().p_3().child(
+                        text(move || t!("annotate.history.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                timeline.with(|slot| {
+                    let Some(tl) = slot.as_ref() else {
+                        return view();
+                    };
+                    tl.entries()
+                        .iter()
+                        .enumerate()
+                        .fold(view().gap_1(), |col, (idx, e)| {
+                            let step_no = idx + 1;
+                            let label =
+                                format!("#{}: {} ({})", step_no, e.name, e.affected_ids.len());
+                            col.child(segment_owned(
+                                label,
+                                move || selected_step.get() == step_no,
+                                move || selected_step.set(step_no),
+                            ))
+                        })
+                })
+            }))
+            .max_h(px(240.0)),
+        )
         .child(dynamic(move || {
             let s = status.get();
             if s.is_empty() {
@@ -785,31 +789,34 @@ pub(crate) fn handwriting_search_dialog(
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(scroll().max_h(px(200.0)).child(dynamic(move || {
-            hits.get()
-                .into_iter()
-                .fold(view().gap_1(), |col, (pg, word)| {
-                    let label = format!("p. {}: {}", pg + 1, word);
-                    let a11y = label.clone();
-                    col.child(
-                        nsh_base::button()
-                            .accessibility_label(a11y)
-                            .h(px(28.0))
-                            .px_2()
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(move || theme().muted))
-                            .on_press(move || {
-                                close();
-                                go_to(pg);
-                            })
-                            .child(
-                                text(label)
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
-                            ),
-                    )
-                })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                hits.get()
+                    .into_iter()
+                    .fold(view().gap_1(), |col, (pg, word)| {
+                        let label = format!("p. {}: {}", pg + 1, word);
+                        let a11y = label.clone();
+                        col.child(
+                            nsh_base::button()
+                                .accessibility_label(a11y)
+                                .h(px(28.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(move || theme().muted))
+                                .on_press(move || {
+                                    close();
+                                    go_to(pg);
+                                })
+                                .child(
+                                    text(label)
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                    })
+            }))
+            .max_h(px(200.0)),
+        )
         .child(view().flex_row().justify_end().child(action_button(
             "ink_tools.done",
             Tone::Plain,

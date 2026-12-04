@@ -823,22 +823,25 @@ fn organizer_dialog(
                     .child(pill_button(t!("pro.org.split"), false, split_pdf_action))
                     .child(pill_button(t!("pro.org.merge"), false, merge_pdfs_action)),
             )
-            .child(scroll().max_h(px(210.0)).child(dynamic(move || {
-                let _rev = state.org_rev.get();
-                let count = state
-                    .organizer
-                    .with(|o| o.as_ref().map_or(0, organizer_page_count));
-                let sel = state.selected_page.get();
-                let mut list = view().flex_row().flex_wrap().gap_2();
-                for idx in 0..count {
-                    list = list.child(pill_button(
-                        t!("pro.org.page_chip", page = idx + 1),
-                        sel == idx,
-                        move || state.selected_page.set(idx),
-                    ));
-                }
-                list
-            })))
+            .child(
+                crate::scroll_bar::popup_scroll(dynamic(move || {
+                    let _rev = state.org_rev.get();
+                    let count = state
+                        .organizer
+                        .with(|o| o.as_ref().map_or(0, organizer_page_count));
+                    let sel = state.selected_page.get();
+                    let mut list = view().flex_row().flex_wrap().gap_2();
+                    for idx in 0..count {
+                        list = list.child(pill_button(
+                            t!("pro.org.page_chip", page = idx + 1),
+                            sel == idx,
+                            move || state.selected_page.set(idx),
+                        ));
+                    }
+                    list
+                }))
+                .max_h(px(210.0)),
+            )
             .child(
                 view()
                     .flex_row()

@@ -882,40 +882,43 @@ fn excerpt_board_dialog(
                         state.board_rev.update(|r| *r = r.wrapping_add(1));
                     })),
             )
-            .child(scroll().max_h(px(190.0)).child(dynamic(move || {
-                let _rev = state.board_rev.get();
-                state.with_board(|b| {
-                    let outline = export_board_outline(b);
-                    let anchors: Vec<(String, PathBuf, usize)> = b
-                        .cards()
-                        .filter_map(|c| {
-                            c.anchor().map(|a| {
-                                (
-                                    format!("{} (p.{})", c.title, a.page + 1),
-                                    a.document_path.clone(),
-                                    a.page,
-                                )
+            .child(
+                crate::scroll_bar::popup_scroll(dynamic(move || {
+                    let _rev = state.board_rev.get();
+                    state.with_board(|b| {
+                        let outline = export_board_outline(b);
+                        let anchors: Vec<(String, PathBuf, usize)> = b
+                            .cards()
+                            .filter_map(|c| {
+                                c.anchor().map(|a| {
+                                    (
+                                        format!("{} (p.{})", c.title, a.page + 1),
+                                        a.document_path.clone(),
+                                        a.page,
+                                    )
+                                })
                             })
-                        })
-                        .collect();
-                    let mut col = view().gap_2().child(
-                        text(outline)
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
-                    );
-                    for (label, path, page) in anchors {
-                        col = col.child(pill_button(
-                            t!("eco.board.jump_source", item = label),
-                            false,
-                            move || {
-                                workspaces.open_paths(vec![path.clone()]);
-                                panes.active().go_to(page);
-                            },
-                        ));
-                    }
-                    col
-                })
-            })))
+                            .collect();
+                        let mut col = view().gap_2().child(
+                            text(outline)
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        );
+                        for (label, path, page) in anchors {
+                            col = col.child(pill_button(
+                                t!("eco.board.jump_source", item = label),
+                                false,
+                                move || {
+                                    workspaces.open_paths(vec![path.clone()]);
+                                    panes.active().go_to(page);
+                                },
+                            ));
+                        }
+                        col
+                    })
+                }))
+                .max_h(px(190.0)),
+            )
             .child(when(
                 move || !state.status.get().is_empty(),
                 move || status_caption(move || state.status.get()),
@@ -1057,55 +1060,58 @@ fn knowledge_graph_dialog(
                         move || state.graph_kind.set(Some(GraphNodeKind::Citation)),
                     )),
             )
-            .child(scroll().max_h(px(260.0)).child(dynamic(move || {
-                let _rev = state.graph_rev.get();
-                let mut filter = GraphFilter::default();
-                if let Some(kind) = state.graph_kind.get() {
-                    filter.kinds.insert(kind);
-                }
-                let q = state.graph_search.get();
-                if !q.trim().is_empty() {
-                    filter.search_query = Some(q);
-                }
-                if state.graph_hide_orphans.get() {
-                    filter.orphan_visibility = OrphanVisibility::Exclude;
-                }
-                let projection = state.with_graph(|g| filter_graph(g, &filter));
-                let summary = format!(
-                    "{} nodes / {} edges | clusters: {}",
-                    projection.nodes.len(),
-                    projection.edges.len(),
-                    projection.cluster_counts.len()
-                );
-                let mut list = view()
-                    .gap_2()
-                    .child(status_caption(move || summary.clone()));
-                for node in projection.nodes.into_iter().take(30) {
-                    let doc_path = node
-                        .id
-                        .strip_prefix("doc:")
-                        .map(PathBuf::from)
-                        .filter(|p| p.exists());
-                    let line = format!(
-                        "[{:?}] {} ({}) @ ({:.0}, {:.0})",
-                        node.kind, node.label, node.cluster, node.x, node.y
+            .child(
+                crate::scroll_bar::popup_scroll(dynamic(move || {
+                    let _rev = state.graph_rev.get();
+                    let mut filter = GraphFilter::default();
+                    if let Some(kind) = state.graph_kind.get() {
+                        filter.kinds.insert(kind);
+                    }
+                    let q = state.graph_search.get();
+                    if !q.trim().is_empty() {
+                        filter.search_query = Some(q);
+                    }
+                    if state.graph_hide_orphans.get() {
+                        filter.orphan_visibility = OrphanVisibility::Exclude;
+                    }
+                    let projection = state.with_graph(|g| filter_graph(g, &filter));
+                    let summary = format!(
+                        "{} nodes / {} edges | clusters: {}",
+                        projection.nodes.len(),
+                        projection.edges.len(),
+                        projection.cluster_counts.len()
                     );
-                    let row = view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    let mut list = view()
                         .gap_2()
-                        .child(text(line).text_size(px(12.0)));
-                    list = list.child(if let Some(path) = doc_path {
-                        row.child(pill_button(t!("action.open"), false, move || {
-                            workspaces.open_paths(vec![path.clone()]);
-                        }))
-                    } else {
-                        row
-                    });
-                }
-                list
-            })))
+                        .child(status_caption(move || summary.clone()));
+                    for node in projection.nodes.into_iter().take(30) {
+                        let doc_path = node
+                            .id
+                            .strip_prefix("doc:")
+                            .map(PathBuf::from)
+                            .filter(|p| p.exists());
+                        let line = format!(
+                            "[{:?}] {} ({}) @ ({:.0}, {:.0})",
+                            node.kind, node.label, node.cluster, node.x, node.y
+                        );
+                        let row = view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(text(line).text_size(px(12.0)));
+                        list = list.child(if let Some(path) = doc_path {
+                            row.child(pill_button(t!("action.open"), false, move || {
+                                workspaces.open_paths(vec![path.clone()]);
+                            }))
+                        } else {
+                            row
+                        });
+                    }
+                    list
+                }))
+                .max_h(px(260.0)),
+            )
             .child(view().flex_row().justify_end().child(pill_button(
                 t!("action.close"),
                 false,

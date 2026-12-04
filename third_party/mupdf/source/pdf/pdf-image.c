@@ -23,7 +23,7 @@
 #include "mupdf/fitz.h"
 #include "mupdf/pdf.h"
 
-#include "load-jxl.h"
+#include "ecclesia/jxl_decode.h"
 
 #include <string.h>
 

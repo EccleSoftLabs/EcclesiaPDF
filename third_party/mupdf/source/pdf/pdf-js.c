@@ -1086,7 +1086,7 @@ static pdf_js *pdf_new_js(fz_context *ctx, pdf_document *doc)
 	return js;
 }
 
-/* SumatraPDF: js->ctx may have no fz_try on the calling thread, so the event
+/* EcclesiaPDF: js->ctx may have no fz_try on the calling thread, so the event
  * results below must not throw. NULL means out of memory; the callers in
  * pdf-form.c throw that on their own context. */
 static char *js_strdup_no_throw(pdf_js *js, const char *s)
@@ -1296,7 +1296,7 @@ void pdf_js_execute(pdf_js *js, const char *name, const char *source, char **res
 	}
 	fz_catch(ctx)
 	{
-		/* SumatraPDF: js->ctx is the context JS was enabled with. When a
+		/* EcclesiaPDF: js->ctx is the context JS was enabled with. When a
 		 * render thread's clone got us here it has no fz_try, so a rethrow
 		 * would be uncaught. Abandoning throws inside a local xref. */
 		fz_report_error(ctx);

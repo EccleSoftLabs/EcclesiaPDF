@@ -1,11 +1,12 @@
 /* EcclesiaPDF's C shim around MuPDF. See shim.h for the conventions. */
 
 #include "shim.h"
-#include "noto_sumatra.h"
-#include "ofd-seal.h" /* ofd.h needs it first */
-#include "ofd.h"
+#include "ecclesia/builtin_fonts.h"
+#include "ecclesia/jxl_decode.h"
+#include "ecclesia/ofd_doc.h"
 #include "mupdf/helpers/mu-threads.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,19 +38,85 @@ static int ex_fail_message(int code, const char *message, ex_error *err)
 
 void ex_set_font_loader(ex_font_loader loader)
 {
-	fz_set_builtin_font_loader(loader);
+	ecclesia_set_builtin_font_loader(loader);
+}
+
+void ex_set_jxl_decoder(ex_jxl_decoder decoder, ex_jxl_free free_fn)
+{
+	ecclesia_set_jxl_decoder(decoder, free_fn);
 }
 
 static ex_system_font_lookup g_system_font_lookup = NULL;
 
-#define EX_SYSFONT_CACHE_CAP 32
-#define EX_SYSFONT_MAX_BYTES (16u * 1024u * 1024u)
+/* Append-only process-wide cache of immutable system font file bytes so repeated
+ * fz_load_system_font calls share static memory via fz_new_font_from_memory with
+ * zero per-call malloc/memcpy overhead. */
+#define EX_SYSFONT_CACHE_CAP 128
+#define EX_SYSFONT_MAX_BYTES (32u * 1024u * 1024u)
+
+#if defined(_MSC_VER)
+#define EX_THREAD_LOCAL __declspec(thread)
+#else
+#define EX_THREAD_LOCAL _Thread_local
+#endif
 
 typedef struct ex_sysfont_entry {
 	char *path;
 	unsigned char *data;
 	size_t size;
 } ex_sysfont_entry;
+
+/* Scoped per-thread fz_font* cache active only inside ex_html_to_paged_pdf so
+ * thousands of inline math <svg> elements share the exact same fz_font* pointer
+ * (enabling O(1) pointer deduplication in MuPDF's pdf_device without leaking
+ * mutable flags into PDF substitute font loading). */
+#define EX_TLS_FONT_CAP 64
+
+typedef struct ex_tls_font_entry {
+	char name[128];
+	int bold;
+	int italic;
+	char path[512];
+	int face_index;
+	fz_font *font;
+} ex_tls_font_entry;
+
+typedef struct ex_tls_font_cache {
+	int depth;
+	fz_context *ctx;
+	int count;
+	ex_tls_font_entry entries[EX_TLS_FONT_CAP];
+} ex_tls_font_cache;
+
+static EX_THREAD_LOCAL ex_tls_font_cache g_tls_font_cache;
+
+static void ex_tls_font_cache_enter(fz_context *ctx)
+{
+	if (g_tls_font_cache.depth == 0)
+	{
+		g_tls_font_cache.ctx = ctx;
+		g_tls_font_cache.count = 0;
+	}
+	g_tls_font_cache.depth++;
+}
+
+static void ex_tls_font_cache_leave(fz_context *ctx)
+{
+	if (g_tls_font_cache.depth <= 0)
+		return;
+	g_tls_font_cache.depth--;
+	if (g_tls_font_cache.depth == 0)
+	{
+		int i;
+		for (i = 0; i < g_tls_font_cache.count; i++)
+		{
+			fz_drop_font(ctx, g_tls_font_cache.entries[i].font);
+			g_tls_font_cache.entries[i].font = NULL;
+		}
+		g_tls_font_cache.count = 0;
+		g_tls_font_cache.ctx = NULL;
+	}
+}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -91,131 +158,166 @@ static void ex_sysfont_unlock(void)
 #endif
 
 static ex_sysfont_entry g_sysfont_cache[EX_SYSFONT_CACHE_CAP];
-static int g_sysfont_next = 0;
+static int g_sysfont_count = 0;
 
 void ex_set_system_font_lookup(ex_system_font_lookup lookup)
 {
+	ex_sysfont_lock();
 	g_system_font_lookup = lookup;
+	ex_sysfont_unlock();
 }
 
 static fz_font *ex_load_system_font_cb(fz_context *ctx, const char *name, int bold, int italic,
 	int needs_exact_metrics)
 {
-	ex_system_font_lookup lookup = g_system_font_lookup;
+	ex_system_font_lookup lookup;
 	char path[4096];
 	int index = 0;
-	unsigned char *copied = NULL;
-	size_t copied_size = 0;
+	const unsigned char *cached_data = NULL;
+	size_t cached_size = 0;
+	int tls_active = (g_tls_font_cache.depth > 0 && g_tls_font_cache.ctx == ctx);
 	int i;
 
 	(void)needs_exact_metrics;
+	ex_sysfont_lock();
+	lookup = g_system_font_lookup;
+	ex_sysfont_unlock();
+
 	if (!lookup || !name || !name[0])
 		return NULL;
+
+	if (tls_active)
+	{
+		for (i = 0; i < g_tls_font_cache.count; i++)
+		{
+			ex_tls_font_entry *e = &g_tls_font_cache.entries[i];
+			if (e->bold == bold && e->italic == italic && strcmp(e->name, name) == 0)
+				return fz_keep_font(ctx, e->font);
+		}
+	}
+
 	if (!lookup(name, bold, italic, path, (int)sizeof path, &index))
 		return NULL;
 
-	/* Copy immutable cached font file bytes under the lock, then construct a freshly-owned
-	 * fz_font outside the lock so no mutable fz_font state or fz_buffer refcount is shared
-	 * across callers or contexts and MuPDF throws can never leave the lock held. */
+	if (tls_active)
+	{
+		for (i = 0; i < g_tls_font_cache.count; i++)
+		{
+			ex_tls_font_entry *e = &g_tls_font_cache.entries[i];
+			if (e->face_index == index && strcmp(e->path, path) == 0)
+			{
+				fz_font *shared = e->font;
+				if (g_tls_font_cache.count < EX_TLS_FONT_CAP
+					&& strlen(name) < sizeof(e->name)
+					&& strlen(path) < sizeof(e->path))
+				{
+					ex_tls_font_entry *slot = &g_tls_font_cache.entries[g_tls_font_cache.count++];
+					snprintf(slot->name, sizeof(slot->name), "%s", name);
+					slot->bold = bold;
+					slot->italic = italic;
+					snprintf(slot->path, sizeof(slot->path), "%s", path);
+					slot->face_index = index;
+					slot->font = fz_keep_font(ctx, shared);
+				}
+				return fz_keep_font(ctx, shared);
+			}
+		}
+	}
+
+	/* Look up immutable cached font bytes (never freed during process lifetime). */
 	ex_sysfont_lock();
-	for (i = 0; i < EX_SYSFONT_CACHE_CAP; i++)
+	for (i = 0; i < g_sysfont_count; i++)
 	{
 		if (g_sysfont_cache[i].path && strcmp(g_sysfont_cache[i].path, path) == 0)
 		{
-			copied_size = g_sysfont_cache[i].size;
-			copied = (unsigned char *)malloc(copied_size ? copied_size : 1);
-			if (copied && copied_size > 0)
-				memcpy(copied, g_sysfont_cache[i].data, copied_size);
+			cached_data = g_sysfont_cache[i].data;
+			cached_size = g_sysfont_cache[i].size;
 			break;
 		}
 	}
 	ex_sysfont_unlock();
 
-	if (copied)
 	{
-		fz_buffer *buf = NULL;
 		fz_font *font = NULL;
+		fz_buffer *buf = NULL;
 
+		fz_var(font);
 		fz_var(buf);
 		fz_try(ctx)
 		{
-			buf = fz_new_buffer_from_copied_data(ctx, copied, copied_size);
-			font = fz_new_font_from_buffer(ctx, NULL, buf, index, 0);
-		}
-		fz_always(ctx)
-		{
-			free(copied);
-			fz_drop_buffer(ctx, buf);
-		}
-		fz_catch(ctx)
-			fz_rethrow(ctx);
-		return font;
-	}
-
-	{
-		fz_buffer *buf = NULL;
-		fz_font *font = NULL;
-		unsigned char *raw = NULL;
-		size_t raw_len = 0;
-
-		fz_var(buf);
-		fz_try(ctx)
-		{
-			buf = fz_read_file(ctx, path);
-			font = fz_new_font_from_buffer(ctx, NULL, buf, index, 0);
-		}
-		fz_catch(ctx)
-		{
-			fz_drop_buffer(ctx, buf);
-			fz_rethrow(ctx);
-		}
-
-		raw_len = fz_buffer_storage(ctx, buf, &raw);
-		if (raw && raw_len > 0 && raw_len <= EX_SYSFONT_MAX_BYTES)
-		{
-			size_t path_len = strlen(path);
-			char *path_copy = (char *)malloc(path_len + 1);
-			unsigned char *data_copy = (unsigned char *)malloc(raw_len);
-			if (path_copy && data_copy)
+			if (cached_data && cached_size > 0 && cached_size <= (size_t)INT_MAX)
 			{
-				char *evicted_path = NULL;
-				unsigned char *evicted_data = NULL;
-				int found = 0;
+				font = fz_new_font_from_memory(ctx, NULL, cached_data, (int)cached_size, index, 0);
+			}
+			else
+			{
+				unsigned char *raw = NULL;
+				size_t raw_len = 0;
 
-				memcpy(path_copy, path, path_len + 1);
-				memcpy(data_copy, raw, raw_len);
-
-				ex_sysfont_lock();
-				for (i = 0; i < EX_SYSFONT_CACHE_CAP; i++)
+				buf = fz_read_file(ctx, path);
+				font = fz_new_font_from_buffer(ctx, NULL, buf, index, 0);
+				if (font)
 				{
-					if (g_sysfont_cache[i].path && strcmp(g_sysfont_cache[i].path, path) == 0)
+					raw_len = fz_buffer_storage(ctx, buf, &raw);
+					if (raw && raw_len > 0 && raw_len <= EX_SYSFONT_MAX_BYTES && raw_len <= (size_t)INT_MAX)
 					{
-						found = 1;
-						break;
+						int already_cached = 0;
+						size_t path_len = strlen(path);
+						char *path_copy = (char *)malloc(path_len + 1);
+						unsigned char *data_copy = (unsigned char *)malloc(raw_len);
+						if (path_copy && data_copy)
+						{
+							memcpy(path_copy, path, path_len + 1);
+							memcpy(data_copy, raw, raw_len);
+
+							ex_sysfont_lock();
+							for (i = 0; i < g_sysfont_count; i++)
+							{
+								if (g_sysfont_cache[i].path && strcmp(g_sysfont_cache[i].path, path) == 0)
+								{
+									already_cached = 1;
+									break;
+								}
+							}
+							if (!already_cached && g_sysfont_count < EX_SYSFONT_CACHE_CAP)
+							{
+								int slot = g_sysfont_count++;
+								g_sysfont_cache[slot].path = path_copy;
+								g_sysfont_cache[slot].data = data_copy;
+								g_sysfont_cache[slot].size = raw_len;
+								path_copy = NULL;
+								data_copy = NULL;
+							}
+							ex_sysfont_unlock();
+						}
+						free(path_copy);
+						free(data_copy);
 					}
 				}
-				if (!found)
-				{
-					int slot = g_sysfont_next;
-					g_sysfont_next = (g_sysfont_next + 1) % EX_SYSFONT_CACHE_CAP;
-					evicted_path = g_sysfont_cache[slot].path;
-					evicted_data = g_sysfont_cache[slot].data;
-					g_sysfont_cache[slot].path = path_copy;
-					g_sysfont_cache[slot].data = data_copy;
-					g_sysfont_cache[slot].size = raw_len;
-					path_copy = NULL;
-					data_copy = NULL;
-				}
-				ex_sysfont_unlock();
-
-				free(evicted_path);
-				free(evicted_data);
 			}
-			free(path_copy);
-			free(data_copy);
+		}
+		fz_always(ctx)
+			fz_drop_buffer(ctx, buf);
+		fz_catch(ctx)
+		{
+			fz_drop_font(ctx, font);
+			font = NULL;
+			fz_rethrow_if(ctx, FZ_ERROR_TRYLATER);
 		}
 
-		fz_drop_buffer(ctx, buf);
+		if (tls_active && font
+			&& g_tls_font_cache.count < EX_TLS_FONT_CAP
+			&& strlen(name) < sizeof(g_tls_font_cache.entries[0].name)
+			&& strlen(path) < sizeof(g_tls_font_cache.entries[0].path))
+		{
+			ex_tls_font_entry *slot = &g_tls_font_cache.entries[g_tls_font_cache.count++];
+			snprintf(slot->name, sizeof(slot->name), "%s", name);
+			slot->bold = bold;
+			slot->italic = italic;
+			snprintf(slot->path, sizeof(slot->path), "%s", path);
+			slot->face_index = index;
+			slot->font = fz_keep_font(ctx, font);
+		}
 		return font;
 	}
 }
@@ -276,8 +378,8 @@ int ex_new_context(fz_context **out, ex_error *err)
 	fz_try(ctx)
 	{
 		fz_register_document_handlers(ctx);
-		/* SumatraPDF's OFD reader (third_party/sumatra/shared/mupdf/ofd.c); MuPDF has none of its own. */
-		fz_register_ofd_handler(ctx);
+		/* EcclesiaPDF's native GB/T 33190 OFD document handler. */
+		ecclesia_register_ofd_handler(ctx);
 		fz_install_load_system_font_funcs(ctx, ex_load_system_font_cb, NULL, NULL);
 	}
 	fz_catch(ctx)
@@ -1324,19 +1426,68 @@ int ex_annot_arrays(fz_context *ctx, pdf_annot *annot, fz_quad *quads, int *stro
 	return 0;
 }
 
+/* Effective annotation identifier: the PDF's own /NM when present and non-empty, else a
+ * deterministic synthetic id derived from its indirect object number ("__ex_obj_<num>_<gen>")
+ * or its page-list index ("__ex_idx_<idx>") for direct annotation dicts. This allows selecting,
+ * recoloring, moving, commenting on, and deleting annotations created by external PDF viewers
+ * that omit the optional PDF /NM entry. */
+static const char *ex_annot_effective_id(fz_context *ctx, pdf_annot *annot, char *buf, size_t cap)
+{
+	const char *name = pdf_annot_name(ctx, annot);
+	pdf_obj *obj;
+	pdf_page *page;
+	pdf_annot *it;
+	int idx = 0;
+	if (name && *name)
+		return name;
+	obj = pdf_annot_obj(ctx, annot);
+	if (obj && pdf_is_indirect(ctx, obj))
+	{
+		fz_snprintf(buf, cap, "__ex_obj_%d_%d", pdf_to_num(ctx, obj), pdf_to_gen(ctx, obj));
+		return buf;
+	}
+	page = pdf_annot_page(ctx, annot);
+	for (it = pdf_first_annot(ctx, page); it; it = pdf_next_annot(ctx, it), idx++)
+	{
+		if (it == annot)
+		{
+			fz_snprintf(buf, cap, "__ex_idx_%d", idx);
+			return buf;
+		}
+	}
+	return "";
+}
+
+static const char *ex_annot_obj_effective_id(fz_context *ctx, pdf_obj *obj, char *buf, size_t cap)
+{
+	const char *nm;
+	if (!obj)
+		return NULL;
+	nm = pdf_dict_get_text_string(ctx, obj, PDF_NAME(NM));
+	if (nm && *nm)
+		return nm;
+	if (pdf_is_indirect(ctx, obj))
+	{
+		fz_snprintf(buf, cap, "__ex_obj_%d_%d", pdf_to_num(ctx, obj), pdf_to_gen(ctx, obj));
+		return buf;
+	}
+	return NULL;
+}
+
 int ex_annot_text(fz_context *ctx, pdf_annot *annot, int which, fz_buffer **out, ex_error *err)
 {
 	fz_buffer *buf = NULL;
 	fz_try(ctx)
 	{
 		const char *text = NULL;
+		char synth_id[64];
 		switch (which)
 		{
 		case EX_ANNOT_CONTENTS:
 			text = pdf_annot_contents(ctx, annot);
 			break;
 		case EX_ANNOT_ID:
-			text = pdf_annot_name(ctx, annot);
+			text = ex_annot_effective_id(ctx, annot, synth_id, sizeof(synth_id));
 			break;
 		case EX_ANNOT_AUTHOR:
 			if (pdf_annot_has_author(ctx, annot))
@@ -1349,7 +1500,8 @@ int ex_annot_text(fz_context *ctx, pdf_annot *annot, int which, fz_buffer **out,
 		{
 			pdf_obj *obj = pdf_annot_obj(ctx, annot);
 			if (pdf_name_eq(ctx, pdf_dict_get(ctx, obj, PDF_NAME(RT)), PDF_NAME(Group)))
-				text = pdf_dict_get_text_string(ctx, pdf_dict_get(ctx, obj, PDF_NAME(IRT)), PDF_NAME(NM));
+				text = ex_annot_obj_effective_id(
+					ctx, pdf_dict_get(ctx, obj, PDF_NAME(IRT)), synth_id, sizeof(synth_id));
 			break;
 		}
 		case EX_ANNOT_ICON:
@@ -1361,7 +1513,8 @@ int ex_annot_text(fz_context *ctx, pdf_annot *annot, int which, fz_buffer **out,
 		{
 			pdf_obj *obj = pdf_annot_obj(ctx, annot);
 			if (ex_is_reply(ctx, obj))
-				text = pdf_dict_get_text_string(ctx, pdf_dict_get(ctx, obj, PDF_NAME(IRT)), PDF_NAME(NM));
+				text = ex_annot_obj_effective_id(
+					ctx, pdf_dict_get(ctx, obj, PDF_NAME(IRT)), synth_id, sizeof(synth_id));
 			break;
 		}
 		case EX_ANNOT_STATE:
@@ -1852,7 +2005,26 @@ static pdf_page *ex_pdf_page(fz_context *ctx, fz_document *doc, int page)
 	return pdf_load_page(ctx, pdf, page);
 }
 
-/* The annotation of `page` whose /NM is `id`, borrowed from the page. */
+static int ex_parse_nonneg_int(const char *s, const char **end_out, int *val_out)
+{
+	int v = 0;
+	if (!s || *s < '0' || *s > '9')
+		return 0;
+	while (*s >= '0' && *s <= '9')
+	{
+		int d = *s - '0';
+		if (v > (INT_MAX - d) / 10)
+			return 0;
+		v = v * 10 + d;
+		s++;
+	}
+	*end_out = s;
+	*val_out = v;
+	return 1;
+}
+
+/* The annotation of `page` whose /NM is `id`, or whose synthetic fallback id matches `id`
+ * when the PDF omitted /NM. Borrowed from the page. */
 static pdf_annot *ex_find_annot(fz_context *ctx, pdf_page *page, const char *id)
 {
 	pdf_annot *annot;
@@ -1863,6 +2035,44 @@ static pdf_annot *ex_find_annot(fz_context *ctx, pdf_page *page, const char *id)
 		const char *name = pdf_annot_name(ctx, annot);
 		if (name && !strcmp(name, id))
 			return annot;
+	}
+	if (!strncmp(id, "__ex_obj_", 9))
+	{
+		const char *p = id + 9;
+		const char *mid = NULL;
+		const char *end = NULL;
+		int num = 0, gen = 0;
+		if (ex_parse_nonneg_int(p, &mid, &num) && num > 0 && *mid == '_'
+			&& ex_parse_nonneg_int(mid + 1, &end, &gen) && *end == '\0')
+		{
+			for (annot = pdf_first_annot(ctx, page); annot; annot = pdf_next_annot(ctx, annot))
+			{
+				const char *name = pdf_annot_name(ctx, annot);
+				pdf_obj *obj = pdf_annot_obj(ctx, annot);
+				if ((!name || !*name) && obj && pdf_is_indirect(ctx, obj)
+					&& pdf_to_num(ctx, obj) == num && pdf_to_gen(ctx, obj) == gen)
+					return annot;
+			}
+		}
+	}
+	else if (!strncmp(id, "__ex_idx_", 9))
+	{
+		const char *end = NULL;
+		int target_idx = 0;
+		if (ex_parse_nonneg_int(id + 9, &end, &target_idx) && *end == '\0')
+		{
+			int idx = 0;
+			for (annot = pdf_first_annot(ctx, page); annot; annot = pdf_next_annot(ctx, annot), idx++)
+			{
+				if (idx == target_idx)
+				{
+					const char *name = pdf_annot_name(ctx, annot);
+					if (!name || !*name)
+						return annot;
+					break;
+				}
+			}
+		}
 	}
 	fz_throw(ctx, FZ_ERROR_ARGUMENT, "no annotation %s on the page", id);
 }
@@ -2145,7 +2355,14 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 	fz_var(wri);
 	fz_var(footer_font);
 
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output buffer pointer is null", err);
+	*out = NULL;
+	if (!html)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "HTML input is null", err);
+
 	ex_sanitize_font_family(footer_font_family, footer_family_clean, sizeof(footer_family_clean));
+	ex_tls_font_cache_enter(ctx);
 
 	fz_try(ctx)
 	{
@@ -2153,13 +2370,13 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 		fz_rect content;
 		int more;
 		int i;
-		if (page_w < 72.0f) page_w = 595.28f;
-		if (page_h < 72.0f) page_h = 841.89f;
-		if (font_size < 6.0f) font_size = 12.0f;
-		if (margin_x < 0.0f || margin_x * 2.0f >= page_w - 36.0f) margin_x = 36.0f;
-		if (margin_top < 0.0f) margin_top = 36.0f;
-		if (margin_bottom < 0.0f) margin_bottom = 48.0f;
-		if (margin_top + margin_bottom >= page_h - 36.0f) {
+		if (!(page_w >= 72.0f)) page_w = 595.28f;
+		if (!(page_h >= 72.0f)) page_h = 841.89f;
+		if (!(font_size >= 6.0f)) font_size = 12.0f;
+		if (!(margin_x >= 0.0f) || !(margin_x * 2.0f < page_w - 36.0f)) margin_x = 36.0f;
+		if (!(margin_top >= 0.0f)) margin_top = 36.0f;
+		if (!(margin_bottom >= 0.0f)) margin_bottom = 48.0f;
+		if (!(margin_top + margin_bottom < page_h - 36.0f)) {
 			margin_top = 36.0f;
 			margin_bottom = 48.0f;
 		}
@@ -2195,6 +2412,14 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 				fz_device *dl_dev = NULL;
 				fz_var(dl);
 				fz_var(dl_dev);
+				if (count == cap) {
+					int next_cap;
+					if (cap > INT_MAX / 2)
+						fz_throw(ctx, FZ_ERROR_LIMIT, "too many pages in HTML document");
+					next_cap = cap ? cap * 2 : 8;
+					lists = fz_realloc_array(ctx, lists, (size_t)next_cap, fz_display_list *);
+					cap = next_cap;
+				}
 				more = fz_place_story(ctx, story, content, &filled);
 				fz_try(ctx)
 				{
@@ -2209,11 +2434,6 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 				{
 					fz_drop_display_list(ctx, dl);
 					fz_rethrow(ctx);
-				}
-				if (count == cap) {
-					int next_cap = cap ? cap * 2 : 8;
-					lists = fz_realloc_array(ctx, lists, (size_t)next_cap, fz_display_list *);
-					cap = next_cap;
 				}
 				lists[count++] = dl;
 			} while (more && count < 4096);
@@ -2277,6 +2497,8 @@ int ex_html_to_paged_pdf(fz_context *ctx, const char *html, const char *css, flo
 		}
 		fz_drop_story(ctx, story);
 		fz_drop_buffer(ctx, text);
+		ex_tls_font_cache_leave(ctx);
+		fz_empty_store(ctx);
 	}
 	fz_catch(ctx)
 		return ex_fail(ctx, err);
@@ -2291,6 +2513,15 @@ typedef struct {
 	uint64_t fontfile_hash;
 	size_t tounicode_len;
 	uint64_t tounicode_hash;
+	int cidtogid_kind;
+	size_t cidtogid_len;
+	uint64_t cidtogid_hash;
+	int has_dw;
+	uint32_t dw_bits;
+	int has_first_char;
+	int first_char;
+	int has_last_char;
+	int last_char;
 	int w_count;
 	uint64_t w_hash;
 	pdf_obj *dst_font_ref;
@@ -2402,14 +2633,20 @@ static int ex_fingerprint_font(fz_context *ctx, pdf_obj *font_obj, ex_dedup_font
 	base_s = pdf_to_name(ctx, base_obj);
 	if (!subtype_s || !subtype_s[0] || !base_s || !base_s[0])
 		return 0;
+	if (strlen(subtype_s) >= sizeof(out->subtype) || strlen(base_s) >= sizeof(out->base_font))
+		return 0;
 	snprintf(out->subtype, sizeof(out->subtype), "%s", subtype_s);
 	snprintf(out->base_font, sizeof(out->base_font), "%s", base_s);
 
 	enc_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(Encoding));
 	if (enc_obj) {
+		const char *enc_s;
 		if (!pdf_is_name(ctx, enc_obj))
 			return 0;
-		snprintf(out->encoding, sizeof(out->encoding), "%s", pdf_to_name(ctx, enc_obj));
+		enc_s = pdf_to_name(ctx, enc_obj);
+		if (!enc_s || strlen(enc_s) >= sizeof(out->encoding))
+			return 0;
+		snprintf(out->encoding, sizeof(out->encoding), "%s", enc_s);
 	}
 
 	tu_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(ToUnicode));
@@ -2421,6 +2658,8 @@ static int ex_fingerprint_font(fz_context *ctx, pdf_obj *font_obj, ex_dedup_font
 	if (pdf_name_eq(ctx, subtype_obj, PDF_NAME(Type0))) {
 		pdf_obj *desc_arr = pdf_dict_get(ctx, font_obj, PDF_NAME(DescendantFonts));
 		pdf_obj *desc;
+		pdf_obj *cidmap_obj;
+		pdf_obj *dw_obj;
 		if (!pdf_is_array(ctx, desc_arr) || pdf_array_len(ctx, desc_arr) != 1)
 			return 0;
 		desc = pdf_array_get(ctx, desc_arr, 0);
@@ -2428,7 +2667,51 @@ static int ex_fingerprint_font(fz_context *ctx, pdf_obj *font_obj, ex_dedup_font
 			return 0;
 		fd_obj = pdf_dict_get(ctx, desc, PDF_NAME(FontDescriptor));
 		w_obj = pdf_dict_get(ctx, desc, PDF_NAME(W));
+
+		cidmap_obj = pdf_dict_get(ctx, desc, PDF_NAME(CIDToGIDMap));
+		if (cidmap_obj) {
+			if (pdf_is_name(ctx, cidmap_obj)) {
+				const char *cm = pdf_to_name(ctx, cidmap_obj);
+				size_t cm_len = cm ? strlen(cm) : 0;
+				out->cidtogid_kind = 1;
+				out->cidtogid_len = cm_len;
+				out->cidtogid_hash = ex_fnv1a_bytes(14695981039346656037ULL, (const unsigned char *)(cm ? cm : ""), cm_len);
+			} else if (pdf_is_stream(ctx, cidmap_obj)) {
+				out->cidtogid_kind = 2;
+				if (!ex_hash_raw_pdf_stream(ctx, cidmap_obj, &out->cidtogid_len, &out->cidtogid_hash))
+					return 0;
+			} else {
+				return 0;
+			}
+		}
+
+		dw_obj = pdf_dict_get(ctx, desc, PDF_NAME(DW));
+		if (dw_obj) {
+			float dw_val;
+			if (pdf_is_int(ctx, dw_obj))
+				dw_val = (float)pdf_to_int(ctx, dw_obj);
+			else if (pdf_is_real(ctx, dw_obj))
+				dw_val = pdf_to_real(ctx, dw_obj);
+			else
+				return 0;
+			out->has_dw = 1;
+			memcpy(&out->dw_bits, &dw_val, sizeof(out->dw_bits));
+		}
 	} else {
+		pdf_obj *first_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(FirstChar));
+		pdf_obj *last_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(LastChar));
+		if (first_obj) {
+			if (!pdf_is_int(ctx, first_obj))
+				return 0;
+			out->has_first_char = 1;
+			out->first_char = pdf_to_int(ctx, first_obj);
+		}
+		if (last_obj) {
+			if (!pdf_is_int(ctx, last_obj))
+				return 0;
+			out->has_last_char = 1;
+			out->last_char = pdf_to_int(ctx, last_obj);
+		}
 		fd_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(FontDescriptor));
 		w_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(Widths));
 	}
@@ -2459,6 +2742,15 @@ static int ex_dedup_font_match(const ex_dedup_font *a, const ex_dedup_font *b)
 		&& a->fontfile_hash == b->fontfile_hash
 		&& a->tounicode_len == b->tounicode_len
 		&& a->tounicode_hash == b->tounicode_hash
+		&& a->cidtogid_kind == b->cidtogid_kind
+		&& a->cidtogid_len == b->cidtogid_len
+		&& a->cidtogid_hash == b->cidtogid_hash
+		&& a->has_dw == b->has_dw
+		&& a->dw_bits == b->dw_bits
+		&& a->has_first_char == b->has_first_char
+		&& a->first_char == b->first_char
+		&& a->has_last_char == b->has_last_char
+		&& a->last_char == b->last_char
 		&& a->w_count == b->w_count
 		&& a->w_hash == b->w_hash
 		&& strcmp(a->base_font, b->base_font) == 0
@@ -2507,6 +2799,8 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 	fz_var(rebinds_cap);
 	fz_var(pendings);
 	fz_var(pendings_cap);
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output buffer pointer is null", err);
 	*out = NULL;
 
 	ex_sanitize_font_family(footer_font_family, footer_family_clean, sizeof(footer_family_clean));
@@ -2593,16 +2887,24 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 									}
 									if (matched_dedup >= 0) {
 										if (chunk_slots_len == chunk_slots_cap) {
-											chunk_slots_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
-											chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)chunk_slots_cap, ex_chunk_font_slot);
+											int next_cap;
+											if (chunk_slots_cap > INT_MAX / 2)
+												fz_throw(ctx, FZ_ERROR_LIMIT, "font slot table overflow");
+											next_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
+											chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)next_cap, ex_chunk_font_slot);
+											chunk_slots_cap = next_cap;
 										}
 										chunk_slots[chunk_slots_len].src_num = src_num;
 										chunk_slots[chunk_slots_len].dedup_idx = matched_dedup;
 										chunk_slots_len++;
 									} else {
 										if (pending_len == pendings_cap) {
-											pendings_cap = pendings_cap ? pendings_cap * 2 : 16;
-											pendings = fz_realloc_array(ctx, pendings, (size_t)pendings_cap, ex_page_font_pending);
+											int next_cap;
+											if (pendings_cap > INT_MAX / 2)
+												fz_throw(ctx, FZ_ERROR_LIMIT, "pending font table overflow");
+											next_cap = pendings_cap ? pendings_cap * 2 : 16;
+											pendings = fz_realloc_array(ctx, pendings, (size_t)next_cap, ex_page_font_pending);
+											pendings_cap = next_cap;
 										}
 										snprintf(pendings[pending_len].name, sizeof(pendings[pending_len].name), "%s", key_name);
 										pendings[pending_len].src_num = src_num;
@@ -2611,8 +2913,12 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 									}
 								} else {
 									if (chunk_slots_len == chunk_slots_cap) {
-										chunk_slots_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
-										chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)chunk_slots_cap, ex_chunk_font_slot);
+										int next_cap;
+										if (chunk_slots_cap > INT_MAX / 2)
+											fz_throw(ctx, FZ_ERROR_LIMIT, "font slot table overflow");
+										next_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
+										chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)next_cap, ex_chunk_font_slot);
+										chunk_slots_cap = next_cap;
 									}
 									chunk_slots[chunk_slots_len].src_num = src_num;
 									chunk_slots[chunk_slots_len].dedup_idx = -1;
@@ -2622,8 +2928,12 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 
 							if (matched_dedup >= 0) {
 								if (rebind_len == rebinds_cap) {
-									rebinds_cap = rebinds_cap ? rebinds_cap * 2 : 16;
-									rebinds = fz_realloc_array(ctx, rebinds, (size_t)rebinds_cap, ex_page_font_rebind);
+									int next_cap;
+									if (rebinds_cap > INT_MAX / 2)
+										fz_throw(ctx, FZ_ERROR_LIMIT, "font rebind table overflow");
+									next_cap = rebinds_cap ? rebinds_cap * 2 : 16;
+									rebinds = fz_realloc_array(ctx, rebinds, (size_t)next_cap, ex_page_font_rebind);
+									rebinds_cap = next_cap;
 								}
 								snprintf(rebinds[rebind_len].name, sizeof(rebinds[rebind_len].name), "%s", key_name);
 								rebinds[rebind_len].dst_ref = dedup_fonts[matched_dedup].dst_font_ref;
@@ -2673,8 +2983,12 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 								}
 								if (existing < 0) {
 									if (dedup_len == dedup_cap) {
-										dedup_cap = dedup_cap ? dedup_cap * 2 : 16;
-										dedup_fonts = fz_realloc_array(ctx, dedup_fonts, (size_t)dedup_cap, ex_dedup_font);
+										int next_cap;
+										if (dedup_cap > INT_MAX / 2)
+											fz_throw(ctx, FZ_ERROR_LIMIT, "dedup font table overflow");
+										next_cap = dedup_cap ? dedup_cap * 2 : 16;
+										dedup_fonts = fz_realloc_array(ctx, dedup_fonts, (size_t)next_cap, ex_dedup_font);
+										dedup_cap = next_cap;
 									}
 									dedup_fonts[dedup_len] = pendings[r].fp;
 									dedup_fonts[dedup_len].dst_font_ref = pdf_keep_obj(ctx, grafted_ref);
@@ -2682,8 +2996,12 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 									dedup_len++;
 								}
 								if (chunk_slots_len == chunk_slots_cap) {
-									chunk_slots_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
-									chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)chunk_slots_cap, ex_chunk_font_slot);
+									int next_cap;
+									if (chunk_slots_cap > INT_MAX / 2)
+										fz_throw(ctx, FZ_ERROR_LIMIT, "font slot table overflow");
+									next_cap = chunk_slots_cap ? chunk_slots_cap * 2 : 16;
+									chunk_slots = fz_realloc_array(ctx, chunk_slots, (size_t)next_cap, ex_chunk_font_slot);
+									chunk_slots_cap = next_cap;
 								}
 								chunk_slots[chunk_slots_len].src_num = pendings[r].src_num;
 								chunk_slots[chunk_slots_len].dedup_idx = existing;
@@ -2767,18 +3085,22 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 				fz_var(footer_ref);
 				fz_var(new_contents);
 
-				if (page_w < 72.0f) page_w = 595.28f;
-				if (page_h < 72.0f) page_h = 841.89f;
+				if (!(page_w >= 72.0f) || !(page_h >= 72.0f))
+				{
+					mediabox = fz_make_rect(0.0f, 0.0f, 595.28f, 841.89f);
+					page_w = 595.28f;
+					page_h = 841.89f;
+				}
 				mb = (margin_bottom > 0.0f && margin_bottom < page_h - 36.0f) ? margin_bottom : 60.0f;
 				baseline_y = fz_min(page_h - 18.0f, page_h - mb + 24.0f);
 
-				snprintf(label, sizeof(label), "%d/%d", i + 1, total);
+				fz_snprintf(label, sizeof(label), "%d/%d", i + 1, total);
 				adv = fz_measure_string(ctx, footer_font, trm, label, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
 				label_w = adv.e - trm.e;
 				pdf_x = mediabox.x0 + (page_w - label_w) * 0.5f;
 				pdf_y = mediabox.y1 - baseline_y;
 
-				snprintf(ops, sizeof(ops),
+				fz_snprintf(ops, sizeof(ops),
 					"Q\nq 0.3333 0.3333 0.3333 rg BT /EcclFooterF 10 Tf %.2f %.2f Td (%s) Tj ET Q\n",
 					pdf_x, pdf_y, label);
 
@@ -2871,6 +3193,7 @@ int ex_merge_pdf_chunks_with_footers(fz_context *ctx, const unsigned char *const
 		pdf_drop_document(ctx, src);
 		fz_drop_stream(ctx, stm);
 		pdf_drop_document(ctx, dst);
+		fz_empty_store(ctx);
 	}
 	fz_catch(ctx)
 		return ex_fail(ctx, err);
@@ -4337,6 +4660,432 @@ int ex_pdf_info_entries(fz_context *ctx, const unsigned char *data, size_t len, 
 	return 0;
 }
 
+typedef struct ex_props_obj_set {
+	int *slots;
+	size_t cap;
+	size_t len;
+} ex_props_obj_set;
+
+static int ex_props_obj_set_insert(fz_context *ctx, ex_props_obj_set *set, int num)
+{
+	size_t mask, idx;
+	if (num <= 0)
+		return 1;
+	if ((set->len + 1) * 2 >= set->cap)
+	{
+		size_t new_cap = set->cap ? set->cap * 2 : 256;
+		int *new_slots;
+		size_t i;
+		if (new_cap > (1u << 20))
+			return 0;
+		new_slots = fz_calloc(ctx, new_cap, sizeof(int));
+		if (set->slots)
+		{
+			size_t new_mask = new_cap - 1;
+			for (i = 0; i < set->cap; i++)
+			{
+				int v = set->slots[i];
+				if (v != 0)
+				{
+					size_t pos = ((size_t)(unsigned int)v * 2654435761u) & new_mask;
+					while (new_slots[pos] != 0)
+						pos = (pos + 1) & new_mask;
+					new_slots[pos] = v;
+				}
+			}
+			fz_free(ctx, set->slots);
+		}
+		set->slots = new_slots;
+		set->cap = new_cap;
+	}
+	mask = set->cap - 1;
+	idx = ((size_t)(unsigned int)num * 2654435761u) & mask;
+	while (set->slots[idx] != 0)
+	{
+		if (set->slots[idx] == num)
+			return 0;
+		idx = (idx + 1) & mask;
+	}
+	set->slots[idx] = num;
+	set->len++;
+	return 1;
+}
+
+static void ex_props_append_field(fz_context *ctx, fz_buffer *buf, const char *s)
+{
+	if (!s)
+		return;
+	while (*s)
+	{
+		unsigned char ch = (unsigned char)*s++;
+		if (ch == '\t' || ch == '\r' || ch == '\n')
+			ch = ' ';
+		fz_append_byte(ctx, buf, ch);
+	}
+}
+
+static int ex_props_is_subset_name(const char *name)
+{
+	int i;
+	if (!name)
+		return 0;
+	for (i = 0; i < 6; i++)
+	{
+		if (name[i] < 'A' || name[i] > 'Z')
+			return 0;
+	}
+	return name[6] == '+' && name[7] != '\0';
+}
+
+static void ex_props_emit_font(fz_context *ctx, pdf_obj *font_obj, fz_buffer *buf)
+{
+	pdf_obj *subtype_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(Subtype));
+	const char *subtype = pdf_is_name(ctx, subtype_obj) ? pdf_to_name(ctx, subtype_obj) : "";
+	pdf_obj *base_font_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(BaseFont));
+	const char *name = pdf_is_name(ctx, base_font_obj) ? pdf_to_name(ctx, base_font_obj) : NULL;
+	pdf_obj *enc_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(Encoding));
+	const char *encoding = "";
+	pdf_obj *fd = NULL;
+	int embedded = 0;
+	int subset = 0;
+
+	if (!name || !*name)
+	{
+		pdf_obj *name_obj = pdf_dict_get(ctx, font_obj, PDF_NAME(Name));
+		if (pdf_is_name(ctx, name_obj))
+			name = pdf_to_name(ctx, name_obj);
+	}
+
+	if (pdf_is_name(ctx, enc_obj))
+		encoding = pdf_to_name(ctx, enc_obj);
+	else if (pdf_is_dict(ctx, enc_obj))
+		encoding = "Custom";
+
+	if (pdf_name_eq(ctx, subtype_obj, PDF_NAME(Type0)))
+	{
+		pdf_obj *desc_arr = pdf_dict_get(ctx, font_obj, PDF_NAME(DescendantFonts));
+		pdf_obj *desc = pdf_is_array(ctx, desc_arr) ? pdf_array_get(ctx, desc_arr, 0) : NULL;
+		if (pdf_is_dict(ctx, desc))
+		{
+			pdf_obj *dsub = pdf_dict_get(ctx, desc, PDF_NAME(Subtype));
+			if (pdf_is_name(ctx, dsub))
+			{
+				const char *ds = pdf_to_name(ctx, dsub);
+				if (ds && *ds)
+					subtype = ds;
+			}
+			fd = pdf_dict_get(ctx, desc, PDF_NAME(FontDescriptor));
+			if (!name || !*name)
+			{
+				pdf_obj *dbf = pdf_dict_get(ctx, desc, PDF_NAME(BaseFont));
+				if (pdf_is_name(ctx, dbf))
+					name = pdf_to_name(ctx, dbf);
+			}
+		}
+	}
+	else
+	{
+		fd = pdf_dict_get(ctx, font_obj, PDF_NAME(FontDescriptor));
+	}
+
+	int flags = 0;
+
+	if (pdf_is_dict(ctx, fd))
+	{
+		if (pdf_dict_get(ctx, fd, PDF_NAME(FontFile))
+			|| pdf_dict_get(ctx, fd, PDF_NAME(FontFile2))
+			|| pdf_dict_get(ctx, fd, PDF_NAME(FontFile3)))
+		{
+			embedded = 1;
+		}
+		flags = pdf_to_int(ctx, pdf_dict_gets(ctx, fd, "Flags"));
+		if (!name || !*name)
+		{
+			pdf_obj *fn = pdf_dict_get(ctx, fd, PDF_NAME(FontName));
+			if (pdf_is_name(ctx, fn))
+				name = pdf_to_name(ctx, fn);
+		}
+	}
+
+	if (!name || !*name)
+	{
+		if (!subtype || !*subtype)
+			return;
+		name = "Unnamed";
+	}
+
+	subset = ex_props_is_subset_name(name);
+
+	fz_append_string(ctx, buf, "F\t");
+	ex_props_append_field(ctx, buf, name);
+	fz_append_byte(ctx, buf, '\t');
+	ex_props_append_field(ctx, buf, subtype ? subtype : "");
+	fz_append_byte(ctx, buf, '\t');
+	ex_props_append_field(ctx, buf, encoding ? encoding : "");
+	fz_append_byte(ctx, buf, '\t');
+	fz_append_byte(ctx, buf, embedded ? '1' : '0');
+	fz_append_byte(ctx, buf, '\t');
+	fz_append_byte(ctx, buf, subset ? '1' : '0');
+	{
+		char fbuf[32];
+		fz_snprintf(fbuf, sizeof(fbuf), "\t%d\n", flags);
+		fz_append_string(ctx, buf, fbuf);
+	}
+}
+
+static void ex_props_walk_resources(fz_context *ctx, pdf_obj *res, int depth,
+	ex_props_obj_set *visited_res, ex_props_obj_set *visited_fonts, fz_buffer *buf)
+{
+	pdf_obj *fonts;
+	pdf_obj *xobjs;
+
+	if (depth > 8 || !pdf_is_dict(ctx, res))
+		return;
+	if (pdf_is_indirect(ctx, res) && !ex_props_obj_set_insert(ctx, visited_res, pdf_to_num(ctx, res)))
+		return;
+
+	fonts = pdf_dict_get(ctx, res, PDF_NAME(Font));
+	if (pdf_is_dict(ctx, fonts))
+	{
+		int walk_fonts = 1;
+		if (pdf_is_indirect(ctx, fonts) && !ex_props_obj_set_insert(ctx, visited_res, pdf_to_num(ctx, fonts)))
+			walk_fonts = 0;
+		if (walk_fonts)
+		{
+			int i, n = pdf_dict_len(ctx, fonts);
+			for (i = 0; i < n; i++)
+			{
+				pdf_obj *font_obj = pdf_dict_get_val(ctx, fonts, i);
+				if (!pdf_is_dict(ctx, font_obj))
+					continue;
+				if (pdf_is_indirect(ctx, font_obj)
+					&& !ex_props_obj_set_insert(ctx, visited_fonts, pdf_to_num(ctx, font_obj)))
+				{
+					continue;
+				}
+				ex_props_emit_font(ctx, font_obj, buf);
+			}
+		}
+	}
+
+	if (depth < 8)
+	{
+		xobjs = pdf_dict_get(ctx, res, PDF_NAME(XObject));
+		if (pdf_is_dict(ctx, xobjs))
+		{
+			int walk_xobjs = 1;
+			if (pdf_is_indirect(ctx, xobjs) && !ex_props_obj_set_insert(ctx, visited_res, pdf_to_num(ctx, xobjs)))
+				walk_xobjs = 0;
+			if (walk_xobjs)
+			{
+				int i, n = pdf_dict_len(ctx, xobjs);
+				for (i = 0; i < n; i++)
+				{
+					pdf_obj *xobj = pdf_dict_get_val(ctx, xobjs, i);
+					pdf_obj *xres;
+					if (!pdf_is_dict(ctx, xobj))
+						continue;
+					if (!pdf_name_eq(ctx, pdf_dict_get(ctx, xobj, PDF_NAME(Subtype)), PDF_NAME(Form)))
+						continue;
+					if (pdf_is_indirect(ctx, xobj)
+						&& !ex_props_obj_set_insert(ctx, visited_res, pdf_to_num(ctx, xobj)))
+					{
+						continue;
+					}
+					xres = pdf_dict_get(ctx, xobj, PDF_NAME(Resources));
+					if (xres)
+						ex_props_walk_resources(ctx, xres, depth + 1, visited_res, visited_fonts, buf);
+				}
+			}
+		}
+	}
+}
+
+int ex_pdf_document_properties(fz_context *ctx, fz_document *doc, fz_buffer **out, ex_error *err)
+{
+	fz_buffer *buf = NULL;
+	ex_props_obj_set visited_res = { NULL, 0, 0 };
+	ex_props_obj_set visited_fonts = { NULL, 0, 0 };
+	fz_var(buf);
+	fz_var(visited_res);
+	fz_var(visited_fonts);
+
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output buffer pointer is null", err);
+	*out = NULL;
+	if (!ctx || !doc)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "document pointer is null", err);
+
+	fz_try(ctx)
+	{
+		pdf_document *pdf = pdf_specifics(ctx, doc);
+		int page_count;
+		pdf_obj *trailer;
+		pdf_obj *info;
+
+		if (!pdf)
+		{
+			*out = fz_new_buffer(ctx, 1);
+		}
+		else
+		{
+			buf = fz_new_buffer(ctx, 512);
+
+			if (pdf->version > 0)
+			{
+				char vbuf[32];
+				fz_snprintf(vbuf, sizeof(vbuf), "V\t%d.%d\n", pdf->version / 10, pdf->version % 10);
+				fz_append_string(ctx, buf, vbuf);
+			}
+
+			fz_append_string(ctx, buf, pdf_doc_was_linearized(ctx, pdf) ? "L\t1\n" : "L\t0\n");
+
+			page_count = pdf_count_pages(ctx, pdf);
+			if (page_count > 0)
+			{
+				fz_try(ctx)
+				{
+					fz_rect rect;
+					fz_matrix ctm;
+					pdf_obj *p0 = pdf_lookup_page_obj(ctx, pdf, 0);
+					if (p0)
+					{
+						float w, h;
+						pdf_page_obj_transform_box(ctx, p0, &rect, &ctm, FZ_CROP_BOX);
+						rect = fz_transform_rect(rect, ctm);
+						w = rect.x1 - rect.x0;
+						h = rect.y1 - rect.y0;
+						if (w > 0.0f && h > 0.0f && w < 1e7f && h < 1e7f)
+						{
+							char sbuf[64];
+							fz_snprintf(sbuf, sizeof(sbuf), "S\t%.4f\t%.4f\n", w, h);
+							fz_append_string(ctx, buf, sbuf);
+						}
+					}
+				}
+				fz_catch(ctx)
+				{
+					/* Ignore malformed Page 0 geometry and continue collecting properties. */
+				}
+			}
+
+			{
+				char pbuf[32];
+				int can_print = pdf_has_permission(ctx, pdf, FZ_PERMISSION_PRINT) ? 1 : 0;
+				int can_copy = pdf_has_permission(ctx, pdf, FZ_PERMISSION_COPY) ? 1 : 0;
+				int can_annotate = pdf_has_permission(ctx, pdf, FZ_PERMISSION_ANNOTATE) ? 1 : 0;
+				int can_modify = pdf_has_permission(ctx, pdf, FZ_PERMISSION_EDIT) ? 1 : 0;
+				fz_snprintf(pbuf, sizeof(pbuf), "P\t%d\t%d\t%d\t%d\n",
+					can_print, can_copy, can_annotate, can_modify);
+				fz_append_string(ctx, buf, pbuf);
+			}
+
+			trailer = pdf_trailer(ctx, pdf);
+			{
+				pdf_obj *root = pdf_dict_get(ctx, trailer, PDF_NAME(Root));
+				pdf_obj *mark_info = pdf_is_dict(ctx, root) ? pdf_dict_gets(ctx, root, "MarkInfo") : NULL;
+				pdf_obj *struct_root = pdf_is_dict(ctx, root) ? pdf_dict_gets(ctx, root, "StructTreeRoot") : NULL;
+				int tagged = (pdf_to_bool(ctx, pdf_dict_gets(ctx, mark_info, "Marked")) || struct_root != NULL) ? 1 : 0;
+				fz_append_string(ctx, buf, tagged ? "T\t1\n" : "T\t0\n");
+
+				pdf_obj *vp = pdf_is_dict(ctx, root) ? pdf_dict_gets(ctx, root, "ViewerPreferences") : NULL;
+				pdf_obj *dir = pdf_is_dict(ctx, vp) ? pdf_dict_gets(ctx, vp, "Direction") : NULL;
+				if (pdf_is_name(ctx, dir))
+				{
+					const char *dname = pdf_to_name(ctx, dir);
+					if (dname && !strcmp(dname, "R2L"))
+						fz_append_string(ctx, buf, "D\tR2L\n");
+					else if (dname && !strcmp(dname, "L2R"))
+						fz_append_string(ctx, buf, "D\tL2R\n");
+				}
+
+				pdf_obj *enc = pdf_dict_gets(ctx, trailer, "Encrypt");
+				if (pdf_is_dict(ctx, enc))
+				{
+					int v = pdf_to_int(ctx, pdf_dict_gets(ctx, enc, "V"));
+					int bits = pdf_to_int(ctx, pdf_dict_gets(ctx, enc, "Length"));
+					pdf_obj *cf = pdf_dict_gets(ctx, enc, "CF");
+					pdf_obj *stdcf = pdf_is_dict(ctx, cf) ? pdf_dict_gets(ctx, cf, "StdCF") : NULL;
+					pdf_obj *cfm_obj = pdf_is_dict(ctx, stdcf) ? pdf_dict_gets(ctx, stdcf, "CFM") : NULL;
+					const char *cfm = pdf_is_name(ctx, cfm_obj) ? pdf_to_name(ctx, cfm_obj) : "";
+					const char *enc_label = "Encrypted";
+					if (v >= 5 || !strcmp(cfm, "AESV3"))
+						enc_label = "AES-256";
+					else if (v == 4 && !strcmp(cfm, "AESV2"))
+						enc_label = "AES-128";
+					else if (v == 4 && !strcmp(cfm, "V2"))
+						enc_label = "RC4-128";
+					else if (v == 2 || v == 3)
+						enc_label = (bits > 0 && bits <= 40) ? "RC4-40" : "RC4-128";
+					else if (v == 1)
+						enc_label = "RC4-40";
+					fz_append_string(ctx, buf, "E\t");
+					fz_append_string(ctx, buf, enc_label);
+					fz_append_byte(ctx, buf, '\n');
+				}
+				else
+				{
+					fz_append_string(ctx, buf, "E\tNone\n");
+				}
+			}
+			info = pdf_dict_get(ctx, trailer, PDF_NAME(Info));
+			if (pdf_is_dict(ctx, info))
+			{
+				int i, n = pdf_dict_len(ctx, info);
+				for (i = 0; i < n; i++)
+				{
+					pdf_obj *k = pdf_dict_get_key(ctx, info, i);
+					pdf_obj *v = pdf_dict_get_val(ctx, info, i);
+					const char *kname = pdf_to_name(ctx, k);
+					const char *vtext = pdf_to_text_string(ctx, v);
+					if (kname && *kname && vtext && *vtext)
+					{
+						fz_append_string(ctx, buf, "I\t");
+						ex_props_append_field(ctx, buf, kname);
+						fz_append_byte(ctx, buf, '\t');
+						ex_props_append_field(ctx, buf, vtext);
+						fz_append_byte(ctx, buf, '\n');
+					}
+				}
+			}
+
+			{
+				int max_pages = page_count > 2000 ? 2000 : page_count;
+				int p;
+				for (p = 0; p < max_pages; p++)
+				{
+					fz_try(ctx)
+					{
+						pdf_obj *pobj = pdf_lookup_page_obj(ctx, pdf, p);
+						if (pobj)
+						{
+							pdf_obj *res = pdf_dict_get_inheritable(ctx, pobj, PDF_NAME(Resources));
+							if (res)
+								ex_props_walk_resources(ctx, res, 0, &visited_res, &visited_fonts, buf);
+						}
+					}
+					fz_catch(ctx)
+					{
+						/* Skip damaged page resources rather than failing the whole properties query. */
+					}
+				}
+			}
+
+			*out = buf;
+			buf = NULL;
+		}
+	}
+	fz_always(ctx)
+	{
+		fz_free(ctx, visited_res.slots);
+		fz_free(ctx, visited_fonts.slots);
+		fz_drop_buffer(ctx, buf);
+	}
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	return 0;
+}
+
 static int ex_count_live_objects(fz_context *ctx, pdf_document *pdf)
 {
 	int xref_len = pdf_xref_len(ctx, pdf);
@@ -5420,6 +6169,34 @@ int ex_pdf_set_page_boxes_bytes(fz_context *ctx, const unsigned char *data, size
 	{
 		fz_drop_buffer(ctx, buf);
 		pdf_drop_document(ctx, pdf);
+	}
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	return 0;
+}
+
+int ex_hyphenate_word(fz_context *ctx, const char *word, int word_len, char *out_buf, int out_cap,
+	ex_error *err)
+{
+	if (!word || word_len <= 0 || !out_buf || out_cap <= 1)
+	{
+		if (out_buf && out_cap > 0)
+			out_buf[0] = 0;
+		return 0;
+	}
+	fz_try(ctx)
+	{
+		fz_hyphenator *hyph = fz_lookup_hyphenator(ctx, fz_text_language_from_string("en"));
+		if (!hyph)
+		{
+			int copy_len = word_len < out_cap - 1 ? word_len : out_cap - 1;
+			memcpy(out_buf, word, (size_t)copy_len);
+			out_buf[copy_len] = 0;
+		}
+		else
+		{
+			fz_hyphenate_word(ctx, hyph, word, word_len, out_buf, out_cap);
+		}
 	}
 	fz_catch(ctx)
 		return ex_fail(ctx, err);

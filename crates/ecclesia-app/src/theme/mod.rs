@@ -11,10 +11,11 @@ mod picker;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use nsh_base::{Theme, theme};
 use nsh_core::color::Rgba;
-use nsh_core::element::{AdaptiveColor, Tokens, set_color_scheme, set_tokens};
+use nsh_core::element::{AdaptiveColor, FONT_SANS, Tokens, set_color_scheme, set_tokens};
 use nsh_core::platform::Appearance;
 use serde_json::{Map, Value, json};
 
@@ -34,115 +35,154 @@ pub(crate) struct Family {
     name: &'static str,
     /// Its file.
     source: &'static str,
+    /// Optional appearance activated automatically when picked interactively (e.g. Quiet Light / Quiet Dark).
+    pub(crate) preferred_appearance: Option<Appearance>,
 }
 
-/// Every built-in family (plan §10.3 + SumatraPDF Enhanced + classic palettes), neutral first.
-pub(crate) const FAMILIES: [Family; 21] = [
-    Family {
-        id: "neutral",
-        name: "theme.family.neutral",
-        source: include_str!("../../../../app/themes/neutral.toml"),
-    },
-    Family {
-        id: "charcoal",
-        name: "theme.family.charcoal",
-        source: include_str!("../../../../app/themes/charcoal.toml"),
-    },
-    Family {
-        id: "catppuccin",
-        name: "theme.family.catppuccin",
-        source: include_str!("../../../../app/themes/catppuccin.toml"),
-    },
-    Family {
-        id: "gruvbox",
-        name: "theme.family.gruvbox",
-        source: include_str!("../../../../app/themes/gruvbox.toml"),
-    },
-    Family {
-        id: "monokai",
-        name: "theme.family.monokai",
-        source: include_str!("../../../../app/themes/monokai.toml"),
-    },
-    Family {
-        id: "dracula",
-        name: "theme.family.dracula",
-        source: include_str!("../../../../app/themes/dracula.toml"),
-    },
-    Family {
-        id: "material",
-        name: "theme.family.material",
-        source: include_str!("../../../../app/themes/material.toml"),
-    },
-    Family {
-        id: "nord",
-        name: "theme.family.nord",
-        source: include_str!("../../../../app/themes/nord.toml"),
-    },
-    Family {
-        id: "onedark",
-        name: "theme.family.onedark",
-        source: include_str!("../../../../app/themes/onedark.toml"),
-    },
-    Family {
-        id: "solarized",
-        name: "theme.family.solarized",
-        source: include_str!("../../../../app/themes/solarized.toml"),
-    },
-    Family {
-        id: "sumatra",
-        name: "theme.family.sumatra",
-        source: include_str!("../../../../app/themes/sumatra.toml"),
-    },
-    Family {
-        id: "slate",
-        name: "theme.family.slate",
-        source: include_str!("../../../../app/themes/slate.toml"),
-    },
-    Family {
-        id: "blue",
-        name: "theme.family.blue",
-        source: include_str!("../../../../app/themes/blue.toml"),
-    },
-    Family {
-        id: "amber",
-        name: "theme.family.amber",
-        source: include_str!("../../../../app/themes/amber.toml"),
-    },
-    Family {
-        id: "espresso",
-        name: "theme.family.espresso",
-        source: include_str!("../../../../app/themes/espresso.toml"),
-    },
-    Family {
-        id: "aurora",
-        name: "theme.family.aurora",
-        source: include_str!("../../../../app/themes/aurora.toml"),
-    },
-    Family {
-        id: "coral",
-        name: "theme.family.coral",
-        source: include_str!("../../../../app/themes/coral.toml"),
-    },
-    Family {
-        id: "lagoon",
-        name: "theme.family.lagoon",
-        source: include_str!("../../../../app/themes/lagoon.toml"),
-    },
-    Family {
-        id: "citrus",
-        name: "theme.family.citrus",
-        source: include_str!("../../../../app/themes/citrus.toml"),
-    },
-    Family {
-        id: "grape",
-        name: "theme.family.grape",
-        source: include_str!("../../../../app/themes/grape.toml"),
-    },
-    Family {
-        id: "forest",
-        name: "theme.family.forest",
-        source: include_str!("../../../../app/themes/forest.toml"),
-    },
+impl Family {
+    const fn dual(id: &'static str, name: &'static str, source: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            source,
+            preferred_appearance: None,
+        }
+    }
+
+    const fn with_appearance(
+        id: &'static str,
+        name: &'static str,
+        source: &'static str,
+        appearance: Appearance,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            source,
+            preferred_appearance: Some(appearance),
+        }
+    }
+}
+
+/// Every built-in family (plan §10.3 + SumatraPDF Enhanced + Quiet + classic palettes), neutral first.
+pub(crate) const FAMILIES: [Family; 23] = [
+    Family::dual(
+        "neutral",
+        "theme.family.neutral",
+        include_str!("../../../../app/themes/neutral.toml"),
+    ),
+    Family::with_appearance(
+        "quiet-light",
+        "theme.family.quiet_light",
+        include_str!("../../../../app/themes/quiet-light.toml"),
+        Appearance::Light,
+    ),
+    Family::with_appearance(
+        "quiet-dark",
+        "theme.family.quiet_dark",
+        include_str!("../../../../app/themes/quiet-dark.toml"),
+        Appearance::Dark,
+    ),
+    Family::dual(
+        "charcoal",
+        "theme.family.charcoal",
+        include_str!("../../../../app/themes/charcoal.toml"),
+    ),
+    Family::dual(
+        "catppuccin",
+        "theme.family.catppuccin",
+        include_str!("../../../../app/themes/catppuccin.toml"),
+    ),
+    Family::dual(
+        "gruvbox",
+        "theme.family.gruvbox",
+        include_str!("../../../../app/themes/gruvbox.toml"),
+    ),
+    Family::dual(
+        "monokai",
+        "theme.family.monokai",
+        include_str!("../../../../app/themes/monokai.toml"),
+    ),
+    Family::dual(
+        "dracula",
+        "theme.family.dracula",
+        include_str!("../../../../app/themes/dracula.toml"),
+    ),
+    Family::dual(
+        "material",
+        "theme.family.material",
+        include_str!("../../../../app/themes/material.toml"),
+    ),
+    Family::dual(
+        "nord",
+        "theme.family.nord",
+        include_str!("../../../../app/themes/nord.toml"),
+    ),
+    Family::dual(
+        "onedark",
+        "theme.family.onedark",
+        include_str!("../../../../app/themes/onedark.toml"),
+    ),
+    Family::dual(
+        "solarized",
+        "theme.family.solarized",
+        include_str!("../../../../app/themes/solarized.toml"),
+    ),
+    Family::dual(
+        "sumatra",
+        "theme.family.sumatra",
+        include_str!("../../../../app/themes/sumatra.toml"),
+    ),
+    Family::dual(
+        "slate",
+        "theme.family.slate",
+        include_str!("../../../../app/themes/slate.toml"),
+    ),
+    Family::dual(
+        "blue",
+        "theme.family.blue",
+        include_str!("../../../../app/themes/blue.toml"),
+    ),
+    Family::dual(
+        "amber",
+        "theme.family.amber",
+        include_str!("../../../../app/themes/amber.toml"),
+    ),
+    Family::dual(
+        "espresso",
+        "theme.family.espresso",
+        include_str!("../../../../app/themes/espresso.toml"),
+    ),
+    Family::dual(
+        "aurora",
+        "theme.family.aurora",
+        include_str!("../../../../app/themes/aurora.toml"),
+    ),
+    Family::dual(
+        "coral",
+        "theme.family.coral",
+        include_str!("../../../../app/themes/coral.toml"),
+    ),
+    Family::dual(
+        "lagoon",
+        "theme.family.lagoon",
+        include_str!("../../../../app/themes/lagoon.toml"),
+    ),
+    Family::dual(
+        "citrus",
+        "theme.family.citrus",
+        include_str!("../../../../app/themes/citrus.toml"),
+    ),
+    Family::dual(
+        "grape",
+        "theme.family.grape",
+        include_str!("../../../../app/themes/grape.toml"),
+    ),
+    Family::dual(
+        "forest",
+        "theme.family.forest",
+        include_str!("../../../../app/themes/forest.toml"),
+    ),
 ];
 
 impl Family {
@@ -184,6 +224,21 @@ impl PartialEq for Family {
 impl Eq for Family {}
 
 impl ThemeChoice {
+    /// Returns a copy of `self` with `appearance`, keeping paired light/dark families
+    /// (`quiet-light` / `quiet-dark`) synchronized so the active family name and swatch match.
+    pub(crate) fn with_appearance(self, appearance: Appearance) -> Self {
+        let family = match (self.family.id, appearance) {
+            ("quiet-dark", Appearance::Light) => Family::find("quiet-light").unwrap_or(self.family),
+            ("quiet-light", Appearance::Dark) => Family::find("quiet-dark").unwrap_or(self.family),
+            _ => self.family,
+        };
+        Self {
+            family,
+            appearance,
+            ..self
+        }
+    }
+
     /// The choice kept in `settings` (keys `theme` and `appearance`); a value this version doesn't know is logged
     /// and the default used.
     pub(crate) fn from_settings(settings: &Settings) -> Self {
@@ -199,6 +254,8 @@ impl ThemeChoice {
                 Some(appearance) => choice = appearance,
                 None => log::warn!("settings: no appearance `{id}`; using the system's"),
             }
+        } else if let Some(preferred) = choice.family.preferred_appearance {
+            choice.appearance = preferred;
         }
         choice
     }
@@ -242,14 +299,99 @@ pub(crate) fn apply(choice: ThemeChoice) {
 }
 
 /// The tokens `choice` draws with (for the root, before the window shows): its high-contrast side while the
-/// system's high contrast is followed and on.
+/// system's high contrast is followed and on, plus any custom UI font family override.
 pub(crate) fn tokens(choice: ThemeChoice) -> Tokens {
     let contrast = if SYSTEM_HIGH.load(Ordering::Relaxed) {
         Contrast::High
     } else {
         choice.contrast
     };
-    theme_of(choice.family, contrast).into_tokens()
+    let mut theme = theme_of(choice.family, contrast);
+    if let Some(family) = current_ui_font_family() {
+        theme.set_font(FONT_SANS, family);
+    }
+    theme.into_tokens()
+}
+
+/// Settings key for the interface UI font family (`None` = system default).
+pub(crate) const UI_FONT_FAMILY: &str = "ui_font_family";
+/// Settings key for the interface UI font size in pixels (`10..=24`, default `14`).
+pub(crate) const UI_FONT_SIZE: &str = "ui_font_size";
+pub(crate) const DEFAULT_UI_FONT_SIZE: f64 = 14.0;
+pub(crate) const MIN_UI_FONT_SIZE: f64 = 10.0;
+pub(crate) const MAX_UI_FONT_SIZE: f64 = 24.0;
+
+/// Settings key for overall interface zoom percentage (`50..=300`, default `100`).
+pub(crate) const UI_ZOOM: &str = "ui_zoom";
+pub(crate) const DEFAULT_UI_ZOOM_PCT: f64 = 100.0;
+pub(crate) const MIN_UI_ZOOM_PCT: f64 = 50.0;
+pub(crate) const MAX_UI_ZOOM_PCT: f64 = 300.0;
+
+fn ui_font_override() -> &'static Mutex<Option<String>> {
+    static OVERRIDE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    OVERRIDE.get_or_init(|| Mutex::new(None))
+}
+
+fn current_ui_font_family() -> Option<String> {
+    ui_font_override()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Reads the user-selected UI font family from `settings` (`None` for the system UI font).
+pub(crate) fn ui_font_family_from(settings: &Settings) -> Option<String> {
+    settings
+        .text(UI_FONT_FAMILY)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// Syncs the active UI font family override from `settings`; returns `true` if it changed.
+pub(crate) fn sync_ui_font_family(settings: &Settings) -> bool {
+    let next = ui_font_family_from(settings);
+    let mut guard = ui_font_override()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *guard == next {
+        return false;
+    }
+    *guard = next;
+    true
+}
+
+/// Reads the configured UI font size override in pixels (`None` when using the default / system size).
+pub(crate) fn ui_font_size_from(settings: &Settings) -> Option<f64> {
+    settings
+        .number(UI_FONT_SIZE)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE))
+}
+
+/// Reads the configured overall interface zoom percentage (`50.0..=300.0`, default `100.0`).
+pub(crate) fn ui_zoom_pct_from(settings: &Settings) -> f64 {
+    settings
+        .number(UI_ZOOM)
+        .filter(|v| v.is_finite())
+        .map_or(DEFAULT_UI_ZOOM_PCT, |v| {
+            v.clamp(MIN_UI_ZOOM_PCT, MAX_UI_ZOOM_PCT)
+        })
+}
+
+/// Applies live interface zoom (`50%..=300%`) and UI font size scaling to the platform backend.
+pub(crate) fn apply_ui_scaling(settings: &Settings) {
+    let zoom = (ui_zoom_pct_from(settings) / 100.0) as f32;
+    let font_scale = ui_font_size_from(settings).map(|px| (px / DEFAULT_UI_FONT_SIZE) as f32);
+    #[cfg(target_os = "windows")]
+    {
+        nsh_platform_windows::set_ui_zoom(zoom);
+        nsh_platform_windows::set_ui_font_scale(font_scale);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (zoom, font_scale);
+    }
 }
 
 /// The setting (on by default) that puts every theme on its high-contrast side while the system's is on (U.4).
@@ -477,8 +619,12 @@ mod tests {
     const TEXT: &[(&str, &str)] = &[
         ("foreground", "background"),
         ("foreground", "sidebar"),
+        ("foreground", "card"),
+        ("foreground", "popover"),
         ("card-foreground", "card"),
         ("popover-foreground", "popover"),
+        ("popover-foreground", "background"),
+        ("popover-foreground", "accent"),
         ("primary-foreground", "primary"),
         ("secondary-foreground", "secondary"),
         ("muted-foreground", "background"),
@@ -493,6 +639,7 @@ mod tests {
         ("sidebar-primary-foreground", "sidebar-primary"),
         ("destructive", "background"),
         ("destructive", "card"),
+        ("destructive", "popover"),
         ("success-foreground", "success"),
         ("warning-foreground", "warning"),
     ];
@@ -502,6 +649,9 @@ mod tests {
         ("ring", "background"),
         ("ring", "sidebar"),
         ("primary", "background"),
+        ("primary", "card"),
+        ("primary", "popover"),
+        ("primary", "sidebar"),
         ("input", "background"),
         ("input", "card"),
     ];
@@ -608,5 +758,76 @@ mod tests {
         assert!(
             parse("hue = 1\nchroma = 0\ntint = 0\n[contrast.sepia]\nprimary = \"red\"").is_err()
         );
+    }
+
+    #[test]
+    fn quiet_light_and_quiet_dark_stay_synchronized_on_appearance_toggle() {
+        let dark = ThemeChoice {
+            family: Family::find("quiet-dark").expect("quiet-dark"),
+            contrast: Contrast::Standard,
+            appearance: Appearance::Dark,
+        };
+        let switched_light = dark.with_appearance(Appearance::Light);
+        assert_eq!(switched_light.family.id, "quiet-light");
+        assert_eq!(switched_light.appearance, Appearance::Light);
+
+        let switched_back = switched_light.with_appearance(Appearance::Dark);
+        assert_eq!(switched_back.family.id, "quiet-dark");
+        assert_eq!(switched_back.appearance, Appearance::Dark);
+
+        // Other families keep their identity when switching appearance.
+        let nord = ThemeChoice {
+            family: Family::find("nord").expect("nord"),
+            contrast: Contrast::High,
+            appearance: Appearance::Dark,
+        };
+        let nord_light = nord.with_appearance(Appearance::Light);
+        assert_eq!(nord_light.family.id, "nord");
+        assert_eq!(nord_light.contrast, Contrast::High);
+        assert_eq!(nord_light.appearance, Appearance::Light);
+    }
+
+    #[test]
+    fn ui_font_size_and_zoom_clamp_to_valid_ranges() {
+        let mut s = Settings::default();
+        assert_eq!(ui_font_family_from(&s), None);
+        assert_eq!(ui_font_size_from(&s), None);
+        assert_eq!(ui_zoom_pct_from(&s), DEFAULT_UI_ZOOM_PCT);
+
+        s.set_text(UI_FONT_FAMILY, Some("  Inter  "));
+        assert_eq!(ui_font_family_from(&s).as_deref(), Some("Inter"));
+        s.set_text(UI_FONT_FAMILY, Some("   "));
+        assert_eq!(ui_font_family_from(&s), None);
+
+        s.set_number(UI_FONT_SIZE, Some(6.0));
+        assert_eq!(ui_font_size_from(&s), Some(MIN_UI_FONT_SIZE));
+        s.set_number(UI_FONT_SIZE, Some(40.0));
+        assert_eq!(ui_font_size_from(&s), Some(MAX_UI_FONT_SIZE));
+        s.set_number(UI_FONT_SIZE, Some(16.0));
+        assert_eq!(ui_font_size_from(&s), Some(16.0));
+
+        s.set_number(UI_ZOOM, Some(10.0));
+        assert_eq!(ui_zoom_pct_from(&s), MIN_UI_ZOOM_PCT);
+        s.set_number(UI_ZOOM, Some(500.0));
+        assert_eq!(ui_zoom_pct_from(&s), MAX_UI_ZOOM_PCT);
+        s.set_number(UI_ZOOM, Some(125.0));
+        assert_eq!(ui_zoom_pct_from(&s), 125.0);
+    }
+
+    #[test]
+    fn tokens_injects_custom_ui_font_family_into_font_sans() {
+        let mut s = Settings::default();
+        s.set_text(UI_FONT_FAMILY, Some("Segoe UI Variable"));
+        let _ = sync_ui_font_family(&s);
+        let built = tokens(ThemeChoice::default());
+        assert_eq!(
+            built.font(nsh_core::element::FONT_SANS).map(|f| f.as_ref()),
+            Some("Segoe UI Variable")
+        );
+
+        s.set_text(UI_FONT_FAMILY, None);
+        let _ = sync_ui_font_family(&s);
+        let reset = tokens(ThemeChoice::default());
+        assert_eq!(reset.font(nsh_core::element::FONT_SANS), None);
     }
 }

@@ -297,54 +297,58 @@ pub(crate) fn template_packs_dialog(state: NotebooksState) -> impl IntoElement {
                     install_zip,
                 )),
         )
-        .child(scroll().max_h(px(260.0)).child(dynamic(move || {
-            let list = templates.get();
-            if list.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("notebooks.packs.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            list.into_iter().fold(view().gap_1(), |col, item| {
-                let label = format!(
-                    "[{}] {} | {}",
-                    item.pack_id, item.entry.name, item.entry.category
-                );
-                let pid = item.pack_id.clone();
-                col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(label)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(when(
-                            move || pid != "builtin",
-                            move || {
-                                let p2 = item.pack_id.clone();
-                                crate::shell::app_menu::close_x_button(
-                                    t!("notebooks.packs.remove"),
-                                    24.0,
-                                    11.0,
-                                    5.0,
-                                    move || {
-                                        if let Ok(mut cat) = TemplatePackCatalog::open(packs_dir())
-                                        {
-                                            let _ = cat.remove(&p2);
-                                            refresh();
-                                        }
-                                    },
-                                )
-                            },
-                        )),
-                )
-            })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let list = templates.get();
+                if list.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("notebooks.packs.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                list.into_iter().fold(view().gap_1(), |col, item| {
+                    let label = format!(
+                        "[{}] {} | {}",
+                        item.pack_id, item.entry.name, item.entry.category
+                    );
+                    let pid = item.pack_id.clone();
+                    col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(label)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(when(
+                                move || pid != "builtin",
+                                move || {
+                                    let p2 = item.pack_id.clone();
+                                    crate::shell::app_menu::close_x_button(
+                                        t!("notebooks.packs.remove"),
+                                        24.0,
+                                        11.0,
+                                        5.0,
+                                        move || {
+                                            if let Ok(mut cat) =
+                                                TemplatePackCatalog::open(packs_dir())
+                                            {
+                                                let _ = cat.remove(&p2);
+                                                refresh();
+                                            }
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+                })
+            }))
+            .max_h(px(260.0)),
+        )
         .child(dynamic(move || {
             let s = status.get();
             if s.is_empty() {
@@ -440,56 +444,60 @@ pub(crate) fn version_history_dialog(
                     take_snapshot,
                 )),
         )
-        .child(scroll().max_h(px(220.0)).child(dynamic(move || {
-            let list = snaps.get();
-            if list.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("notebooks.versions.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            list.into_iter().fold(view().gap_1(), |col, meta| {
-                let summary = format_snapshot_summary(&meta);
-                let sid = meta.id.clone();
-                col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(summary)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            nsh_base::button()
-                                .accessibility_label(t!("notebooks.versions.restore"))
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(move || theme().muted))
-                                .on_press(move || {
-                                    if let Some(doc) = state.editing.document()
-                                        && let Some(ep) = expdf::expdf_for_working_path(doc.path())
-                                        && let Ok(mut nb) = Notebook::open(&ep)
-                                        && restore_snapshot(&mut nb, &sid).is_ok()
-                                        && nb.save_atomic(&ep).is_ok()
-                                    {
-                                        close();
-                                        reopen_path(ep);
-                                    }
-                                })
-                                .child(
-                                    text(move || t!("notebooks.versions.restore"))
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                ),
-                        ),
-                )
-            })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let list = snaps.get();
+                if list.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("notebooks.versions.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                list.into_iter().fold(view().gap_1(), |col, meta| {
+                    let summary = format_snapshot_summary(&meta);
+                    let sid = meta.id.clone();
+                    col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(summary)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                nsh_base::button()
+                                    .accessibility_label(t!("notebooks.versions.restore"))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().muted))
+                                    .on_press(move || {
+                                        if let Some(doc) = state.editing.document()
+                                            && let Some(ep) =
+                                                expdf::expdf_for_working_path(doc.path())
+                                            && let Ok(mut nb) = Notebook::open(&ep)
+                                            && restore_snapshot(&mut nb, &sid).is_ok()
+                                            && nb.save_atomic(&ep).is_ok()
+                                        {
+                                            close();
+                                            reopen_path(ep);
+                                        }
+                                    })
+                                    .child(
+                                        text(move || t!("notebooks.versions.restore"))
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            ),
+                    )
+                })
+            }))
+            .max_h(px(220.0)),
+        )
         .child(dynamic(move || {
             let s = status.get();
             if s.is_empty() {
@@ -620,28 +628,31 @@ pub(crate) fn audio_transcript_dialog(state: NotebooksState) -> impl IntoElement
                     run_transcribe,
                 )),
         )
-        .child(scroll().max_h(px(220.0)).child(dynamic(move || {
-            let list = segments.get();
-            if list.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("notebooks.transcript.empty"))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let list = segments.get();
+                if list.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("notebooks.transcript.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                list.into_iter().fold(view().gap_1(), |col, seg| {
+                    col.child(
+                        text(format!(
+                            "[{:.1}s] (p. {}) {}",
+                            seg.start_ms as f64 / 1000.0,
+                            seg.page + 1,
+                            seg.text
+                        ))
                         .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            list.into_iter().fold(view().gap_1(), |col, seg| {
-                col.child(
-                    text(format!(
-                        "[{:.1}s] (p. {}) {}",
-                        seg.start_ms as f64 / 1000.0,
-                        seg.page + 1,
-                        seg.text
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().foreground),
-                )
-            })
-        })))
+                        .text_color(move || theme().foreground),
+                    )
+                })
+            }))
+            .max_h(px(220.0)),
+        )
         .child(dynamic(move || {
             let s = status.get();
             if s.is_empty() {

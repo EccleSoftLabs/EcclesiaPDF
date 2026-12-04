@@ -449,6 +449,11 @@ impl AnnotateState {
         self.editing.can_edit()
     }
 
+    /// Snapshot of currently visible page indices (tracked; only changes when pages enter/leave view).
+    pub(crate) fn shown_pages_snapshot(self) -> Vec<usize> {
+        self.shown_pages.get()
+    }
+
     /// Snapshot of currently visible page transforms `(page, to_screen, page_w, page_h)` (tracked).
     pub(crate) fn page_maps_snapshot(self) -> Vec<(usize, ToScreen, f32, f32)> {
         self.page_maps.get()

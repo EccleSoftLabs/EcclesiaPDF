@@ -603,109 +603,112 @@ pub(crate) fn library_dialog(
                 )
             }
         }))
-        .child(scroll().max_h(px(260.0)).child(dynamic(move || {
-            let hit_list = hits.get();
-            if !hit_list.is_empty() {
-                return hit_list.into_iter().fold(view().gap_1(), |col, hit| {
-                    let p = hit.path.clone();
-                    let pg = hit.page;
-                    let title = format!(
-                        "{} (p. {}) | {}",
-                        hit.path
-                            .as_ref()
-                            .and_then(|fp| fp.file_name())
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Document"),
-                        hit.page + 1,
-                        hit.snippet
-                    );
-                    let a11y = title.clone();
-                    col.child(
-                        nsh_base::button()
-                            .accessibility_label(a11y)
-                            .h(px(28.0))
-                            .px_2()
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(move || theme().muted))
-                            .on_press(move || {
-                                if let Some(path) = p.clone() {
-                                    close();
-                                    open_at(path, pg);
-                                }
-                            })
-                            .child(
-                                text(title)
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
-                            ),
-                    )
-                });
-            }
-            let lib_items = items.get();
-            if lib_items.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("library.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            lib_items.into_iter().fold(view().gap_1(), |col, item| {
-                let path = item.path.clone();
-                let p2 = item.path.clone();
-                let next_status = match item.read_status {
-                    ReadStatus::Unread => ReadStatus::Reading,
-                    ReadStatus::Reading => ReadStatus::Finished,
-                    ReadStatus::Finished => ReadStatus::Unread,
-                };
-                let status_key = match item.read_status {
-                    ReadStatus::Unread => "library.status.unread",
-                    ReadStatus::Reading => "library.status.reading",
-                    ReadStatus::Finished => "library.status.finished",
-                };
-                let item_title = item.title.clone();
-                col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let hit_list = hits.get();
+                if !hit_list.is_empty() {
+                    return hit_list.into_iter().fold(view().gap_1(), |col, hit| {
+                        let p = hit.path.clone();
+                        let pg = hit.page;
+                        let title = format!(
+                            "{} (p. {}) | {}",
+                            hit.path
+                                .as_ref()
+                                .and_then(|fp| fp.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Document"),
+                            hit.page + 1,
+                            hit.snippet
+                        );
+                        let a11y = title.clone();
+                        col.child(
                             nsh_base::button()
-                                .flex_1()
+                                .accessibility_label(a11y)
                                 .h(px(28.0))
                                 .px_2()
-                                .rounded(px(4.0))
+                                .rounded(px(6.0))
                                 .hover(|s| s.bg(move || theme().muted))
-                                .accessibility_label(item_title.clone())
                                 .on_press(move || {
-                                    close();
-                                    open_at(path.clone(), 0);
+                                    if let Some(path) = p.clone() {
+                                        close();
+                                        open_at(path, pg);
+                                    }
                                 })
                                 .child(
-                                    text(item_title)
+                                    text(title)
                                         .text_size(px(12.0))
                                         .text_color(move || theme().foreground),
                                 ),
                         )
-                        .child(action_button(status_key, Tone::Plain, move || {
-                            if let Some(store) = app_library::store() {
-                                let lib = Library::new(store);
-                                let prog = match next_status {
-                                    ReadStatus::Unread => 0.0,
-                                    ReadStatus::Reading => 0.5,
-                                    ReadStatus::Finished => 1.0,
-                                };
-                                let _ = lib.set_read_status(&p2, next_status, prog);
-                                refresh();
-                            }
-                        })),
-                )
-            })
-        })))
+                    });
+                }
+                let lib_items = items.get();
+                if lib_items.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("library.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                lib_items.into_iter().fold(view().gap_1(), |col, item| {
+                    let path = item.path.clone();
+                    let p2 = item.path.clone();
+                    let next_status = match item.read_status {
+                        ReadStatus::Unread => ReadStatus::Reading,
+                        ReadStatus::Reading => ReadStatus::Finished,
+                        ReadStatus::Finished => ReadStatus::Unread,
+                    };
+                    let status_key = match item.read_status {
+                        ReadStatus::Unread => "library.status.unread",
+                        ReadStatus::Reading => "library.status.reading",
+                        ReadStatus::Finished => "library.status.finished",
+                    };
+                    let item_title = item.title.clone();
+                    col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                nsh_base::button()
+                                    .flex_1()
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().muted))
+                                    .accessibility_label(item_title.clone())
+                                    .on_press(move || {
+                                        close();
+                                        open_at(path.clone(), 0);
+                                    })
+                                    .child(
+                                        text(item_title)
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(action_button(status_key, Tone::Plain, move || {
+                                if let Some(store) = app_library::store() {
+                                    let lib = Library::new(store);
+                                    let prog = match next_status {
+                                        ReadStatus::Unread => 0.0,
+                                        ReadStatus::Reading => 0.5,
+                                        ReadStatus::Finished => 1.0,
+                                    };
+                                    let _ = lib.set_read_status(&p2, next_status, prog);
+                                    refresh();
+                                }
+                            })),
+                    )
+                })
+            }))
+            .max_h(px(260.0)),
+        )
         .child(view().flex_row().justify_end().gap_2().child(action_button(
             "ink_tools.done",
             Tone::Plain,
@@ -733,72 +736,77 @@ pub(crate) fn duplicates_dialog(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(scroll().max_h(px(300.0)).child(dynamic(move || {
-            let _ = tick.get();
-            let pairs = app_library::store()
-                .and_then(|s| Library::new(s).find_duplicates(threshold.get()).ok())
-                .unwrap_or_default();
-            if pairs.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("library.duplicates.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            pairs.into_iter().fold(view().gap_2(), |col, pair| {
-                let pa = pair.first.clone();
-                let pb = pair.second.clone();
-                let pa_lbl = pa.display().to_string();
-                let pb_lbl = pb.display().to_string();
-                let kind_key = match pair.kind {
-                    DuplicateKind::Exact | DuplicateKind::RelatedDoi => "library.duplicates.exact",
-                    DuplicateKind::NearText { .. } => "library.duplicates.near",
-                };
-                col.child(
-                    view()
-                        .p_2()
-                        .gap_1()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(caption(kind_key))
-                        .child(
-                            nsh_base::button()
-                                .accessibility_label(pa_lbl.clone())
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(move || theme().muted))
-                                .on_press(move || {
-                                    close();
-                                    open_at(pa.clone(), 0);
-                                })
-                                .child(
-                                    text(pa_lbl)
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                ),
-                        )
-                        .child(
-                            nsh_base::button()
-                                .accessibility_label(pb_lbl.clone())
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(move || theme().muted))
-                                .on_press(move || {
-                                    close();
-                                    open_at(pb.clone(), 0);
-                                })
-                                .child(
-                                    text(pb_lbl)
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                ),
-                        ),
-                )
-            })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _ = tick.get();
+                let pairs = app_library::store()
+                    .and_then(|s| Library::new(s).find_duplicates(threshold.get()).ok())
+                    .unwrap_or_default();
+                if pairs.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("library.duplicates.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                pairs.into_iter().fold(view().gap_2(), |col, pair| {
+                    let pa = pair.first.clone();
+                    let pb = pair.second.clone();
+                    let pa_lbl = pa.display().to_string();
+                    let pb_lbl = pb.display().to_string();
+                    let kind_key = match pair.kind {
+                        DuplicateKind::Exact | DuplicateKind::RelatedDoi => {
+                            "library.duplicates.exact"
+                        }
+                        DuplicateKind::NearText { .. } => "library.duplicates.near",
+                    };
+                    col.child(
+                        view()
+                            .p_2()
+                            .gap_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(caption(kind_key))
+                            .child(
+                                nsh_base::button()
+                                    .accessibility_label(pa_lbl.clone())
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().muted))
+                                    .on_press(move || {
+                                        close();
+                                        open_at(pa.clone(), 0);
+                                    })
+                                    .child(
+                                        text(pa_lbl)
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(
+                                nsh_base::button()
+                                    .accessibility_label(pb_lbl.clone())
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().muted))
+                                    .on_press(move || {
+                                        close();
+                                        open_at(pb.clone(), 0);
+                                    })
+                                    .child(
+                                        text(pb_lbl)
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            ),
+                    )
+                })
+            }))
+            .max_h(px(300.0)),
+        )
         .child(
             view()
                 .flex_row()
@@ -999,11 +1007,12 @@ pub(crate) fn citations_dialog(state: LibraryUiState) -> impl IntoElement {
                 )),
         )
         .child(
-            scroll().max_h(px(120.0)).child(
+            crate::scroll_bar::popup_scroll(
                 text(move || preview.get())
                     .text_size(px(12.0))
                     .text_color(move || theme().foreground),
-            ),
+            )
+            .max_h(px(120.0)),
         )
         .child(
             view()
@@ -1195,29 +1204,32 @@ pub(crate) fn notes_backlinks_dialog(
                     .text_color(move || theme().muted_foreground)
             },
         ))
-        .child(scroll().max_h(px(110.0)).child(dynamic(move || {
-            notes_list.get().into_iter().fold(view().gap_1(), |col, n| {
-                let n_title = n.title.clone();
-                col.child(
-                    nsh_base::button()
-                        .accessibility_label(n_title.clone())
-                        .h(px(26.0))
-                        .px_2()
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(move || theme().muted))
-                        .on_press(move || {
-                            note_id.set(n.id.clone());
-                            title.set(n.title.clone());
-                            body_draft.set(n.body.clone());
-                        })
-                        .child(
-                            text(n_title)
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-            })
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                notes_list.get().into_iter().fold(view().gap_1(), |col, n| {
+                    let n_title = n.title.clone();
+                    col.child(
+                        nsh_base::button()
+                            .accessibility_label(n_title.clone())
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(move || theme().muted))
+                            .on_press(move || {
+                                note_id.set(n.id.clone());
+                                title.set(n.title.clone());
+                                body_draft.set(n.body.clone());
+                            })
+                            .child(
+                                text(n_title)
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            ),
+                    )
+                })
+            }))
+            .max_h(px(110.0)),
+        )
         .child(
             view()
                 .flex_row()
@@ -1348,50 +1360,53 @@ pub(crate) fn inline_workspace_rules_panel() -> View {
                     save_rule_action,
                 )),
         )
-        .child(scroll().max_h(px(180.0)).child(dynamic(move || {
-            let _ = tick.get();
-            let Some(store) = app_library::store() else {
-                return view();
-            };
-            let tmpls = store.read(list_templates).unwrap_or_default();
-            let rules = store.read(list_rules).unwrap_or_default();
-            let mut col = view().gap_2();
-            for tmpl in tmpls {
-                col = col.child(
-                    text(tmpl.name)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                );
-            }
-            for r in rules {
-                let rid = r.id.clone();
-                let line = format!("{}: {}", r.name, r.folder_prefix.display());
-                col = col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(line)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(crate::shell::app_menu::close_x_button(
-                            t!("workspace.rules.delete"),
-                            24.0,
-                            11.0,
-                            5.0,
-                            move || {
-                                let rid2 = rid.clone();
-                                let _ = store.write(move |tx| delete_rule(tx, &rid2)).wait();
-                                tick.update(|n| *n += 1);
-                            },
-                        )),
-                );
-            }
-            col
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _ = tick.get();
+                let Some(store) = app_library::store() else {
+                    return view();
+                };
+                let tmpls = store.read(list_templates).unwrap_or_default();
+                let rules = store.read(list_rules).unwrap_or_default();
+                let mut col = view().gap_2();
+                for tmpl in tmpls {
+                    col = col.child(
+                        text(tmpl.name)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    );
+                }
+                for r in rules {
+                    let rid = r.id.clone();
+                    let line = format!("{}: {}", r.name, r.folder_prefix.display());
+                    col = col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(line)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(crate::shell::app_menu::close_x_button(
+                                t!("workspace.rules.delete"),
+                                24.0,
+                                11.0,
+                                5.0,
+                                move || {
+                                    let rid2 = rid.clone();
+                                    let _ = store.write(move |tx| delete_rule(tx, &rid2)).wait();
+                                    tick.update(|n| *n += 1);
+                                },
+                            )),
+                    );
+                }
+                col
+            }))
+            .max_h(px(180.0)),
+        )
 }
 
 /// Workspace Templates & Path Auto-Routing Rules dialog (plan W.12).
@@ -1511,80 +1526,83 @@ pub(crate) fn workspace_rules_dialog(
                     save_rule_action,
                 )),
         )
-        .child(scroll().max_h(px(200.0)).child(dynamic(move || {
-            let _ = tick.get();
-            let Some(store) = app_library::store() else {
-                return view();
-            };
-            let tmpls = store.read(list_templates).unwrap_or_default();
-            let rules = store.read(list_rules).unwrap_or_default();
-            let mut col = view().gap_2();
-            for tmpl in tmpls {
-                let tname = tmpl.name.clone();
-                let tmpl_clone = tmpl.clone();
-                col = col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(tname)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            nsh_base::button()
-                                .accessibility_label(t!("workspace.templates.apply"))
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(move || theme().muted))
-                                .on_press(move || {
-                                    if let Ok(ws_id) =
-                                        instantiate_template(store, &tmpl_clone, None)
-                                    {
-                                        close();
-                                        open_ws(ws_id);
-                                    }
-                                })
-                                .child(
-                                    text(move || t!("workspace.templates.apply"))
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                ),
-                        ),
-                );
-            }
-            for r in rules {
-                let rid = r.id.clone();
-                let line = format!("{}: {}", r.name, r.folder_prefix.display());
-                col = col.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(line)
-                                .flex_1()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(crate::shell::app_menu::close_x_button(
-                            t!("workspace.rules.delete"),
-                            24.0,
-                            11.0,
-                            5.0,
-                            move || {
-                                let rid2 = rid.clone();
-                                let _ = store.write(move |tx| delete_rule(tx, &rid2)).wait();
-                                tick.update(|n| *n += 1);
-                            },
-                        )),
-                );
-            }
-            col
-        })))
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let _ = tick.get();
+                let Some(store) = app_library::store() else {
+                    return view();
+                };
+                let tmpls = store.read(list_templates).unwrap_or_default();
+                let rules = store.read(list_rules).unwrap_or_default();
+                let mut col = view().gap_2();
+                for tmpl in tmpls {
+                    let tname = tmpl.name.clone();
+                    let tmpl_clone = tmpl.clone();
+                    col = col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(tname)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                nsh_base::button()
+                                    .accessibility_label(t!("workspace.templates.apply"))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(move || theme().muted))
+                                    .on_press(move || {
+                                        if let Ok(ws_id) =
+                                            instantiate_template(store, &tmpl_clone, None)
+                                        {
+                                            close();
+                                            open_ws(ws_id);
+                                        }
+                                    })
+                                    .child(
+                                        text(move || t!("workspace.templates.apply"))
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            ),
+                    );
+                }
+                for r in rules {
+                    let rid = r.id.clone();
+                    let line = format!("{}: {}", r.name, r.folder_prefix.display());
+                    col = col.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(line)
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(crate::shell::app_menu::close_x_button(
+                                t!("workspace.rules.delete"),
+                                24.0,
+                                11.0,
+                                5.0,
+                                move || {
+                                    let rid2 = rid.clone();
+                                    let _ = store.write(move |tx| delete_rule(tx, &rid2)).wait();
+                                    tick.update(|n| *n += 1);
+                                },
+                            )),
+                    );
+                }
+                col
+            }))
+            .max_h(px(200.0)),
+        )
         .child(
             view()
                 .flex_row()

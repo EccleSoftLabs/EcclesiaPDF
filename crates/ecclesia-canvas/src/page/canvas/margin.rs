@@ -33,6 +33,16 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
+    /// Synchronously emits updated margin geometry right after a viewport scroll, zoom, jump, or
+    /// resize so NSH overlays (margin comment icons and cards) receive the new page transforms
+    /// BEFORE NSH lays out and paints the same frame. Skipped during initial Page-0 load and
+    /// active ink strokes; strictly deduplicated so the subsequent `paint()` emits zero duplicates.
+    pub(super) fn sync_margin(&mut self) {
+        if self.opened_at.is_none() && !self.is_active_inking() {
+            self.report_margin();
+        }
+    }
+
     /// Reports where the shown fixed pages are whenever the visible page transforms or sizes changed,
     /// even when the side margin column (`self.margin.shown`) is hidden, so nearest-margin callout icons
     /// always have up-to-date page geometry. Strictly deduplicated to emit zero redundant events.

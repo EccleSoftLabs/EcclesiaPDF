@@ -227,7 +227,7 @@ pub(crate) fn highlight_summaries_dialog(state: StudyState) -> impl IntoElement 
                 ),
         )
         .child(
-            scroll().max_h(px(300.0)).child(
+            crate::scroll_bar::popup_scroll(
                 text(move || {
                     let md = markdown_out.get();
                     if md.trim().is_empty() {
@@ -238,7 +238,8 @@ pub(crate) fn highlight_summaries_dialog(state: StudyState) -> impl IntoElement 
                 })
                 .text_size(px(12.0))
                 .text_color(move || theme().foreground),
-            ),
+            )
+            .max_h(px(300.0)),
         )
         .child(
             view()
@@ -317,133 +318,139 @@ pub(crate) fn assignments_dialog(state: StudyState) -> impl IntoElement {
         }
     };
 
-    let body = view()
-        .w(px(580.0))
-        .p_4()
-        .gap_3()
-        .child(
-            text(move || t!("command.assignments"))
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().popover_foreground),
-        )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .child(
-                    field(input().value(move || title.get()))
-                        .flex_1()
-                        .on_change(move |s: &str| title.set(s.to_owned()))
-                        .placeholder(t!("study.assignments.title_placeholder"))
-                        .label(t!("study.assignments.title_placeholder"))
-                        .auto_focus(true),
-                )
-                .child(
-                    field(input().value(move || course.get()))
-                        .w(px(130.0))
-                        .on_change(move |s: &str| course.set(s.to_owned()))
-                        .placeholder(t!("study.assignments.course_placeholder"))
-                        .label(t!("study.assignments.course_placeholder")),
-                )
-                .child(
-                    field(input().value(move || days_until_due.get()))
-                        .w(px(70.0))
-                        .on_change(move |s: &str| days_until_due.set(s.to_owned()))
-                        .placeholder(t!("study.assignments.days"))
-                        .label(t!("study.assignments.days")),
-                )
-                .child(crate::shell::primary_button(
-                    "study.assignments.add",
-                    add_assignment,
-                )),
-        )
-        .child(dynamic(move || {
-            let alerts = due_alerts.get();
-            if alerts.is_empty() {
+    let body =
+        view()
+            .w(px(580.0))
+            .p_4()
+            .gap_3()
+            .child(
+                text(move || t!("command.assignments"))
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().popover_foreground),
+            )
+            .child(
                 view()
-            } else {
-                view().child(
-                    text(t!(
-                        "study.assignments.due_alert",
-                        titles = alerts.join(", ")
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().primary),
-                )
-            }
-        }))
-        .child(scroll().max_h(px(240.0)).child(dynamic(move || {
-            let list = items.get();
-            if list.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("study.assignments.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            list.into_iter().fold(view().gap_1(), |col, a| {
-                let aid = a.id.clone();
-                let first_chk = a.checklist.first().cloned();
-                let done = a.status == AssignmentStatus::Completed;
-                let label = a.title.clone();
-                col.child(
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        field(input().value(move || title.get()))
+                            .flex_1()
+                            .on_change(move |s: &str| title.set(s.to_owned()))
+                            .placeholder(t!("study.assignments.title_placeholder"))
+                            .label(t!("study.assignments.title_placeholder"))
+                            .auto_focus(true),
+                    )
+                    .child(
+                        field(input().value(move || course.get()))
+                            .w(px(130.0))
+                            .on_change(move |s: &str| course.set(s.to_owned()))
+                            .placeholder(t!("study.assignments.course_placeholder"))
+                            .label(t!("study.assignments.course_placeholder")),
+                    )
+                    .child(
+                        field(input().value(move || days_until_due.get()))
+                            .w(px(70.0))
+                            .on_change(move |s: &str| days_until_due.set(s.to_owned()))
+                            .placeholder(t!("study.assignments.days"))
+                            .label(t!("study.assignments.days")),
+                    )
+                    .child(crate::shell::primary_button(
+                        "study.assignments.add",
+                        add_assignment,
+                    )),
+            )
+            .child(dynamic(move || {
+                let alerts = due_alerts.get();
+                if alerts.is_empty() {
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            nsh_base::button()
-                                .accessibility_label(label.clone())
-                                .h(px(26.0))
-                                .px_2()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(move || theme().muted))
-                                .on_press(move || {
-                                    if let Some(chk) = first_chk.as_ref()
-                                        && let Ok(mut store) =
-                                            AssignmentStore::open(assignments_db())
-                                    {
-                                        let next = if chk.state == CheckState::Done {
-                                            CheckState::Open
-                                        } else {
-                                            CheckState::Done
-                                        };
-                                        let _ = store.set_checklist_item_state(&aid, &chk.id, next);
-                                        refresh();
-                                    }
-                                })
+                } else {
+                    view().child(
+                        text(t!(
+                            "study.assignments.due_alert",
+                            titles = alerts.join(", ")
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().primary),
+                    )
+                }
+            }))
+            .child(
+                crate::scroll_bar::popup_scroll(dynamic(move || {
+                    let list = items.get();
+                    if list.is_empty() {
+                        return view().p_3().child(
+                            text(move || t!("study.assignments.empty"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        );
+                    }
+                    list.into_iter().fold(view().gap_1(), |col, a| {
+                        let aid = a.id.clone();
+                        let first_chk = a.checklist.first().cloned();
+                        let done = a.status == AssignmentStatus::Completed;
+                        let label = a.title.clone();
+                        col.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    when(
-                                        move || done,
-                                        move || {
-                                            crate::shell::app_menu::check_mark(13.0, move || {
-                                                theme().foreground
-                                            })
-                                        },
-                                    )
-                                    .otherwise(move || {
-                                        text("○")
-                                            .text_size(px(13.0))
-                                            .text_color(move || theme().foreground)
-                                    }),
+                                    nsh_base::button()
+                                        .accessibility_label(label.clone())
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(move || theme().muted))
+                                        .on_press(move || {
+                                            if let Some(chk) = first_chk.as_ref()
+                                                && let Ok(mut store) =
+                                                    AssignmentStore::open(assignments_db())
+                                            {
+                                                let next = if chk.state == CheckState::Done {
+                                                    CheckState::Open
+                                                } else {
+                                                    CheckState::Done
+                                                };
+                                                let _ = store
+                                                    .set_checklist_item_state(&aid, &chk.id, next);
+                                                refresh();
+                                            }
+                                        })
+                                        .child(
+                                            when(
+                                                move || done,
+                                                move || {
+                                                    crate::shell::app_menu::check_mark(
+                                                        13.0,
+                                                        move || theme().foreground,
+                                                    )
+                                                },
+                                            )
+                                            .otherwise(move || {
+                                                text("○")
+                                                    .text_size(px(13.0))
+                                                    .text_color(move || theme().foreground)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    text(label)
+                                        .flex_1()
+                                        .text_size(px(13.0))
+                                        .text_color(move || theme().foreground),
                                 ),
                         )
-                        .child(
-                            text(label)
-                                .flex_1()
-                                .text_size(px(13.0))
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-            })
-        })))
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .child(crate::shell::primary_button("ink_tools.done", close)),
-        );
+                    })
+                }))
+                .max_h(px(240.0)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .child(crate::shell::primary_button("ink_tools.done", close)),
+            );
     list_dialog(t!("command.assignments"), close, card(body))
 }
 
@@ -814,11 +821,12 @@ pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
                 .auto_focus(true),
         )
         .child(
-            scroll().max_h(px(120.0)).child(
+            crate::scroll_bar::popup_scroll(
                 text(move || translated.get())
                     .text_size(px(13.0))
                     .text_color(move || theme().foreground),
-            ),
+            )
+            .max_h(px(120.0)),
         )
         .child(
             view()

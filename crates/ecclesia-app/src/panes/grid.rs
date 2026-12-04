@@ -286,7 +286,8 @@ fn sync_menu(panes: Panes) -> impl IntoElement {
         .offset(px(4.0))
         .on_open(move || panes.set_sync_menu_open(true))
         .on_close(move || panes.set_sync_menu_open(false))
-        .popup_class("w-64 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(256.0, 420.0))
         .trigger(
             view()
                 .label(t!("pane.sync_menu"))
@@ -343,13 +344,15 @@ fn sync_entry(
 ) -> MenuItemElement {
     let checked: Option<std::rc::Rc<dyn Fn() -> bool>> = checked.map(std::rc::Rc::from);
     let mark = checked.clone();
-    let item = menu_item()
+    let shortcut = commands::shortcut_label(id);
+    let mut item = menu_item()
         .on_select(select)
         .accessibility_label(commands::label_with_shortcut(id))
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(32.0))
+        .min_h(px(32.0))
+        .py(px(5.0))
         .px_2()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -359,6 +362,7 @@ fn sync_entry(
             view()
                 .w(px(14.0))
                 .h(px(14.0))
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .child(when(
@@ -371,16 +375,23 @@ fn sync_entry(
         )
         .child(
             text(commands::label(id))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
-        )
-        .child(
-            text(commands::shortcut_label(id))
+        );
+    if !shortcut.is_empty() {
+        item = item.child(
+            text(shortcut)
+                .ml(px(10.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .number_of_lines(1u32)
                 .text_size(px(12.0))
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground),
         );
+    }
     match checked {
         Some(checked) => item.checked(move || Some(checked())),
         None => item,
@@ -472,11 +483,24 @@ fn document_panel(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let tabs = pane.tabs;
-    // No canvas until there is something to show: cold start without a file stays light, and
-    // so do the cells without a pane.
+    let showing_home = move || !tabs.has_tabs() || pane.home_open.get();
+    let showing_markdown = move || {
+        !showing_home()
+            && tabs.shown_missing().is_none()
+            && tabs
+                .shown_path()
+                .as_deref()
+                .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+    };
+    // No canvas until a non-Markdown document is shown: cold start, Home over Markdown, and
+    // direct Markdown tabs stay completely free of PDF conversion overhead.
     let mounted = signal(false);
     effect(move || {
-        if tabs.has_shown() && !untracked(|| mounted.get()) {
+        let has_non_md = tabs
+            .shown_path()
+            .as_deref()
+            .is_some_and(|p| !ecclesia_core::markdown_pdf::is_markdown_path(p));
+        if has_non_md && !untracked(|| mounted.get()) {
             mounted.set(true);
         }
     });
@@ -484,7 +508,6 @@ fn document_panel(
     let bar = element_ref();
     bar.on_focus_in(move || panes.focus(pane.cell));
     let full_screen = shared.full_screen;
-    let showing_home = move || !tabs.has_tabs() || pane.home_open.get();
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -494,12 +517,21 @@ fn document_panel(
             move || crate::recovery_bar::recovery_bar(pane.editing),
         ))
         .child(when(
-            move || pane.autoreload.has_prompt() && !full_screen.is_on() && !showing_home(),
+            move || {
+                pane.autoreload.has_prompt()
+                    && !showing_markdown()
+                    && !full_screen.is_on()
+                    && !showing_home()
+            },
             move || crate::autoreload::autoreload_bar(pane.autoreload, pane.canvas),
         ))
         .child(when(
             move || {
-                pane.find.is_open() && tabs.has_shown() && !full_screen.is_on() && !showing_home()
+                pane.find.is_open()
+                    && tabs.has_shown()
+                    && !showing_markdown()
+                    && !full_screen.is_on()
+                    && !showing_home()
             },
             move || {
                 view()
@@ -508,7 +540,12 @@ fn document_panel(
             },
         ))
         .child(when(mounted, move || {
-            page_canvas(panes, pane, shared, showing_home)
+            page_canvas(panes, pane, shared, move || {
+                showing_home() || showing_markdown()
+            })
+        }))
+        .child(when(showing_markdown, move || {
+            crate::markdown_view::markdown_panel(pane.markdown, shared.reading)
         }))
         .child(when(
             move || !showing_home() && tabs.shown_missing().is_some(),
@@ -665,8 +702,19 @@ fn apply_reading_canvas_props(
     canvas
         // Before `path`, so a book opens laid out at the reader's size and stylesheet, not laid out twice.
         .prop("reflowFontSize", move || reading.reflow_font_size_prop())
+        .prop("reflowPageSize", move || reading.reflow_page_size_prop())
         .prop("reflowStyle", move || reading.reflow_style_prop())
-        .prop("path", move || tabs.path_prop())
+        .prop("path", move || {
+            if tabs
+                .shown_path()
+                .as_deref()
+                .is_some_and(ecclesia_core::markdown_pdf::is_markdown_path)
+            {
+                JsonValue::Null
+            } else {
+                tabs.path_prop()
+            }
+        })
         .prop("label", move || JsonValue::from(label()))
         .prop("background", move || {
             JsonValue::from(themes::page_area_hex())
@@ -864,6 +912,16 @@ fn build_page_canvas(
                         {
                             tools.pro_pdf.record_canvas_measure(page, x1, y1, x2, y2);
                         }
+                    }
+                }
+                "textEdit" => {
+                    if let Some(tools) = tools
+                        && matches!(
+                            untracked(|| tools.sticky_markup.get()),
+                            Some("insert" | "replace")
+                        )
+                    {
+                        tools.sticky_markup.set(None);
                     }
                 }
                 "snapshot" => snapshot.taken(&event.data),

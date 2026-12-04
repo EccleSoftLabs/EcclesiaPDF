@@ -1257,7 +1257,8 @@ fz_new_pixmap_from_8bpp_data(fz_context *ctx, int x, int y, int w, int h, unsign
 
 	for (y = 0; y < h; y++)
 	{
-		memcpy(s, sp + y * span, w);
+		if (w)
+			memcpy(s, sp + y * span, w);
 		s += stride;
 	}
 
@@ -1831,7 +1832,7 @@ fz_subsample_pixmap(fz_context *ctx, fz_pixmap *tile, int factor)
 #define SUBSAMPLE_GRAY_SSE2 1
 #endif
 
-/* SumatraPDF: a one component image (a bitonal scan unpacked to gray) spends
+/* EcclesiaPDF: a one component image (a bitonal scan unpacked to gray) spends
  * most of a downsampled decode in fz_subsample_pixblock. Plain indexed row
  * sums instead of the pointer walk below: the same results, with the common
  * 2x2 case done 8 output pixels at a time in SSE2. */

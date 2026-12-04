@@ -1671,7 +1671,7 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
 	char buf[40];
 
 	int add_latin = 0;
-	int add_latin2 = 0; /* SumatraPDF: CP-1250 fallback font, #5404 */
+	int add_latin2 = 0; /* EcclesiaPDF: CP-1250 fallback font, #5404 */
 	int add_greek = 0;
 	int add_cyrillic = 0;
 	int add_korean = 0;
@@ -1691,7 +1691,7 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
 		case UCDN_SCRIPT_COMMON: break;
 		case UCDN_SCRIPT_INHERITED: break;
 		case UCDN_SCRIPT_LATIN:
-			/* SumatraPDF: route CP-1250-only letters to the LATIN2 font (#5404) */
+			/* EcclesiaPDF: route CP-1250-only letters to the LATIN2 font (#5404) */
 			if (fz_windows_1252_from_unicode(c) < 0 && fz_windows_1250_from_unicode(c) >= 0)
 				add_latin2 = 1;
 			else
@@ -1745,7 +1745,7 @@ add_required_fonts(fz_context *ctx, pdf_document *doc, pdf_obj *res_font,
 			pdf_dict_puts_drop(ctx, res_font, fontname,
 				pdf_add_simple_font(ctx, doc, font, PDF_SIMPLE_ENCODING_LATIN));
 	}
-	/* SumatraPDF: "<font>CE" is the CP-1250 sibling of the Latin font (#5404) */
+	/* EcclesiaPDF: "<font>CE" is the CP-1250 sibling of the Latin font (#5404) */
 	if (add_latin2)
 	{
 		fz_snprintf(buf, sizeof buf, "%sCE", fontname);
@@ -1813,7 +1813,7 @@ static int find_initial_script(const char *text)
 	return script;
 }
 
-/* SumatraPDF: ENC_LATIN2 (CP-1250 Central European Latin) added for #5404 */
+/* EcclesiaPDF: ENC_LATIN2 (CP-1250 Central European Latin) added for #5404 */
 enum { ENC_LATIN = 1, ENC_LATIN2, ENC_GREEK, ENC_CYRILLIC, ENC_KOREAN, ENC_JAPANESE, ENC_HANT, ENC_HANS };
 
 struct text_walk_state
@@ -1869,7 +1869,7 @@ static int next_text_walk(fz_context *ctx, struct text_walk_state *state)
 		break;
 	case UCDN_SCRIPT_LATIN:
 		state->c = fz_windows_1252_from_unicode(state->u);
-		/* SumatraPDF: Central European Latin letters (Č, Ň, Ď, Ľ, ...) are not
+		/* EcclesiaPDF: Central European Latin letters (Č, Ň, Ď, Ľ, ...) are not
 		 * in WinAnsi; fall back to a CP-1250 encoded font instead of dropping
 		 * the character (REPLACEMENT) (#5404) */
 		if (state->c < 0)
@@ -2000,7 +2000,7 @@ write_string(fz_context *ctx, fz_buffer *buf,
 			switch (state.enc)
 			{
 			case ENC_LATIN: fz_append_printf(ctx, buf, "/%s %g Tf\n", fontname, size); break;
-			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* SumatraPDF: #5404 */
+			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* EcclesiaPDF: #5404 */
 			case ENC_GREEK: fz_append_printf(ctx, buf, "/%sGRK %g Tf\n", fontname, size); break;
 			case ENC_CYRILLIC: fz_append_printf(ctx, buf, "/%sCYR %g Tf\n", fontname, size); break;
 			case ENC_KOREAN: fz_append_printf(ctx, buf, "/Batang %g Tf\n", size); break;
@@ -2092,7 +2092,7 @@ write_comb_string(fz_context *ctx, fz_buffer *buf,
 			switch (state.enc)
 			{
 			case ENC_LATIN: fz_append_printf(ctx, buf, "/%s %g Tf\n", fontname, size); break;
-			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* SumatraPDF: #5404 */
+			case ENC_LATIN2: fz_append_printf(ctx, buf, "/%sCE %g Tf\n", fontname, size); break; /* EcclesiaPDF: #5404 */
 			case ENC_GREEK: fz_append_printf(ctx, buf, "/%sGRK %g Tf\n", fontname, size); break;
 			case ENC_CYRILLIC: fz_append_printf(ctx, buf, "/%sCYR %g Tf\n", fontname, size); break;
 			case ENC_KOREAN: fz_append_printf(ctx, buf, "/Batang %g Tf\n", size); break;
@@ -2436,7 +2436,7 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
 
 #if FZ_ENABLE_HTML_ENGINE
 
-/* SumatraPDF: each line of plain text becomes its own <p dir="auto">, so a
+/* EcclesiaPDF: each line of plain text becomes its own <p dir="auto">, so a
  * Persian or Hebrew line gets a right-to-left base direction (and its
  * text-align:left becomes the start of the line, i.e. right) while a Latin
  * line stays left-to-right. As one left-to-right block, a Persian sentence
@@ -2510,7 +2510,7 @@ static int text_needs_rich_layout(fz_context *ctx, const char *s)
 		// base 14 fonts
 		if (fz_windows_1252_from_unicode(c) > 0)
 			continue;
-		/* SumatraPDF: Central European Latin (Č, Ň, ...) is handled by the
+		/* EcclesiaPDF: Central European Latin (Č, Ň, ...) is handled by the
 		 * base appearance path via ENC_LATIN2, so it does not need (and must
 		 * not take) the rich/HTML layout path which renders it blank (#5404) */
 		if (fz_windows_1250_from_unicode(c) > 0)
@@ -3615,7 +3615,7 @@ static void draw_logo(fz_context *ctx, fz_path *path)
 	fz_lineto(ctx, path, 95.25f, 117.749f);
 	fz_curveto(ctx, path, 105.75f, 108.749f, 114.0f, 105.749f, 125.25f, 105.749f);
 	fz_closepath(ctx, path);
-};
+}
 
 static float logo_color[3] = { (float)0xa4 / (float)0xFF, (float)0xca / (float)0xFF, (float)0xf5 / (float)0xFF };
 

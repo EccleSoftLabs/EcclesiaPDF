@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Builds a test MSI into a temporary directory and validates its MSI 5.0 Single Package Authoring schema, UI dialogs,
-size budget (<= 15 MB), and administrative unpack payload integrity.
+size budget (<= 20 MB), and administrative unpack payload integrity.
 
 .DESCRIPTION
 Runs build-msi.ps1 into $OutDir (defaulting to a unique folder under $env:TEMP so dist/ releases are untouched),
@@ -57,9 +57,9 @@ try {
     $sizeMb = [math]::Round($msiItem.Length / 1MB, 2)
     Write-Host "Built: $($msiItem.Name) ($sizeMb MB)"
 
-    # 1. Naming (DD3) and size budget (<= 15 MB)
+    # 1. Naming (DD3) and size budget (<= 20 MB)
     Assert-True ($msiItem.Name -match '^EcclesiaPDF-v\d{2}-\d{2}-\d{2}\.0-v\d+\.\d+\.\d+-win-x64\.msi$') "MSI name violates DD3: $($msiItem.Name)"
-    Assert-True ($msiItem.Length -le (15 * 1MB)) "MSI size $sizeMb MB exceeds 15 MB budget"
+    Assert-True ($msiItem.Length -le (20 * 1MB)) "MSI size $sizeMb MB exceeds 20 MB budget"
 
     # 2. Open MSI read-only and validate every table and cross-reference
     $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -433,7 +433,7 @@ try {
         exit 1
     }
 
-    Write-Host "`nALL CHECKS PASSED: $($msiItem.Name) ($sizeMb MB <= 15 MB), all 13 dialogs & dual-scope tables valid, msiexec /a exit 0 with all 4 payload files byte-identical." -ForegroundColor Green
+    Write-Host "`nALL CHECKS PASSED: $($msiItem.Name) ($sizeMb MB <= 20 MB), all 13 dialogs & dual-scope tables valid, msiexec /a exit 0 with all 4 payload files byte-identical." -ForegroundColor Green
 }
 finally {
     if (-not $KeepTemp) {

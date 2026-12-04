@@ -130,7 +130,7 @@ transdecode_master_selection(j_decompress_ptr cinfo)
   }
 
   /* Always get a full-image coefficient buffer.
-   * SumatraPDF: 8-bit only (no 12/16-bit precision wrappers linked).
+   * EcclesiaPDF: 8-bit build (no 12/16-bit precision wrappers linked).
    */
   if (cinfo->data_precision != 8)
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);

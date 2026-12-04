@@ -6,9 +6,32 @@ use ecclesia_features::read::goto::Pages;
 use nsh_base::{button, input, theme};
 use nsh_core::JsonValue;
 use nsh_core::element::SharedString;
+use nsh_core::element::desktop::current_window;
 use nsh_core::prelude::*;
 
-use crate::list_dialog::{card, list_dialog};
+use crate::list_dialog::{
+    DialogPlacement, card, list_dialog, resizable_anchored_dialog, use_native_dialog_window,
+};
+
+/// Default width of the Go to Page dialog (30 % narrower than the previous 400 px box).
+const GOTO_DIALOG_WIDTH: f32 = 280.0;
+/// Default height of the Go to Page dialog.
+const GOTO_DIALOG_HEIGHT: f32 = 116.0;
+/// Minimum resizable width of the Go to Page dialog.
+const GOTO_DIALOG_MIN_WIDTH: f32 = 210.0;
+/// Minimum resizable height of the Go to Page dialog.
+const GOTO_DIALOG_MIN_HEIGHT: f32 = 96.0;
+
+/// Computes the screen-coordinate anchor point for the Go to Page dialog near the top-right
+/// `"1 of n"` page indicator button (with safe clamping inside the parent window).
+fn goto_anchor_position() -> Option<Point<Points>> {
+    let bounds = current_window().state()?.content_bounds;
+    let right_inset = 152.0_f32;
+    let x = (bounds.origin.x.0 + bounds.size.width.0 - GOTO_DIALOG_WIDTH - right_inset)
+        .max(bounds.origin.x.0 + 16.0);
+    let y = bounds.origin.y.0 + 44.0;
+    Some(point(px(x), px(y)))
+}
 
 /// What the canvas reported: the document's pages, the reader's page, and live zoom percentage.
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +95,7 @@ impl PageState {
                             .map(|z| z * 100.0)
                     });
                 if let Some(pct) = pct.filter(|v| v.is_finite() && *v > 0.0) {
-                    let clamped = (pct as f32).clamp(8.0, MAX_CUSTOM_ZOOM_PCT);
+                    let clamped = pct.clamp(8.0, f64::from(MAX_CUSTOM_ZOOM_PCT)) as f32;
                     if (untracked(|| self.zoom_percent.get()) - clamped).abs() > 0.05 {
                         self.zoom_percent.set(clamped);
                     }
@@ -127,39 +150,111 @@ impl PageState {
         self.pages.with(|pages| pages.count() > 0)
     }
 
-    /// The reader's page as the title bar shows it: "iv (4 of 210)", or "4 of 210" when the label is the number.
-    fn status(self) -> String {
-        self.describe(self.current.get())
+    /// The reader's page formatted per `format`: e.g. `"iv (4 of 210)"` / `"4 of 210"` or `"iv (4/210)"` / `"4/210"`.
+    fn status_formatted(self, format: PageNumberFormat) -> String {
+        self.pages
+            .with(|pages| describe_with_format(pages, self.current.get(), format))
     }
 
-    /// Page `index` as the reader reads it, as [`Self::status`] shows the reader's page.
+    /// Page `index` as the reader reads it.
     pub(crate) fn describe(self, index: usize) -> String {
-        self.pages.with(|pages| describe(pages, index))
+        self.pages
+            .with(|pages| describe_with_format(pages, index, PageNumberFormat::Of))
     }
 }
 
 /// A `[width, height]` the canvas reported; zero for anything else.
 fn size_of(value: &JsonValue) -> (f32, f32) {
-    let number = |at: usize| value.get(at).and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+    let number = |at: usize| {
+        value
+            .get(at)
+            .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, f64::from(f32::MAX)) as f32)
+    };
     (number(0), number(1))
+}
+
+/// Display format for the top-bar page indicator (`"1 of n"` default, or `"1/n"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PageNumberFormat {
+    /// Localized `"1 of n"` (or `"45 (57 of 141)"` when the page has a distinct label).
+    #[default]
+    Of,
+    /// Compact slash `"1/n"` (or `"45 (57/141)"` when the page has a distinct label).
+    Slash,
+}
+
+impl PageNumberFormat {
+    /// All selectable formats in Settings display order.
+    pub(crate) const ALL: [Self; 2] = [Self::Of, Self::Slash];
+
+    /// Parses a persisted setting string into a [`PageNumberFormat`], defaulting to [`Self::Of`].
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("slash") || v.eq_ignore_ascii_case("1/n") => {
+                Self::Slash
+            }
+            _ => Self::Of,
+        }
+    }
+
+    /// Reads the configured format from `settings`.
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self::parse(settings.text(PAGE_NUMBER_FORMAT))
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::Of`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::Of => None,
+            Self::Slash => Some("slash"),
+        }
+    }
+
+    /// Localization key for this format option in Settings.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Of => "settings.page_number_format.of",
+            Self::Slash => "settings.page_number_format.slash",
+        }
+    }
+}
+
+/// Page `index` of `pages`, formatted with `format`.
+fn describe_with_format(pages: &Pages, index: usize, format: PageNumberFormat) -> String {
+    let (number, count) = (index.saturating_add(1), pages.count());
+    match (pages.label_is_number(index), format) {
+        (true, PageNumberFormat::Of) => t!("page.status", number = number, count = count),
+        (true, PageNumberFormat::Slash) => t!("page.status_slash", number = number, count = count),
+        (false, PageNumberFormat::Of) => {
+            let label = pages.label(index);
+            t!(
+                "page.status_labelled",
+                label = label,
+                number = number,
+                count = count
+            )
+        }
+        (false, PageNumberFormat::Slash) => {
+            let label = pages.label(index);
+            t!(
+                "page.status_labelled_slash",
+                label = label,
+                number = number,
+                count = count
+            )
+        }
+    }
 }
 
 /// Page `index` of `pages`, as the reader reads it.
 fn describe(pages: &Pages, index: usize) -> String {
-    let (number, count) = (index + 1, pages.count());
-    if pages.label_is_number(index) {
-        t!("page.status", number = number, count = count)
-    } else {
-        let label = pages.label(index);
-        t!(
-            "page.status_labelled",
-            label = label,
-            number = number,
-            count = count
-        )
-    }
+    describe_with_format(pages, index, PageNumberFormat::Of)
 }
 
+/// `page_number_format` in `settings.toml`: `"of"` (absent/default, `"1 of n"`) or `"slash"` (`"1/n"`).
+pub(crate) const PAGE_NUMBER_FORMAT: &str = "page_number_format";
 /// `page_number_font_size` in `settings.toml`: font size (px) of the title-bar page indicator (`10.0..=20.0`, default `14.0`).
 pub(crate) const PAGE_NUMBER_FONT_SIZE: &str = "page_number_font_size";
 /// Default font size (px) for the title-bar page number box.
@@ -170,10 +265,13 @@ pub(crate) const MIN_PAGE_NUMBER_FONT_SIZE: f32 = 10.0;
 pub(crate) const MAX_PAGE_NUMBER_FONT_SIZE: f32 = 20.0;
 
 fn clamp_page_number_font_size(raw: Option<f64>) -> f32 {
-    raw.filter(|value| value.is_finite())
-        .map_or(DEFAULT_PAGE_NUMBER_FONT_SIZE, |value| {
-            (value as f32).clamp(MIN_PAGE_NUMBER_FONT_SIZE, MAX_PAGE_NUMBER_FONT_SIZE)
-        })
+    match raw {
+        Some(value) if value.is_finite() => value.clamp(
+            f64::from(MIN_PAGE_NUMBER_FONT_SIZE),
+            f64::from(MAX_PAGE_NUMBER_FONT_SIZE),
+        ) as f32,
+        _ => DEFAULT_PAGE_NUMBER_FONT_SIZE,
+    }
 }
 
 fn page_number_font_size_in(settings: &crate::settings::Settings) -> f32 {
@@ -181,8 +279,13 @@ fn page_number_font_size_in(settings: &crate::settings::Settings) -> f32 {
 }
 
 /// Reads the live font size (px) for the title-bar page number box (`10.0..=20.0`, default `14.0`).
-pub(crate) fn page_number_font_size(live: crate::settings::Live) -> f32 {
+fn page_number_font_size(live: crate::settings::Live) -> f32 {
     live.read(page_number_font_size_in)
+}
+
+/// Reads the live top-bar page numbering format (`1 of n` or `1/n`).
+fn page_number_format(live: crate::settings::Live) -> PageNumberFormat {
+    live.read(PageNumberFormat::from_settings)
 }
 
 /// The reader's page in the title bar; pressing it opens the go-to box. Shown only while a document has pages.
@@ -194,13 +297,15 @@ pub(crate) fn page_button(
     when(
         move || state.has_pages(),
         move || {
+            let status = move || state.status_formatted(page_number_format(live));
+            let accessible_status = move || state.status_formatted(PageNumberFormat::Of);
             // Presses on the button must not drag the window.
             view().window_drag(false).child(
                 button()
                     .accessibility_label(move || {
                         Some(SharedString::from(t!(
                             "page.button",
-                            status = state.status()
+                            status = accessible_status()
                         )))
                     })
                     .on_press(open)
@@ -220,7 +325,7 @@ pub(crate) fn page_button(
                     .active(|s| s.opacity(0.7))
                     .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                     .child(
-                        text(move || state.status())
+                        text(status)
                             .text_size(move || px(page_number_font_size(live)))
                             .font_weight(FontWeight::MEDIUM)
                             .tabular_nums()
@@ -250,51 +355,69 @@ pub(crate) fn goto_dialog(
             })
         })
     };
-    let field = view()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .h(px(48.0))
-        .px_4()
-        .border_b_1()
-        .border_b_color(move || theme().border)
-        .child(
-            input()
-                .value(move || typed.get())
-                .on_change(move |text: &str| typed.set(text.to_owned()))
-                .on_submit(move |_: &str| {
-                    if let Some(index) = target() {
-                        close();
-                        go(index);
-                    }
-                })
-                .placeholder(t!("goto.placeholder"))
-                .label(t!("goto.title"))
-                .auto_focus(true)
-                .flex_1()
-                .text_size(px(16.0))
-                .text_color(move || theme().popover_foreground)
-                .placeholder_color(move || color(theme().muted_foreground))
-                .caret_color(move || color(theme().popover_foreground)),
-        )
-        .child(
-            text(move || t!("goto.of", count = state.pages.with(Pages::count)))
-                .text_size(px(13.0))
-                .tabular_nums()
-                .text_color(move || theme().muted_foreground),
-        );
-    let message = text(move || feedback().text())
-        .px_4()
-        .py_2()
-        .text_size(px(12.0))
-        .text_color(move || match feedback() {
-            Feedback::Missing(_) => theme().destructive,
-            Feedback::Hint(_) | Feedback::Target(_) => theme().muted_foreground,
-        });
-    list_dialog(
+    let anchor = goto_anchor_position();
+    resizable_anchored_dialog(
         t!("goto.title"),
+        size(px(GOTO_DIALOG_WIDTH), px(GOTO_DIALOG_HEIGHT)),
+        size(px(GOTO_DIALOG_MIN_WIDTH), px(GOTO_DIALOG_MIN_HEIGHT)),
+        size(px(640.0), px(360.0)),
+        anchor,
+        DialogPlacement::TopRight {
+            top: px(44.0),
+            right: px(152.0),
+        },
         close,
-        card(view().child(field).child(message)).w(px(400.0)),
+        move || {
+            let field = view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_h(px(44.0))
+                .px_3()
+                .border_b_1()
+                .border_b_color(move || theme().border)
+                .child(
+                    input()
+                        .value(move || typed.get())
+                        .on_change(move |text: &str| typed.set(text.to_owned()))
+                        .on_submit(move |_: &str| {
+                            if let Some(index) = target() {
+                                close();
+                                go(index);
+                            }
+                        })
+                        .placeholder(t!("goto.placeholder"))
+                        .label(t!("goto.title"))
+                        .auto_focus(true)
+                        .flex_1()
+                        .min_w(px(64.0))
+                        .text_size(px(15.0))
+                        .text_color(move || theme().popover_foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().popover_foreground)),
+                )
+                .child(
+                    text(move || t!("goto.of", count = state.pages.with(Pages::count)))
+                        .flex_shrink_0()
+                        .text_size(px(12.5))
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                );
+            let message = text(move || feedback().text())
+                .px_3()
+                .py_2()
+                .text_size(px(12.0))
+                .text_color(move || match feedback() {
+                    Feedback::Missing(_) => theme().destructive,
+                    Feedback::Hint(_) | Feedback::Target(_) => theme().muted_foreground,
+                });
+            let body = card(view().flex_1().size_full().flex_col().child(field).child(message));
+            if use_native_dialog_window() {
+                body.flex_1().size_full()
+            } else {
+                body.w(px(GOTO_DIALOG_WIDTH))
+            }
+        },
     )
 }
 
@@ -348,7 +471,8 @@ pub(crate) fn format_zoom_percent(percent: f32) -> String {
 
 /// Formats a live zoom percentage for the compact toolbar box (e.g. `"100%"`, `"125%"`).
 pub(crate) fn format_zoom_badge(percent: f32) -> String {
-    let rounded = percent.round().clamp(8.0, MAX_CUSTOM_ZOOM_PCT) as u32;
+    let safe = if percent.is_finite() { percent } else { 100.0 };
+    let rounded = safe.round().clamp(8.0, MAX_CUSTOM_ZOOM_PCT) as u32;
     format!("{rounded}%")
 }
 
@@ -570,5 +694,118 @@ mod tests {
             clamp_page_number_font_size(Some(f64::INFINITY)),
             DEFAULT_PAGE_NUMBER_FONT_SIZE
         );
+        assert_eq!(
+            clamp_page_number_font_size(Some(1e300)),
+            MAX_PAGE_NUMBER_FONT_SIZE
+        );
+        assert_eq!(
+            clamp_page_number_font_size(Some(-1e300)),
+            MIN_PAGE_NUMBER_FONT_SIZE
+        );
+    }
+
+    #[test]
+    fn page_number_format_parses_and_round_trips_settings() {
+        let mut settings = crate::settings::Settings::default();
+        assert_eq!(
+            PageNumberFormat::from_settings(&settings),
+            PageNumberFormat::Of
+        );
+        assert_eq!(PageNumberFormat::Of.setting_value(), None);
+        assert_eq!(PageNumberFormat::Slash.setting_value(), Some("slash"));
+        assert_eq!(
+            PageNumberFormat::parse(Some("slash")),
+            PageNumberFormat::Slash
+        );
+        assert_eq!(
+            PageNumberFormat::parse(Some("Slash")),
+            PageNumberFormat::Slash
+        );
+        assert_eq!(
+            PageNumberFormat::parse(Some("  SLASH  ")),
+            PageNumberFormat::Slash
+        );
+        assert_eq!(
+            PageNumberFormat::parse(Some("1/n")),
+            PageNumberFormat::Slash
+        );
+        assert_eq!(
+            PageNumberFormat::parse(Some("1/N")),
+            PageNumberFormat::Slash
+        );
+        assert_eq!(PageNumberFormat::parse(Some("of")), PageNumberFormat::Of);
+        assert_eq!(PageNumberFormat::parse(None), PageNumberFormat::Of);
+        assert_eq!(
+            crate::l10n::english_text(PageNumberFormat::Of.label_key()),
+            "1 of n"
+        );
+        assert_eq!(
+            crate::l10n::english_text(PageNumberFormat::Slash.label_key()),
+            "1/n"
+        );
+        assert_eq!(
+            crate::l10n::english_text("page.status_slash"),
+            "%{number}/%{count}"
+        );
+        assert_eq!(
+            crate::l10n::english_text("page.status_labelled_slash"),
+            "%{label} (%{number}/%{count})"
+        );
+
+        settings.set_text(PAGE_NUMBER_FORMAT, PageNumberFormat::Slash.setting_value());
+        assert_eq!(
+            PageNumberFormat::from_settings(&settings),
+            PageNumberFormat::Slash
+        );
+        settings.set_text(PAGE_NUMBER_FORMAT, PageNumberFormat::Of.setting_value());
+        assert_eq!(
+            PageNumberFormat::from_settings(&settings),
+            PageNumberFormat::Of
+        );
+    }
+
+    #[test]
+    fn describe_with_format_handles_numeric_and_custom_page_labels() {
+        #[nsh_core::prelude::component]
+        fn Probe() -> impl IntoElement {
+            nsh_core::i18n::set_locale(nsh_core::platform::Locale::parse("en"));
+
+            let plain = Pages::new(141, None);
+            assert_eq!(
+                describe_with_format(&plain, 56, PageNumberFormat::Of),
+                "57 of 141"
+            );
+            assert_eq!(
+                describe_with_format(&plain, 56, PageNumberFormat::Slash),
+                "57/141"
+            );
+
+            let mut labels: Vec<String> = (1..=141).map(|n| n.to_string()).collect();
+            labels[56] = "45".to_owned();
+            let labelled = Pages::new(141, Some(labels));
+            assert_eq!(
+                describe_with_format(&labelled, 56, PageNumberFormat::Of),
+                "45 (57 of 141)"
+            );
+            assert_eq!(
+                describe_with_format(&labelled, 56, PageNumberFormat::Slash),
+                "45 (57/141)"
+            );
+            assert_eq!(
+                describe_with_format(&labelled, 0, PageNumberFormat::Of),
+                "1 of 141"
+            );
+            assert_eq!(
+                describe_with_format(&labelled, 0, PageNumberFormat::Slash),
+                "1/141"
+            );
+            nsh_core::element::view()
+        }
+
+        let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(200.0), nsh_core::geometry::px(100.0));
+        let _app = nsh_testing::Headless::start(config).expect("headless runtime starts");
     }
 }

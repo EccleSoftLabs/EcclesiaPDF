@@ -237,6 +237,32 @@ pub type ex_system_font_lookup = ::core::option::Option<
 unsafe extern "C" {
     pub fn ex_set_system_font_lookup(lookup: ex_system_font_lookup);
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ex_jxl_result {
+    pub width: ::core::ffi::c_int,
+    pub height: ::core::ffi::c_int,
+    pub channels: ::core::ffi::c_int,
+    pub has_alpha: ::core::ffi::c_int,
+    pub premultiplied: ::core::ffi::c_int,
+    pub pixels: *mut ::core::ffi::c_uchar,
+    pub pixels_len: usize,
+    pub icc: *mut ::core::ffi::c_uchar,
+    pub icc_len: usize,
+}
+pub type ex_jxl_decoder = ::core::option::Option<
+    unsafe extern "C" fn(
+        data: *const ::core::ffi::c_uchar,
+        size: usize,
+        decode_pixels: ::core::ffi::c_int,
+        out: *mut ex_jxl_result,
+    ) -> ::core::ffi::c_int,
+>;
+pub type ex_jxl_free =
+    ::core::option::Option<unsafe extern "C" fn(res: *mut ex_jxl_result)>;
+unsafe extern "C" {
+    pub fn ex_set_jxl_decoder(decoder: ex_jxl_decoder, free_fn: ex_jxl_free);
+}
 unsafe extern "C" {
     pub fn ex_new_context(out: *mut *mut fz_context, err: *mut ex_error) -> ::core::ffi::c_int;
 }

@@ -550,7 +550,8 @@ where
         .trigger(content)
         .on_open(move || state.menu_open.set(true))
         .on_close(move || state.menu_open.set(false))
-        .popup_class("w-60 p-1 rounded-lg border border-border bg-popover shadow-lg");
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(240.0, 420.0));
     entry_menu(menu, state, id, run)
 }
 
@@ -689,14 +690,16 @@ fn color_menu() -> nsh_base::SubmenuElement {
             .flex_row()
             .items_center()
             .gap_3()
-            .h(px(32.0))
+            .min_h(px(32.0))
+            .py(px(5.0))
             .px_2()
             .rounded(px(6.0))
             .hover(|s| s.bg(move || theme().accent))
             .focus(|s| s.bg(move || theme().accent))
             .child(
                 text(label)
-                    .flex_1()
+                    .flex_auto()
+                    .min_w(px(0.0))
                     .text_size(px(13.0))
                     .text_color(move || theme().popover_foreground),
             )
@@ -715,6 +718,7 @@ fn swatch_entry(
     let dot = view()
         .w(px(12.0))
         .h(px(12.0))
+        .flex_shrink_0()
         .rounded(px(6.0))
         .border_1()
         .border_color(move || theme().border);
@@ -732,7 +736,8 @@ fn swatch_entry(
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(32.0))
+        .min_h(px(32.0))
+        .py(px(5.0))
         .px_2()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -740,7 +745,8 @@ fn swatch_entry(
         .child(dot)
         .child(
             text(commands::label(id))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -754,21 +760,24 @@ pub(crate) fn menu_entry(id: CommandId, select: impl Fn() + 'static) -> MenuItem
             | CommandId::Bookmark(crate::bookmarks::BookmarkAction::Delete)
             | CommandId::Canvas("deleteAnnotations")
     );
-    menu_item()
+    let shortcut = commands::shortcut_label(id);
+    let mut item = menu_item()
         .destructive(destructive)
         .on_select(select)
         .accessibility_label(commands::label_with_shortcut(id))
         .flex_row()
         .items_center()
-        .gap_3()
-        .h(px(32.0))
+        .gap(px(18.0))
+        .min_h(px(32.0))
+        .py(px(5.0))
         .px_2()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
         .child(
             text(commands::label(id))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || {
                     if destructive {
@@ -777,13 +786,19 @@ pub(crate) fn menu_entry(id: CommandId, select: impl Fn() + 'static) -> MenuItem
                         theme().popover_foreground
                     }
                 }),
-        )
-        .child(
-            text(commands::shortcut_label(id))
+        );
+    if !shortcut.is_empty() {
+        item = item.child(
+            text(shortcut)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .number_of_lines(1u32)
                 .text_size(px(12.0))
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground),
-        )
+        );
+    }
+    item
 }
 
 /// The inline rename bar pinned at the top of the outline panel while editing the title of entry `id` (B.2).
@@ -803,13 +818,20 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
             });
         }
     });
-    let done = move |keep: bool| {
+    let done = move |keep: bool, submitted: Option<String>| {
         if untracked(|| state.renaming.get()).as_deref() != Some(id.as_str()) {
             return;
         }
+        // Read the typed title BEFORE clearing `state.renaming`, because clearing `state.renaming`
+        // disposes `rename_bar`'s reactive owner and its local `typed` signal immediately.
+        let next_title = if keep {
+            submitted.unwrap_or_else(|| untracked(|| typed.get()))
+        } else {
+            String::new()
+        };
         state.renaming.set(None);
         if keep {
-            state.rename_to(&id, &untracked(|| typed.get()));
+            state.rename_to(&id, &next_title);
         }
     };
     let in_fields = KeyOptions {
@@ -817,7 +839,7 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
         ..KeyOptions::default()
     };
     let cancel_key = done.clone();
-    on_key_with("escape", in_fields, move |_| cancel_key(false));
+    on_key_with("escape", in_fields, move |_| cancel_key(false, None));
     let submit = done.clone();
     let save_btn = done.clone();
     let cancel_btn = done;
@@ -825,7 +847,7 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
         .element_ref(&field_ref)
         .value(move || typed.get())
         .on_change(move |text: &str| typed.set(text.to_owned()))
-        .on_submit(move |_: &str| submit(true))
+        .on_submit(move |text: &str| submit(true, Some(text.to_owned())))
         .label(t!("outline.title"))
         .auto_focus(true)
         .selected_range((0, selected))
@@ -841,7 +863,7 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
         .caret_color(move || color(theme().foreground));
     let cancel = button()
         .accessibility_label(t!("bookmark.cancel"))
-        .on_press(move || cancel_btn(false))
+        .on_press(move || cancel_btn(false, None))
         .h(px(26.0))
         .px_3()
         .rounded(px(6.0))
@@ -859,7 +881,7 @@ fn rename_bar(state: OutlineState, id: String) -> impl IntoElement {
         );
     let save = button()
         .accessibility_label(t!("bookmark.save"))
-        .on_press(move || save_btn(true))
+        .on_press(move || save_btn(true, None))
         .h(px(26.0))
         .px_3()
         .rounded(px(6.0))

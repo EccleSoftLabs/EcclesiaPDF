@@ -69,6 +69,14 @@ impl<H: Host> PageCanvas<H> {
             "reflowFontSize" => {
                 self.set_reflow_font_size(value.and_then(JsonValue::as_f64).map(|size| size as f32))
             }
+            "reflowPageSize" => {
+                let parsed = value.and_then(|val| {
+                    let w = val.get("width").and_then(JsonValue::as_f64)? as f32;
+                    let h = val.get("height").and_then(JsonValue::as_f64)? as f32;
+                    Some((w, h))
+                });
+                self.set_reflow_page_size(parsed);
+            }
             "reflowStyle" => {
                 let style = value.map_or_else(ReflowStyle::default, |val| ReflowStyle {
                     use_document_css: val

@@ -289,7 +289,7 @@ pub(crate) fn attachments_dialog(state: AttachmentState) -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().popover_foreground),
                 )
-                .child(scroll().max_h(px(360.0)).child(rows))
+                .child(crate::scroll_bar::popup_scroll(rows).max_h(px(360.0)))
                 .child(footer);
             list_dialog(t!("attachments.title"), close, card(content))
         },

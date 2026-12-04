@@ -192,6 +192,7 @@ impl Workspaces {
     pub(crate) fn close(self) {
         self.panes.windows().dock_all(self.panes);
         for pane in self.panes.slots() {
+            crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
             pane.editing.save_now();
         }
         self.keeper.save_now();
@@ -533,7 +534,12 @@ impl Workspaces {
             };
             let tabs = match tabs_go {
                 ClosingTabs::Move => self.panes.take_every_tab(),
-                ClosingTabs::Close => Vec::new(),
+                ClosingTabs::Close => {
+                    for pane in self.panes.slots() {
+                        crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
+                    }
+                    Vec::new()
+                }
             };
             self.switch(to);
             self.panes.active().tabs.adopt(tabs);

@@ -1079,74 +1079,77 @@ pub(crate) fn dictionary_dialog(state: StudyState) -> impl IntoElement {
                     lookup_word,
                 )),
         )
-        .child(scroll().max_h(px(280.0)).child(dynamic(move || {
-            let list = results.get();
-            if list.is_empty() {
-                return view().child(
-                    text(move || t!("study.dict.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            list.into_iter().fold(view().gap_2(), |col, meaning| {
-                let hw = meaning.headword.clone();
-                let def = meaning_text(std::slice::from_ref(&meaning));
-                let def_save = def.clone();
-                col.child(
-                    view()
-                        .p_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    text(hw.clone())
-                                        .flex_1()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().popover_foreground),
-                                )
-                                .child(action_button(
-                                    "study.dict.save_vocab",
-                                    Tone::Plain,
-                                    move || {
-                                        let _ = state.vocabulary.with(|v| {
-                                            v.add(
-                                                NewVocabularyWord {
-                                                    word: &hw,
-                                                    definition: &def_save,
-                                                    dictionary_id: "offline",
-                                                    ..NewVocabularyWord::default()
-                                                },
-                                                now_secs(),
-                                            )
-                                        });
-                                        if let Some(store) = library::store() {
-                                            let snapshot = state.vocabulary.with(|v| v.clone());
-                                            let _ = store.write(move |tx| {
-                                                snapshot.save_to_store(tx).map_err(|e| {
-                                                    ecclesia_store::Error::Io(
-                                                        std::io::Error::other(e.to_string()),
-                                                    )
-                                                })
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let list = results.get();
+                if list.is_empty() {
+                    return view().child(
+                        text(move || t!("study.dict.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                list.into_iter().fold(view().gap_2(), |col, meaning| {
+                    let hw = meaning.headword.clone();
+                    let def = meaning_text(std::slice::from_ref(&meaning));
+                    let def_save = def.clone();
+                    col.child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text(hw.clone())
+                                            .flex_1()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().popover_foreground),
+                                    )
+                                    .child(action_button(
+                                        "study.dict.save_vocab",
+                                        Tone::Plain,
+                                        move || {
+                                            let _ = state.vocabulary.with(|v| {
+                                                v.add(
+                                                    NewVocabularyWord {
+                                                        word: &hw,
+                                                        definition: &def_save,
+                                                        dictionary_id: "offline",
+                                                        ..NewVocabularyWord::default()
+                                                    },
+                                                    now_secs(),
+                                                )
                                             });
-                                        }
-                                    },
-                                )),
-                        )
-                        .child(
-                            text(def)
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-            })
-        })))
+                                            if let Some(store) = library::store() {
+                                                let snapshot = state.vocabulary.with(|v| v.clone());
+                                                let _ = store.write(move |tx| {
+                                                    snapshot.save_to_store(tx).map_err(|e| {
+                                                        ecclesia_store::Error::Io(
+                                                            std::io::Error::other(e.to_string()),
+                                                        )
+                                                    })
+                                                });
+                                            }
+                                        },
+                                    )),
+                            )
+                            .child(
+                                text(def)
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                })
+            }))
+            .max_h(px(280.0)),
+        )
         .child(view().flex_row().justify_end().child(action_button(
             "ink_tools.done",
             Tone::Plain,

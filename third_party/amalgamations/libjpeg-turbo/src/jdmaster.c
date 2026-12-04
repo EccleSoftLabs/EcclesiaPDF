@@ -586,7 +586,7 @@ master_selection(j_decompress_ptr cinfo)
 
     if (cinfo->enable_1pass_quant) {
 #ifdef QUANT_1PASS_SUPPORTED
-      /* SumatraPDF: 8-bit only (no 12/16-bit precision wrappers linked). */
+      /* EcclesiaPDF: 8-bit build (no 12/16-bit precision wrappers linked). */
       if (cinfo->data_precision == 8)
         jinit_1pass_quantizer(cinfo);
       else

@@ -616,7 +616,8 @@ fn workspace_dropdown_row(
 
     context_menu()
         .trigger(row)
-        .popup_class("w-52 p-1 rounded-xl border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS_XL)
+        .popup_style(crate::shell::app_menu::menu_popup_style(216.0, 380.0))
         .child(
             ws_menu_item(t!("workspace.menu.open_new_window"), move || {
                 close();
@@ -656,7 +657,8 @@ fn ws_menu_item(label: String, select: impl Fn() + 'static) -> MenuItemElement {
         .accessibility_label(label.clone())
         .flex_row()
         .items_center()
-        .h(px(32.0))
+        .min_h(px(32.0))
+        .py(px(5.0))
         .px_3()
         .rounded(px(7.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -664,7 +666,8 @@ fn ws_menu_item(label: String, select: impl Fn() + 'static) -> MenuItemElement {
         .disabled_style(|s| s.opacity(0.45))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -783,101 +786,148 @@ fn row_name(workspace: &Workspace) -> String {
 }
 
 /// Workspace `id`'s edit dialog (W.3): name, icon and colour, which apply as they are made; its place in the
-/// list; and Delete.
+/// list; and Delete. Resizable from all edges and draggable from the title bar or empty dialog areas.
 fn edit_dialog(workspaces: Workspaces, id: WorkspaceId) -> impl IntoElement {
     let close = move || workspaces.set_dialog(None);
-    let start = untracked(|| workspaces.workspace(id)).map_or_else(Look::default, |w| Look {
-        name: w.name,
-        icon: w.icon,
-        color: w.color,
-    });
-    let look = signal(start);
-    let change = move |f: &dyn Fn(&mut Look)| {
-        look.update(|look| f(look));
-        workspaces.restyle_id(id, look.get_untracked());
-    };
-    let name = input()
-        .value(move || look.with(|look| look.name.clone()))
-        .on_change(move |text: &str| change(&|look| look.name = text.to_owned()))
-        .on_submit(move |_: &str| close())
-        .placeholder(t!("workspace.default_name"))
-        .label(t!("workspace.name"))
-        .auto_focus(true)
-        .h(px(36.0))
-        .px_3()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().input)
-        .focus(|s| s.border_color(move || theme().ring))
-        .bg(move || theme().background)
-        .text_size(px(14.0))
-        .text_color(move || theme().foreground)
-        .placeholder_color(move || color(theme().muted_foreground))
-        .caret_color(move || color(theme().foreground));
-    let icons = ICONS
-        .into_iter()
-        .fold(view().flex_row().gap_1(), |row, icon| {
-            row.child(icon_button(
-                icon,
-                move || look.with(|look| look.icon.as_deref() == Some(icon)),
-                move || {
-                    change(&|look| {
-                        look.icon = (look.icon.as_deref() != Some(icon)).then(|| icon.to_owned());
-                    });
+    let scale = untracked(font_scale).clamp(1.0, 2.0);
+    let default_size = size(
+        px((460.0 * scale).clamp(440.0, 760.0)),
+        px((310.0 * scale).clamp(290.0, 560.0)),
+    );
+    let min_size = size(px(360.0), px(250.0));
+    let max_size = size(px(960.0), px(720.0));
+
+    crate::list_dialog::resizable_anchored_dialog(
+        t!("workspace.edit_title"),
+        default_size,
+        min_size,
+        max_size,
+        None,
+        DialogPlacement::Centered { top: px(72.0) },
+        close,
+        move || {
+            let start = untracked(|| workspaces.workspace(id)).map_or_else(Look::default, |w| Look {
+                name: w.name,
+                icon: w.icon,
+                color: w.color,
+            });
+            let look = signal(start);
+            let change = move |f: &dyn Fn(&mut Look)| {
+                look.update(|look| f(look));
+                workspaces.restyle_id(id, look.get_untracked());
+            };
+            let name = view().window_drag(false).w_full().min_w(px(0.0)).child(
+                input()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .value(move || look.with(|look| look.name.clone()))
+                    .on_change(move |text: &str| change(&|look| look.name = text.to_owned()))
+                    .on_submit(move |_: &str| close())
+                    .placeholder(t!("workspace.default_name"))
+                    .label(t!("workspace.name"))
+                    .auto_focus(true)
+                    .min_h(px(36.0))
+                    .px_3()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().input)
+                    .focus(|s| s.border_color(move || theme().ring))
+                    .bg(move || theme().background)
+                    .text_size(px(14.0))
+                    .text_color(move || theme().foreground)
+                    .placeholder_color(move || color(theme().muted_foreground))
+                    .caret_color(move || color(theme().foreground)),
+            );
+            let icons = ICONS.into_iter().fold(
+                view().window_drag(false).flex_row().flex_wrap().gap_1(),
+                |row, icon| {
+                    row.child(icon_button(
+                        icon,
+                        move || look.with(|look| look.icon.as_deref() == Some(icon)),
+                        move || {
+                            change(&|look| {
+                                look.icon =
+                                    (look.icon.as_deref() != Some(icon)).then(|| icon.to_owned());
+                            });
+                        },
+                    ))
                 },
-            ))
-        });
-    let swatches = GroupColor::ALL
-        .into_iter()
-        .fold(view().flex_row().gap_2(), |row, swatch| {
-            row.child(swatch_button(
-                swatch,
-                move || look.with(|look| look.color.as_deref() == Some(swatch.id())),
-                move || change(&|look| look.color = Some(swatch.id().to_owned())),
-            ))
-        });
-    let deletable = untracked(|| workspaces.list().len() > 1 && !workspaces.in_other_window(id));
-    let form = view()
-        .w(px(360.0))
-        .p_4()
-        .gap_3()
-        .child(heading(t!("workspace.edit_title")))
-        .child(name)
-        .child(caption("workspace.icon"))
-        .child(icons)
-        .child(caption("workspace.color"))
-        .child(swatches)
-        .child(view().h(px(1.0)).bg(move || theme().border))
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .child(action_button(
-                    "workspace.move_earlier",
-                    Tone::Plain,
-                    move || {
-                        workspaces.shift_id(id, Step::Previous);
-                    },
-                ))
-                .child(action_button(
-                    "workspace.move_later",
-                    Tone::Plain,
-                    move || {
-                        workspaces.shift_id(id, Step::Next);
-                    },
-                ))
-                .child(view().flex_1())
-                .child(when(
-                    move || deletable,
-                    move || {
-                        action_button("workspace.delete", Tone::Destructive, move || {
-                            workspaces.set_dialog(Some(Dialog::Delete(id)));
-                        })
-                    },
-                ))
-                .child(action_button("workspace.done", Tone::Plain, close)),
-        );
-    list_dialog(t!("workspace.edit_title"), close, card(form))
+            );
+            let swatches = GroupColor::ALL.into_iter().fold(
+                view().window_drag(false).flex_row().flex_wrap().gap_2(),
+                |row, swatch| {
+                    row.child(swatch_button(
+                        swatch,
+                        move || look.with(|look| look.color.as_deref() == Some(swatch.id())),
+                        move || change(&|look| look.color = Some(swatch.id().to_owned())),
+                    ))
+                },
+            );
+            let deletable =
+                untracked(|| workspaces.list().len() > 1 && !workspaces.in_other_window(id));
+            let form = view()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .window_drag(true)
+                .p_4()
+                .gap_3()
+                .child(heading(t!("workspace.edit_title")))
+                .child(name)
+                .child(caption("workspace.icon"))
+                .child(icons)
+                .child(caption("workspace.color"))
+                .child(swatches)
+                .child(view().flex_1().min_h(px(4.0)))
+                .child(view().h(px(1.0)).w_full().bg(move || theme().border))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            view().window_drag(false).child(action_button(
+                                "workspace.move_earlier",
+                                Tone::Plain,
+                                move || {
+                                    workspaces.shift_id(id, Step::Previous);
+                                },
+                            )),
+                        )
+                        .child(
+                            view().window_drag(false).child(action_button(
+                                "workspace.move_later",
+                                Tone::Plain,
+                                move || {
+                                    workspaces.shift_id(id, Step::Next);
+                                },
+                            )),
+                        )
+                        .child(view().flex_1().min_w(px(8.0)))
+                        .child(when(
+                            move || deletable,
+                            move || {
+                                view().window_drag(false).child(action_button(
+                                    "workspace.delete",
+                                    Tone::Destructive,
+                                    move || {
+                                        workspaces.set_dialog(Some(Dialog::Delete(id)));
+                                    },
+                                ))
+                            },
+                        ))
+                        .child(view().window_drag(false).child(action_button(
+                            "workspace.done",
+                            Tone::Plain,
+                            close,
+                        ))),
+                );
+            card(form)
+        },
+    )
 }
 
 /// "Delete this workspace?": its tabs move to the workspace before it, or close.

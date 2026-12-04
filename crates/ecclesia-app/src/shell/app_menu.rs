@@ -187,6 +187,7 @@ pub(crate) fn submenu_arrow_right() -> impl IntoElement {
     image(triangle_right_src())
         .w(px(10.5))
         .h(px(14.0))
+        .flex_shrink_0()
         .object_fit(ResizeMode::Contain)
         .tint_color(move || theme().popover_foreground)
 }
@@ -196,6 +197,7 @@ pub(crate) fn submenu_arrow_left() -> impl IntoElement {
     image(triangle_left_src())
         .w(px(10.5))
         .h(px(14.0))
+        .flex_shrink_0()
         .object_fit(ResizeMode::Contain)
         .tint_color(move || theme().popover_foreground)
 }
@@ -267,20 +269,55 @@ pub(crate) fn close_x_button(
         }))
 }
 
+/// Shared popup surface classes for cascading menus and context menus. Width is auto-sized and
+/// bounded via [`menu_popup_style`] so labels and shortcuts fit cleanly without clipping.
+pub(crate) const MENU_POPUP_CLASS: &str =
+    "p-1 rounded-lg border border-border bg-popover shadow-lg";
+
+/// Rounded-xl variant of [`MENU_POPUP_CLASS`] used by workspace and tab-list overflow menus.
+pub(crate) const MENU_POPUP_CLASS_XL: &str =
+    "p-1 rounded-xl border border-border bg-popover shadow-lg";
+
+/// Builds a reactive popup style modifier with font-scaled `min_w` and `max_w` bounds so menus
+/// and cascading submenus fit long labels and shortcuts on a single line across UI font sizes
+/// while still wrapping safely inside the viewport.
+pub(crate) fn menu_popup_style(
+    base_min_w: f32,
+    base_max_w: f32,
+) -> impl FnOnce(nsh_core::element::StyleRefinement) -> nsh_core::element::StyleRefinement {
+    let bounds = move || {
+        let scale = font_scale().clamp(1.0, 2.0);
+        let win_w = window().width.0;
+        let max_avail = if win_w > 64.0 {
+            (win_w - 32.0).max(base_min_w)
+        } else {
+            f32::INFINITY
+        };
+        let min_w = (base_min_w * scale).min(max_avail);
+        let max_w = (base_max_w * scale).min(max_avail).max(min_w);
+        (min_w, max_w)
+    };
+    move |s: nsh_core::element::StyleRefinement| {
+        s.min_w(move || px(bounds().0))
+            .max_w(move || px(bounds().1))
+    }
+}
+
 fn command_item(
     id: CommandId,
     run: impl Fn(CommandId) + Copy + 'static,
     has_document: impl Fn() -> bool + Copy + 'static,
 ) -> MenuItemElement {
     let shortcut = commands::shortcut_label(id);
-    menu_item()
+    let mut item = menu_item()
         .on_select(move || run(id))
         .disabled(move || !id.is_available(has_document()))
         .accessibility_label(commands::label_with_shortcut(id))
         .flex_row()
         .items_center()
-        .gap_4()
-        .h(px(30.0))
+        .gap(px(18.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -288,16 +325,23 @@ fn command_item(
         .disabled_style(|s| s.opacity(0.45))
         .child(
             text(commands::label(id))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
-        )
-        .child(
+        );
+    if !shortcut.is_empty() {
+        item = item.child(
             text(shortcut)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .number_of_lines(1u32)
                 .text_size(px(12.0))
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground),
-        )
+        );
+    }
+    item
 }
 
 fn action_item(label: String, select: impl Fn() + 'static) -> MenuItemElement {
@@ -306,15 +350,17 @@ fn action_item(label: String, select: impl Fn() + 'static) -> MenuItemElement {
         .accessibility_label(label.clone())
         .flex_row()
         .items_center()
-        .gap_4()
-        .h(px(30.0))
+        .gap(px(18.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -336,14 +382,16 @@ fn menu_row(label: String, arrow: SubmenuArrow) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -457,11 +505,13 @@ pub(crate) fn app_menu_button(
     ];
 
     menu()
+        .open(move || Some(open.get()))
         .align(Align::Start)
         .offset(px(4.0))
         .on_open(move || open.set(true))
         .on_close(move || open.set(false))
-        .popup_class("w-60 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(MENU_POPUP_CLASS)
+        .popup_style(menu_popup_style(220.0, 420.0))
         .trigger(
             view()
                 .label(t!("app_menu.label"))

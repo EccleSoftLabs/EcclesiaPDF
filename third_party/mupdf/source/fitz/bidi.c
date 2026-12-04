@@ -684,7 +684,7 @@ classify_quoted_blocks(const uint32_t *text,
  * given text. Also determines the base level and returns it in
  * *baseDir if *baseDir does not initially contain a valid direction.
  */
-/* SumatraPDF: without these types, all of the text at base level 0 resolves to level 0 */
+/* EcclesiaPDF: without these types, all of the text at base level 0 resolves to level 0 */
 static int
 has_rtl_or_explicit_types(const fz_bidi_chartype *types, size_t len)
 {

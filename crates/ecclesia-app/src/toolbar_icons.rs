@@ -1,6 +1,6 @@
-//! Switchable SVG icon packs (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`),
-//! toolbar display style (`Icons only`, `Icons and text`, `Text only`), and styled hover tooltips
-//! for the mode bar and toolbar customizer.
+//! Switchable SVG icon packs (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`,
+//! `Cupertino`, `Cupertino Filled`), toolbar display style (`Icons only`, `Icons and text`,
+//! `Text only`), and styled hover tooltips for the mode bar and toolbar customizer.
 
 #[path = "toolbar_icons_data.rs"]
 mod data;
@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 use crate::commands::{COMMANDS, CommandId};
 use crate::settings::Live;
 
-/// `toolbar_icon_pack` in `settings.toml`: which of the 6 icon packs the toolbar uses (absent: Default).
+/// `toolbar_icon_pack` in `settings.toml`: which of the 8 icon packs the toolbar uses (absent: Default).
 pub(crate) const TOOLBAR_ICON_PACK: &str = "toolbar_icon_pack";
 /// `toolbar_display_style` in `settings.toml`: `icons_only` (default), `icons_and_text`, or `text_only`.
 pub(crate) const TOOLBAR_DISPLAY_STYLE: &str = "toolbar_display_style";
@@ -32,7 +32,7 @@ pub(crate) const DEFAULT_SIDEBAR_ICON_SIZE_PX: f64 = 24.0;
 pub(crate) const MIN_SIDEBAR_ICON_SIZE_PX: f64 = 14.0;
 pub(crate) const MAX_SIDEBAR_ICON_SIZE_PX: f64 = 36.0;
 
-/// The 6 user-switchable toolbar icon packs (Packs A–F).
+/// The 8 user-switchable toolbar icon packs (Packs A-H, including Cupertino outline & filled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum IconPack {
     #[default]
@@ -42,16 +42,20 @@ pub(crate) enum IconPack {
     Clean,
     Classic,
     Modern,
+    Cupertino,
+    CupertinoFilled,
 }
 
 impl IconPack {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Default,
         Self::DuoTone,
         Self::Crisp,
         Self::Clean,
         Self::Classic,
         Self::Modern,
+        Self::Cupertino,
+        Self::CupertinoFilled,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -62,6 +66,8 @@ impl IconPack {
             Self::Clean => 3,
             Self::Classic => 4,
             Self::Modern => 5,
+            Self::Cupertino => 6,
+            Self::CupertinoFilled => 7,
         }
     }
 
@@ -73,6 +79,8 @@ impl IconPack {
             Self::Clean => "clean",
             Self::Classic => "classic",
             Self::Modern => "modern",
+            Self::Cupertino => "cupertino",
+            Self::CupertinoFilled => "cupertino_filled",
         }
     }
 
@@ -84,6 +92,8 @@ impl IconPack {
             "clean" | "d" => Some(Self::Clean),
             "classic" | "e" => Some(Self::Classic),
             "modern" | "f" => Some(Self::Modern),
+            "cupertino" | "g" => Some(Self::Cupertino),
+            "cupertino_filled" | "cupertino-filled" | "h" => Some(Self::CupertinoFilled),
             _ => None,
         }
     }
@@ -96,6 +106,8 @@ impl IconPack {
             Self::Clean => "toolbar.pack.clean",
             Self::Classic => "toolbar.pack.classic",
             Self::Modern => "toolbar.pack.modern",
+            Self::Cupertino => "toolbar.pack.cupertino",
+            Self::CupertinoFilled => "toolbar.pack.cupertino_filled",
         }
     }
 }
@@ -228,6 +240,7 @@ pub(crate) const fn mode_icon_key(mode: Mode) -> &'static str {
         Mode::Write => "mode.write",
         Mode::Study => "mode.study",
         Mode::Present => "mode.present",
+        Mode::Markdown => "mode.markdown",
     }
 }
 
@@ -325,7 +338,7 @@ mod tests {
 
     #[test]
     fn all_six_packs_cover_every_toolbar_item_with_valid_static_svgs() {
-        assert_eq!(data::ALL_IDS.len(), 166);
+        assert_eq!(data::ALL_IDS.len(), 186);
         for pack in IconPack::ALL {
             for &id in data::ALL_IDS {
                 let idx = data::lookup(pack.index(), id)
@@ -354,6 +367,11 @@ mod tests {
         }
         assert_eq!(IconPack::from_id("A"), Some(IconPack::Default));
         assert_eq!(IconPack::from_id("f"), Some(IconPack::Modern));
+        assert_eq!(IconPack::from_id("cupertino"), Some(IconPack::Cupertino));
+        assert_eq!(
+            IconPack::from_id("cupertino_filled"),
+            Some(IconPack::CupertinoFilled)
+        );
 
         for style in ToolbarDisplayStyle::ALL {
             assert_eq!(ToolbarDisplayStyle::from_id(style.id()), Some(style));

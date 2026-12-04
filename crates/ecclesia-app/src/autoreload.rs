@@ -229,6 +229,8 @@ impl AutoReloadState {
     }
 
     fn on_shown_changed(self, shown: Option<&Path>) {
+        // Native Markdown tabs manage their own buffer and reload lifecycle; skip PDF watcher state.
+        let shown = shown.filter(|path| !ecclesia_core::markdown_pdf::is_markdown_path(path));
         let resolved = shown.map(crate::expdf::resolve_open_path);
         let changed = self.watch.with(|watch| {
             if watch.path == resolved {
@@ -261,6 +263,18 @@ impl AutoReloadState {
         let Some(shown) = untracked(|| self.tabs.shown_path()) else {
             return;
         };
+        if ecclesia_core::markdown_pdf::is_markdown_path(&shown) {
+            if self.prompt.with_untracked(Option::is_some) {
+                self.prompt.set(None);
+            }
+            self.watch.with(|watch| {
+                watch.path = None;
+                watch.baseline = None;
+                watch.pending = None;
+                watch.retries = 0;
+            });
+            return;
+        }
         let resolved = crate::expdf::resolve_open_path(&shown);
         if self.watch.with(|watch| watch.reloading) {
             return;

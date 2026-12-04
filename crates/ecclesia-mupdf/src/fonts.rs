@@ -1,9 +1,8 @@
 //! MuPDF's built-in fonts, for documents that don't embed theirs.
 //!
-//! SumatraPDF's `noto_sumatra.c` asks a loader for each font by file name. Like upstream SumatraPDF
-//! (`cmd/pack-embedded-prebuild.cmd`), we ship the base-14 fonts (URW) and Charis SIL in the binary, about 800 KB;
-//! every other font in MuPDF's table (Noto, CJK) is left to a download pack (D8), so the loader returns nothing for
-//! it and MuPDF falls back.
+//! EcclesiaPDF's `csrc/ecclesia/builtin_fonts.c` asks this loader for each font by file name. We ship the base-14
+//! fonts (URW) and Charis SIL in the binary, about 800 KB; every other font in MuPDF's table (Noto, CJK) is left to a
+//! download pack (D8), so the loader returns nothing for it and MuPDF falls back to system fonts.
 
 use core::ffi::{CStr, c_char, c_int, c_uchar};
 use core::ptr;
@@ -59,17 +58,25 @@ fn find(file_name: &[u8]) -> Option<&'static [u8]> {
 ///
 /// # Safety
 ///
-/// `file_name` is a NUL-terminated string and `size` a valid pointer, as MuPDF guarantees.
+/// `file_name` must be null or a valid NUL-terminated string, and `size` must be null or a valid writable pointer.
 pub(crate) unsafe extern "C" fn load(file_name: *const c_char, size: *mut c_int) -> *const c_uchar {
-    // SAFETY: MuPDF passes a NUL-terminated file name.
-    let name = unsafe { CStr::from_ptr(file_name) };
-    let Some(data) = find(name.to_bytes()) else {
+    if file_name.is_null() || size.is_null() {
         return ptr::null();
-    };
-    let len = c_int::try_from(data.len()).expect("built-in fonts are far smaller than 2 GB");
-    // SAFETY: MuPDF passes a valid out-pointer.
-    unsafe { size.write(len) };
-    data.as_ptr()
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: `file_name` is non-null and NUL-terminated per caller contract.
+        let name = unsafe { CStr::from_ptr(file_name) };
+        let Some(data) = find(name.to_bytes()) else {
+            return ptr::null();
+        };
+        let Ok(len) = c_int::try_from(data.len()) else {
+            return ptr::null();
+        };
+        // SAFETY: `size` is non-null and writable per caller contract.
+        unsafe { size.write(len) };
+        data.as_ptr()
+    })
+    .unwrap_or(ptr::null())
 }
 
 #[cfg(test)]

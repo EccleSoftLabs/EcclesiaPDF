@@ -34,6 +34,10 @@ pub enum TriangleDirection {
     Up,
     /// Pointing downward (bottom of a vertical scrollbar).
     Down,
+    /// Pointing left (start of a horizontal scrollbar).
+    Left,
+    /// Pointing right (end of a horizontal scrollbar).
+    Right,
 }
 
 /// How a mouse wheel event over the reference hover popover should act.

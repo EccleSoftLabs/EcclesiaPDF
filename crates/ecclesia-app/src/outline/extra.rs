@@ -163,68 +163,71 @@ pub(crate) fn generate_outline_dialog(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(scroll().max_h(px(280.0)).child(dynamic(move || {
-            let Some(tree) = preview.get() else {
-                return view().p_3().child(
-                    text(move || t!("outline.generate.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            };
-            if tree.roots.is_empty() {
-                return view().p_3().child(
-                    text(move || t!("outline.generate.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            tree.roots
-                .into_iter()
-                .enumerate()
-                .fold(view().gap_1(), |col, (idx, node)| {
-                    let label = format!(
-                        "{} (p. {})",
-                        node.entry.title,
-                        node.entry.page.map_or(0, |p| p + 1)
+        .child(
+            crate::scroll_bar::popup_scroll(dynamic(move || {
+                let Some(tree) = preview.get() else {
+                    return view().p_3().child(
+                        text(move || t!("outline.generate.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
                     );
-                    let keep = node.decision == NodeDecision::Accept;
-                    col.child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(segment_of(
-                                move || {
-                                    if keep {
-                                        t!("outline.generate.keep")
-                                    } else {
-                                        t!("outline.generate.skip")
-                                    }
-                                },
-                                move || keep,
-                                move || {
-                                    preview.update(|maybe| {
-                                        if let Some(t) = maybe.as_mut()
-                                            && let Some(n) = t.roots.get_mut(idx)
-                                        {
-                                            n.decision = if n.decision == NodeDecision::Accept {
-                                                NodeDecision::Discard
-                                            } else {
-                                                NodeDecision::Accept
-                                            };
+                };
+                if tree.roots.is_empty() {
+                    return view().p_3().child(
+                        text(move || t!("outline.generate.empty"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                tree.roots
+                    .into_iter()
+                    .enumerate()
+                    .fold(view().gap_1(), |col, (idx, node)| {
+                        let label = format!(
+                            "{} (p. {})",
+                            node.entry.title,
+                            node.entry.page.map_or(0, |p| p + 1)
+                        );
+                        let keep = node.decision == NodeDecision::Accept;
+                        col.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(segment_of(
+                                    move || {
+                                        if keep {
+                                            t!("outline.generate.keep")
+                                        } else {
+                                            t!("outline.generate.skip")
                                         }
-                                    });
-                                },
-                            ))
-                            .child(
-                                text(label)
-                                    .flex_1()
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
-                            ),
-                    )
-                })
-        })))
+                                    },
+                                    move || keep,
+                                    move || {
+                                        preview.update(|maybe| {
+                                            if let Some(t) = maybe.as_mut()
+                                                && let Some(n) = t.roots.get_mut(idx)
+                                            {
+                                                n.decision = if n.decision == NodeDecision::Accept {
+                                                    NodeDecision::Discard
+                                                } else {
+                                                    NodeDecision::Accept
+                                                };
+                                            }
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    text(label)
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                    })
+            }))
+            .max_h(px(280.0)),
+        )
         .child(dynamic(move || {
             let msg = status.get();
             if msg.is_empty() {

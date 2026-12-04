@@ -29,13 +29,14 @@ pub(crate) struct Hues {
 }
 
 /// The mode accents (plan §10.2), what is drawn on them, and their hues: read blue, annotate amber, write violet,
-/// study green, present coral.
-pub(crate) const MODES: [(&str, &str, f32); 5] = [
+/// study green, present coral, markdown cyan.
+pub(crate) const MODES: [(&str, &str, f32); 6] = [
     ("mode-read", "mode-read-foreground", 255.0),
     ("mode-annotate", "mode-annotate-foreground", 70.0),
     ("mode-write", "mode-write-foreground", 295.0),
     ("mode-study", "mode-study-foreground", 150.0),
     ("mode-present", "mode-present-foreground", 30.0),
+    ("mode-markdown", "mode-markdown-foreground", 225.0),
 ];
 
 /// Colours that are the same in every theme and appearance: the default highlighter and pen colours (plan §10.3's

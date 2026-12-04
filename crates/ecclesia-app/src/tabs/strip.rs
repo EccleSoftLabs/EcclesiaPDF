@@ -94,7 +94,7 @@ const UNSAVED_PENCIL_SVG: &[u8] =
 const UNSAVED_MODIFIED_PAGE_SVG: &[u8] =
     include_bytes!("../../assets/icons/tango/tango-unsaved-modified-page.svg");
 
-pub(crate) fn home_icon_src() -> String {
+pub(crate) fn home_icon_src() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
         format!(
@@ -102,7 +102,7 @@ pub(crate) fn home_icon_src() -> String {
             base64::engine::general_purpose::STANDARD.encode(HOME_ICON_SVG)
         )
     })
-    .clone()
+    .as_str()
 }
 
 /// Cached full-color base64 SVG data URI for the chosen Tango-style unsaved-annotation tab badge.
@@ -135,6 +135,7 @@ struct TabStripCx {
     panes: Panes,
     home_open: Signal<bool>,
     editing: Editing,
+    markdown: crate::markdown_view::MarkdownState,
     workspaces: Workspaces,
     drag: Signal<Option<TabDrag>>,
     strip_items: Memo<(Vec<Item>, usize)>,
@@ -147,6 +148,7 @@ pub(crate) fn tab_strip(
     panes: Panes,
     home_open: Signal<bool>,
     editing: Editing,
+    markdown: crate::markdown_view::MarkdownState,
     workspaces: Workspaces,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
@@ -159,6 +161,7 @@ pub(crate) fn tab_strip(
         panes,
         home_open,
         editing,
+        markdown,
         workspaces,
         drag,
         strip_items: strip,
@@ -492,8 +495,8 @@ fn group_chip(state: TabState, id: GroupId) -> impl IntoElement {
         .child(chip)
 }
 
-/// One tab: Vivaldi rounded pill (default) or Chrome browser tab, sized by `tab_min_width_px` and `tab_height_px`,
-/// with drag-to-reorder and a full SumatraPDF Enhanced right-click context menu.
+/// One tab: pill or browser-tab style sized by `tab_min_width_px` and `tab_height_px`, with
+/// drag-to-reorder and a full right-click context menu.
 fn tab_view(
     cx: TabStripCx,
     id: TabId,
@@ -504,6 +507,7 @@ fn tab_view(
         panes,
         home_open,
         editing,
+        markdown,
         workspaces,
         drag,
         strip_items,
@@ -528,6 +532,34 @@ fn tab_view(
     let shown = move || {
         !home_open.get() && state.tabs.with(|tabs| tabs.active().map(|tab| tab.id)) == Some(id)
     };
+    // Memoize only the geometry-affecting keys for the active tab so unrelated mutations (dirty
+    // state, multi-select, color/group edits, unrelated settings) never yank horizontal scroll.
+    let reveal_key = computed(move || {
+        if !shown() {
+            return None;
+        }
+        let (pos, pinned_before) = state.tabs.with(|tabs| {
+            let all = tabs.all();
+            let pos = all.iter().position(|t| t.id == id);
+            let pinned_before = pos.map_or(0, |p| all[..p].iter().filter(|t| t.pinned).count());
+            (pos, pinned_before)
+        });
+        Some((pos, pinned_before, min_tab_px().to_bits(), tab_style()))
+    });
+    let tab_ref = element_ref();
+    effect(move || {
+        if reveal_key.get().is_some() && drag.get_untracked().is_none() {
+            // Defer until after render/layout commit so newly mounted or reordered tabs have final
+            // horizontal bounds before scrolling them into view.
+            nsh_core::element::after_render(move || {
+                tab_ref.reveal(
+                    nsh_core::RevealOptions::default()
+                        .vertical(nsh_core::ScrollAlignment::Nearest)
+                        .animated(false),
+                );
+            });
+        }
+    });
     let show_trailing_divider = move || {
         if !matches!(
             tab_style(),
@@ -877,6 +909,7 @@ fn tab_view(
     // tabs for split/tiling and batch workspace moves without switching the active tab first; plain
     // left-click clears any multi-selection.
     let trigger = view()
+        .element_ref(&tab_ref)
         .window_drag(false)
         .on_press_down(move |event: &PressEvent| {
             modifier_press
@@ -886,7 +919,7 @@ fn tab_view(
         .on_mouse_up(move |event: &MouseEvent| {
             modifier_press.set(false);
             if event.button == Some(MouseButton::Middle) && !pinned() {
-                state.close(id);
+                crate::markdown_view::flush_markdown_on_close(state, || state.close(id));
             } else if event.button == Some(MouseButton::Left) && drag.get_untracked().is_none() {
                 if event.modifiers.shift {
                     state.select_range_to(id);
@@ -936,24 +969,46 @@ fn tab_view(
         .trigger(trigger)
         .on_open(move || state.set_menu_open(true))
         .on_close(move || state.set_menu_open(false))
-        .popup_class("w-64 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(248.0, 420.0))
         .child(when(dirty, move || {
             view()
                 .child(tab_menu_item(t!("tabs.menu.save_existing"), move || {
                     home_open.set(false);
                     state.show(id);
-                    editing.save_now();
+                    if let Some(path) =
+                        untracked(|| tab.with(|t| t.as_ref().map(|t| t.path.clone())))
+                        && ecclesia_core::markdown_pdf::is_markdown_path(&path)
+                    {
+                        markdown.save_path(path);
+                    } else {
+                        editing.save_now();
+                    }
                 }))
                 .child(tab_menu_item(t!("tabs.menu.save_new"), move || {
                     home_open.set(false);
                     state.show(id);
-                    editing.save_as_copy();
+                    if let Some(path) =
+                        untracked(|| tab.with(|t| t.as_ref().map(|t| t.path.clone())))
+                        && ecclesia_core::markdown_pdf::is_markdown_path(&path)
+                    {
+                        markdown.save_as_copy_path(path);
+                    } else {
+                        editing.save_as_copy();
+                    }
                 }))
                 .child(
                     tab_menu_item(t!("tabs.menu.discard_changes"), move || {
                         home_open.set(false);
                         state.show(id);
-                        editing.discard_unsaved();
+                        if let Some(path) =
+                            untracked(|| tab.with(|t| t.as_ref().map(|t| t.path.clone())))
+                            && ecclesia_core::markdown_pdf::is_markdown_path(&path)
+                        {
+                            markdown.discard_path(path);
+                        } else {
+                            editing.discard_unsaved();
+                        }
                     })
                     .destructive(true),
                 )
@@ -994,28 +1049,28 @@ fn tab_view(
         .child(tab_color_submenu(state, id, tab_color))
         .child(tab_menu_separator())
         .child(tab_menu_item(t!("tabs.menu.close"), move || {
-            state.close(id);
+            crate::markdown_view::flush_markdown_on_close(state, || state.close(id));
         }))
         .child(
             tab_menu_item(t!("tabs.menu.close_others"), move || {
-                state.close_others_of(id);
+                crate::markdown_view::flush_markdown_on_close(state, || state.close_others_of(id));
             })
             .disabled(move || !state.can_close_others(id)),
         )
         .child(
             tab_menu_item(t!("tabs.menu.close_right"), move || {
-                state.close_right_of(id);
+                crate::markdown_view::flush_markdown_on_close(state, || state.close_right_of(id));
             })
             .disabled(move || !state.can_close_right(id)),
         )
         .child(
             tab_menu_item(t!("tabs.menu.close_left"), move || {
-                state.close_left_of(id);
+                crate::markdown_view::flush_markdown_on_close(state, || state.close_left_of(id));
             })
             .disabled(move || !state.can_close_left(id)),
         )
         .child(tab_menu_item(t!("tabs.menu.close_all"), move || {
-            state.close_all();
+            crate::markdown_view::flush_markdown_on_close(state, || state.close_all());
         }))
         .child(tab_menu_separator())
         .child(tab_menu_item(t!("tabs.menu.save_group"), move || {
@@ -1045,7 +1100,8 @@ fn tab_menu_item(label: String, select: impl Fn() + 'static) -> MenuItemElement 
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -1053,7 +1109,8 @@ fn tab_menu_item(label: String, select: impl Fn() + 'static) -> MenuItemElement 
         .disabled_style(|s| s.opacity(0.45))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -1070,7 +1127,8 @@ fn tab_menu_item_reactive(
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -1078,7 +1136,8 @@ fn tab_menu_item_reactive(
         .disabled_style(|s| s.opacity(0.45))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -1109,14 +1168,16 @@ fn submenu_row_reactive(
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .focus(|s| s.bg(move || theme().accent))
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -1223,7 +1284,8 @@ fn move_to_workspace_submenu(state: TabState, workspaces: Workspaces, id: TabId)
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .h(px(30.0))
+                    .min_h(px(30.0))
+                    .py(px(5.0))
                     .px_2p5()
                     .rounded(px(6.0))
                     .hover(|s| s.bg(move || theme().accent))
@@ -1233,11 +1295,15 @@ fn move_to_workspace_submenu(state: TabState, workspaces: Workspaces, id: TabId)
                     }))
                     .child(when(
                         move || icon().is_some(),
-                        move || text(move || icon().unwrap_or_default()).text_size(px(13.0)),
+                        move || {
+                            text(move || icon().unwrap_or_default())
+                                .flex_shrink_0()
+                                .text_size(px(13.0))
+                        },
                     ))
                     .child(
                         text(label)
-                            .flex_1()
+                            .flex_auto()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(13.0))
@@ -1296,6 +1362,7 @@ fn tab_color_swatch_item(
     let dot = view()
         .w(px(12.0))
         .h(px(12.0))
+        .flex_shrink_0()
         .rounded(px(6.0))
         .border_1()
         .border_color(move || theme().border);
@@ -1312,7 +1379,8 @@ fn tab_color_swatch_item(
         .flex_row()
         .items_center()
         .gap_3()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2p5()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -1320,7 +1388,8 @@ fn tab_color_swatch_item(
         .child(dot)
         .child(
             text(label)
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -1328,6 +1397,7 @@ fn tab_color_swatch_item(
             view()
                 .w(px(14.0))
                 .h(px(14.0))
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .child(when(selected, move || {
@@ -1350,7 +1420,9 @@ fn close_button(
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press_down(move || close_pressed.set(true))
         .on_press_up(move || close_pressed.set(false))
-        .on_press(move || state.close(id))
+        .on_press(move || {
+            crate::markdown_view::flush_markdown_on_close(state, || state.close(id));
+        })
         .cursor(Cursor::Pointer)
         .w(px(20.0))
         .h(px(20.0))
@@ -1373,10 +1445,10 @@ fn close_button(
         ))
 }
 
-/// SumatraPDF Enhanced soft pushpin SVG (`PinIconStyle::Soft`, rotated 38°).
+/// Soft pushpin SVG icon (rotated 38 deg) used to mark pinned tabs and items.
 const PIN_ICON_SVG: &[u8] = include_bytes!("../../assets/icons/pin.svg");
 
-fn pin_icon_src() -> String {
+fn pin_icon_src() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
         format!(
@@ -1384,10 +1456,10 @@ fn pin_icon_src() -> String {
             base64::engine::general_purpose::STANDARD.encode(PIN_ICON_SVG)
         )
     })
-    .clone()
+    .as_str()
 }
 
-/// The SumatraPDF Enhanced soft pushpin icon at `size` px, tinted in `color`.
+/// Soft pushpin icon at `size` px, tinted in `color`.
 pub(crate) fn pin_mark_sized(
     size: f32,
     color: impl Fn() -> AdaptiveColor + Copy + 'static,
@@ -1401,7 +1473,7 @@ pub(crate) fn pin_mark_sized(
         .accessibility_elements_hidden(true)
 }
 
-/// The mark of something pinned (a tab, a recent file): the SumatraPDF Enhanced soft pushpin in `color`.
+/// Pinned-item mark (for tabs and recent files): soft pushpin in `color`.
 pub(crate) fn pin_mark(color: impl Fn() -> AdaptiveColor + Copy + 'static) -> impl IntoElement {
     pin_mark_sized(14.0, color)
 }

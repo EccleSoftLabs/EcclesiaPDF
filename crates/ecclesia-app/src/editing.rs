@@ -41,6 +41,9 @@ pub(crate) struct Editing {
     /// Most recent on-disk modification times written by Ecclesia PDF itself, so the external file
     /// watcher absorbs our own saves without triggering a reload.
     last_internal_save: Stored<Vec<(PathBuf, SystemTime)>>,
+    /// Long-lived pane owner used to host auto-save timers and background save tasks so closing
+    /// transient dialogs or rename bars never cancels a pending save.
+    owner: Owner,
 }
 
 /// `operation` with each new annotation on its author's layer, when the document has one (A.22): a reviewer who has
@@ -91,6 +94,7 @@ impl Editing {
             asked: stored(Vec::new()),
             recovered: signal(Vec::new()),
             last_internal_save: stored(Vec::new()),
+            owner: Owner::current(),
         };
         // Another tab shown (or this one closed): what was edited is saved, and a file with a crash's edits gets
         // them back.
@@ -255,8 +259,10 @@ impl Editing {
         if let Some(task) = self.pending.replace(None) {
             task.cancel();
         }
-        self.pending
-            .replace(Some(set_timeout(SAVE_DELAY, move || self.save_now())));
+        self.pending.replace(Some(
+            self.owner
+                .run(|| set_timeout(SAVE_DELAY, move || self.save_now())),
+        ));
     }
 
     /// Saves every edited document now, on a background thread; a file that can't be saved is shown to the reader
@@ -269,46 +275,48 @@ impl Editing {
         if documents.is_empty() {
             return;
         }
-        spawn(async move {
-            let saving = blocking(move || {
-                let (mut saved, mut failures) = (Vec::new(), Vec::new());
-                for document in documents {
-                    match document.save() {
-                        Ok(()) => {
-                            if let Err(err) =
-                                crate::expdf::sync_working_pdf_to_expdf(document.path())
-                            {
-                                failures.push((document.path().to_path_buf(), err));
-                            } else {
-                                let mtime = std::fs::metadata(document.path())
-                                    .and_then(|meta| meta.modified())
-                                    .unwrap_or_else(|_| SystemTime::now());
-                                saved.push((document, mtime));
+        self.owner.run(|| {
+            spawn(async move {
+                let saving = blocking(move || {
+                    let (mut saved, mut failures) = (Vec::new(), Vec::new());
+                    for document in documents {
+                        match document.save() {
+                            Ok(()) => {
+                                if let Err(err) =
+                                    crate::expdf::sync_working_pdf_to_expdf(document.path())
+                                {
+                                    failures.push((document.path().to_path_buf(), err));
+                                } else {
+                                    let mtime = std::fs::metadata(document.path())
+                                        .and_then(|meta| meta.modified())
+                                        .unwrap_or_else(|_| SystemTime::now());
+                                    saved.push((document, mtime));
+                                }
+                            }
+                            Err(err) => {
+                                failures.push((document.path().to_path_buf(), err.to_string()));
                             }
                         }
-                        Err(err) => {
-                            failures.push((document.path().to_path_buf(), err.to_string()));
+                    }
+                    (saved, failures)
+                });
+                match saving.await {
+                    Ok((saved, failures)) => {
+                        for (document, mtime) in &saved {
+                            self.note_saved(document.path(), *mtime);
+                            crate::annotate::tag_index::index(document);
+                            self.tabs.set_dirty_resolved(document.path(), false);
+                        }
+                        for (path, err) in failures {
+                            log::warn!("save: {}: {err}", path.display());
+                            show_message(t!("save.failed", name = file_name(&path)), err);
                         }
                     }
+                    Err(err) => log::error!("save: the saving thread failed: {err}"),
                 }
-                (saved, failures)
+                // A file rewritten whole is a new document underneath: views read it again.
+                self.revision.update(|revision| *revision += 1);
             });
-            match saving.await {
-                Ok((saved, failures)) => {
-                    for (document, mtime) in &saved {
-                        self.note_saved(document.path(), *mtime);
-                        crate::annotate::tag_index::index(document);
-                        self.tabs.set_dirty_resolved(document.path(), false);
-                    }
-                    for (path, err) in failures {
-                        log::warn!("save: {}: {err}", path.display());
-                        show_message(t!("save.failed", name = file_name(&path)), err);
-                    }
-                }
-                Err(err) => log::error!("save: the saving thread failed: {err}"),
-            }
-            // A file rewritten whole is a new document underneath: views read it again.
-            self.revision.update(|revision| *revision += 1);
         });
     }
 

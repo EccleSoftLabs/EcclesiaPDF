@@ -37,6 +37,8 @@ pub(crate) const READING_THEME: &str = "reading_theme";
 pub(crate) const READING_INK: &str = "reading_ink";
 pub(crate) const READING_PAPER: &str = "reading_paper";
 pub(crate) const REFLOW_FONT_SIZE: &str = "reflow_font_size";
+/// Settings key for the monospace / code font size in Markdown and reflowable books (`None` = matches `reflow_font_size`).
+pub(crate) const REFLOW_MONO_FONT_SIZE: &str = "reflow_mono_font_size";
 /// Settings key for the system font family name used for reflowable documents (`None` = built-in default).
 pub(crate) const REFLOW_FONT_FAMILY: &str = "reflow_font_family";
 /// Settings key for the system monospace font family used for code in Markdown/reflow documents (`None` = default).
@@ -57,6 +59,32 @@ pub(crate) const MARKDOWN_HYPHENATE: &str = "markdown_hyphenate";
 pub(crate) const MARKDOWN_LANDSCAPE_WIDE_TABLES: &str = "markdown_landscape_wide_tables";
 /// Settings key for the optional system font family used for Markdown LaTeX math (`None` = built-in serif).
 pub(crate) const MARKDOWN_MATH_FONT_FAMILY: &str = "markdown_math_font_family";
+/// Settings key for the optional system font family used for the Markdown preview/reader pane.
+pub(crate) const MARKDOWN_PREVIEW_FONT_FAMILY: &str = "markdown_preview_font_family";
+/// Settings key for the optional system font family used for the Markdown source editor pane.
+pub(crate) const MARKDOWN_EDITOR_FONT_FAMILY: &str = "markdown_editor_font_family";
+/// Settings key for the EPUB / MOBI / reflowable book page-size preset (`"auto"`, `"a4"`, `"letter"`, `"custom"`, ...).
+pub(crate) const REFLOW_PAGE_PRESET: &str = "reflow_page_preset";
+/// Settings key for the custom EPUB / MOBI page width (plain number or with unit such as `"210 mm"`, `"8.5 in"`).
+pub(crate) const REFLOW_PAGE_WIDTH: &str = "reflow_page_width";
+/// Settings key for the custom EPUB / MOBI page height (plain number or with unit such as `"297 mm"`, `"11 in"`).
+pub(crate) const REFLOW_PAGE_HEIGHT: &str = "reflow_page_height";
+/// Settings key for the default unit of custom EPUB / MOBI dimensions (`"mm"`, `"cm"`, `"in"`, `"pt"`, `"px"`).
+pub(crate) const REFLOW_PAGE_UNIT: &str = "reflow_page_unit";
+/// Settings key for laying out fixed-size EPUB / MOBI pages in landscape orientation.
+pub(crate) const REFLOW_PAGE_LANDSCAPE: &str = "reflow_page_landscape";
+/// Settings keys for configurable EPUB / MOBI / reflowable book page margins (top, right, bottom, left) and unit.
+pub(crate) const REFLOW_MARGIN_TOP: &str = "reflow_margin_top";
+pub(crate) const REFLOW_MARGIN_RIGHT: &str = "reflow_margin_right";
+pub(crate) const REFLOW_MARGIN_BOTTOM: &str = "reflow_margin_bottom";
+pub(crate) const REFLOW_MARGIN_LEFT: &str = "reflow_margin_left";
+pub(crate) const REFLOW_MARGIN_UNIT: &str = "reflow_margin_unit";
+/// Settings keys for configurable Markdown page margins (top, right, bottom, left) and unit.
+pub(crate) const MARKDOWN_MARGIN_TOP: &str = "markdown_margin_top";
+pub(crate) const MARKDOWN_MARGIN_RIGHT: &str = "markdown_margin_right";
+pub(crate) const MARKDOWN_MARGIN_BOTTOM: &str = "markdown_margin_bottom";
+pub(crate) const MARKDOWN_MARGIN_LEFT: &str = "markdown_margin_left";
+pub(crate) const MARKDOWN_MARGIN_UNIT: &str = "markdown_margin_unit";
 pub(crate) const REF_PREVIEW: &str = "ref_preview";
 
 /// The settings flag for the paper's grain over the pages (R.23); off by default.
@@ -142,17 +170,97 @@ impl Reading {
             .map_or(JsonValue::Null, JsonValue::from)
     }
 
-    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss, markdownLandscapeWideTables, markdownMathFontFamily}`
-    /// synthesized from the chosen system font family, optional custom `.css` file, and Markdown
-    /// reading preferences.
-    pub(crate) fn reflow_style_prop(self) -> JsonValue {
+    /// The canvas's `reflowPageSize` prop for EPUB / MOBI / reflowable books: `{width, height}` in
+    /// PDF points when a fixed preset or custom dimension is configured, or `null` for Auto (window).
+    pub(crate) fn reflow_page_size_prop(self) -> JsonValue {
+        self.live.read(|settings| {
+            let preset =
+                ecclesia_core::formats::ReflowPagePreset::parse(settings.text(REFLOW_PAGE_PRESET));
+            let unit = settings
+                .text(REFLOW_PAGE_UNIT)
+                .and_then(ecclesia_core::formats::LengthUnit::parse)
+                .unwrap_or_default();
+            let landscape = settings.flag(REFLOW_PAGE_LANDSCAPE).unwrap_or(false);
+            let Some((width, height)) = ecclesia_core::formats::resolve_reflow_page_points(
+                preset,
+                settings.text(REFLOW_PAGE_WIDTH),
+                settings.text(REFLOW_PAGE_HEIGHT),
+                unit,
+                landscape,
+            ) else {
+                return JsonValue::Null;
+            };
+            serde_json::json!({ "width": f64::from(width), "height": f64::from(height) })
+        })
+    }
+
+    /// Resolves the user's configured EPUB / MOBI / reflowable book page margins (top, right, bottom, left)
+    /// in PDF points.
+    #[allow(dead_code)]
+    pub(crate) fn reflow_margins(self) -> ecclesia_core::formats::ReflowMargins {
+        self.live.read(|settings| {
+            let unit = settings
+                .text(REFLOW_MARGIN_UNIT)
+                .and_then(ecclesia_core::formats::LengthUnit::parse)
+                .unwrap_or_default();
+            ecclesia_core::formats::resolve_reflow_margins(
+                settings.text(REFLOW_MARGIN_TOP),
+                settings.text(REFLOW_MARGIN_RIGHT),
+                settings.text(REFLOW_MARGIN_BOTTOM),
+                settings.text(REFLOW_MARGIN_LEFT),
+                unit,
+            )
+        })
+    }
+
+    /// Resolves the user's configured Markdown page margins (top, right, bottom, left) in PDF points.
+    pub(crate) fn markdown_margins(self) -> ecclesia_core::formats::ReflowMargins {
+        self.live.read(|settings| {
+            let unit = settings
+                .text(MARKDOWN_MARGIN_UNIT)
+                .and_then(ecclesia_core::formats::LengthUnit::parse)
+                .unwrap_or_default();
+            ecclesia_core::formats::resolve_reflow_margins(
+                settings.text(MARKDOWN_MARGIN_TOP),
+                settings.text(MARKDOWN_MARGIN_RIGHT),
+                settings.text(MARKDOWN_MARGIN_BOTTOM),
+                settings.text(MARKDOWN_MARGIN_LEFT),
+                unit,
+            )
+        })
+    }
+
+    /// Reads the custom `.css` file configured at `reflow_user_css_path`, if any (capped at 1 MiB).
+    pub(crate) fn read_custom_css(self) -> Option<String> {
+        const MAX_CSS_BYTES: usize = 1024 * 1024;
+        self.live.read(|settings| {
+            settings
+                .text(REFLOW_USER_CSS_PATH)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|path| match std::fs::read(path) {
+                    Ok(bytes) if bytes.len() <= MAX_CSS_BYTES => String::from_utf8(bytes).ok(),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Builds [`ecclesia_mupdf::ReflowStyle`] directly from live user settings without a JSON
+    /// round-trip. When `for_markdown` is `true`, uses Markdown's dedicated preview font and
+    /// margin settings; otherwise uses the EPUB/MOBI reflow settings.
+    fn reflow_style_for(self, for_markdown: bool) -> ecclesia_mupdf::ReflowStyle {
         const MAX_CSS_BYTES: usize = 1024 * 1024;
         self.live.read(|settings| {
             let use_document_css = settings.flag(REFLOW_USE_DOCUMENT_CSS).unwrap_or(true);
-            let font_family = settings
-                .text(REFLOW_FONT_FAMILY)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let font_family = if for_markdown {
+                settings
+                    .text(MARKDOWN_PREVIEW_FONT_FAMILY)
+                    .or_else(|| settings.text(REFLOW_FONT_FAMILY))
+            } else {
+                settings.text(REFLOW_FONT_FAMILY)
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
             let mono_font_family = settings
                 .text(REFLOW_MONO_FONT_FAMILY)
                 .map(str::trim)
@@ -191,40 +299,169 @@ impl Reading {
             let hyphenate = settings.flag(MARKDOWN_HYPHENATE).unwrap_or(false);
             let justify_css =
                 build_markdown_typography_css(justify_doc, justify_para, justify_tables, hyphenate);
-            let combined_user_css = match (file_css.as_deref(), justify_css.as_deref()) {
-                (Some(file), Some(just)) => Some(format!("{file}\n{just}")),
-                (Some(file), None) => Some(file.to_owned()),
-                (None, Some(just)) => Some(just.to_owned()),
-                (None, None) => None,
+            let mono_size_opt = settings
+                .number(REFLOW_MONO_FONT_SIZE)
+                .filter(|v| v.is_finite())
+                .map(clamp_mono_font_size);
+            let mono_size_css = if mono_size_opt.is_some() || for_markdown || !use_document_css {
+                Some(build_mono_font_size_css(mono_size_opt))
+            } else {
+                None
             };
+            let (m_top, m_right, m_bottom, m_left, m_unit) = if for_markdown {
+                (
+                    MARKDOWN_MARGIN_TOP,
+                    MARKDOWN_MARGIN_RIGHT,
+                    MARKDOWN_MARGIN_BOTTOM,
+                    MARKDOWN_MARGIN_LEFT,
+                    MARKDOWN_MARGIN_UNIT,
+                )
+            } else {
+                (
+                    REFLOW_MARGIN_TOP,
+                    REFLOW_MARGIN_RIGHT,
+                    REFLOW_MARGIN_BOTTOM,
+                    REFLOW_MARGIN_LEFT,
+                    REFLOW_MARGIN_UNIT,
+                )
+            };
+            let unit = settings
+                .text(m_unit)
+                .and_then(ecclesia_core::formats::LengthUnit::parse)
+                .unwrap_or_default();
+            let margin_css = ecclesia_core::formats::resolve_reflow_margins(
+                settings.text(m_top),
+                settings.text(m_right),
+                settings.text(m_bottom),
+                settings.text(m_left),
+                unit,
+            )
+            .to_at_page_css();
+            let mut combined = String::new();
+            for part in [
+                justify_css.as_deref(),
+                mono_size_css.as_deref(),
+                margin_css.as_deref(),
+                file_css.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(part);
+            }
+            let combined_user_css = (!combined.is_empty()).then_some(combined);
             let user_css = ecclesia_core::formats::build_reflow_css_with_mono(
                 font_family,
                 mono_font_family,
                 combined_user_css.as_deref(),
             );
-            let landscape_wide = settings
+            let markdown_landscape_wide_tables = settings
                 .flag(MARKDOWN_LANDSCAPE_WIDE_TABLES)
                 .unwrap_or(false);
-            let mut obj = serde_json::Map::new();
-            obj.insert("useDocumentCss".into(), JsonValue::Bool(use_document_css));
-            obj.insert(
-                "markdownLandscapeWideTables".into(),
-                JsonValue::Bool(landscape_wide),
-            );
-            if let Some(font) = font_family {
-                obj.insert("fontFamily".into(), JsonValue::String(font.to_owned()));
+            ecclesia_mupdf::ReflowStyle {
+                use_document_css,
+                user_css,
+                font_family: font_family.map(str::to_owned),
+                markdown_landscape_wide_tables,
+                markdown_math_font_family: math_font_family.map(str::to_owned),
             }
-            if let Some(css) = user_css {
-                obj.insert("userCss".into(), JsonValue::String(css));
-            }
-            if let Some(font) = math_font_family {
-                obj.insert(
-                    "markdownMathFontFamily".into(),
-                    JsonValue::String(font.to_owned()),
-                );
-            }
-            JsonValue::Object(obj)
         })
+    }
+
+    /// Builds [`ecclesia_mupdf::ReflowStyle`] for EPUB / MOBI / HTML / FB2 books.
+    fn reflow_style(self) -> ecclesia_mupdf::ReflowStyle {
+        self.reflow_style_for(false)
+    }
+
+    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss, markdownLandscapeWideTables, markdownMathFontFamily}`
+    /// synthesized from the chosen system font family, optional custom `.css` file, and Markdown
+    /// reading preferences.
+    pub(crate) fn reflow_style_prop(self) -> JsonValue {
+        let style = self.reflow_style();
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "useDocumentCss".into(),
+            JsonValue::Bool(style.use_document_css),
+        );
+        obj.insert(
+            "markdownLandscapeWideTables".into(),
+            JsonValue::Bool(style.markdown_landscape_wide_tables),
+        );
+        if let Some(font) = style.font_family {
+            obj.insert("fontFamily".into(), JsonValue::String(font));
+        }
+        if let Some(css) = style.user_css {
+            obj.insert("userCss".into(), JsonValue::String(css));
+        }
+        if let Some(font) = style.markdown_math_font_family {
+            obj.insert("markdownMathFontFamily".into(), JsonValue::String(font));
+        }
+        JsonValue::Object(obj)
+    }
+
+    /// Returns `(font_size_pt, ReflowStyle)` from live user settings for exporting Markdown to A4 PDF.
+    pub(crate) fn markdown_export_config(self) -> (f32, ecclesia_mupdf::ReflowStyle) {
+        let font_size = clamp_markdown_font_size(self.live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        let style = self.reflow_style_for(true);
+        (font_size, style)
+    }
+
+    /// Current Markdown/reflow body font size in points (`8.0..=32.0`).
+    pub(crate) fn markdown_font_size_pt(self) -> f32 {
+        clamp_markdown_font_size(self.live.read(|s| s.number(REFLOW_FONT_SIZE)))
+    }
+
+    /// Steps the Markdown/reflow font size by `delta_pt`, clamping to `[8.0, 32.0]`, persists it,
+    /// and returns the resulting size in points.
+    pub(crate) fn step_markdown_font_size(self, delta_pt: f32) -> f32 {
+        let current = untracked(|| self.markdown_font_size_pt());
+        let next = ecclesia_core::markdown_pdf::clamp_markdown_font_size(
+            (current + delta_pt).round(),
+        );
+        let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
+        self.live.change(|s| {
+            let is_default = (next - default_pt).abs() < 0.01;
+            s.set_number(REFLOW_FONT_SIZE, (!is_default).then_some(f64::from(next)));
+        });
+        next
+    }
+
+    /// Resets the Markdown/reflow font size back to the default (`12 pt`) and returns it.
+    pub(crate) fn reset_markdown_font_size(self) -> f32 {
+        let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
+        self.live.change(|s| {
+            s.set_number(REFLOW_FONT_SIZE, None);
+        });
+        default_pt
+    }
+
+    /// Returns the resolved [`Palette`] (`paper`, `ink`, and optional `link`) for the native
+    /// Markdown reader, honoring the active Reading Theme (`Light`, `SoftPaper`, `Sepia`, `Dark`,
+    /// `Charcoal`, `Espresso`, `Oled`, `HighContrast`, `Custom`, or `App`) and live previews.
+    ///
+    /// When `document_colors` is `Own` (and no preview is active), falls back to the App theme's
+    /// palette so Markdown matches the chrome while keeping AA-readable link colors.
+    pub(crate) fn markdown_palette(self) -> Palette {
+        let preview = self.preview.get();
+        if self.document_colors() == DocumentColors::Own && preview.is_none() {
+            return self.palette(ReadingTheme::App);
+        }
+        self.palette(preview.unwrap_or_else(|| self.reading_theme()))
+    }
+
+    /// Returns `(paper_background, ink_foreground)` for the native Markdown reader, honoring the
+    /// active Reading Theme (Light, Sepia, Dark, Custom, or App theme).
+    #[allow(dead_code)]
+    pub(crate) fn markdown_paper_ink(self) -> (AdaptiveColor, AdaptiveColor) {
+        let palette = self.markdown_palette();
+        let to_adaptive = |c: Rgb| {
+            let value = u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+            Hsla::from(rgb(value)).into()
+        };
+        (to_adaptive(palette.paper), to_adaptive(palette.ink))
     }
 
     /// The canvas's `paperTexture` prop: the grain's strength, or 0 while the setting is off (R.23).
@@ -311,22 +548,45 @@ impl Reading {
         self.preview.set(reading_theme);
     }
 
-    /// The colours of `theme`: the app theme's text, background and (on dark paper) primary colour, the reader's own,
-    /// or the built-in ones.
+    /// The colours of `theme`: the app theme's text, background and AA-readable accent link,
+    /// the reader's own, or the built-in ones.
     pub(crate) fn palette(self, reading_theme: ReadingTheme) -> Palette {
         match reading_theme {
-            ReadingTheme::App => {
-                let paper = themes::rgb(theme().background);
-                Palette {
-                    ink: themes::rgb(theme().foreground),
-                    paper,
-                    link: is_dark(paper).then(|| themes::rgb(theme().primary)),
-                }
-            }
+            ReadingTheme::App => Self::resolve_app_palette(
+                themes::rgb(theme().background),
+                themes::rgb(theme().foreground),
+                themes::rgb(theme().primary),
+                themes::rgb(theme().ring),
+            ),
             ReadingTheme::Custom => self.custom_palette(),
             built_in => built_in
                 .palette()
                 .expect("every other theme has colours of its own"),
+        }
+    }
+
+    /// Derives the `ReadingTheme::App` reading palette from an app theme's `background`,
+    /// `foreground`, `primary`, and `ring` colors, ensuring links stay distinct and WCAG AA
+    /// readable on `paper`.
+    pub(crate) fn resolve_app_palette(paper: Rgb, ink: Rgb, primary: Rgb, ring: Rgb) -> Palette {
+        // Prefer `primary` when chromatic; for monochrome themes (Quiet Light/Dark, Neutral) use
+        // `ring` if chromatic so links remain visually distinct from body ink, then guarantee
+        // WCAG AA (4.5:1) contrast on `paper`.
+        let chroma = |c: Rgb| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+        let raw_link = if chroma(primary) >= 24 {
+            primary
+        } else if chroma(ring) >= 24 {
+            ring
+        } else if is_dark(paper) {
+            [0x8a, 0xb4, 0xf8]
+        } else {
+            [0x09, 0x69, 0xda]
+        };
+        let safe_link = themes::readable(raw_link, &[paper], ink);
+        Palette {
+            ink,
+            paper,
+            link: Some(safe_link),
         }
     }
 
@@ -475,6 +735,41 @@ fn clamp_preview_max_width(pct: Option<f64>) -> f64 {
         .clamp(MIN_PREVIEW_MAX_WIDTH, MAX_PREVIEW_MAX_WIDTH)
 }
 
+/// Clamps a configured Markdown/reflow font size in points into `[8.0, 32.0]`, falling back to
+/// [`ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT`] when missing or non-finite.
+pub(crate) fn clamp_markdown_font_size(size: Option<f64>) -> f32 {
+    match size {
+        Some(v) if v.is_finite() => ecclesia_core::markdown_pdf::clamp_markdown_font_size(v as f32),
+        _ => ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT,
+    }
+}
+
+/// Clamps an explicit monospace / code font size in points to `[6.0, 32.0]`.
+pub(crate) fn clamp_mono_font_size(size: f64) -> f32 {
+    if size.is_finite() {
+        (size as f32).clamp(6.0, 32.0)
+    } else {
+        ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT
+            * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
+    }
+}
+
+/// Builds the CSS rule governing monospace/code font size (`0.93em !important` when unset so code
+/// sits at 93% of the main document font size by default without double-scaling nested `pre code`,
+/// or an explicit point size when customized).
+pub(crate) fn build_mono_font_size_css(mono_pt: Option<f32>) -> String {
+    match mono_pt {
+        Some(pt) => {
+            format!("code, pre, pre code, tt, kbd, samp {{ font-size: {pt:.2}pt !important; }}\n")
+        }
+        None => concat!(
+            "code, pre, tt, kbd, samp { font-size: 0.93em !important; }\n",
+            "pre code { font-size: 1em !important; }\n",
+        )
+        .to_owned(),
+    }
+}
+
 /// Builds CSS text-justification rules for Markdown/reflow documents from the user's toggles.
 #[cfg(test)]
 pub(crate) fn build_markdown_justify_css(
@@ -494,17 +789,20 @@ pub(crate) fn build_markdown_typography_css(
 ) -> Option<String> {
     let mut rules = String::new();
     if whole_document {
-        rules.push_str("body, p, li, blockquote, td, th { text-align: justify; }\n");
+        rules.push_str(
+            "body, div, p, li, blockquote, td, th { text-align: justify !important; }\n",
+        );
+        rules.push_str("code, pre, pre code, tt, kbd, samp { text-align: left !important; }\n");
     } else {
         if paragraphs {
-            rules.push_str("p, li, blockquote { text-align: justify; }\n");
+            rules.push_str("div, p, li, blockquote { text-align: justify !important; }\n");
         }
         if tables {
-            rules.push_str("td, th { text-align: justify; }\n");
+            rules.push_str("td, th { text-align: justify !important; }\n");
         }
     }
     if hyphenate {
-        rules.push_str("body, p, li, blockquote, td, th { hyphens: auto; }\n");
+        rules.push_str("body, div, p, li, blockquote, td, th { hyphens: auto !important; }\n");
         rules.push_str("code, pre, pre code, tt, kbd, samp { hyphens: none !important; }\n");
     }
     if rules.is_empty() { None } else { Some(rules) }
@@ -518,13 +816,22 @@ mod tests {
     fn markdown_justify_css_covers_document_paragraphs_and_tables() {
         assert_eq!(build_markdown_justify_css(false, false, false), None);
         let doc = build_markdown_justify_css(true, false, false).expect("doc css");
-        assert!(doc.contains("body, p, li, blockquote, td, th") && doc.contains("justify"));
+        assert!(
+            doc.contains("body, div, p, li, blockquote, td, th")
+                && doc.contains("text-align: justify !important")
+        );
         let para = build_markdown_justify_css(false, true, false).expect("para css");
-        assert!(para.contains("p, li, blockquote") && !para.contains("td, th"));
+        assert!(para.contains("div, p, li, blockquote") && !para.contains("td, th"));
         let tbl = build_markdown_justify_css(false, false, true).expect("table css");
         assert!(tbl.contains("td, th") && !para.contains("td, th"));
         let both = build_markdown_justify_css(false, true, true).expect("both css");
-        assert!(both.contains("p, li, blockquote") && both.contains("td, th"));
+        assert!(both.contains("div, p, li, blockquote") && both.contains("td, th"));
+        let hyph = build_markdown_typography_css(false, false, false, true).expect("hyph css");
+        assert!(hyph.contains("hyphens: auto !important"));
+        let default_mono_css = build_mono_font_size_css(None);
+        assert!(default_mono_css.contains("font-size: 0.93em !important"));
+        assert!(default_mono_css.contains("pre code { font-size: 1em !important; }"));
+        assert!(build_mono_font_size_css(Some(14.5)).contains("font-size: 14.50pt !important"));
     }
 
     #[test]
@@ -559,5 +866,20 @@ mod tests {
         assert_eq!(parse_hex("#fff"), None);
         assert_eq!(parse_hex("#f4ecdz"), None);
         assert_eq!(parse_hex("rgb(300, 0, 0)"), None);
+    }
+
+    #[test]
+    fn clamp_markdown_font_size_handles_nan_infinity_and_bounds() {
+        let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
+        assert_eq!(clamp_markdown_font_size(None), default_pt);
+        assert_eq!(clamp_markdown_font_size(Some(f64::NAN)), default_pt);
+        assert_eq!(clamp_markdown_font_size(Some(f64::INFINITY)), default_pt);
+        assert_eq!(
+            clamp_markdown_font_size(Some(f64::NEG_INFINITY)),
+            default_pt
+        );
+        assert_eq!(clamp_markdown_font_size(Some(2.0)), 8.0);
+        assert_eq!(clamp_markdown_font_size(Some(14.5)), 14.5);
+        assert_eq!(clamp_markdown_font_size(Some(99.0)), 32.0);
     }
 }

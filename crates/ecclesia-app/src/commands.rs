@@ -23,6 +23,30 @@ use crate::panes::{PaneAction, Side};
 use crate::tabs::{Action as TabAction, Step};
 use crate::workspaces::{Start, Transfer, WorkspaceAction};
 
+/// Markdown reader and editor toolbar commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MarkdownCommand {
+    ModeRead,
+    ModeSplit,
+    ModeEdit,
+    FontDecrease,
+    FontIncrease,
+    FormatBold,
+    FormatItalic,
+    FormatHeading,
+    FormatCode,
+    FormatCodeBlock,
+    FormatList,
+    FormatQuote,
+    FormatMath,
+    FormatLink,
+    FormatTable,
+    Save,
+    SaveAs,
+    Reload,
+    ExportPdf,
+}
+
 /// What a command does; [`crate::shell`] carries it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandId {
@@ -407,6 +431,8 @@ pub(crate) enum CommandId {
     LiveClassroom,
     /// Opens Sandboxed Plugins & capability permissions manager (E.5).
     PluginsManager,
+    /// Native Markdown mode toolbar command.
+    Markdown(MarkdownCommand),
 }
 
 impl CommandId {
@@ -515,6 +541,7 @@ impl CommandId {
                     | Self::ComparePdfs
                     | Self::ExtractTablesFigures
                     | Self::MeasureTool
+                    | Self::Markdown(_)
             ) && !matches!(self, Self::Tab(action) if action != TabAction::ReopenClosed)
                 && !matches!(
                     self,
@@ -1548,7 +1575,8 @@ pub(crate) const COMMANDS: &[Command] = &[
         name: "view.layout_grid",
         label: "command.layout_grid",
         group: "command.group.layout",
-        keys: &[],
+        // Pairs with Ctrl+6 (single), Ctrl+7 (facing), Ctrl+8 (book) for multi-column grid view.
+        keys: &["mod+9"],
         page_keys: &[],
     },
     Command {
@@ -2509,6 +2537,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         page_keys: &[],
     },
     Command {
+        id: CommandId::Mode(Mode::Markdown),
+        name: "mode.markdown",
+        label: "command.mode_markdown",
+        group: "command.group.view",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
         id: CommandId::StepMode(false),
         name: "mode.next",
         label: "command.mode.next",
@@ -3375,6 +3411,158 @@ pub(crate) const COMMANDS: &[Command] = &[
         keys: &[],
         page_keys: &[],
     },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::ModeRead),
+        name: "markdown.mode.read",
+        label: "command.markdown_mode_read",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::ModeSplit),
+        name: "markdown.mode.split",
+        label: "command.markdown_mode_split",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::ModeEdit),
+        name: "markdown.mode.edit",
+        label: "command.markdown_mode_edit",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FontDecrease),
+        name: "markdown.font_decrease",
+        label: "command.markdown_font_decrease",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FontIncrease),
+        name: "markdown.font_increase",
+        label: "command.markdown_font_increase",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatBold),
+        name: "markdown.format.bold",
+        label: "command.markdown_format_bold",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatItalic),
+        name: "markdown.format.italic",
+        label: "command.markdown_format_italic",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatHeading),
+        name: "markdown.format.heading",
+        label: "command.markdown_format_heading",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatCode),
+        name: "markdown.format.code",
+        label: "command.markdown_format_code",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatCodeBlock),
+        name: "markdown.format.code_block",
+        label: "command.markdown_format_code_block",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatList),
+        name: "markdown.format.list",
+        label: "command.markdown_format_list",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatQuote),
+        name: "markdown.format.quote",
+        label: "command.markdown_format_quote",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatMath),
+        name: "markdown.format.math",
+        label: "command.markdown_format_math",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatLink),
+        name: "markdown.format.link",
+        label: "command.markdown_format_link",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::FormatTable),
+        name: "markdown.format.table",
+        label: "command.markdown_format_table",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::Save),
+        name: "markdown.save",
+        label: "command.markdown_save",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::SaveAs),
+        name: "markdown.save_as",
+        label: "command.markdown_save_as",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::Reload),
+        name: "markdown.reload",
+        label: "command.markdown_reload",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::ExportPdf),
+        name: "markdown.export_pdf",
+        label: "command.markdown_export_pdf",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
 ];
 
 impl Command {
@@ -3687,6 +3875,9 @@ mod tests {
         assert!(CommandId::ToggleToolbar.is_available(false));
         assert!(CommandId::ToggleMenuBar.is_available(false));
         assert!(CommandId::ToggleOutline.is_available(false));
+        assert!(CommandId::Mode(Mode::Markdown).is_available(false));
+        assert!(!CommandId::Markdown(MarkdownCommand::Save).is_available(false));
+        assert!(CommandId::Markdown(MarkdownCommand::Save).is_available(true));
     }
 
     #[test]
@@ -3932,5 +4123,39 @@ mod tests {
             None
         );
         assert_eq!(OsShortcut::from_event(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn default_windows_keymap_has_zero_problems_and_binds_navigation_keys() {
+        use nsh_core::platform::Os;
+
+        let map = Keymap::new(COMMANDS, None, Os::Windows, false);
+        assert!(
+            map.problems().is_empty(),
+            "unexpected keymap problems: {:?}",
+            map.problems()
+        );
+        let expect = [
+            ("up", Scope::Page, CommandId::Canvas("lineUp")),
+            ("down", Scope::Page, CommandId::Canvas("lineDown")),
+            ("left", Scope::Page, CommandId::Canvas("stepLeft")),
+            ("right", Scope::Page, CommandId::Canvas("stepRight")),
+            ("pageup", Scope::Window, CommandId::Canvas("screenUp")),
+            ("pagedown", Scope::Window, CommandId::Canvas("screenDown")),
+            ("home", Scope::Page, CommandId::Canvas("firstPage")),
+            ("end", Scope::Page, CommandId::Canvas("lastPage")),
+            ("mod+home", Scope::Window, CommandId::Canvas("firstPage")),
+            ("mod+end", Scope::Window, CommandId::Canvas("lastPage")),
+            ("space", Scope::Page, CommandId::Canvas("autoScrollPause")),
+            ("escape", Scope::Page, CommandId::LeaveModes),
+        ];
+        for (keys, scope, id) in expect {
+            assert!(
+                map.bindings()
+                    .iter()
+                    .any(|b| b.keys == keys && b.scope == scope && b.id == id),
+                "missing expected default binding: {keys:?} ({scope:?}) -> {id:?}"
+            );
+        }
     }
 }

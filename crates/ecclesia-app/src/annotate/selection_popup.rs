@@ -1536,7 +1536,8 @@ fn attach_lasso_context_menu(
 ) -> impl IntoElement {
     let mut menu = context_menu()
         .trigger(pill)
-        .popup_class("w-56 p-1 rounded-lg border border-border bg-popover shadow-lg");
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(224.0, 380.0));
     if can_edit && can_rotate {
         menu = menu
             .child(highlight_menu_row(
@@ -2912,7 +2913,8 @@ fn attach_highlight_context_menu(
     let locked = ctx.annotation.locked;
     let mut menu = context_menu()
         .trigger(pill)
-        .popup_class("w-60 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(240.0, 400.0))
         .child(highlight_menu_row(
             "annotate.popup.action.cloze",
             false,
@@ -3004,7 +3006,8 @@ fn highlight_menu_row(
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(30.0))
+        .min_h(px(30.0))
+        .py(px(5.0))
         .px_2()
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
@@ -3013,6 +3016,7 @@ fn highlight_menu_row(
             view()
                 .w(px(14.0))
                 .h(px(14.0))
+                .flex_shrink_0()
                 .items_center()
                 .justify_center()
                 .child(when(
@@ -3022,7 +3026,8 @@ fn highlight_menu_row(
         )
         .child(
             text(move || t!(label_key))
-                .flex_1()
+                .flex_auto()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().popover_foreground),
         )
@@ -3434,7 +3439,8 @@ fn item_glyph(item: PopupItem, picker_icon: ColorPickerIcon) -> AnyElement {
 fn attach_customization_menu(live: Live, pill: View) -> impl IntoElement {
     let mut menu = context_menu()
         .trigger(pill)
-        .popup_class("w-60 p-1 rounded-lg border border-border bg-popover shadow-lg");
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(240.0, 400.0));
     for item in PopupItem::ALL {
         let checked = move || live.read(enabled_items).contains(&item);
         menu = menu.child(
@@ -3445,7 +3451,8 @@ fn attach_customization_menu(live: Live, pill: View) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .h(px(30.0))
+                .min_h(px(30.0))
+                .py(px(5.0))
                 .px_2()
                 .rounded(px(6.0))
                 .hover(|s| s.bg(move || theme().accent))
@@ -3454,6 +3461,7 @@ fn attach_customization_menu(live: Live, pill: View) -> impl IntoElement {
                     view()
                         .w(px(14.0))
                         .h(px(14.0))
+                        .flex_shrink_0()
                         .items_center()
                         .justify_center()
                         .child(when(checked, move || {
@@ -3462,7 +3470,8 @@ fn attach_customization_menu(live: Live, pill: View) -> impl IntoElement {
                 )
                 .child(
                     text(move || t!(item.label_key()))
-                        .flex_1()
+                        .flex_auto()
+                        .min_w(px(0.0))
                         .text_size(px(13.0))
                         .text_color(move || theme().popover_foreground),
                 ),
@@ -3481,15 +3490,17 @@ fn attach_customization_menu(live: Live, pill: View) -> impl IntoElement {
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(30.0))
+            .min_h(px(30.0))
+            .py(px(5.0))
             .px_2()
             .rounded(px(6.0))
             .hover(|s| s.bg(move || theme().accent))
             .focus(|s| s.bg(move || theme().accent))
-            .child(view().w(px(14.0)))
+            .child(view().w(px(14.0)).flex_shrink_0())
             .child(
                 text(move || t!("annotate.popup.reset"))
-                    .flex_1()
+                    .flex_auto()
+                    .min_w(px(0.0))
                     .text_size(px(13.0))
                     .text_color(move || theme().muted_foreground),
             ),

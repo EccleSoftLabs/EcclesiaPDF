@@ -446,13 +446,12 @@ fn bookmark_list(
         )
     })
     .otherwise(move || {
-        scroll()
-            .flex_1()
-            .child(view().p_2().pt(px(0.0)).gap(px(2.0)).child(each(
-                found,
-                |bookmark: &Bookmark| bookmark.id,
-                move |bookmark, _| bookmark_row(state, bookmark, canvas, run),
-            )))
+        crate::scroll_bar::popup_scroll(view().p_2().pt(px(0.0)).gap(px(2.0)).child(each(
+            found,
+            |bookmark: &Bookmark| bookmark.id,
+            move |bookmark, _| bookmark_row(state, bookmark, canvas, run),
+        )))
+        .flex_1()
     })
 }
 
@@ -535,7 +534,7 @@ fn bookmark_row(
                     move || !tags().is_empty(),
                     move || {
                         text(tags)
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .truncate()
                             .text_color(move || theme().muted_foreground)
                     },
@@ -558,7 +557,8 @@ fn bookmark_row(
         .trigger(content)
         .on_open(move || state.menu_open.set(true))
         .on_close(move || state.menu_open.set(false))
-        .popup_class("w-56 p-1 rounded-lg border border-border bg-popover shadow-lg")
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(224.0, 400.0))
         .child(item(BookmarkAction::Edit))
         .child(item(BookmarkAction::ToOutline))
         .child(item(BookmarkAction::Delete))

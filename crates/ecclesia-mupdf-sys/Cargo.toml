@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "Raw bindings and C shims for SumatraPDF's MuPDF 1.28.5 tree"
+description = "Raw bindings and C shims for SumatraPDF's MuPDF 1.28.7 tree"
 links = "mupdf"
 build = "build.rs"
 

@@ -186,7 +186,7 @@ static void
 infousage(void)
 {
 	fprintf(stderr,
-		"Usage: SumatraPDF info [options] file.pdf [pages]\n"
+		"usage: mutool info [options] file.pdf [pages]\n"
 		"\t-p -\tpassword for decryption\n"
 		"\t-F\tlist fonts\n"
 		"\t-I\tlist images\n"
@@ -1040,43 +1040,6 @@ pdfinfo_info(fz_context *ctx, fz_output *out, char *filename, char *password, in
 		closexref(ctx, &glo);
 	fz_catch(ctx)
 		fz_rethrow(ctx);
-}
-
-fz_buffer *pdfinfo_to_buffer(fz_context *ctx, const char *filename, const char *password)
-{
-	fz_buffer *buf = NULL;
-	fz_output *out = NULL;
-	globals glo = { 0 };
-
-	glo.ctx = ctx;
-
-	buf = fz_new_buffer(ctx, 4096);
-	out = fz_new_output_with_buffer(ctx, buf);
-	glo.out = out;
-
-	fz_try(ctx)
-	{
-		glo.doc = pdf_open_document(ctx, filename);
-		if (pdf_needs_password(ctx, glo.doc))
-			if (!pdf_authenticate_password(ctx, glo.doc, password))
-				fz_throw(ctx, FZ_ERROR_ARGUMENT, "cannot authenticate password: %s", filename);
-		glo.pagecount = pdf_count_pages(ctx, glo.doc);
-		showglobalinfo(ctx, &glo);
-		showinfo(ctx, &glo, (char *)filename, ALL, "1-N");
-	}
-	fz_always(ctx)
-	{
-		fz_close_output(ctx, out);
-		fz_drop_output(ctx, out);
-		closexref(ctx, &glo);
-	}
-	fz_catch(ctx)
-	{
-		fz_drop_buffer(ctx, buf);
-		fz_rethrow(ctx);
-	}
-
-	return buf;
 }
 
 int pdfinfo_main(int argc, char **argv)

@@ -197,6 +197,103 @@ pub(crate) fn list_dialog_lazy<E: IntoElement + 'static>(
     )
 }
 
+/// Like [`list_dialog_lazy`], but opens a **resizable** standalone OS dialog window (all 4 edges
+/// and corners) positioned near `anchor_position` (screen coordinates, falling back to
+/// `WindowPosition::ParentCenter`) and retaining full OS title-bar drag movement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resizable_anchored_dialog<E: IntoElement + 'static>(
+    label: String,
+    default_size: Size<Points>,
+    min_size: Size<Points>,
+    max_size: Size<Points>,
+    anchor_position: Option<Point<Points>>,
+    fallback_placement: DialogPlacement,
+    cancel: impl Fn() + Copy + 'static,
+    build: impl Fn() -> E + 'static,
+) -> AnyElement {
+    let cancel: Rc<dyn Fn()> = Rc::new(cancel);
+    let build: Rc<dyn Fn() -> AnyElement> = Rc::new(move || build().into_element());
+    if !use_native_dialog_window() {
+        return dismissible_dialog_inner(label, fallback_placement, cancel, build());
+    }
+
+    let win_id = NEXT_DIALOG_WINDOW_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        format!("dialog-{id}")
+    });
+    let parent_id = current_window().id().to_owned();
+    let live = use_context::<crate::shell::CanvasTools>().map(|t| t.live);
+    let dismissed = Rc::new(Cell::new(false));
+    let dismiss_close = {
+        let dismissed = Rc::clone(&dismissed);
+        let cancel = Rc::clone(&cancel);
+        move || {
+            if !dismissed.replace(true) {
+                cancel();
+            }
+        }
+    };
+    let dismiss_escape = {
+        let dismissed = Rc::clone(&dismissed);
+        move || {
+            if !dismissed.replace(true) {
+                cancel();
+            }
+        }
+    };
+
+    let mut attrs = WindowAttributes::default();
+    attrs.size_to_content = None;
+    attrs.resizable = Some(true);
+    attrs.min_size = Some(Some(min_size));
+    attrs.max_size = Some(Some(max_size));
+
+    #[cfg(target_os = "windows")]
+    let default_size = {
+        let zoom = nsh_platform_windows::ui_zoom().clamp(0.5, 3.0);
+        size(
+            px((default_size.width.0 * zoom).clamp(min_size.width.0, max_size.width.0)),
+            px((default_size.height.0 * zoom).clamp(min_size.height.0, max_size.height.0)),
+        )
+    };
+
+    let position = anchor_position.map_or(WindowPosition::ParentCenter, WindowPosition::At);
+
+    nsh_core::element::desktop::window()
+        .id(win_id)
+        .kind(WindowKind::Dialog)
+        .parent(parent_id)
+        .modal(false)
+        .title(label)
+        .default_size(default_size)
+        .default_position(position)
+        .attributes(attrs)
+        .on_open_change(move |event: &OpenChange| {
+            if !event.open {
+                dismiss_close();
+            }
+        })
+        .content(move || {
+            let in_fields = KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..KeyOptions::default()
+            };
+            let dismiss_key = dismiss_escape.clone();
+            on_key_with("escape", in_fields, move |_| dismiss_key());
+            let mut root = view()
+                .flex_1()
+                .size_full()
+                .bg(move || theme().popover)
+                .overflow_hidden();
+            if let Some(live) = live {
+                root = root.direction(move || live.read(crate::l10n::direction));
+            }
+            root.child(build())
+        })
+        .into_element()
+}
+
 /// Non-generic core of [`list_dialog_lazy`] so all 90+ dialog callers share one compiled
 /// standalone OS window / modal fallback implementation instead of monomorphizing it per caller.
 fn list_dialog_inner(

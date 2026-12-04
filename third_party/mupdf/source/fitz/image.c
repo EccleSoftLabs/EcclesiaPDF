@@ -24,7 +24,7 @@
 
 #include "context-imp.h"
 #include "image-imp.h"
-#include "load-jxl.h"
+#include "ecclesia/jxl_decode.h"
 #include "pixmap-imp.h"
 
 #include <string.h>
@@ -1059,7 +1059,7 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 		if (subarea)
 			subarea_copy = *subarea;
 		l2factor_remaining = 0;
-		/* SumatraPDF: render at the device size, not the fixed 96 dpi layout size (#6330). */
+		/* EcclesiaPDF: render at the device size, not the fixed 96 dpi layout size (#6330). */
 		if (ctm)
 		{
 			w = fz_maxi(w, 1);
@@ -1877,7 +1877,7 @@ fz_image *fz_new_image_from_display_list(fz_context *ctx, float w, float h, fz_d
 	return &image->super;
 }
 
-/* SumatraPDF: a display-list image (an SVG) that is one raster and nothing
+/* EcclesiaPDF: a display-list image (an SVG) that is one raster and nothing
  * else. Save Image then keeps the raster's bytes and resolution (#6330). */
 typedef struct
 {

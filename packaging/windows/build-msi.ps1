@@ -7,7 +7,7 @@ Writes a self-contained Windows Installer 5.0 database using the Windows Install
 built into Windows, so no external installer toolkit is required on developer machines or CI runners.
 
 Implements Windows Installer 5.0 Single Package Authoring (ALLUSERS=2, MSIINSTALLPERUSER=1 default, Word Count
-Summary=10, Registry Root=-1) with a native interactive wizard UI:
+Summary=2, Registry Root=-1) with a native interactive wizard UI:
   - WelcomeDialog: branded intro with the Nib & Leaf icon.
   - ScopeDialog: choose "Install just for me (Current User)" (default, %LOCALAPPDATA%\Programs\EcclesiaPDF, no UAC)
     or "Install for all users on this computer (Administrator)" (%ProgramFiles%\EcclesiaPDF, triggers UAC elevation).
@@ -66,51 +66,6 @@ function Write-Int32LE([byte[]] $buf, [int] $offset, [int] $value) {
     $buf[$offset + 1] = [byte](($value -shr 8) -band 0xFF)
     $buf[$offset + 2] = [byte](($value -shr 16) -band 0xFF)
     $buf[$offset + 3] = [byte](($value -shr 24) -band 0xFF)
-}
-
-# Writes an 8-bit paletted bottom-up BMP (small, crisp, universally supported by MSI's GDI Bitmap control).
-# $palette is an array of @(R, G, B) triples (up to 256); $pixels is top-down [byte[]] of length $width * $height.
-function Write-IndexedBmp([string] $path, [int] $width, [int] $height, [object[]] $palette, [byte[]] $pixels) {
-    $stride = ($width + 3) -band (-bnot 3)
-    $imageSize = $stride * $height
-    $headerSize = 14 + 40 + (256 * 4)
-    $fileSize = $headerSize + $imageSize
-    $buf = New-Object byte[] $fileSize
-
-    # BITMAPFILEHEADER (14 bytes)
-    $buf[0] = 0x42; $buf[1] = 0x4D # 'BM'
-    Write-Int32LE $buf 2 $fileSize
-    Write-Int32LE $buf 10 $headerSize
-
-    # BITMAPINFOHEADER (40 bytes)
-    Write-Int32LE $buf 14 40
-    Write-Int32LE $buf 18 $width
-    Write-Int32LE $buf 22 $height # positive = bottom-up DIB
-    Write-UInt16LE $buf 26 1     # planes
-    Write-UInt16LE $buf 28 8     # 8 bpp indexed
-    Write-Int32LE $buf 34 $imageSize
-    Write-Int32LE $buf 38 3780   # 96 DPI X
-    Write-Int32LE $buf 42 3780   # 96 DPI Y
-    Write-Int32LE $buf 46 256    # clrUsed
-
-    # Palette (BGRA)
-    for ($i = 0; $i -lt $palette.Count; $i++) {
-        $p = $palette[$i]
-        $off = 54 + ($i * 4)
-        $buf[$off] = [byte]$p[2]     # B
-        $buf[$off + 1] = [byte]$p[1] # G
-        $buf[$off + 2] = [byte]$p[0] # R
-        $buf[$off + 3] = 0
-    }
-
-    # Pixel rows (bottom-up)
-    for ($y = 0; $y -lt $height; $y++) {
-        $srcRow = ($height - 1 - $y) * $width
-        $dstRow = $headerSize + ($y * $stride)
-        [Array]::Copy($pixels, $srcRow, $buf, $dstRow, $width)
-    }
-
-    [IO.File]::WriteAllBytes($path, $buf)
 }
 
 # Writes an RLE8-compressed 8-bit paletted bottom-up BMP (universally supported by MSI's native GDI Bitmap control).
@@ -1062,7 +1017,7 @@ try {
     # 3. ScopeDialog (Per-User vs Per-Machine selection)
     # =========================================================================
     Add-Row Dialog @('ScopeDialog', 50, 50, 370, 270, $DLG_WIZARD, $dlgTitle, 'ScopeGroup', 'Next', 'Cancel')
-    Add-InteriorChrome 'ScopeDialog' 'Installation Scope' 'Choose who should be able to use EcclesiaPDF on this computer.'
+    Add-InteriorChrome 'ScopeDialog' 'Installation Scope' 'Choose who should be able to use Ecclesia PDF on this computer.'
     Add-Row Control @('ScopeDialog', 'ScopePrompt', 'Text', 22, 56, 326, 14, $CTL_TEXT, $null,
         'Select how you want to install Ecclesia PDF:', $null, $null)
     Add-Row Control @('ScopeDialog', 'ScopeGroup', 'RadioButtonGroup', 22, 74, 326, 114, $CTL_BTN, 'INSTALLSCOPE', $null, 'Back', $null)
@@ -1108,7 +1063,7 @@ try {
     Add-Row Control @('FolderDialog', 'FolderHint', 'Text', 22, 142, 326, 24, $CTL_TEXT, $null,
         'Type any valid folder path directly above or click Browse to pick or create a folder on any drive.', $null, $null)
     Add-Row Control @('FolderDialog', 'FileAssocCheckBox', 'CheckBox', 22, 174, 326, 30, $CTL_BTN, 'REGISTERFILETYPES',
-        '&Register Ecclesia PDF as a default app for supported file types (.pdf, .xps, .epub, .cbz, .cbr, .mobi, .fb2, .djvu, .expdf)', 'Back', $null)
+        '&Register Ecclesia PDF as a default app for supported file types (.pdf, .md, .xps, .epub, .cbz, .cbr, .mobi, .fb2, .djvu, .expdf)', 'Back', $null)
     Add-Row CheckBox @('REGISTERFILETYPES', '1')
     Add-Row Control @('FolderDialog', 'Back', 'PushButton', 172, 243, 56, 17, $CTL_BTN, $null, '< &Back', 'Next', $null)
     Add-Row Control @('FolderDialog', 'Next', 'PushButton', 236, 243, 56, 17, $CTL_BTN, $null, '&Next >', 'Cancel', $null)
@@ -1190,7 +1145,7 @@ try {
     # 7. MaintenanceDialog (Already installed: Repair or Remove)
     # =========================================================================
     Add-Row Dialog @('MaintenanceDialog', 50, 50, 370, 270, $DLG_WIZARD, $dlgTitle, 'Cancel', 'Cancel', 'Cancel')
-    Add-InteriorChrome 'MaintenanceDialog' 'Repair or Remove EcclesiaPDF' 'EcclesiaPDF is already installed on this computer.'
+    Add-InteriorChrome 'MaintenanceDialog' 'Repair or Remove Ecclesia PDF' 'Ecclesia PDF is already installed on this computer.'
     Add-Row Control @('MaintenanceDialog', 'RepairButton', 'PushButton', 22, 72, 88, 20, $CTL_BTN, $null, '&Repair', 'RepairButtonAdmin', $null)
     Add-Row Control @('MaintenanceDialog', 'RepairButtonAdmin', 'PushButton', 22, 72, 88, 20, $CTL_BTN_ELEVATED, $null, '&Repair', 'RemoveButton', $null)
     Add-Row Control @('MaintenanceDialog', 'RepairDesc', 'Text', 122, 72, 226, 36, $CTL_TEXT, $null,
@@ -1229,12 +1184,12 @@ try {
     Add-Row Dialog @('ProgressDialog', 50, 50, 370, 270, $DLG_MODELESS, $dlgTitle, 'Cancel', 'Cancel', 'Cancel')
     Add-Row Control @('ProgressDialog', 'BannerBitmap', 'Bitmap', 0, 0, 370, 44, $ATTR_VISIBLE, $null, 'TopBanner', $null, $null)
     Add-Row Control @('ProgressDialog', 'BannerLine', 'Line', 0, 44, 370, 0, $ATTR_VISIBLE, $null, $null, $null, $null)
-    Add-Row Control @('ProgressDialog', 'TitleInstall', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Installing EcclesiaPDF', $null, $null)
-    Add-Row Control @('ProgressDialog', 'DescInstall', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while EcclesiaPDF is installed.', $null, $null)
-    Add-Row Control @('ProgressDialog', 'TitleRepair', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Repairing EcclesiaPDF', $null, $null)
-    Add-Row Control @('ProgressDialog', 'DescRepair', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while EcclesiaPDF is repaired.', $null, $null)
-    Add-Row Control @('ProgressDialog', 'TitleRemove', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Removing EcclesiaPDF', $null, $null)
-    Add-Row Control @('ProgressDialog', 'DescRemove', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while EcclesiaPDF is removed.', $null, $null)
+    Add-Row Control @('ProgressDialog', 'TitleInstall', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Installing Ecclesia PDF', $null, $null)
+    Add-Row Control @('ProgressDialog', 'DescInstall', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while Ecclesia PDF is installed.', $null, $null)
+    Add-Row Control @('ProgressDialog', 'TitleRepair', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Repairing Ecclesia PDF', $null, $null)
+    Add-Row Control @('ProgressDialog', 'DescRepair', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while Ecclesia PDF is repaired.', $null, $null)
+    Add-Row Control @('ProgressDialog', 'TitleRemove', 'Text', 15, 6, 305, 15, $CTL_TEXT_BANNER, $null, '{\BannerTitleFont}Removing Ecclesia PDF', $null, $null)
+    Add-Row Control @('ProgressDialog', 'DescRemove', 'Text', 15, 23, 305, 18, $CTL_TEXT_BANNER, $null, 'Please wait while Ecclesia PDF is removed.', $null, $null)
     Add-Row Control @('ProgressDialog', 'StatusLabel', 'Text', 22, 92, 44, 14, $CTL_TEXT, $null, 'Status:', $null, $null)
     Add-Row Control @('ProgressDialog', 'ActionText', 'Text', 68, 92, 280, 16, $CTL_TEXT_PATH, $null, $null, $null, $null)
     Add-Row Control @('ProgressDialog', 'ActionData', 'Text', 68, 110, 280, 16, $CTL_TEXT_PATH, $null, $null, $null, $null)
@@ -1373,7 +1328,7 @@ try {
     Add-Row ActionText @('StopRunningApp',         'Closing running instances of Ecclesia PDF', $null)
     Add-Row ActionText @('InstallValidate',        'Validating install',                      $null)
     Add-Row ActionText @('InstallInitialize',      'Preparing installation',                  $null)
-    Add-Row ActionText @('RemoveExistingProducts', 'Removing older versions of EcclesiaPDF', 'Application: [1]')
+    Add-Row ActionText @('RemoveExistingProducts', 'Removing older versions of Ecclesia PDF', 'Application: [1]')
     Add-Row ActionText @('ProcessComponents',      'Updating component registration',         $null)
     Add-Row ActionText @('UnpublishFeatures',      'Unpublishing product features',           'Feature: [1]')
     Add-Row ActionText @('RemoveRegistryValues',   'Removing registry values',                'Key: [1], Name: [2]')
@@ -1529,4 +1484,8 @@ finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $work
 }
 
-Get-Item $msi | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 2) } }, FullName
+$msiItem = Get-Item $msi
+if ($msiItem.Length -gt 20MB) {
+    Write-Warning ("MSI size ({0:N2} MB) exceeds the 20.00 MB budget." -f ($msiItem.Length / 1MB))
+}
+$msiItem | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 2) } }, FullName
