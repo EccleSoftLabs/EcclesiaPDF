@@ -79,6 +79,136 @@ pub(crate) const REFLOW_MARGIN_RIGHT: &str = "reflow_margin_right";
 pub(crate) const REFLOW_MARGIN_BOTTOM: &str = "reflow_margin_bottom";
 pub(crate) const REFLOW_MARGIN_LEFT: &str = "reflow_margin_left";
 pub(crate) const REFLOW_MARGIN_UNIT: &str = "reflow_margin_unit";
+/// Settings key for the per-page ebook page-number overlay position (`"bottom_right"` default,
+/// `"bottom_left"`, `"bottom_center"`, `"top_left"`, `"top_center"`, `"top_right"`, or `"off"`).
+pub(crate) const EBOOK_PAGE_NUMBER_POSITION: &str = "ebook_page_number_position";
+/// Settings key for the per-page ebook page-number overlay format (`"slash"` for `1/n` default,
+/// or `"of"` for `1 of n`).
+pub(crate) const EBOOK_PAGE_NUMBER_FORMAT: &str = "ebook_page_number_format";
+
+/// Placement of the per-page page-number overlay on reflowable ebooks (EPUB, MOBI, FB2, HTML).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EbookPageNumberPosition {
+    Off,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+impl EbookPageNumberPosition {
+    /// All selectable positions in Settings display order.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Off,
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// Parses a persisted setting string into a position, defaulting to [`Self::BottomRight`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("off" | "none") => Self::Off,
+            Some("top_left" | "topLeft") => Self::TopLeft,
+            Some("top_center" | "topCenter") => Self::TopCenter,
+            Some("top_right" | "topRight") => Self::TopRight,
+            Some("bottom_left" | "bottomLeft") => Self::BottomLeft,
+            Some("bottom_center" | "bottomCenter") => Self::BottomCenter,
+            Some("bottom_right" | "bottomRight") => Self::BottomRight,
+            _ => Self::BottomRight,
+        }
+    }
+
+    /// Persisted setting string (`None` for the default [`Self::BottomRight`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => Some("off"),
+            Self::TopLeft => Some("top_left"),
+            Self::TopCenter => Some("top_center"),
+            Self::TopRight => Some("top_right"),
+            Self::BottomLeft => Some("bottom_left"),
+            Self::BottomCenter => Some("bottom_center"),
+            Self::BottomRight => None,
+        }
+    }
+
+    /// Canvas JSON prop value for this position.
+    pub(crate) const fn prop_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TopLeft => "topLeft",
+            Self::TopCenter => "topCenter",
+            Self::TopRight => "topRight",
+            Self::BottomLeft => "bottomLeft",
+            Self::BottomCenter => "bottomCenter",
+            Self::BottomRight => "bottomRight",
+        }
+    }
+
+    /// Localization key for this position's short label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Off => "settings.ebook_page_number_position.off",
+            Self::TopLeft => "settings.ebook_page_number_position.top_left",
+            Self::TopCenter => "settings.ebook_page_number_position.top_center",
+            Self::TopRight => "settings.ebook_page_number_position.top_right",
+            Self::BottomLeft => "settings.ebook_page_number_position.bottom_left",
+            Self::BottomCenter => "settings.ebook_page_number_position.bottom_center",
+            Self::BottomRight => "settings.ebook_page_number_position.bottom_right",
+        }
+    }
+}
+
+/// Format of the per-page page-number overlay on reflowable ebooks (`1/n` or `1 of n`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EbookPageNumberFormat {
+    #[default]
+    Slash,
+    Of,
+}
+
+impl EbookPageNumberFormat {
+    /// All selectable formats in Settings display order.
+    pub(crate) const ALL: [Self; 2] = [Self::Slash, Self::Of];
+
+    /// Parses a persisted setting string into a format, defaulting to [`Self::Slash`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("of") => Self::Of,
+            _ => Self::Slash,
+        }
+    }
+
+    /// Persisted setting string (`None` for the default [`Self::Slash`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::Slash => None,
+            Self::Of => Some("of"),
+        }
+    }
+
+    /// Canvas JSON prop value for this format.
+    pub(crate) const fn prop_value(self) -> &'static str {
+        match self {
+            Self::Slash => "slash",
+            Self::Of => "of",
+        }
+    }
+
+    /// Localization key for this format's short label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Slash => "settings.ebook_page_number_format.slash",
+            Self::Of => "settings.ebook_page_number_format.of",
+        }
+    }
+}
 /// Settings keys for configurable Markdown page margins (top, right, bottom, left) and unit.
 pub(crate) const MARKDOWN_MARGIN_TOP: &str = "markdown_margin_top";
 pub(crate) const MARKDOWN_MARGIN_RIGHT: &str = "markdown_margin_right";
@@ -154,6 +284,21 @@ impl Reading {
         self.live
             .read(|settings| settings.text(FOCUS_SCOPE).map(JsonValue::from))
             .unwrap_or(JsonValue::Null)
+    }
+
+    /// The canvas's `ebookPageNumber` prop (`{position, format}` or `null` when hidden).
+    pub(crate) fn ebook_page_number_prop(self) -> JsonValue {
+        self.live.read(|settings| {
+            let pos = EbookPageNumberPosition::parse(settings.text(EBOOK_PAGE_NUMBER_POSITION));
+            if pos == EbookPageNumberPosition::Off {
+                return JsonValue::Null;
+            }
+            let fmt = EbookPageNumberFormat::parse(settings.text(EBOOK_PAGE_NUMBER_FORMAT));
+            serde_json::json!({
+                "position": pos.prop_value(),
+                "format": fmt.prop_value(),
+            })
+        })
     }
 
     /// The canvas's `autoScrollSpeed` prop: the setting, or `null` for the default.
@@ -881,5 +1026,30 @@ mod tests {
         assert_eq!(clamp_markdown_font_size(Some(2.0)), 8.0);
         assert_eq!(clamp_markdown_font_size(Some(14.5)), 14.5);
         assert_eq!(clamp_markdown_font_size(Some(99.0)), 32.0);
+    }
+
+    #[test]
+    fn ebook_page_number_position_and_format_round_trip() {
+        assert_eq!(
+            EbookPageNumberPosition::default(),
+            EbookPageNumberPosition::BottomRight
+        );
+        assert_eq!(
+            EbookPageNumberPosition::parse(None),
+            EbookPageNumberPosition::BottomRight
+        );
+        for pos in EbookPageNumberPosition::ALL {
+            assert_eq!(EbookPageNumberPosition::parse(pos.setting_value()), pos);
+            assert_eq!(
+                EbookPageNumberPosition::parse(Some(pos.prop_value())),
+                pos
+            );
+        }
+        assert_eq!(EbookPageNumberFormat::default(), EbookPageNumberFormat::Slash);
+        assert_eq!(EbookPageNumberFormat::parse(None), EbookPageNumberFormat::Slash);
+        for fmt in EbookPageNumberFormat::ALL {
+            assert_eq!(EbookPageNumberFormat::parse(fmt.setting_value()), fmt);
+            assert_eq!(EbookPageNumberFormat::parse(Some(fmt.prop_value())), fmt);
+        }
     }
 }

@@ -20,6 +20,7 @@ pub(crate) mod control_channel;
 pub(crate) mod ecosystem_ui;
 pub(crate) mod forms_sign_ui;
 pub(crate) mod library_ui;
+pub(crate) mod page_organizer_ui;
 pub(crate) mod pro_pdf_ui;
 pub(crate) mod reading_extra;
 
@@ -341,6 +342,14 @@ struct SidebarState {
     left_drawer_focused: Signal<bool>,
     /// Whether keyboard focus is currently inside the right vertical sidebar.
     right_sidebar_focused: Signal<bool>,
+}
+
+/// Whether `panel` has its own dedicated arrow-key / list-editing keyboard shortcuts (`Outline`
+/// tree navigation and `Bookmarks` list navigation). Other panels (`Pages`, `Annotations`,
+/// `Results`, `Inspector`) should never block document arrow-key scrolling when clicked (text
+/// fields inside them are already protected automatically by `When::Auto`).
+fn panel_uses_arrow_keys(panel: Panel) -> bool {
+    matches!(panel, Panel::Outline | Panel::Bookmarks)
 }
 
 /// What every window of the app shares (W.8): the settings, the recent files, the theme picked and the list of
@@ -704,8 +713,13 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             sidebars.right_sidebar_focused.set(false);
         });
     }
-    let sidebar_focused =
-        move || sidebars.left_drawer_focused.get() || sidebars.right_sidebar_focused.get();
+    let sidebar_focused = move || {
+        sidebars.left_drawer_focused.get()
+            && sidebars
+                .left_expanded
+                .get()
+                .is_some_and(panel_uses_arrow_keys)
+    };
     let zoom_editing = signal(false);
     // Move keyboard focus onto the active pane's document surface whenever a document tab is
     // shown (switching tabs, leaving Home, or closing a dialog/popover), deferred one tick so it
@@ -722,7 +736,6 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || pane.find.is_open()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
-            || pane.annotate.popup_comment_open()
             || pane.annotate.popup_comment_editing()
             || pane.annotate.is_margin_noting();
         if shown && !blocked && !untracked(sidebar_focused) {
@@ -743,7 +756,6 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(|| pane.find.is_open())
                     && !untracked(|| zoom_editing.get())
                     && !untracked(|| forms_sign_ui.is_inline_editing())
-                    && !untracked(|| pane.annotate.popup_comment_open())
                     && !untracked(|| pane.annotate.popup_comment_editing())
                     && !untracked(|| pane.annotate.is_margin_noting())
                 {
@@ -761,7 +773,6 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || reading_theme_open.get()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
-            || pane.annotate.popup_comment_open()
             || pane.annotate.popup_comment_editing()
             || pane.annotate.is_margin_noting()
         {
@@ -1442,16 +1453,29 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     | CommandId::Markdown(_)
             ) {
                 let pane = panes.active();
-                if untracked(|| {
-                    pane.tabs.has_shown() && !pane.home_open.get() && !pane_showing_markdown(pane)
-                }) && !untracked(dialog_open)
+                let showing_md = untracked(|| pane_showing_markdown(pane));
+                let md_read = showing_md
+                    && untracked(|| pane.markdown.mode())
+                        == crate::markdown_view::MarkdownMode::Read;
+                if untracked(|| pane.tabs.has_shown() && !pane.home_open.get())
+                    && (!showing_md || md_read)
+                    && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
-                    && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
                 {
-                    let focus = pane.focus;
+                    sidebars.left_drawer_focused.set(false);
+                    sidebars.right_sidebar_focused.set(false);
+                    let focus = if md_read {
+                        pane.markdown.focus_ref()
+                    } else {
+                        pane.focus
+                    };
                     drop(set_timeout(std::time::Duration::ZERO, move || {
-                        if !untracked(|| pane_showing_markdown(pane))
+                        let still_md = untracked(|| pane_showing_markdown(pane));
+                        let still_md_read = still_md
+                            && untracked(|| pane.markdown.mode())
+                                == crate::markdown_view::MarkdownMode::Read;
+                        if (!still_md || still_md_read)
                             && !untracked(dialog_open)
                             && !untracked(|| reading_theme_open.get())
                             && !untracked(sidebar_focused)
@@ -1611,9 +1635,17 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             reading_theme_open,
             app_menu_open,
         ))
-        .child(when(
-            move || toolbar_visible.get(),
-            move || {
+        .child(
+            view()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(when(
+                    move || toolbar_visible.get(),
+                    move || {
                 modes::mode_bar(
                     modes,
                     move || {
@@ -1656,6 +1688,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             || pane.study.is_on(id)
                             || (id == CommandId::ReflowMode && pane.reading_extra.is_reflow_open())
                             || (id == CommandId::BionicReading && pane.reading_extra.is_bionic_on())
+                            || (id == CommandId::PageOrganizer && pro_pdf_ui.is_organizer_open())
                             || (id == CommandId::CadView && pro_pdf_ui.is_cad_active(live))
                             || (id == CommandId::MeasureTool && pro_pdf_ui.is_measure_active())
                             || (id == CommandId::ScreencastRecord
@@ -1722,6 +1755,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             shared,
             run,
         ))
+        .child(when(
+            move || pro_pdf_ui.is_organizer_open(),
+            move || {
+                page_organizer_ui::organizer_workspace(
+                    pro_pdf_ui.organizer_ui(),
+                    move || pro_pdf_ui.close(),
+                    panes,
+                    workspaces,
+                    live,
+                )
+            },
+        )))
         // O.22: a print job's progress, below the pages (they are a window over the app's).
         .child(print_strip(printing))
         // U.9: a tip, once, below the pages.
@@ -2462,9 +2507,17 @@ fn window_bar(
             };
             px(window.title_bar().right.0.max(min_right) + 8.0)
         })
-        .bg(move || theme().sidebar)
+        .bg(move || {
+            live.read(|s| tabs::TabStyle::parse(s.text(tabs::TAB_STYLE)))
+                .floating_palette()
+                .map_or_else(|| theme().sidebar, |p| p.strip_bg)
+        })
         .border_b_1()
-        .border_b_color(move || theme().border)
+        .border_b_color(move || {
+            live.read(|s| tabs::TabStyle::parse(s.text(tabs::TAB_STYLE)))
+                .floating_palette()
+                .map_or_else(|| theme().border, |p| p.strip_border)
+        })
         .style_when(move || full_screen.hides_bar(), |s| s.hidden())
         .on_mouse_leave(move |_: &MouseEvent| full_screen.bar_left())
         .child(
@@ -3133,6 +3186,10 @@ fn side_panel(
 ) -> impl IntoElement {
     let shown = move || pane.tabs.has_shown();
     let go = move |index: usize| pane.go_to(index);
+    let go_and_focus = move |index: usize| {
+        pane.go_to(index);
+        pane.focus.focus();
+    };
     let elsewhere = move |place: Place| panes.open_elsewhere(pane.cell, place);
     let (drawer_width, thumb_scale) = match drawer_layout {
         Some((w, s)) => (Some(w), Some(s)),
@@ -3145,7 +3202,7 @@ fn side_panel(
             drawer_width,
             thumb_scale,
             max_drawer_width,
-            go,
+            go_and_focus,
         )
         .into_element(),
         Panel::Outline => {
@@ -3160,7 +3217,7 @@ fn side_panel(
         }
         Panel::Inspector => crate::annotate::note_panel(pane.annotate).into_element(),
         Panel::Annotations => {
-            crate::annotate::annotation_list(pane.annotate, pane.pages, go).into_element()
+            crate::annotate::annotation_list(pane.annotate, pane.pages, go_and_focus).into_element()
         }
     })
     .otherwise(move || empty_state(Some(panel), live))
@@ -3247,6 +3304,16 @@ fn palette(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_outline_and_bookmarks_panels_suppress_document_arrow_keys() {
+        assert!(panel_uses_arrow_keys(Panel::Outline));
+        assert!(panel_uses_arrow_keys(Panel::Bookmarks));
+        assert!(!panel_uses_arrow_keys(Panel::Pages));
+        assert!(!panel_uses_arrow_keys(Panel::Results));
+        assert!(!panel_uses_arrow_keys(Panel::Annotations));
+        assert!(!panel_uses_arrow_keys(Panel::Inspector));
+    }
 
     #[test]
     fn left_drawer_max_width_scales_to_thirty_three_percent_default_and_custom_caps() {

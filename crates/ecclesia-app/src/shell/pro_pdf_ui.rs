@@ -31,10 +31,7 @@ use ecclesia_core::headers::{
     WatermarkContent, WatermarkLayer, WatermarkSpec, apply_headers_footers, apply_watermark,
     remove_ocg_overlays,
 };
-use ecclesia_core::page_ops::{
-    MergeSource, OutlineSynthesis, PageApplyScope, PageCommand, PageLabelRange, PageLabelStyle,
-    PageOrganizer, PageRotationDelta, SplitStrategy, auto_crop_to_content, merge_pdfs, split_pdf,
-};
+use ecclesia_core::page_ops::PageApplyScope;
 use ecclesia_core::print_prod::{
     inspect_separations, preflight_page, read_output_intents, summarize_pixmap_ink,
 };
@@ -67,6 +64,7 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
+use super::page_organizer_ui::OrganizerUiState;
 use crate::list_dialog::{card, list_dialog};
 use crate::panes::Panes;
 use crate::settings::{self, Live, write_atomically};
@@ -175,11 +173,7 @@ type MeasuredSegment = (usize, f32, f32, f32, f32);
 pub(crate) struct ProPdfUiState {
     active_dialog: Signal<ProPdfDialog>,
     status: Signal<String>,
-    organizer: Stored<Option<PageOrganizer>>,
-    selected_page: Signal<usize>,
-    org_rev: Signal<u64>,
-    page_label_prefix: Signal<String>,
-    split_chunk_pages: Signal<String>,
+    organizer_ui: OrganizerUiState,
     edit_tab: Signal<EditExportTab>,
     text_find_old: Signal<String>,
     text_replace_new: Signal<String>,
@@ -257,11 +251,7 @@ impl ProPdfUiState {
         Self {
             active_dialog: signal(ProPdfDialog::None),
             status: signal(String::new()),
-            organizer: stored(None),
-            selected_page: signal(0),
-            org_rev: signal(0),
-            page_label_prefix: signal("A-".to_owned()),
-            split_chunk_pages: signal("5".to_owned()),
+            organizer_ui: OrganizerUiState::new(),
             edit_tab: signal(EditExportTab::Text),
             text_find_old: signal(String::new()),
             text_replace_new: signal(String::new()),
@@ -313,6 +303,16 @@ impl ProPdfUiState {
         self.active_dialog.get() != ProPdfDialog::None
     }
 
+    /// True if the full-workspace Adobe Acrobat-style Organize Pages view is open.
+    pub(crate) fn is_organizer_open(self) -> bool {
+        self.active_dialog.get() == ProPdfDialog::Organizer
+    }
+
+    /// Returns the reactive Organize Pages workspace state.
+    pub(crate) fn organizer_ui(self) -> OrganizerUiState {
+        self.organizer_ui
+    }
+
     /// True if CAD enhancement is active on the current document (`R.26`).
     pub(crate) fn is_cad_active(self, live: Live) -> bool {
         cad_enhance_active(
@@ -353,10 +353,13 @@ impl ProPdfUiState {
         self.screencast_running.get()
     }
 
-    /// Closes open Pro PDF modal, exiting measure mode if Measure was open.
+    /// Closes open Pro PDF modal, exiting measure mode or cleaning up organizer caches.
     pub(crate) fn close(self) {
-        if self.active_dialog.get_untracked() == ProPdfDialog::Measure {
+        let current = self.active_dialog.get_untracked();
+        if current == ProPdfDialog::Measure {
             self.measure_active.set(false);
+        } else if current == ProPdfDialog::Organizer {
+            self.organizer_ui.on_close();
         }
         self.active_dialog.set(ProPdfDialog::None);
     }
@@ -387,15 +390,8 @@ impl ProPdfUiState {
         if let Some(path) = panes.active().tabs.shown_path() {
             match dialog {
                 ProPdfDialog::Organizer => {
-                    if let Ok(bytes) = std::fs::read(&path)
-                        && let Ok(org) = PageOrganizer::new(bytes)
-                    {
-                        let count = organizer_page_count(&org);
-                        self.selected_page
-                            .set(panes.active().pages.current().min(count.saturating_sub(1)));
-                        self.organizer.with(|slot| *slot = Some(org));
-                        self.org_rev.update(|r| *r = r.wrapping_add(1));
-                    }
+                    self.organizer_ui
+                        .load_document(&path, panes.active().pages.current());
                 }
                 ProPdfDialog::EditAndExport => {
                     self.edit_tab.set(EditExportTab::Text);
@@ -532,6 +528,9 @@ fn refresh_extract(state: ProPdfUiState, path: &Path, page: usize) {
 }
 
 /// Mounts whichever Phase 7 Pro PDF dialog is active.
+///
+/// Note: [`ProPdfDialog::Organizer`] is mounted directly inside [`crate::shell`] as a full-window
+/// Adobe Acrobat-style workspace overlay rather than a small popup dialog.
 pub(crate) fn pro_pdf_dialogs(
     state: ProPdfUiState,
     panes: Panes,
@@ -539,10 +538,6 @@ pub(crate) fn pro_pdf_dialogs(
     live: Live,
 ) -> impl IntoElement {
     view()
-        .child(when(
-            move || state.active_dialog.get() == ProPdfDialog::Organizer,
-            move || organizer_dialog(state, panes, workspaces),
-        ))
         .child(when(
             move || state.active_dialog.get() == ProPdfDialog::EditAndExport,
             move || edit_export_dialog(state, panes, workspaces),
@@ -579,280 +574,6 @@ pub(crate) fn pro_pdf_dialogs(
             move || state.active_dialog.get() == ProPdfDialog::OutlineAction,
             move || outline_action_dialog(state),
         ))
-}
-
-fn organizer_page_count(org: &PageOrganizer) -> usize {
-    ecclesia_mupdf::Document::from_bytes(org.bytes(), "doc.pdf")
-        .and_then(|d| d.page_count())
-        .unwrap_or(0)
-}
-
-fn organizer_dialog(
-    state: ProPdfUiState,
-    panes: Panes,
-    workspaces: Workspaces,
-) -> impl IntoElement {
-    let close = move || state.close();
-
-    let apply_org = move |cmd: PageCommand| {
-        state.organizer.with(|opt| {
-            if let Some(org) = opt {
-                match org.execute("page-op", cmd) {
-                    Ok(()) => state.status.set(String::new()),
-                    Err(err) => state.status.set(err.to_string()),
-                }
-            }
-        });
-        state.org_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let split_pdf_action = move || {
-        let Some(path) = panes.active().tabs.shown_path() else {
-            return;
-        };
-        let chunk: usize = state
-            .split_chunk_pages
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(5)
-            .max(1);
-        let dialog = OpenDialog::folders().title(t!("pro.org.split_folder"));
-        let answer = pick_paths(dialog);
-        spawn(async move {
-            let Ok(Some(dirs)) = answer.await else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
-                return;
-            };
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            match split_pdf(&bytes, &SplitStrategy::EveryN(chunk)) {
-                Ok(parts) => {
-                    for (idx, part) in parts.iter().enumerate() {
-                        let dest = out_dir.join(format!("{}-{}.pdf", part.label, idx + 1));
-                        let _ = write_atomically(&dest, &part.bytes);
-                    }
-                    state
-                        .status
-                        .set(t!("pro.org.split_done", count = parts.len()));
-                }
-                Err(err) => state.status.set(err.to_string()),
-            }
-        });
-    };
-
-    let merge_pdfs_action = move || {
-        let dialog = OpenDialog::files()
-            .title(t!("pro.org.merge_pick"))
-            .multiple(true)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_paths(dialog);
-        spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let save_dialog = SaveDialog::new()
-                .title(t!("pro.org.merge_save"))
-                .file_name("merged.pdf")
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-            let Ok(Some(dest)) = pick_save_path(save_dialog).await else {
-                return;
-            };
-            let sources: Vec<MergeSource> = paths
-                .iter()
-                .filter_map(|p| {
-                    let bytes = std::fs::read(p).ok()?;
-                    let title = p.file_stem()?.to_string_lossy().into_owned();
-                    Some(MergeSource {
-                        title,
-                        bytes,
-                        page_indices: None,
-                    })
-                })
-                .collect();
-            match merge_pdfs(&sources, OutlineSynthesis::PerFile) {
-                Ok(out) => {
-                    if write_atomically(&dest, &out).is_ok() {
-                        state.status.set(t!("pro.saved"));
-                        workspaces.open_paths(vec![dest]);
-                    }
-                }
-                Err(err) => state.status.set(err.to_string()),
-            }
-        });
-    };
-
-    let save_organized = move || {
-        let Some(bytes) = state
-            .organizer
-            .with(|opt| opt.as_ref().map(|o| o.bytes().to_vec()))
-        else {
-            return;
-        };
-        let dialog = SaveDialog::new()
-            .title(t!("pro.org.save"))
-            .file_name("organized.pdf")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
-        spawn(async move {
-            if let Ok(Some(dest)) = answer.await
-                && write_atomically(&dest, &bytes).is_ok()
-            {
-                state.status.set(t!("pro.saved"));
-                workspaces.open_paths(vec![dest]);
-            }
-        });
-    };
-
-    let body = card(
-        view()
-            .w(px(640.0))
-            .max_h(px(590.0))
-            .p_4()
-            .gap_3()
-            .child(when(
-                move || !state.status.get().is_empty(),
-                move || status_caption(move || state.status.get()),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(pill_button(t!("pro.org.move_up"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        if p > 0 {
-                            apply_org(PageCommand::DragReorder {
-                                selected: vec![p],
-                                drop_before: p - 1,
-                            });
-                            state.selected_page.set(p - 1);
-                        }
-                    }))
-                    .child(pill_button(t!("pro.org.move_down"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        let count = state
-                            .organizer
-                            .with(|o| o.as_ref().map_or(0, organizer_page_count));
-                        if p + 1 < count {
-                            apply_org(PageCommand::DragReorder {
-                                selected: vec![p],
-                                drop_before: p + 2,
-                            });
-                            state.selected_page.set(p + 1);
-                        }
-                    }))
-                    .child(pill_button(t!("pro.org.rotate_cw"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        apply_org(PageCommand::Rotate {
-                            pages: vec![p],
-                            delta: PageRotationDelta::Clockwise90,
-                        });
-                    }))
-                    .child(pill_button(t!("pro.org.duplicate"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        apply_org(PageCommand::Duplicate(vec![p]));
-                    }))
-                    .child(pill_button(t!("pro.org.insert_blank"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        apply_org(PageCommand::InsertBlank {
-                            at_index: p + 1,
-                            width_pt: 612.0,
-                            height_pt: 792.0,
-                        });
-                    }))
-                    .child(pill_button(t!("pro.org.delete"), false, move || {
-                        let p = state.selected_page.get_untracked();
-                        apply_org(PageCommand::Delete(vec![p]));
-                    }))
-                    .child(pill_button(t!("pro.org.auto_crop"), false, move || {
-                        if let Some(path) = panes.active().tabs.shown_path()
-                            && let Ok(bytes) = std::fs::read(&path)
-                            && let Ok(cropped) =
-                                auto_crop_to_content(&bytes, 12.0, &PageApplyScope::All)
-                            && let Ok(org) = PageOrganizer::new(cropped)
-                        {
-                            state.organizer.with(|slot| *slot = Some(org));
-                            state.org_rev.update(|r| *r = r.wrapping_add(1));
-                        }
-                    }))
-                    .child(pill_button(t!("pro.org.uncrop"), false, move || {
-                        apply_org(PageCommand::Uncrop(PageApplyScope::All));
-                    }))
-                    .child(pill_button(t!("command.undo"), false, move || {
-                        state.organizer.with(|o| {
-                            if let Some(org) = o {
-                                let _ = org.undo();
-                            }
-                        });
-                        state.org_rev.update(|r| *r = r.wrapping_add(1));
-                    }))
-                    .child(pill_button(t!("command.redo"), false, move || {
-                        state.organizer.with(|o| {
-                            if let Some(org) = o {
-                                let _ = org.redo();
-                            }
-                        });
-                        state.org_rev.update(|r| *r = r.wrapping_add(1));
-                    })),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(labeled_field(
-                        move || state.page_label_prefix.get(),
-                        move |v| state.page_label_prefix.set(v),
-                        t!("pro.org.label_prefix_placeholder"),
-                        t!("pro.org.label_prefix"),
-                    ))
-                    .child(pill_button(t!("pro.org.apply_labels"), false, move || {
-                        let prefix = state.page_label_prefix.get_untracked();
-                        apply_org(PageCommand::SetPageLabels(vec![PageLabelRange {
-                            start_page: 0,
-                            style: PageLabelStyle::Decimal,
-                            prefix,
-                            start_number: 1,
-                        }]));
-                    }))
-                    .child(pill_button(t!("pro.org.split"), false, split_pdf_action))
-                    .child(pill_button(t!("pro.org.merge"), false, merge_pdfs_action)),
-            )
-            .child(
-                crate::scroll_bar::popup_scroll(dynamic(move || {
-                    let _rev = state.org_rev.get();
-                    let count = state
-                        .organizer
-                        .with(|o| o.as_ref().map_or(0, organizer_page_count));
-                    let sel = state.selected_page.get();
-                    let mut list = view().flex_row().flex_wrap().gap_2();
-                    for idx in 0..count {
-                        list = list.child(pill_button(
-                            t!("pro.org.page_chip", page = idx + 1),
-                            sel == idx,
-                            move || state.selected_page.set(idx),
-                        ));
-                    }
-                    list
-                }))
-                .max_h(px(210.0)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(pill_button(t!("action.close"), false, close))
-                    .child(pill_button(t!("pro.org.save"), true, save_organized)),
-            ),
-    );
-
-    list_dialog(t!("pro.org.title"), close, body)
 }
 
 fn edit_export_dialog(

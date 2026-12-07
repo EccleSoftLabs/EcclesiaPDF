@@ -43,6 +43,7 @@ use crate::page::saved::SavedView;
 mod access;
 mod block_select;
 mod draw;
+pub(super) mod ebook_number;
 mod erase;
 mod find;
 mod guides;
@@ -327,6 +328,8 @@ pub struct PageCanvas<H: Host> {
     minimap: minimap::MiniMap,
     /// Bottom horizontal scrollbar shown when pages exceed the viewport width.
     hscroll: hscroll::HorizontalScroll,
+    /// Per-page ebook page-number overlay settings (`1/n` or `1 of n`).
+    ebook_number: ebook_number::EbookPageNumberConfig,
     /// Citation and equation hover (R.25).
     refhover: refhover::RefHover<H::Image>,
     /// The markup bar under selected text (A.1).
@@ -467,6 +470,7 @@ impl<H: Host> PageCanvas<H> {
             finder: find::Finder::default(),
             minimap: minimap::MiniMap::default(),
             hscroll: hscroll::HorizontalScroll::default(),
+            ebook_number: ebook_number::EbookPageNumberConfig::default(),
             refhover: refhover::RefHover::default(),
             markbar: markbar::MarkBar::default(),
             block_select: block_select::BlockSelectState::default(),
@@ -2359,6 +2363,7 @@ impl<H: Host> PageCanvas<H> {
         // The mini-map (R.17) over everything, before the frame ends.
         let drawn = self
             .draw(&needed)
+            .and_then(|()| self.draw_ebook_page_numbers())
             .and_then(|()| self.draw_block_selection())
             .and_then(|()| self.draw_shape_preview())
             .and_then(|()| self.draw_measure())

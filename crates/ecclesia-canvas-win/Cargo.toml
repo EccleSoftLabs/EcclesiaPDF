@@ -15,7 +15,7 @@ log.workspace = true
 nsh-core.workspace = true
 nsh-platform-windows.workspace = true
 serde_json.workspace = true
-windows = { workspace = true, features = ["Win32_System_SystemServices"] }
+windows = { workspace = true, features = ["Win32_Graphics_DirectWrite", "Win32_System_SystemServices"] }
 windows-core = "0.62"
 windows-numerics.workspace = true
 

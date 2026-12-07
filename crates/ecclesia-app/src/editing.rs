@@ -122,6 +122,9 @@ impl Editing {
     /// The shown document, when it can be edited.
     pub(crate) fn document(self) -> Option<Arc<Document>> {
         let path = untracked(|| self.tabs.shown_path())?;
+        if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
+            return None;
+        }
         let resolved = crate::expdf::resolve_open_path(&path);
         registry()
             .open(&resolved)

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ecclesia_canvas::Rect;
-use ecclesia_canvas::page::host::{InkPixel, Quad, TriangleDirection, Wake, Wash};
+use ecclesia_canvas::page::host::{InkPixel, Quad, TextAlign, TriangleDirection, Wake, Wash};
 use ecclesia_canvas::page::{Host, PageCanvas};
 use ecclesia_mupdf::Pixmap;
 use nsh_core::JsonValue;
@@ -305,6 +305,19 @@ impl Host for WinHost {
         let dc = self.require_dc()?;
         let factory = self.require_factory()?;
         gfx::rounded_triangle(dc, factory, &gfx::rect(rect), direction, corner_radius, rgb)
+    }
+
+    fn draw_text(
+        &mut self,
+        rect: &Rect,
+        text: &str,
+        font_size: f32,
+        rgb: u32,
+        alpha: f32,
+        align: TextAlign,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        gfx::draw_text(dc, &gfx::rect(rect), text, font_size, rgb, alpha, align)
     }
 
     fn dim_outside(

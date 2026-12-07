@@ -541,6 +541,43 @@ impl Covers {
                         show(&out);
                         return;
                     }
+                    let max_h = if full_page {
+                        THUMB_MAX_FULL_HEIGHT
+                    } else {
+                        THUMB_MAX_CROPPED_HEIGHT
+                    };
+                    if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
+                        match thumbnail::render_markdown_cover(
+                            pool(),
+                            path.clone(),
+                            THUMB_MAX_WIDTH,
+                            max_h,
+                            !full_page,
+                            out,
+                        )
+                        .await
+                        {
+                            Ok(Ok(file)) => show(&file),
+                            Ok(Err(err)) => {
+                                log::warn!(
+                                    "home: cannot save the markdown cover of {}: {err}",
+                                    path.display()
+                                )
+                            }
+                            Err(err) if err.is_aborted() => {
+                                asked.with(|set| {
+                                    set.remove(&(path, full_page));
+                                });
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "home: cannot draw the markdown cover of {}: {err}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        return;
+                    }
                     let opened = blocking({
                         let path = path.clone();
                         move || {
@@ -561,11 +598,6 @@ impl Covers {
                             log::warn!("home: opening {} failed: {err}", path.display());
                             return;
                         }
-                    };
-                    let max_h = if full_page {
-                        THUMB_MAX_FULL_HEIGHT
-                    } else {
-                        THUMB_MAX_CROPPED_HEIGHT
                     };
                     match thumbnail::render_cover(
                         pool(),

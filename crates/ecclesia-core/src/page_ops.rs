@@ -325,6 +325,20 @@ impl PageOrganizer {
         Ok(())
     }
 
+    /// Replaces the current PDF bytes with `next` as a single undoable step (used for composite
+    /// operations such as inserting pages from another PDF or auto-cropping margins).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PdfDocError::InvalidPdf`] if `next` is not a valid PDF.
+    pub fn apply_bytes(&mut self, label: &str, next: Vec<u8>) -> Result<()> {
+        let _ = pdf_page_count(&next)?;
+        let prev = std::mem::replace(&mut self.current, next);
+        self.undo_stack.push((label.to_owned(), prev));
+        self.redo_stack.clear();
+        Ok(())
+    }
+
     /// Undoes the most recent page command, returning its label if any.
     #[must_use]
     pub fn undo(&mut self) -> Option<String> {

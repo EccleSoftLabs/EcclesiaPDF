@@ -2,14 +2,21 @@
 //! for the app to show. Runs on the render workers at [`Priority::Thumbnail`], below the tiles on screen.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ecclesia_mupdf::{Background, Matrix};
+use ecclesia_mupdf::{Background, Matrix, ReflowStyle};
 
 use crate::document::{Document, SharedMupdf};
+use crate::markdown_pdf::{
+    DEFAULT_MARKDOWN_FONT_SIZE_PT, render_markdown_to_a4_pdf_with_style,
+};
 use crate::render::{Job, Priority, RenderPool};
+
+/// Maximum leading bytes read from a `.md` / `.markdown` file when generating a Page-0 Home cover.
+/// Enough to fill 2-3 A4 pages without ever compiling a multi-megabyte Markdown corpus into a PDF.
+const MARKDOWN_COVER_PREFIX_BYTES: usize = 16 * 1024;
 
 /// Renders page `page` of `document` (whose MuPDF document is `mupdf`) `width` pixels wide and writes it as a PNG to
 /// `path`, atomically. The page's display list is reused when a view already recorded one, and kept for the views
@@ -62,6 +69,67 @@ pub fn render_cover(
                 list
             }
         };
+        let bounds = list.bounds()?;
+        let page_w = (bounds.x1 - bounds.x0).max(1.0);
+        let page_h = (bounds.y1 - bounds.y0).max(1.0);
+        let scale = cover_scale(page_w, page_h, max_width, max_height, crop_top);
+        let ctm = Matrix::scale(scale, scale);
+        let mut area = ctm.apply_rect(&bounds);
+        let max_w = i32::try_from(max_width).unwrap_or(i32::MAX);
+        let max_h = i32::try_from(max_height).unwrap_or(i32::MAX);
+        area.x1 = area.x1.min(area.x0.saturating_add(max_w));
+        if crop_top || max_height != u32::MAX {
+            area.y1 = area.y1.min(area.y0.saturating_add(max_h));
+        }
+        let png = list
+            .render_area(&ctm, area, Background::White, Some(cookie))?
+            .to_png()?;
+        Ok(write_atomically(&path, &png).map(|()| path))
+    })
+}
+
+/// Reads at most `max_bytes` from `md_path` and trims cleanly to a UTF-8 line boundary so Page-0
+/// cover rendering never loads or compiles a multi-megabyte Markdown document.
+fn read_markdown_cover_prefix(md_path: &Path, max_bytes: usize) -> io::Result<String> {
+    let mut raw = Vec::with_capacity(max_bytes.min(MARKDOWN_COVER_PREFIX_BYTES));
+    fs::File::open(md_path)?
+        .take(max_bytes as u64)
+        .read_to_end(&mut raw)?;
+    let truncated = raw.len() >= max_bytes;
+    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    if truncated
+        && let Some(pos) = text.rfind('\n')
+        && pos > 0
+    {
+        text.truncate(pos);
+    }
+    Ok(text)
+}
+
+/// Renders Page 0 of a Markdown file as a Home cover thumbnail by compiling only its first
+/// [`MARKDOWN_COVER_PREFIX_BYTES`] bytes into a single-chunk A4 preview PDF in memory.
+pub fn render_markdown_cover(
+    pool: &RenderPool,
+    md_path: PathBuf,
+    max_width: u32,
+    max_height: u32,
+    crop_top: bool,
+    path: PathBuf,
+) -> Job<io::Result<PathBuf>> {
+    pool.submit(Priority::Thumbnail, move |cookie| {
+        let prefix = match read_markdown_cover_prefix(&md_path, MARKDOWN_COVER_PREFIX_BYTES) {
+            Ok(text) => text,
+            Err(err) => return Ok(Err(err)),
+        };
+        let pdf_bytes = render_markdown_to_a4_pdf_with_style(
+            &prefix,
+            DEFAULT_MARKDOWN_FONT_SIZE_PT,
+            &ReflowStyle::default(),
+        )?;
+        let mupdf = ecclesia_mupdf::Document::from_bytes(&pdf_bytes, "markdown-cover.pdf")?;
+        let list = mupdf
+            .load_page(0)?
+            .display_list_without(&[], Some(cookie))?;
         let bounds = list.bounds()?;
         let page_w = (bounds.x1 - bounds.x0).max(1.0);
         let page_h = (bounds.y1 - bounds.y0).max(1.0);
@@ -168,6 +236,40 @@ mod tests {
         assert!(
             fh > ch,
             "whole-page cover should be taller than top-half crop"
+        );
+    }
+
+    #[test]
+    fn render_markdown_cover_reads_only_prefix_even_for_large_files() {
+        let pid = std::process::id();
+        let md_path = std::env::temp_dir().join(format!("ecclesia-large-md-cover-{pid}.md"));
+        let mut body = String::with_capacity(3 * 1024 * 1024);
+        body.push_str("# Century Dictionary Preview\n\n");
+        for i in 0..40_000 {
+            body.push_str(&format!(
+                "#### Entry {i}\n\n**Entry {i}** *n.* A concise lexical definition for benchmark entry {i}.\n\n"
+            ));
+        }
+        fs::write(&md_path, &body).expect("write large markdown");
+        let out = std::env::temp_dir().join(format!("ecclesia-large-md-cover-{pid}.png"));
+
+        let t0 = std::time::Instant::now();
+        let rendered = render_markdown_cover(pool(), md_path.clone(), 530, 750, false, out.clone())
+            .wait()
+            .expect("markdown cover renders")
+            .expect("markdown cover written");
+        let elapsed = t0.elapsed();
+        let png = fs::read(&rendered).expect("read cover png");
+        let _ = fs::remove_file(&md_path);
+        let _ = fs::remove_file(&rendered);
+
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let w = u32::from_be_bytes(png[16..20].try_into().expect("width"));
+        let h = u32::from_be_bytes(png[20..24].try_into().expect("height"));
+        assert!(w > 0 && w <= 530 && h > 0 && h <= 750);
+        assert!(
+            elapsed.as_secs() < 10,
+            "prefix markdown cover should finish rapidly, took {elapsed:?}"
         );
     }
 }

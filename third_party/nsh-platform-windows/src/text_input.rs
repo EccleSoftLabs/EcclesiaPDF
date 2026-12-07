@@ -2843,6 +2843,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(view) = focused(surface) else {
         return false;
     };
+    if crate::app_window::window_of(surface, &view) != surface.input_root().id() {
+        return false;
+    }
     let Some(input) = input_of(&view) else {
         return false;
     };

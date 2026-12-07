@@ -308,6 +308,9 @@ impl Thumbnails {
 /// Prepares `path`'s MuPDF handle and its thumbnail folder; it reads nothing until a thumbnail is rendered.
 fn open_source(path: Option<PathBuf>, folder: PathBuf) -> Option<Source> {
     let path = path?;
+    if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
+        return None;
+    }
     let resolved = crate::expdf::resolve_open_path(&path);
     let opened = registry()
         .open(&resolved)

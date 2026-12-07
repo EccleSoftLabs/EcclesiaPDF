@@ -2,9 +2,10 @@
 //! NSH's active [`ID2D1DeviceContext`], plus DIP-to-physical-pixel transform math so tiles render at
 //! crisp 1:1 device pixels regardless of window DPI.
 
+use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 
-use ecclesia_canvas::page::host::{TriangleDirection, WASH_OPACITY, Wash};
+use ecclesia_canvas::page::host::{TextAlign, TriangleDirection, WASH_OPACITY, Wash};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -13,14 +14,21 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN,
-    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Geometry, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::core::{Error, Interface, Result};
+use windows::core::{Error, HSTRING, Interface, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
 /// A colour, from `0xRRGGBB`.
@@ -310,6 +318,82 @@ pub(crate) fn rounded_triangle(
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    Ok(())
+}
+
+/// Returns a cached shared DirectWrite factory on the UI thread for crisp overlay text.
+fn dwrite_factory() -> Result<IDWriteFactory> {
+    thread_local! {
+        static FACTORY: OnceCell<IDWriteFactory> = const { OnceCell::new() };
+    }
+    FACTORY.with(|cell| {
+        if let Some(factory) = cell.get() {
+            return Ok(factory.clone());
+        }
+        // SAFETY: `DWriteCreateFactory` creates an independent shared DirectWrite factory.
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let _ = cell.set(factory.clone());
+        Ok(factory)
+    })
+}
+
+/// Draws single-line antialiased text inside `dest` at `font_size` device pixels in `(rgb, alpha)`.
+pub(crate) fn draw_text(
+    dc: &ID2D1DeviceContext,
+    dest: &D2D_RECT_F,
+    text: &str,
+    font_size: f32,
+    rgb: u32,
+    alpha: f32,
+    align: TextAlign,
+) -> Result<()> {
+    let width = dest.right - dest.left;
+    let height = dest.bottom - dest.top;
+    if text.is_empty()
+        || !(width > 0.0
+            && height > 0.0
+            && font_size > 0.0
+            && width.is_finite()
+            && height.is_finite()
+            && font_size.is_finite())
+    {
+        return Ok(());
+    }
+    let factory = dwrite_factory()?;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let alignment = match align {
+        TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    };
+    let ink = D2D1_COLOR_F {
+        a: alpha.clamp(0.0, 1.0),
+        ..color(rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; format, brush, and UTF-16 slice live for the call.
+    unsafe {
+        let format = factory.CreateTextFormat(
+            &HSTRING::from("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size,
+            &HSTRING::from(""),
+        )?;
+        format.SetTextAlignment(alignment)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let brush = dc.CreateSolidColorBrush(&ink, None)?;
+        dc.DrawText(
+            &units,
+            &format,
+            dest,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
     Ok(())
 }
@@ -1039,5 +1123,90 @@ mod tests {
                 "{direction:?}: expected rendered triangle pixels, got {drawn_pixels}"
             );
         }
+    }
+
+    #[test]
+    fn draw_text_renders_visible_pixels_in_target_rect() {
+        let dc = create_test_dc();
+        let (w, h) = (128u32, 40u32);
+        let target_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let read_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        // SAFETY: creating offscreen D2D1 bitmaps on our test device context.
+        let (target, read) = unsafe {
+            let t = dc
+                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+                .expect("target bitmap");
+            let r = dc
+                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &read_props)
+                .expect("readback bitmap");
+            dc.SetTarget(&t);
+            (t, r)
+        };
+        let dest = D2D_RECT_F {
+            left: 8.0,
+            top: 6.0,
+            right: 120.0,
+            bottom: 34.0,
+        };
+        // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
+        unsafe {
+            dc.BeginDraw();
+            let clear = color(0xff_ffff);
+            dc.Clear(Some(&clear));
+            draw_text(&dc, &dest, "18/320", 14.0, 0x27_272A, 0.85, TextAlign::Right)
+                .expect("draw_text");
+            dc.EndDraw(None, None).expect("EndDraw");
+        }
+        let copy_rect = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        // SAFETY: copying target to CPU-readable staging bitmap and counting ink pixels.
+        let drawn_pixels = unsafe {
+            read.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &target,
+                Some(&copy_rect),
+            )
+            .expect("CopyFromBitmap");
+            let mapped = read.Map(D2D1_MAP_OPTIONS_READ).expect("Map");
+            let pitch = mapped.pitch as usize;
+            let bytes = std::slice::from_raw_parts(mapped.bits, pitch * h as usize);
+            let mut drawn = 0usize;
+            for y in 0..h as usize {
+                let row = &bytes[y * pitch..y * pitch + w as usize * 4];
+                for px in row.as_chunks::<4>().0 {
+                    if px[0] != 0xff || px[1] != 0xff || px[2] != 0xff {
+                        drawn += 1;
+                    }
+                }
+            }
+            read.Unmap().expect("Unmap");
+            drawn
+        };
+        assert!(
+            drawn_pixels > 40,
+            "expected DirectWrite text pixels, got {drawn_pixels}"
+        );
     }
 }

@@ -728,6 +728,7 @@ fn apply_reading_canvas_props(
             reading.hover_max_width_pct_prop()
         })
         .prop("paperTexture", move || reading.paper_texture_prop())
+        .prop("ebookPageNumber", move || reading.ebook_page_number_prop())
         .prop("bookmarks", move || bookmarks.marks_prop())
         .prop("edits", move || JsonValue::from(editing.revision()))
 }

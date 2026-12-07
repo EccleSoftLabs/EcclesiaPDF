@@ -40,6 +40,17 @@ pub enum TriangleDirection {
     Right,
 }
 
+/// Horizontal text alignment for [`Host::draw_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    /// Align text to the leading (left) edge of the destination rectangle.
+    Left,
+    /// Center text horizontally inside the destination rectangle.
+    Center,
+    /// Align text to the trailing (right) edge of the destination rectangle.
+    Right,
+}
+
 /// How a mouse wheel event over the reference hover popover should act.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PopoverWheel {
@@ -271,6 +282,25 @@ pub trait Host {
         rgb: u32,
     ) -> Result<(), Self::Error> {
         let _ = (rect, direction, corner_radius, rgb);
+        Ok(())
+    }
+
+    /// Draws single-line antialiased text inside `rect` at `font_size` device pixels in `rgb` with
+    /// `alpha` opacity (`0.0..=1.0`), horizontally aligned according to `align`.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn draw_text(
+        &mut self,
+        rect: &Rect,
+        text: &str,
+        font_size: f32,
+        rgb: u32,
+        alpha: f32,
+        align: TextAlign,
+    ) -> Result<(), Self::Error> {
+        let _ = (rect, text, font_size, rgb, alpha, align);
         Ok(())
     }
 

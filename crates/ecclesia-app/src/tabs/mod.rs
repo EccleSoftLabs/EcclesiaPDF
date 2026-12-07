@@ -39,7 +39,7 @@ pub(crate) use strip::{home_icon_src, pin_mark_sized, tab_strip, unsaved_icon_sr
 pub(crate) const TAB_CYCLE_ORDER: &str = "tab_cycle_order";
 
 /// `settings.toml`'s key for the tab bar style: `"capsules"` (D1, default), `"proton"` (D2),
-/// `"fluid"` (D3), or `"indigo_track"` (D5).
+/// `"fluid"` (D3), `"indigo_track"` (D5), `"floating_light"`, or `"floating_dark"`.
 pub(crate) const TAB_STYLE: &str = "tab_style";
 
 /// `settings.toml`'s key for the Tango-style unsaved-annotation icon on modified tabs:
@@ -104,12 +104,45 @@ pub(crate) enum TabStyle {
     Fluid,
     /// D5: Unified softly recessed capsule track with a distinct soft-indigo active pill.
     IndigoTrack,
+    /// Floating Light: crisp white elevated tile on a cool light-mist strip with borderless,
+    /// divider-free inactive tabs.
+    FloatingLight,
+    /// Floating Dark: elevated slate-graphite tile on a deep obsidian strip with borderless,
+    /// divider-free inactive tabs.
+    FloatingDark,
+}
+
+/// Fixed light/dark surface palette used by [`TabStyle::FloatingLight`] and [`TabStyle::FloatingDark`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatingTabPalette {
+    /// Title bar / tab strip background fill.
+    pub(crate) strip_bg: AdaptiveColor,
+    /// Title bar bottom hairline border.
+    pub(crate) strip_border: AdaptiveColor,
+    /// Active floating tab fill.
+    pub(crate) active_bg: AdaptiveColor,
+    /// Active floating tab border.
+    pub(crate) active_border: AdaptiveColor,
+    /// Active floating tab text and icon color.
+    pub(crate) active_fg: AdaptiveColor,
+    /// Inactive tab text and strip button color.
+    pub(crate) inactive_fg: AdaptiveColor,
+    /// Inactive tab and strip button hover fill.
+    pub(crate) hover_bg: AdaptiveColor,
+    /// Default resting close-button (`x`) icon color.
+    pub(crate) close_fg: AdaptiveColor,
 }
 
 impl TabStyle {
     /// All selectable tab styles in display order.
-    pub(crate) const ALL: [Self; 4] =
-        [Self::Capsules, Self::Proton, Self::Fluid, Self::IndigoTrack];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Capsules,
+        Self::Proton,
+        Self::Fluid,
+        Self::IndigoTrack,
+        Self::FloatingLight,
+        Self::FloatingDark,
+    ];
 
     /// Parses a persisted setting string into a [`TabStyle`], defaulting to [`TabStyle::Capsules`].
     pub(crate) fn parse(value: Option<&str>) -> Self {
@@ -117,6 +150,8 @@ impl TabStyle {
             Some("proton") => Self::Proton,
             Some("fluid" | "chrome") => Self::Fluid,
             Some("indigo_track") => Self::IndigoTrack,
+            Some("floating_light") => Self::FloatingLight,
+            Some("floating_dark") => Self::FloatingDark,
             _ => Self::Capsules,
         }
     }
@@ -128,6 +163,8 @@ impl TabStyle {
             Self::Proton => Some("proton"),
             Self::Fluid => Some("fluid"),
             Self::IndigoTrack => Some("indigo_track"),
+            Self::FloatingLight => Some("floating_light"),
+            Self::FloatingDark => Some("floating_dark"),
         }
     }
 
@@ -138,6 +175,50 @@ impl TabStyle {
             Self::Proton => "settings.tab_style.proton",
             Self::Fluid => "settings.tab_style.fluid",
             Self::IndigoTrack => "settings.tab_style.indigo_track",
+            Self::FloatingLight => "settings.tab_style.floating_light",
+            Self::FloatingDark => "settings.tab_style.floating_dark",
+        }
+    }
+
+    /// Fixed surface palette for standalone light/dark floating tab styles, or `None` when the style
+    /// inherits colors from the active app theme.
+    pub(crate) fn floating_palette(self) -> Option<FloatingTabPalette> {
+        let solid = |hex: u32| {
+            let color = Hsla::from(rgb(hex));
+            AdaptiveColor {
+                light: color,
+                dark: color,
+            }
+        };
+        let alpha = |hex: u32, a: f32| {
+            let color = Hsla::from(rgb(hex)).alpha(a);
+            AdaptiveColor {
+                light: color,
+                dark: color,
+            }
+        };
+        match self {
+            Self::FloatingLight => Some(FloatingTabPalette {
+                strip_bg: solid(0xF0_F0F4),
+                strip_border: solid(0xD7_D7DB),
+                active_bg: solid(0xFF_FFFF),
+                active_border: solid(0xD0_D0D6),
+                active_fg: solid(0x15_141A),
+                inactive_fg: solid(0x2B_2A33),
+                hover_bg: alpha(0x15_141A, 0.08),
+                close_fg: solid(0x5B_5B66),
+            }),
+            Self::FloatingDark => Some(FloatingTabPalette {
+                strip_bg: solid(0x1C_1B22),
+                strip_border: solid(0x0C_0C0D),
+                active_bg: solid(0x42_414D),
+                active_border: solid(0x5B_5A67),
+                active_fg: solid(0xFB_FBFE),
+                inactive_fg: solid(0xE2_E2EA),
+                hover_bg: alpha(0xFF_FFFF, 0.11),
+                close_fg: solid(0xB5_B5C2),
+            }),
+            _ => None,
         }
     }
 }
@@ -1500,6 +1581,17 @@ mod tests {
         assert_eq!(TabStyle::parse(Some("fluid")), TabStyle::Fluid);
         assert_eq!(TabStyle::parse(Some("chrome")), TabStyle::Fluid);
         assert_eq!(TabStyle::parse(Some("indigo_track")), TabStyle::IndigoTrack);
+        assert_eq!(
+            TabStyle::parse(Some("floating_light")),
+            TabStyle::FloatingLight
+        );
+        assert_eq!(
+            TabStyle::parse(Some("floating_dark")),
+            TabStyle::FloatingDark
+        );
+        assert!(TabStyle::FloatingLight.floating_palette().is_some());
+        assert!(TabStyle::FloatingDark.floating_palette().is_some());
+        assert!(TabStyle::Capsules.floating_palette().is_none());
         for style in TabStyle::ALL {
             assert_eq!(TabStyle::parse(style.setting_value()), style);
         }

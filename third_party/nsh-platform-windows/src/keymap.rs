@@ -57,9 +57,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if cfg!(feature = "dev") && keystroke.reloads(Os::Windows) {
         return false;
     }
-    let editing = crate::text_input::focused(surface).is_some();
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
+    // A text field in another window (e.g. Settings search) or a hidden/concealed field
+    // must not block keymap shortcuts in this window.
+    let editing = crate::text_input::focused(surface).is_some_and(|field| {
+        crate::app_window::window_of(surface, &field) == window && is_visible_field(&field)
+    });
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
@@ -123,6 +127,20 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
         modifiers,
         key: key_of(event.vk)?,
     })
+}
+
+/// Whether `field` and all of its ancestors are visible (not hidden or concealed).
+fn is_visible_field(field: &crate::view::NshView) -> bool {
+    let mut cur = Some(field.clone());
+    while let Some(v) = cur {
+        let s = v.state();
+        if s.style.hidden || s.concealed {
+            return false;
+        }
+        drop(s);
+        cur = v.parent_view();
+    }
+    true
 }
 
 /// The key of virtual key code `vk` (`VK_*`).

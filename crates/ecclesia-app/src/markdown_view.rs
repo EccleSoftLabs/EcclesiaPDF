@@ -7,9 +7,10 @@
 //! and scroll at native frame rates. `ecclesia_core::markdown_pdf` is repurposed for on-demand
 //! A4 PDF export and printing.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,12 +43,194 @@ use crate::tabs::TabState;
 /// row fast to parse and measure while never splitting inside fences, math blocks, or tables).
 const VIRTUAL_CHUNK_BYTES: usize = 6 * 1024;
 
+/// File size above which Markdown opens in demand-paged disk-backed Read mode instead of loading
+/// the entire file into RAM.
+const DISK_BACKED_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum Markdown file size allowed into the live in-memory rope `Editor` (`Edit` / `Split`).
+/// Larger files stay in fast disk-backed Read mode so the editor never freezes or spikes RAM.
+const MAX_IN_MEMORY_EDIT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum raw chunk slices kept in a disk-backed Markdown file's LRU cache (~192 KB).
+const DISK_CHUNK_LRU_CAP: usize = 32;
+
+/// Maximum prepared (normalized / hyphenated) visible chunks kept in the reader's per-pane LRU.
+const RENDER_CHUNK_LRU_CAP: usize = 48;
+
 /// Size above which Split-mode live preview re-chunking and line/word stats are debounced to keep
 /// typing zero-lag.
 const LIVE_PREVIEW_DEBOUNCE_THRESHOLD: usize = 32 * 1024;
 
 /// Debounce interval for live preview re-chunking and stats on large Markdown files.
 const LIVE_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(220);
+
+struct DiskMarkdownIo {
+    file: Option<fs::File>,
+    /// Bounded LRU of raw UTF-8 chunk slices (`(start, end) -> SharedString`).
+    cache: Vec<((u64, u64), SharedString)>,
+}
+
+/// Demand-paged backing store for large (`> 2 MB`) Markdown files in Read mode.
+struct DiskBackedMarkdown {
+    path: PathBuf,
+    file_len: u64,
+    io: Mutex<DiskMarkdownIo>,
+}
+
+impl DiskBackedMarkdown {
+    fn new(path: PathBuf, file_len: u64) -> Self {
+        Self {
+            path,
+            file_len,
+            io: Mutex::new(DiskMarkdownIo {
+                file: None,
+                cache: Vec::new(),
+            }),
+        }
+    }
+
+    fn read_range(&self, range: Range<u64>) -> SharedString {
+        if range.end <= range.start {
+            return SharedString::default();
+        }
+        let key = (range.start, range.end);
+        let mut guard = self.io.lock().expect("disk markdown lock poisoned");
+        if let Some(pos) = guard.cache.iter().position(|(k, _)| *k == key) {
+            let entry = guard.cache.remove(pos);
+            let text = entry.1.clone();
+            guard.cache.push(entry);
+            return text;
+        }
+        let len = usize::try_from(range.end - range.start).unwrap_or(0);
+        if len == 0 {
+            return SharedString::default();
+        }
+        if guard.file.is_none() {
+            match fs::File::open(&self.path) {
+                Ok(f) => guard.file = Some(f),
+                Err(err) => {
+                    log::warn!("markdown: cannot open {}: {err}", self.path.display());
+                    return SharedString::default();
+                }
+            }
+        }
+        let mut buf = vec![0u8; len];
+        let read_ok = guard.file.as_mut().is_some_and(|file| {
+            file.seek(SeekFrom::Start(range.start)).is_ok() && file.read_exact(&mut buf).is_ok()
+        });
+        if !read_ok {
+            guard.file = None;
+            return SharedString::default();
+        }
+        let text = match String::from_utf8(buf) {
+            Ok(s) => SharedString::from(s),
+            Err(err) => SharedString::from(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        };
+        if guard.cache.len() >= DISK_CHUNK_LRU_CAP {
+            guard.cache.remove(0);
+        }
+        guard.cache.push((key, text.clone()));
+        text
+    }
+}
+
+/// Backing storage for an open Markdown document.
+#[derive(Clone, Default)]
+enum MarkdownBacking {
+    #[default]
+    Empty,
+    InMemory(SharedString),
+    DiskBacked(Arc<DiskBackedMarkdown>),
+}
+
+impl PartialEq for MarkdownBacking {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::InMemory(a), Self::InMemory(b)) => shared_str_eq(a, b),
+            (Self::DiskBacked(a), Self::DiskBacked(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl MarkdownBacking {
+    fn prepare_chunk(&self, range: Range<u64>, hyphenate: bool) -> Option<SharedString> {
+        match self {
+            Self::Empty => None,
+            Self::InMemory(src) => {
+                let start = usize::try_from(range.start).ok()?;
+                let end = usize::try_from(range.end).ok()?;
+                let slice = src.as_str().get(start..end)?;
+                Some(prepare_markdown_chunk(slice, hyphenate))
+            }
+            Self::DiskBacked(disk) => {
+                let raw = disk.read_range(range);
+                if !hyphenate && !raw.contains("\\begin{") {
+                    Some(raw)
+                } else {
+                    Some(prepare_markdown_chunk(raw.as_str(), hyphenate))
+                }
+            }
+        }
+    }
+
+    fn is_disk_backed(&self) -> bool {
+        matches!(self, Self::DiskBacked(_))
+    }
+
+    fn disk_backing(&self) -> Option<Arc<DiskBackedMarkdown>> {
+        match self {
+            Self::DiskBacked(disk) => Some(Arc::clone(disk)),
+            Self::Empty | Self::InMemory(_) => None,
+        }
+    }
+}
+
+/// Bounded per-reader cache of visible prepared (normalized + optional hyphenation) chunks.
+#[derive(Default)]
+struct RenderChunkCache {
+    doc_gen: u64,
+    hyphenate: bool,
+    entries: Vec<(usize, SharedString)>,
+}
+
+impl RenderChunkCache {
+    fn get_or_prepare(
+        &mut self,
+        doc_gen: u64,
+        hyphenate: bool,
+        chunk_idx: usize,
+        prepare: impl FnOnce() -> Option<SharedString>,
+    ) -> Option<SharedString> {
+        if self.doc_gen != doc_gen || self.hyphenate != hyphenate {
+            self.entries.clear();
+            self.doc_gen = doc_gen;
+            self.hyphenate = hyphenate;
+        }
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == chunk_idx) {
+            let entry = self.entries.remove(pos);
+            let out = entry.1.clone();
+            self.entries.push(entry);
+            return Some(out);
+        }
+        let prepared = prepare()?;
+        if self.entries.len() >= RENDER_CHUNK_LRU_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((chunk_idx, prepared.clone()));
+        Some(prepared)
+    }
+}
+
+fn prepare_markdown_chunk(raw: &str, hyphenate: bool) -> SharedString {
+    let normalized = normalize_latex_environments_cow(raw);
+    if hyphenate {
+        SharedString::from(hyphenate_markdown_prose(normalized.as_ref()))
+    } else {
+        SharedString::from(normalized.into_owned())
+    }
+}
 
 /// Bare LaTeX display math environments wrapped into `$$...$$` for RaTeX rendering and kept
 /// intact across virtualized chunk boundaries.
@@ -354,9 +537,11 @@ pub(crate) struct MarkdownState {
     v_scroll: Stored<ScrollMetrics>,
     h_scroll: Stored<ScrollMetrics>,
     path: Signal<Option<PathBuf>>,
+    backing: Signal<MarkdownBacking>,
     source: Signal<SharedString>,
     saved_source: Signal<SharedString>,
-    chunks: Signal<Arc<Vec<SharedString>>>,
+    chunk_ranges: Signal<Arc<Vec<Range<u64>>>>,
+    doc_gen: Signal<u64>,
     stats: Signal<(usize, usize)>,
     mode: Signal<MarkdownMode>,
     layout: Signal<MarkdownLayout>,
@@ -387,9 +572,11 @@ impl MarkdownState {
             v_scroll: stored(ScrollMetrics::default()),
             h_scroll: stored(ScrollMetrics::default()),
             path: signal(None),
+            backing: signal(MarkdownBacking::Empty),
             source: signal(SharedString::default()),
             saved_source: signal(SharedString::default()),
-            chunks: signal(Arc::new(Vec::new())),
+            chunk_ranges: signal(Arc::new(Vec::new())),
+            doc_gen: signal(0),
             stats: signal((0, 0)),
             mode: signal(MarkdownMode::Read),
             layout: signal(MarkdownLayout::Single),
@@ -429,14 +616,24 @@ impl MarkdownState {
         state
     }
 
-    /// Returns a zero-copy clone of the active Markdown buffer (including unsaved edits).
+    /// Returns a zero-copy clone of the active Markdown buffer (including unsaved edits), reading
+    /// from disk on demand when the document is opened in large-file disk-backed Read mode.
     pub(crate) fn current_source(self) -> SharedString {
+        if let Some(disk) = untracked(|| self.backing.with(MarkdownBacking::disk_backing)) {
+            return match fs::read_to_string(&disk.path) {
+                Ok(text) => SharedString::from(text),
+                Err(err) => {
+                    log::warn!("markdown: cannot read {}: {err}", disk.path.display());
+                    SharedString::default()
+                }
+            };
+        }
         untracked(|| self.source.get())
     }
 
     /// Whether the active Markdown buffer has unsaved edits compared to disk.
     pub(crate) fn is_dirty(self) -> bool {
-        if self.path.with(Option::is_none) {
+        if self.path.with(Option::is_none) || self.backing.with(MarkdownBacking::is_disk_backed) {
             return false;
         }
         self.source
@@ -621,11 +818,75 @@ impl MarkdownState {
 
     /// Switches between `Read`, `Split`, and `Edit`.
     pub(crate) fn set_mode(self, mode: MarkdownMode) {
+        if mode != MarkdownMode::Read
+            && let Some(disk) = untracked(|| self.backing.with(MarkdownBacking::disk_backing))
+        {
+            if disk.file_len > MAX_IN_MEMORY_EDIT_BYTES {
+                self.mode.set(MarkdownMode::Read);
+                self.flash_notice(t!("markdown.status.too_large_to_edit"));
+                return;
+            }
+            self.mode.set(mode);
+            let load_seq = self.load_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            if let Some(prev) = self.load_task.replace(None) {
+                prev.cancel();
+            }
+            let path = disk.path.clone();
+            let path_bg = path.clone();
+            self.loading.set(true);
+            let task = self.owner.run(|| {
+                spawn(async move {
+                    let loaded = blocking(move || -> io::Result<(SharedString, Vec<Range<u64>>)> {
+                        let content = fs::read_to_string(&path_bg)?;
+                        let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
+                        Ok((SharedString::from(content), ranges))
+                    })
+                    .await;
+                    if self.load_gen.with(|cur| *cur) != load_seq {
+                        return;
+                    }
+                    self.load_task.replace(None);
+                    match loaded {
+                        Ok(Ok((shared, ranges))) => {
+                            batch(|| {
+                                self.loading.set(false);
+                                self.backing.set(MarkdownBacking::InMemory(shared.clone()));
+                                self.source.set(shared.clone());
+                                self.saved_source.set(shared);
+                                self.chunk_ranges.set(Arc::new(ranges));
+                                self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                                self.chunks_dirty.replace(false);
+                                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            log::warn!("markdown: cannot load {} for edit: {err}", path.display());
+                            self.loading.set(false);
+                            self.mode.set(MarkdownMode::Read);
+                        }
+                        Err(err) => {
+                            log::warn!("markdown: edit load task failed: {err}");
+                            self.loading.set(false);
+                            self.mode.set(MarkdownMode::Read);
+                        }
+                    }
+                })
+            });
+            self.load_task.replace(Some(task));
+            return;
+        }
         self.mode.set(mode);
         if mode != MarkdownMode::Edit && self.chunks_dirty.replace(false) {
             // Re-chunk only when edits occurred while the reader preview was hidden.
             let text = untracked(|| self.source.get());
-            self.chunks.set(Arc::new(chunk_markdown_for_view(&text)));
+            batch(|| {
+                self.chunk_ranges
+                    .set(Arc::new(split_markdown_ranges(&text, VIRTUAL_CHUNK_BYTES)));
+                self.doc_gen.update(|g| *g = g.wrapping_add(1));
+            });
         }
     }
 
@@ -669,6 +930,9 @@ impl MarkdownState {
                 }
                 if untracked(|| self.mode.get()) == MarkdownMode::Read {
                     self.set_mode(MarkdownMode::Split);
+                }
+                if untracked(|| self.mode.get()) == MarkdownMode::Read {
+                    return;
                 }
                 self.apply_markdown_format(cmd);
             }
@@ -746,9 +1010,11 @@ impl MarkdownState {
             batch(|| {
                 self.loading.set(false);
                 self.path.set(None);
+                self.backing.set(MarkdownBacking::Empty);
                 self.source.set(SharedString::default());
                 self.saved_source.set(SharedString::default());
-                self.chunks.set(Arc::new(Vec::new()));
+                self.chunk_ranges.set(Arc::new(Vec::new()));
+                self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set((0, 0));
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
@@ -757,15 +1023,18 @@ impl MarkdownState {
         };
 
         if !ignore_draft && let Some(draft) = get_draft(&path) {
-            let chunks = Arc::new(chunk_markdown_for_view(&draft.source));
+            let ranges = Arc::new(split_markdown_ranges(&draft.source, VIRTUAL_CHUNK_BYTES));
             let stats = compute_stats(&draft.source);
             let dirty = draft.is_dirty();
             batch(|| {
                 self.loading.set(false);
                 self.path.set(Some(path.clone()));
+                self.backing
+                    .set(MarkdownBacking::InMemory(draft.source.clone()));
                 self.source.set(draft.source);
                 self.saved_source.set(draft.saved_source);
-                self.chunks.set(chunks);
+                self.chunk_ranges.set(ranges);
+                self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set(stats);
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
@@ -782,9 +1051,11 @@ impl MarkdownState {
             self.loading.set(true);
             self.path.set(Some(path.clone()));
             if switching_file {
+                self.backing.set(MarkdownBacking::Empty);
                 self.source.set(SharedString::default());
                 self.saved_source.set(SharedString::default());
-                self.chunks.set(Arc::new(Vec::new()));
+                self.chunk_ranges.set(Arc::new(Vec::new()));
+                self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set((0, 0));
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
@@ -792,30 +1063,94 @@ impl MarkdownState {
         });
 
         let path_bg = path.clone();
+        let cur_mode = untracked(|| self.mode.get());
         // Spawn under the pane's long-lived `self.owner` rather than the caller's transient effect
         // scope so re-running the effect or mutating tabs cannot cancel an in-flight disk load.
         let task = self.owner.run(|| {
             spawn(async move {
-                let loaded = blocking(
-                    move || -> std::io::Result<(SharedString, Vec<SharedString>, (usize, usize))> {
-                        let content = fs::read_to_string(&path_bg)?;
-                        let chunks = chunk_markdown_for_view(&content);
-                        let stats = compute_stats(&content);
-                        Ok((SharedString::from(content), chunks, stats))
+                enum LoadedDoc {
+                    InMemory {
+                        shared: SharedString,
+                        ranges: Vec<Range<u64>>,
+                        stats: (usize, usize),
                     },
-                )
+                    DiskBacked {
+                        disk: Arc<DiskBackedMarkdown>,
+                        ranges: Vec<Range<u64>>,
+                        stats: (usize, usize),
+                        force_read_only: bool,
+                    },
+                }
+
+                let loaded = blocking(move || -> io::Result<LoadedDoc> {
+                    let file_len = fs::metadata(&path_bg)?.len();
+                    let use_disk = file_len > MAX_IN_MEMORY_EDIT_BYTES
+                        || (file_len > DISK_BACKED_THRESHOLD_BYTES
+                            && cur_mode == MarkdownMode::Read);
+                    if use_disk {
+                        let scanned =
+                            scan_markdown_file_streaming(&path_bg, VIRTUAL_CHUNK_BYTES)?;
+                        let disk = Arc::new(DiskBackedMarkdown::new(path_bg, scanned.file_len));
+                        return Ok(LoadedDoc::DiskBacked {
+                            disk,
+                            ranges: scanned.ranges,
+                            stats: scanned.stats,
+                            force_read_only: scanned.file_len > MAX_IN_MEMORY_EDIT_BYTES,
+                        });
+                    }
+                    let content = fs::read_to_string(&path_bg)?;
+                    let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
+                    let stats = compute_stats(&content);
+                    Ok(LoadedDoc::InMemory {
+                        shared: SharedString::from(content),
+                        ranges,
+                        stats,
+                    })
+                })
                 .await;
                 if self.load_gen.with(|cur| *cur) != load_seq {
                     return;
                 }
                 self.load_task.replace(None);
                 match loaded {
-                    Ok(Ok((shared, chunks, stats))) => {
+                    Ok(Ok(LoadedDoc::InMemory {
+                        shared,
+                        ranges,
+                        stats,
+                    })) => {
                         batch(|| {
                             self.loading.set(false);
+                            self.backing.set(MarkdownBacking::InMemory(shared.clone()));
                             self.source.set(shared.clone());
                             self.saved_source.set(shared);
-                            self.chunks.set(Arc::new(chunks));
+                            self.chunk_ranges.set(Arc::new(ranges));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                            self.stats.set(stats);
+                            self.load_error.set(None);
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                        self.tabs.set_dirty_resolved(&path, false);
+                        if flash_reloaded {
+                            self.flash_notice(t!("markdown.status.reloaded"));
+                        }
+                    }
+                    Ok(Ok(LoadedDoc::DiskBacked {
+                        disk,
+                        ranges,
+                        stats,
+                        force_read_only,
+                    })) => {
+                        batch(|| {
+                            self.loading.set(false);
+                            if force_read_only {
+                                self.mode.set(MarkdownMode::Read);
+                            }
+                            self.backing.set(MarkdownBacking::DiskBacked(disk));
+                            self.source.set(SharedString::default());
+                            self.saved_source.set(SharedString::default());
+                            self.chunk_ranges.set(Arc::new(ranges));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
                             self.stats.set(stats);
                             self.load_error.set(None);
                             self.chunks_dirty.replace(false);
@@ -830,9 +1165,11 @@ impl MarkdownState {
                         log::warn!("markdown: cannot read {}: {err}", path.display());
                         batch(|| {
                             self.loading.set(false);
+                            self.backing.set(MarkdownBacking::Empty);
                             self.source.set(SharedString::default());
                             self.saved_source.set(SharedString::default());
-                            self.chunks.set(Arc::new(Vec::new()));
+                            self.chunk_ranges.set(Arc::new(Vec::new()));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
                             self.stats.set((0, 0));
                             self.load_error.set(Some(err.to_string()));
                             self.chunks_dirty.replace(false);
@@ -857,6 +1194,7 @@ impl MarkdownState {
     /// large files with prior timer cancellation).
     fn apply_edit(self, next: SharedString) {
         let len = next.len();
+        self.backing.set(MarkdownBacking::InMemory(next.clone()));
         self.source.set(next.clone());
         if let Some(path) = untracked(|| self.path.get()) {
             let saved = untracked(|| self.saved_source.get());
@@ -869,7 +1207,11 @@ impl MarkdownState {
             if mode == MarkdownMode::Edit {
                 self.chunks_dirty.replace(true);
             } else {
-                self.chunks.set(Arc::new(chunk_markdown_for_view(&next)));
+                batch(|| {
+                    self.chunk_ranges
+                        .set(Arc::new(split_markdown_ranges(&next, VIRTUAL_CHUNK_BYTES)));
+                    self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                });
                 self.chunks_dirty.replace(false);
             }
             return;
@@ -884,7 +1226,11 @@ impl MarkdownState {
                 let latest = untracked(|| self.source.get());
                 self.stats.set(compute_stats(&latest));
                 if untracked(|| self.mode.get()) != MarkdownMode::Edit {
-                    self.chunks.set(Arc::new(chunk_markdown_for_view(&latest)));
+                    batch(|| {
+                        self.chunk_ranges
+                            .set(Arc::new(split_markdown_ranges(&latest, VIRTUAL_CHUNK_BYTES)));
+                        self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                    });
                     self.chunks_dirty.replace(false);
                 } else {
                     self.chunks_dirty.replace(true);
@@ -975,6 +1321,7 @@ impl MarkdownState {
         let in_memory = if untracked(|| self.path.get())
             .as_deref()
             .is_some_and(|cur| same_draft_path(cur, &original))
+            && !untracked(|| self.backing.with(MarkdownBacking::is_disk_backed))
         {
             Some(untracked(|| self.source.get()))
         } else {
@@ -1017,14 +1364,16 @@ impl MarkdownState {
         let is_active = untracked(|| self.path.get())
             .as_deref()
             .is_some_and(|cur| same_draft_path(cur, &path));
-        if is_active {
+        if is_active && !untracked(|| self.backing.with(MarkdownBacking::is_disk_backed)) {
             self.cancel_debounce_timer();
             let saved = untracked(|| self.saved_source.get());
-            let chunks = Arc::new(chunk_markdown_for_view(&saved));
+            let ranges = Arc::new(split_markdown_ranges(&saved, VIRTUAL_CHUNK_BYTES));
             let stats = compute_stats(&saved);
             batch(|| {
+                self.backing.set(MarkdownBacking::InMemory(saved.clone()));
                 self.source.set(saved);
-                self.chunks.set(chunks);
+                self.chunk_ranges.set(ranges);
+                self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set(stats);
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
@@ -1057,7 +1406,8 @@ impl MarkdownState {
             .title(t!("markdown.export_pdf.title"))
             .file_name(format!("{stem}.pdf"))
             .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
-        let content = untracked(|| self.source.get());
+        let in_memory_content = (!untracked(|| self.backing.with(MarkdownBacking::is_disk_backed)))
+            .then(|| untracked(|| self.source.get()));
         let (font_size, style) = untracked(|| reading.markdown_export_config());
         let answer = pick_save_path(dialog);
         self.owner.run(|| {
@@ -1069,6 +1419,12 @@ impl MarkdownState {
                 self.notice.set(Some(t!("markdown.status.exporting")));
                 let target_bg = target.clone();
                 let result = blocking(move || -> Result<(), String> {
+                    let content = match in_memory_content {
+                        Some(shared) => shared,
+                        None => SharedString::from(
+                            fs::read_to_string(&original).map_err(|err| err.to_string())?,
+                        ),
+                    };
                     let pdf = render_markdown_to_a4_pdf_with_style(&content, font_size, &style)
                         .map_err(|err| err.to_string())?;
                     write_bytes_atomic(&target_bg, &pdf).map_err(|err| err.to_string())
@@ -1204,9 +1560,25 @@ where
     }
 }
 
+fn count_words_fast(s: &str) -> usize {
+    if !s.is_ascii() {
+        return s.split_whitespace().count();
+    }
+    let mut words = 0usize;
+    let mut in_word = false;
+    for &b in s.as_bytes() {
+        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+        if !ws && !in_word {
+            words += 1;
+        }
+        in_word = !ws;
+    }
+    words
+}
+
 fn compute_stats(src: &str) -> (usize, usize) {
     let lines = src.lines().count();
-    let words = src.split_whitespace().count();
+    let words = count_words_fast(src);
     (lines, words)
 }
 
@@ -1283,6 +1655,9 @@ fn split_table_row_cells(trimmed: &str) -> Vec<&str> {
 
 /// Returns whether `chunk` contains a GFM pipe table (header + separator row).
 pub(crate) fn chunk_has_gfm_table(chunk: &str) -> bool {
+    if !chunk.contains('|') {
+        return false;
+    }
     let mut prev_has_pipe = false;
     let mut in_fence: Option<(char, usize)> = None;
     for raw in chunk.lines() {
@@ -1312,6 +1687,9 @@ pub(crate) fn chunk_has_gfm_table(chunk: &str) -> bool {
 /// per-column minimum. For tables with 7+ columns, enforces a `96 px` floor per column so the
 /// horizontal scrollbar activates cleanly.
 pub(crate) fn markdown_table_grid_tracks(chunk: &str) -> Option<String> {
+    if !chunk.contains('|') {
+        return None;
+    }
     let lines: Vec<&str> = chunk.lines().collect();
     let mut in_fence: Option<(char, usize)> = None;
     let mut sep_idx = None;
@@ -1395,183 +1773,306 @@ fn markdown_table_styles(chunk: Option<&str>) -> TextViewStyles {
     styles
 }
 
-/// Splits `markdown` into clean top-level slices (~`chunk_bytes` each) without ever splitting
-/// inside fenced code blocks, `$$...$$` display math, `\[...\]` display math, bare LaTeX display
-/// environments (`\begin{align}...\end{align}`, etc.), or contiguous GFM pipe tables.
-///
-/// Standalone GFM pipe tables are isolated into their own chunks so prose paragraphs keep a
-/// comfortable reading width while wide tables automatically expand to use the full pane width.
-pub(crate) fn split_markdown_for_reader(markdown: &str, chunk_bytes: usize) -> Vec<&str> {
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    if source.trim().is_empty() {
-        return Vec::new();
-    }
-    let target = chunk_bytes.max(1024);
-    if source.len() <= target.saturating_add(target / 3) && !chunk_has_gfm_table(source) {
-        return vec![source];
+/// Streaming line-by-line chunk boundary scanner that records exact UTF-8 byte ranges (`Range<u64>`)
+/// without ever splitting inside fenced code blocks, `$$...$$`, `\[...\]`, bare LaTeX display
+/// environments, or contiguous GFM pipe tables.
+struct MarkdownChunkScanner {
+    target: usize,
+    start_offset: u64,
+    offset: u64,
+    chunk_start: u64,
+    chunk_has_non_ws: bool,
+    prev_line_start: u64,
+    prev_line_has_pipe: bool,
+    had_non_ws_before_prev_line: bool,
+    saw_gfm_table: bool,
+    in_fence: Option<(char, usize)>,
+    in_dollar_block: bool,
+    in_bracket_math: bool,
+    active_env_end: Option<&'static str>,
+    in_table: bool,
+    ranges: Vec<Range<u64>>,
+}
+
+impl MarkdownChunkScanner {
+    fn new(chunk_bytes: usize, start_offset: u64) -> Self {
+        Self {
+            target: chunk_bytes.max(1024),
+            start_offset,
+            offset: start_offset,
+            chunk_start: start_offset,
+            chunk_has_non_ws: false,
+            prev_line_start: start_offset,
+            prev_line_has_pipe: false,
+            had_non_ws_before_prev_line: false,
+            saw_gfm_table: false,
+            in_fence: None,
+            in_dollar_block: false,
+            in_bracket_math: false,
+            active_env_end: None,
+            in_table: false,
+            ranges: Vec::new(),
+        }
     }
 
-    let mut chunks: Vec<&str> = Vec::new();
-    let mut chunk_start = 0usize;
-    let mut in_fence: Option<(char, usize)> = None;
-    let mut in_dollar_block = false;
-    let mut in_bracket_math = false;
-    let mut active_env_end: Option<&'static str> = None;
-    let mut in_table = false;
-    let mut prev_line_start = 0usize;
-    let mut prev_line_has_pipe = false;
-    let mut offset = 0usize;
-
-    for raw_line in source.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line.len();
+    fn push_line(&mut self, raw_line: &str) {
+        let line_start = self.offset;
+        self.offset += raw_line.len() as u64;
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim();
-        let at_safe_boundary =
-            in_fence.is_none() && !in_dollar_block && !in_bracket_math && active_env_end.is_none();
+        let line_has_non_ws = !trimmed.is_empty();
+        let at_safe_boundary = self.in_fence.is_none()
+            && !self.in_dollar_block
+            && !self.in_bracket_math
+            && self.active_env_end.is_none();
 
         if at_safe_boundary {
-            // Isolate GFM pipe tables into their own chunk: split right before the header line
-            // when a separator row confirms a table has started, and split right after the table ends.
-            if !in_table && prev_line_has_pipe && is_gfm_table_separator(trimmed) {
-                if prev_line_start > chunk_start {
-                    let slice = &source[chunk_start..prev_line_start];
-                    if !slice.trim().is_empty() {
-                        chunks.push(slice);
+            if !self.in_table && self.prev_line_has_pipe && is_gfm_table_separator(trimmed) {
+                self.saw_gfm_table = true;
+                if self.prev_line_start > self.chunk_start {
+                    if self.had_non_ws_before_prev_line {
+                        self.ranges.push(self.chunk_start..self.prev_line_start);
                     }
-                    chunk_start = prev_line_start;
+                    self.chunk_start = self.prev_line_start;
+                    self.chunk_has_non_ws = true;
                 }
-                in_table = true;
-                prev_line_start = line_start;
-                prev_line_has_pipe = true;
-                continue;
+                self.in_table = true;
+                self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
+                self.chunk_has_non_ws = true;
+                self.prev_line_start = line_start;
+                self.prev_line_has_pipe = true;
+                return;
             }
-            if in_table && (trimmed.is_empty() || !trimmed.contains('|')) {
-                if line_start > chunk_start {
-                    let slice = &source[chunk_start..line_start];
-                    if !slice.trim().is_empty() {
-                        chunks.push(slice);
+            if self.in_table && (!line_has_non_ws || !trimmed.contains('|')) {
+                if line_start > self.chunk_start {
+                    if self.chunk_has_non_ws {
+                        self.ranges.push(self.chunk_start..line_start);
                     }
-                    chunk_start = line_start;
+                    self.chunk_start = line_start;
+                    self.chunk_has_non_ws = false;
                 }
-                in_table = false;
+                self.in_table = false;
             }
         }
 
-        if at_safe_boundary && !in_table && line_start > chunk_start {
-            let cur_len = line_start - chunk_start;
-            let is_heading = trimmed.starts_with('#')
+        let first_byte = trimmed.as_bytes().first().copied().unwrap_or(0);
+        if at_safe_boundary && !self.in_table && line_start > self.chunk_start {
+            let cur_len = (line_start - self.chunk_start) as usize;
+            let is_heading = first_byte == b'#'
                 && trimmed
                     .trim_start_matches('#')
                     .starts_with(char::is_whitespace);
-            let is_rule = is_thematic_break(trimmed);
-            let is_blank = trimmed.is_empty();
-            let preferred_break = (is_heading || is_rule) && cur_len >= target / 2;
-            let blank_break = is_blank && cur_len >= (target * 2) / 3;
-            let hard_break = cur_len >= target.saturating_mul(2);
+            let is_rule = matches!(first_byte, b'-' | b'*' | b'_') && is_thematic_break(trimmed);
+            let preferred_break = (is_heading || is_rule) && cur_len >= self.target / 2;
+            let blank_break = !line_has_non_ws && cur_len >= (self.target * 2) / 3;
+            let hard_break = cur_len >= self.target.saturating_mul(2);
             if preferred_break || blank_break || hard_break {
-                let slice = &source[chunk_start..line_start];
-                if !slice.trim().is_empty() {
-                    chunks.push(slice);
+                if self.chunk_has_non_ws {
+                    self.ranges.push(self.chunk_start..line_start);
                 }
-                chunk_start = line_start;
+                self.chunk_start = line_start;
+                self.chunk_has_non_ws = false;
             }
         }
 
-        if let Some((fch, flen)) = in_fence {
-            if is_closing_fence_line(trimmed, fch, flen) {
-                in_fence = None;
-            }
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+        self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
+        if line_has_non_ws {
+            self.chunk_has_non_ws = true;
         }
-        if !in_dollar_block
-            && !in_bracket_math
-            && active_env_end.is_none()
+
+        if let Some((fch, flen)) = self.in_fence {
+            if is_closing_fence_line(trimmed, fch, flen) {
+                self.in_fence = None;
+            }
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if !self.in_dollar_block
+            && !self.in_bracket_math
+            && self.active_env_end.is_none()
+            && matches!(first_byte, b'`' | b'~')
             && let Some(fence) = detect_opening_fence(line)
         {
-            in_fence = Some(fence);
-            in_table = false;
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.in_fence = Some(fence);
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if in_dollar_block {
+        if self.in_dollar_block {
             if trimmed.ends_with("$$") {
-                in_dollar_block = false;
+                self.in_dollar_block = false;
             }
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if in_bracket_math {
+        if self.in_bracket_math {
             if trimmed.contains("\\]") {
-                in_bracket_math = false;
+                self.in_bracket_math = false;
             }
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if let Some(end_tag) = active_env_end {
+        if let Some(end_tag) = self.active_env_end {
             if trimmed.contains(end_tag) {
-                active_env_end = None;
+                self.active_env_end = None;
             }
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if let Some(after_open) = trimmed.strip_prefix("$$") {
+        if first_byte == b'$'
+            && let Some(after_open) = trimmed.strip_prefix("$$")
+        {
             let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with("$$");
             if !closed_same_line && !after_open.contains("$$") {
-                in_dollar_block = true;
+                self.in_dollar_block = true;
             }
-            in_table = false;
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if trimmed.starts_with("\\[") {
+        if first_byte == b'\\' && trimmed.starts_with("\\[") {
             if !trimmed.contains("\\]") {
-                in_bracket_math = true;
+                self.in_bracket_math = true;
             }
-            in_table = false;
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        if trimmed.starts_with("\\begin{")
+        if first_byte == b'\\'
+            && trimmed.starts_with("\\begin{")
             && let Some((_, end_tag)) = LATEX_DISPLAY_ENVS
                 .iter()
                 .copied()
                 .find(|(begin, _)| trimmed.starts_with(begin))
         {
             if !trimmed.contains(end_tag) {
-                active_env_end = Some(end_tag);
+                self.active_env_end = Some(end_tag);
             }
-            in_table = false;
-            prev_line_start = line_start;
-            prev_line_has_pipe = false;
-            continue;
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
         }
-        prev_line_start = line_start;
-        prev_line_has_pipe = !trimmed.is_empty() && trimmed.contains('|');
+        self.prev_line_start = line_start;
+        self.prev_line_has_pipe = line_has_non_ws && trimmed.as_bytes().contains(&b'|');
     }
 
-    if chunk_start < source.len() {
-        let tail = &source[chunk_start..];
-        if !tail.trim().is_empty() || chunks.is_empty() {
-            chunks.push(tail);
+    fn finish(mut self) -> Vec<Range<u64>> {
+        let total_len = self.offset.saturating_sub(self.start_offset);
+        if total_len == 0 {
+            return Vec::new();
+        }
+        if self.chunk_start < self.offset && self.chunk_has_non_ws {
+            self.ranges.push(self.chunk_start..self.offset);
+        }
+        if self.ranges.is_empty() {
+            return Vec::new();
+        }
+        if total_len <= (self.target.saturating_add(self.target / 3)) as u64 && !self.saw_gfm_table
+        {
+            return std::iter::once(self.start_offset..self.offset).collect();
+        }
+        self.ranges
+    }
+}
+
+/// Result of a single-pass streaming scan of a Markdown file on disk.
+pub(crate) struct ScannedMarkdown {
+    pub(crate) ranges: Vec<Range<u64>>,
+    pub(crate) stats: (usize, usize),
+    pub(crate) file_len: u64,
+}
+
+/// Computes top-level chunk byte ranges (`Range<u64>`) inside `markdown` without copying chunk text.
+pub(crate) fn split_markdown_ranges(markdown: &str, chunk_bytes: usize) -> Vec<Range<u64>> {
+    let (bom_offset, source) = match markdown.strip_prefix('\u{feff}') {
+        Some(rest) => (3u64, rest),
+        None => (0u64, markdown),
+    };
+    if source.trim().is_empty() {
+        return Vec::new();
+    }
+    let target = chunk_bytes.max(1024);
+    if source.len() <= target.saturating_add(target / 3) && !chunk_has_gfm_table(source) {
+        return std::iter::once(bom_offset..(bom_offset + source.len() as u64)).collect();
+    }
+    let mut scanner = MarkdownChunkScanner::new(target, bom_offset);
+    for raw_line in source.split_inclusive('\n') {
+        scanner.push_line(raw_line);
+    }
+    scanner.finish()
+}
+
+/// Streams `path` in a single 64 KB buffered pass, building exact chunk byte ranges (`Range<u64>`)
+/// and `(lines, words)` statistics with O(1) working memory regardless of file size.
+pub(crate) fn scan_markdown_file_streaming(
+    path: &Path,
+    chunk_bytes: usize,
+) -> io::Result<ScannedMarkdown> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = String::with_capacity(512);
+    let mut scanner: Option<MarkdownChunkScanner> = None;
+    let mut lines = 0usize;
+    let mut words = 0usize;
+    let mut total_bytes = 0u64;
+
+    loop {
+        line_buf.clear();
+        let read = reader.read_line(&mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        let slice = if total_bytes == 0 {
+            if let Some(stripped) = line_buf.strip_prefix('\u{feff}') {
+                scanner = Some(MarkdownChunkScanner::new(chunk_bytes, 3));
+                stripped
+            } else {
+                scanner = Some(MarkdownChunkScanner::new(chunk_bytes, 0));
+                line_buf.as_str()
+            }
+        } else {
+            line_buf.as_str()
+        };
+        total_bytes += read as u64;
+        lines += 1;
+        words += count_words_fast(slice);
+        if let Some(sc) = scanner.as_mut() {
+            sc.push_line(slice);
         }
     }
-    if chunks.is_empty() {
-        chunks.push(source);
-    }
-    chunks
+    let ranges = scanner.map_or_else(Vec::new, MarkdownChunkScanner::finish);
+    Ok(ScannedMarkdown {
+        ranges,
+        stats: (lines, words),
+        file_len: total_bytes,
+    })
+}
+
+/// Splits `markdown` into clean top-level slices (~`chunk_bytes` each) without ever splitting
+/// inside fenced code blocks, `$$...$$` display math, `\[...\]` display math, bare LaTeX display
+/// environments (`\begin{align}...\end{align}`, etc.), or contiguous GFM pipe tables.
+///
+/// Standalone GFM pipe tables are isolated into their own chunks so prose paragraphs keep a
+/// comfortable reading width while wide tables automatically expand to use the full pane width.
+#[cfg(test)]
+pub(crate) fn split_markdown_for_reader(markdown: &str, chunk_bytes: usize) -> Vec<&str> {
+    split_markdown_ranges(markdown, chunk_bytes)
+        .into_iter()
+        .filter_map(|r| markdown.get(r.start as usize..r.end as usize))
+        .collect()
 }
 
 /// Splits `markdown` into clean ~6 KB top-level chunks and normalizes bare LaTeX math
 /// environments (`\begin{align}...\end{align}`) into `$$...$$` blocks for RaTeX.
+#[cfg(test)]
 pub(crate) fn chunk_markdown_for_view(markdown: &str) -> Vec<SharedString> {
     if markdown.trim().is_empty() {
         return Vec::new();
@@ -1580,6 +2081,14 @@ pub(crate) fn chunk_markdown_for_view(markdown: &str) -> Vec<SharedString> {
         .into_iter()
         .map(|slice| SharedString::from(normalize_latex_environments(slice)))
         .collect()
+}
+
+fn normalize_latex_environments_cow(chunk: &str) -> Cow<'_, str> {
+    if !chunk.contains("\\begin{") {
+        Cow::Borrowed(chunk)
+    } else {
+        Cow::Owned(normalize_latex_environments(chunk))
+    }
 }
 
 /// Wraps bare top-level LaTeX display environments (`\begin{align}`, `\begin{equation}`,
@@ -1784,11 +2293,50 @@ pub(crate) fn markdown_panel(state: MarkdownState, reading: Reading) -> impl Int
         )
 }
 
+/// Number of visual rows for `chunk_count` sections under `layout` in O(1) with zero allocation.
+pub(crate) fn layout_row_count(chunk_count: usize, layout: MarkdownLayout) -> usize {
+    if chunk_count == 0 {
+        return 0;
+    }
+    match layout {
+        MarkdownLayout::Single => chunk_count,
+        MarkdownLayout::Facing => chunk_count.div_ceil(2),
+        MarkdownLayout::Book => 1 + chunk_count.saturating_sub(1).div_ceil(2),
+        MarkdownLayout::Grid => chunk_count.div_ceil(3),
+    }
+}
+
+/// Maps `(row_idx, slot)` to the chunk index under `layout` in O(1) with zero allocation.
+pub(crate) fn layout_row_chunk(
+    chunk_count: usize,
+    layout: MarkdownLayout,
+    row_idx: usize,
+    slot: usize,
+) -> Option<usize> {
+    if chunk_count == 0 {
+        return None;
+    }
+    let idx = match layout {
+        MarkdownLayout::Single => (slot == 0).then_some(row_idx)?,
+        MarkdownLayout::Facing => (slot < 2).then_some(row_idx.checked_mul(2)? + slot)?,
+        MarkdownLayout::Book => {
+            if row_idx == 0 {
+                (slot == 0).then_some(0)?
+            } else {
+                (slot < 2).then_some(1 + (row_idx - 1).checked_mul(2)? + slot)?
+            }
+        }
+        MarkdownLayout::Grid => (slot < 3).then_some(row_idx.checked_mul(3)? + slot)?,
+    };
+    (idx < chunk_count).then_some(idx)
+}
+
 /// Groups `chunk_count` sections into visual rows for `layout`:
 /// - [`MarkdownLayout::Single`]: 1 section per row (`Ctrl+6`)
 /// - [`MarkdownLayout::Facing`]: 2 side-by-side pages per row (`Ctrl+7`)
 /// - [`MarkdownLayout::Book`]: cover page (`0`) alone, then 2-page facing spreads (`Ctrl+8`)
 /// - [`MarkdownLayout::Grid`]: 3-column multi-page grid (`Ctrl+9`)
+#[cfg(test)]
 pub(crate) fn layout_rows(chunk_count: usize, layout: MarkdownLayout) -> Vec<Vec<usize>> {
     if chunk_count == 0 {
         return Vec::new();
@@ -3311,42 +3859,52 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
         )
     });
 
-    let reader_pages = computed(move || {
+    let active_ranges = computed(move || {
         let layout = state.layout();
-        let hyphenate = typography_flags.get().3;
-        let base_chunks = {
-            let chunks = state.chunks.get();
-            if layout == MarkdownLayout::Single || chunks.len() >= 2 {
-                chunks
-            } else {
-                let src = state.source.get();
-                if src.trim().is_empty() {
-                    chunks
-                } else {
-                    let split: Vec<SharedString> =
-                        split_markdown_for_reader(&src, MULTI_COLUMN_CHUNK_BYTES)
-                            .into_iter()
-                            .map(|slice| SharedString::from(normalize_latex_environments(slice)))
-                            .collect();
-                    Arc::new(split)
-                }
-            }
-        };
-        if !hyphenate {
-            return base_chunks;
+        let ranges = state.chunk_ranges.get();
+        if layout == MarkdownLayout::Single || ranges.len() >= 2 {
+            return ranges;
         }
-        let hyphenated: Vec<SharedString> = base_chunks
-            .iter()
-            .map(|c| SharedString::from(hyphenate_markdown_prose(c.as_str())))
-            .collect();
-        Arc::new(hyphenated)
+        // Short single-chunk documents split at ~1.8 KB when switching into Facing/Book/Grid.
+        let src = state.source.get();
+        if src.trim().is_empty() {
+            ranges
+        } else {
+            Arc::new(split_markdown_ranges(&src, MULTI_COLUMN_CHUNK_BYTES))
+        }
     });
-    let rows = computed(move || {
+    let render_cache = stored(RenderChunkCache::default());
+    let count = move || {
         let layout = state.layout();
-        let len = reader_pages.with(|pages| pages.len());
-        Arc::new(layout_rows(len, layout))
-    });
-    let count = move || rows.with(|r| r.len());
+        let len = active_ranges.with(|r| r.len());
+        layout_row_count(len, layout)
+    };
+    let estimated_row_height = move || {
+        let font_px = body_font_px();
+        let (chunk_count, avg_bytes) = active_ranges.with(|ranges| {
+            let sampled = ranges.len().min(16);
+            if sampled == 0 {
+                return (0usize, 0u64);
+            }
+            let total: u64 = ranges
+                .iter()
+                .take(sampled)
+                .map(|r| r.end.saturating_sub(r.start))
+                .sum();
+            (ranges.len(), total / sampled as u64)
+        });
+        if chunk_count == 0 {
+            return px(480.0);
+        }
+        let size_factor = (avg_bytes as f32 / VIRTUAL_CHUNK_BYTES as f32).clamp(0.25, 1.5);
+        let font_factor = (font_px / 16.0).clamp(0.75, 2.5);
+        let layout_factor = match state.layout.get() {
+            MarkdownLayout::Single => 1.0,
+            MarkdownLayout::Facing | MarkdownLayout::Book => 1.15,
+            MarkdownLayout::Grid => 1.25,
+        };
+        px((920.0 * size_factor * font_factor * layout_factor).clamp(240.0, 1600.0))
+    };
     let sheet_backdrop = move || {
         let multi = state.layout() != MarkdownLayout::Single;
         if multi || !state.is_continuous() {
@@ -3421,10 +3979,23 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                 let slot_chunk = move |slot: usize| {
                     computed(move || {
                         let row_idx = pos.index();
-                        let chunk_idx = rows.with(|r| {
-                            r.get(row_idx).and_then(|cols| cols.get(slot).copied())
+                        let layout = state.layout();
+                        let hyphenate = typography_flags.get().3;
+                        let doc_gen = state.doc_gen.get();
+                        let (chunk_idx, range) = active_ranges.with(|ranges| {
+                            let idx = layout_row_chunk(ranges.len(), layout, row_idx, slot)?;
+                            Some((idx, ranges.get(idx)?.clone()))
                         })?;
-                        reader_pages.with(|pages| pages.get(chunk_idx).cloned())
+                        // Key cache by `(doc_gen ^ layout_tag)` so short docs that resplit in
+                        // multi-column layout never serve stale single-column slices.
+                        let cache_gen = doc_gen.wrapping_mul(4).wrapping_add(layout as u64);
+                        render_cache.with(|cache| {
+                            cache.get_or_prepare(cache_gen, hyphenate, chunk_idx, || {
+                                state
+                                    .backing
+                                    .with(|backing| backing.prepare_chunk(range, hyphenate))
+                            })
+                        })
                     })
                 };
                 let col0 = slot_chunk(0);
@@ -3550,6 +4121,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                     )
             })
             .element_ref(&list_ref)
+            .estimated_item_size(estimated_row_height)
             .scrollbar(false)
             .header(view().h(move || {
                 px(if is_framed_sheet() {
@@ -3992,7 +4564,7 @@ mod tests {
                 });
             });
             view().child(text(move || {
-                let chunks = md.chunks.with(|c| c.len());
+                let chunks = md.chunk_ranges.with(|c| c.len());
                 let (lines, words) = md.stats();
                 let loading = md.loading.get();
                 format!("loaded chunks={chunks} stats={lines}/{words} loading={loading}")
@@ -4296,6 +4868,66 @@ mod tests {
     }
 
     #[test]
+    fn streaming_scan_matches_in_memory_ranges_and_disk_backing_reads_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-md-stream-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("sample.md");
+
+        let mut md = String::from("\u{feff}# Title\n\n");
+        for i in 0..80 {
+            md.push_str(&format!(
+                "## Entry {i}\n\nParagraph text with multiple words and **bold** terms for section {i}.\n\n"
+            ));
+        }
+        md.push_str("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\nFinal line.\n");
+        fs::write(&path, &md).expect("write sample md");
+
+        let in_mem = split_markdown_ranges(&md, 1024);
+        let scanned = scan_markdown_file_streaming(&path, 1024).expect("streaming scan");
+        assert_eq!(scanned.file_len, md.len() as u64);
+        assert_eq!(scanned.ranges, in_mem);
+        assert_eq!(scanned.stats, compute_stats(md.strip_prefix('\u{feff}').unwrap()));
+
+        let disk = DiskBackedMarkdown::new(path.clone(), scanned.file_len);
+        let backing = MarkdownBacking::DiskBacked(Arc::new(disk));
+        let first = backing
+            .prepare_chunk(scanned.ranges[0].clone(), true)
+            .expect("first chunk");
+        assert!(first.contains("# Title"));
+        let last = backing
+            .prepare_chunk(scanned.ranges.last().unwrap().clone(), false)
+            .expect("last chunk");
+        assert!(last.contains("Final line."));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o1_layout_row_helpers_match_layout_rows() {
+        for count in [0, 1, 2, 3, 4, 5, 6, 7, 12] {
+            for layout in [
+                MarkdownLayout::Single,
+                MarkdownLayout::Facing,
+                MarkdownLayout::Book,
+                MarkdownLayout::Grid,
+            ] {
+                let expected = layout_rows(count, layout);
+                assert_eq!(layout_row_count(count, layout), expected.len());
+                for (row_idx, expected_cols) in expected.iter().enumerate() {
+                    let got: Vec<usize> = (0..3)
+                        .filter_map(|slot| layout_row_chunk(count, layout, row_idx, slot))
+                        .collect();
+                    assert_eq!(&got, expected_cols);
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "local benchmark: set ECCLESIA_MD_BENCH_PATH to a large .md corpus file"]
     fn bench_native_markdown_open_on_corpus_file() {
         let Some(raw_path) = std::env::var_os("ECCLESIA_MD_BENCH_PATH") else {
@@ -4306,28 +4938,35 @@ mod tests {
             return;
         }
         let t0 = std::time::Instant::now();
-        let raw = fs::read_to_string(&path).expect("read benchmark markdown file");
-        let t_read = t0.elapsed();
-        let chunks = chunk_markdown_for_view(&raw);
-        let t_chunk = t0.elapsed();
+        let scanned =
+            scan_markdown_file_streaming(&path, VIRTUAL_CHUNK_BYTES).expect("streaming scan");
+        let t_scan = t0.elapsed();
+        let backing = MarkdownBacking::DiskBacked(Arc::new(DiskBackedMarkdown::new(
+            path.clone(),
+            scanned.file_len,
+        )));
         let parser = nsh_base::text_view::Parser::new();
-        // Parse the first 3 visible virtual rows (simulating initial viewport mount).
+        // Prepare (with hyphenation ON!) and parse only the first 4 visible virtual rows.
         let mut parsed_blocks = 0usize;
-        for chunk in chunks.iter().take(3) {
-            let doc = parser.markdown(chunk);
+        for range in scanned.ranges.iter().take(4) {
+            let prepared = backing
+                .prepare_chunk(range.clone(), true)
+                .expect("prepare visible chunk");
+            let doc = parser.markdown(&prepared);
             parsed_blocks += doc.blocks.len();
         }
         let t_first_screen = t0.elapsed();
         eprintln!(
-            "[native markdown bench] bytes={} chunks={} read={:.2}ms chunk={:.2}ms first_3_chunks_parsed={:.2}ms (blocks={})",
-            raw.len(),
-            chunks.len(),
-            t_read.as_secs_f64() * 1000.0,
-            t_chunk.as_secs_f64() * 1000.0,
+            "[streaming markdown bench] bytes={} chunks={} lines={} words={} scan={:.2}ms first_4_hyphenated_parsed={:.2}ms (blocks={})",
+            scanned.file_len,
+            scanned.ranges.len(),
+            scanned.stats.0,
+            scanned.stats.1,
+            t_scan.as_secs_f64() * 1000.0,
             t_first_screen.as_secs_f64() * 1000.0,
             parsed_blocks
         );
-        assert!(!chunks.is_empty());
+        assert!(!scanned.ranges.is_empty());
         assert!(parsed_blocks > 0);
     }
 }

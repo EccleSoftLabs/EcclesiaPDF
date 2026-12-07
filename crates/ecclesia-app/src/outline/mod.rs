@@ -117,6 +117,19 @@ impl OutlineState {
         let Some(path) = untracked(|| self.tabs.shown_path()) else {
             return;
         };
+        if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
+            self.reading.with(|reading| *reading = None);
+            self.loaded.replace(Some(path));
+            self.chosen.set(None);
+            self.menu_target.replace(None);
+            self.marked.set(Vec::new());
+            self.renaming.set(None);
+            self.anchor.replace(None);
+            self.expanded.set(Vec::new());
+            self.items.set(Vec::new());
+            self.entries.set(Some(Vec::new()));
+            return;
+        }
         // Another document: nothing the reader did with the last one's outline carries over.
         if self.loaded.with(|loaded| loaded.as_ref() != Some(&path)) {
             self.loaded.replace(Some(path.clone()));

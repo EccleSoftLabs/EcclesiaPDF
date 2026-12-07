@@ -144,6 +144,9 @@ impl<H: Host> PageCanvas<H> {
             "paperTexture" => {
                 self.set_paper_texture(value.and_then(JsonValue::as_f64).map_or(0.0, |s| s as f32))
             }
+            "ebookPageNumber" => self.set_ebook_page_number(
+                super::canvas::ebook_number::EbookPageNumberConfig::from_json(value),
+            ),
             "margin" => self.set_margin(value.and_then(JsonValue::as_bool).unwrap_or(false)),
             "externalMarkbar" => {
                 self.set_external_markbar(value.and_then(JsonValue::as_bool).unwrap_or(false))

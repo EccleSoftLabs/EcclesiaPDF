@@ -51,7 +51,8 @@ use crate::panes::{CLOSE_PANE_TABS, ClosingTabs, SYNC_SCROLL, SYNC_ZOOM};
 use crate::print::{PRINT_ANNOTATIONS, PRINT_SCALING};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
-    FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
+    EBOOK_PAGE_NUMBER_FORMAT, EBOOK_PAGE_NUMBER_POSITION, EbookPageNumberFormat,
+    EbookPageNumberPosition, FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
     MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
     MARKDOWN_MARGIN_BOTTOM, MARKDOWN_MARGIN_LEFT, MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP,
     MARKDOWN_MARGIN_UNIT, MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_PREVIEW_FONT_FAMILY,
@@ -276,6 +277,14 @@ impl SettingsSection {
                     "settings.reflow_page_size_hint",
                 ),
                 ("settings.reflow_margins", "settings.reflow_margins_hint"),
+                (
+                    "settings.ebook_page_number_position",
+                    "settings.ebook_page_number_position_hint",
+                ),
+                (
+                    "settings.ebook_page_number_format",
+                    "settings.ebook_page_number_format_hint",
+                ),
                 (
                     "settings.reflow_font_size",
                     "settings.reflow_font_size_hint",
@@ -1893,6 +1902,50 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                         unit: REFLOW_MARGIN_UNIT,
                     },
                 ),
+            ),
+            RowItem::new(
+                "settings.ebook_page_number_position",
+                "settings.ebook_page_number_position_hint",
+                EbookPageNumberPosition::ALL
+                    .into_iter()
+                    .fold(segmented(), |bar, pos| {
+                        bar.child(segment(
+                            pos.label_key(),
+                            move || {
+                                live.read(|s| {
+                                    EbookPageNumberPosition::parse(
+                                        s.text(EBOOK_PAGE_NUMBER_POSITION),
+                                    )
+                                }) == pos
+                            },
+                            move || {
+                                live.change(|s| {
+                                    s.set_text(EBOOK_PAGE_NUMBER_POSITION, pos.setting_value());
+                                });
+                            },
+                        ))
+                    }),
+            ),
+            RowItem::new(
+                "settings.ebook_page_number_format",
+                "settings.ebook_page_number_format_hint",
+                EbookPageNumberFormat::ALL
+                    .into_iter()
+                    .fold(segmented(), |bar, fmt| {
+                        bar.child(segment(
+                            fmt.label_key(),
+                            move || {
+                                live.read(|s| {
+                                    EbookPageNumberFormat::parse(s.text(EBOOK_PAGE_NUMBER_FORMAT))
+                                }) == fmt
+                            },
+                            move || {
+                                live.change(|s| {
+                                    s.set_text(EBOOK_PAGE_NUMBER_FORMAT, fmt.setting_value());
+                                });
+                            },
+                        ))
+                    }),
             ),
             RowItem::new(
                 "settings.reflow_font_size",

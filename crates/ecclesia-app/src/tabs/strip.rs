@@ -37,6 +37,8 @@ const MAX_STRIP_TABS: usize = 20;
 const CAPSULES_TAB_GAP: f32 = 3.0;
 /// Horizontal gap between tabs in blended modes (D2 Proton, D3 Fluid, D5 IndigoTrack).
 const BLENDED_TAB_GAP: f32 = 0.0;
+/// Horizontal gap between tabs in Floating Light and Floating Dark modes (logical pixels).
+const FLOATING_TAB_GAP: f32 = 2.0;
 /// Minimum horizontal pointer travel before a left-button press becomes a tab reorder drag.
 const DRAG_START_THRESHOLD_PX: f32 = 6.0;
 /// Fraction of one tab slot stride the pointer must cross before stepping one slot (prevents ping-pong).
@@ -56,6 +58,7 @@ fn tab_slot_stride(pinned: bool, min_tab_px: f32, style: TabStyle) -> f32 {
     let width = if pinned { PINNED_TAB_WIDTH } else { min_tab_px };
     let gap = match style {
         TabStyle::Capsules => CAPSULES_TAB_GAP,
+        TabStyle::FloatingLight | TabStyle::FloatingDark => FLOATING_TAB_GAP,
         TabStyle::Proton | TabStyle::Fluid | TabStyle::IndigoTrack => BLENDED_TAB_GAP,
     };
     width + gap
@@ -167,6 +170,7 @@ pub(crate) fn tab_strip(
         strip_items: strip,
     };
     let list = tabs()
+        .orientation(nsh_core::geometry::Axis::Horizontal)
         .flex_row()
         .flex_shrink(0.0)
         .style_when(
@@ -192,6 +196,10 @@ pub(crate) fn tab_strip(
                     .rounded_full()
                     .bg(move || theme().secondary)
             },
+        )
+        .style_when(
+            move || matches!(tab_style(), TabStyle::FloatingLight | TabStyle::FloatingDark),
+            |s| s.h_full().items_center().gap(px(FLOATING_TAB_GAP)),
         )
         .child(each(
             move || strip.with(|(items, _)| items.clone()),
@@ -241,13 +249,18 @@ pub(crate) fn tab_strip(
         .child(strip_button(
             CommandId::OpenFile,
             run,
+            tab_style,
             text("+")
                 .text_size(px(18.0))
-                .text_color(move || theme().sidebar_foreground),
+                .text_color(move || {
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().sidebar_foreground, |p| p.inactive_fg)
+                }),
         ))
         .child(when(
             move || overflow() > 0,
-            move || overflow_pill(overflow, run),
+            move || overflow_pill(overflow, tab_style, run),
         ))
         .child(view().flex_1().min_w(px(0.0)).h_full())
 }
@@ -255,6 +268,7 @@ pub(crate) fn tab_strip(
 /// Compact icon-only Home button at the start of the strip so users can open or return to the Home page at any time.
 fn home_tab(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
     let active = move || !state.has_tabs() || home_open.get();
+    let tab_style = move || state.live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
     view().window_drag(false).flex_shrink(0.0).child(
         button()
             .accessibility_label(t!("home.tab"))
@@ -267,19 +281,29 @@ fn home_tab(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
             .border_1()
             .border_color(move || {
                 if active() {
-                    theme().border
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().border, |p| p.active_border)
                 } else {
                     Hsla::transparent_black().into()
                 }
             })
             .bg(move || {
                 if active() {
-                    theme().background
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().background, |p| p.active_bg)
                 } else {
                     Hsla::transparent_black().into()
                 }
             })
-            .hover(|s| s.bg(move || theme().sidebar_accent))
+            .hover(|s| {
+                s.bg(move || {
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().sidebar_accent, |p| p.hover_bg)
+                })
+            })
             .active(|s| s.opacity(0.8))
             .focus_visible(|s| s.border_1().border_color(move || theme().ring))
             .child(
@@ -288,7 +312,9 @@ fn home_tab(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
                     .h(px(18.0))
                     .object_fit(ResizeMode::Contain)
                     .tint_color(move || {
-                        if active() {
+                        if let Some(p) = tab_style().floating_palette() {
+                            if active() { p.active_fg } else { p.inactive_fg }
+                        } else if active() {
                             theme().foreground
                         } else {
                             theme().sidebar_foreground
@@ -637,7 +663,9 @@ fn tab_view(
             let h = tab_h();
             px(match tab_style() {
                 TabStyle::Fluid => h + 3.0,
-                TabStyle::IndigoTrack => (h - 4.0).max(22.0),
+                TabStyle::IndigoTrack | TabStyle::FloatingLight | TabStyle::FloatingDark => {
+                    (h - 4.0).max(24.0)
+                }
                 TabStyle::Capsules | TabStyle::Proton => h,
             })
         })
@@ -755,6 +783,40 @@ fn tab_view(
             move || tab_style() == TabStyle::IndigoTrack && shown(),
             |s| s.shadow_sm(),
         )
+        // Floating Light / Floating Dark: crisp detached active tile on a divider-free strip
+        .style_when(
+            move || tab_style().floating_palette().is_some(),
+            |s| {
+                s.pl(px(10.0))
+                    .pr(px(6.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(move || {
+                        if let Some(fill) = custom_fill() {
+                            fill.into()
+                        } else if shown() {
+                            tab_style()
+                                .floating_palette()
+                                .map_or_else(|| theme().border, |p| p.active_border)
+                        } else {
+                            Hsla::transparent_black().into()
+                        }
+                    })
+                    .bg(move || {
+                        if shown() {
+                            tab_style()
+                                .floating_palette()
+                                .map_or_else(|| theme().background, |p| p.active_bg)
+                        } else {
+                            Hsla::transparent_black().into()
+                        }
+                    })
+            },
+        )
+        .style_when(
+            move || tab_style().floating_palette().is_some() && shown(),
+            |s| s.shadow_sm(),
+        )
         .style_when(
             move || has_custom_color() && tab_style() != TabStyle::Capsules,
             |s| {
@@ -776,7 +838,13 @@ fn tab_view(
         })
         .hover(|s| {
             s.bg(move || {
-                if shown() {
+                if let Some(p) = tab_style().floating_palette() {
+                    if shown() {
+                        p.active_bg
+                    } else {
+                        p.hover_bg
+                    }
+                } else if shown() {
                     if tab_style() == TabStyle::IndigoTrack {
                         indigo_active_bg
                     } else {
@@ -796,8 +864,14 @@ fn tab_view(
                 .flex_shrink(0.0)
                 .bg(move || custom_fill().unwrap_or_else(Hsla::transparent_black))
         }))
-        .child(when(pinned, || {
-            pin_mark(move || theme().sidebar_foreground)
+        .child(when(pinned, move || {
+            pin_mark(move || {
+                if let Some(p) = tab_style().floating_palette() {
+                    if shown() { p.active_fg } else { p.inactive_fg }
+                } else {
+                    theme().sidebar_foreground
+                }
+            })
         }))
         // Tango-style full-color unsaved-annotation badge: shown ONLY while the document has
         // unsaved changes and disappears automatically as soon as it is saved (Ctrl+S).
@@ -831,6 +905,8 @@ fn tab_view(
                 .text_color(move || {
                     if missing() {
                         theme().muted_foreground
+                    } else if let Some(p) = tab_style().floating_palette() {
+                        if shown() { p.active_fg } else { p.inactive_fg }
                     } else if shown() && tab_style() == TabStyle::IndigoTrack {
                         indigo_active_fg
                     } else if shown() {
@@ -842,7 +918,7 @@ fn tab_view(
         )
         .child(when(
             move || !pinned(),
-            move || close_button(state, id, title, close_pressed),
+            move || close_button(state, id, title, close_pressed, tab_style),
         ));
     // Horizontal pointer drag claims touches once past `DRAG_START_THRESHOLD_PX`, keeping the
     // gesture out of the enclosing scroll view and cancelling normal click activation.
@@ -1412,6 +1488,7 @@ fn close_button(
     id: TabId,
     title: impl Fn() -> String + Copy + 'static,
     close_pressed: Signal<bool>,
+    tab_style: impl Fn() -> TabStyle + Copy + 'static,
 ) -> impl IntoElement {
     let hovered = signal(false);
     button()
@@ -1439,7 +1516,9 @@ fn close_button(
                 if hovered.get() {
                     crate::shell::app_menu::close_hover_fg()
                 } else {
-                    theme().muted_foreground
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().muted_foreground, |p| p.close_fg)
                 }
             },
         ))
@@ -1481,6 +1560,7 @@ pub(crate) fn pin_mark(color: impl Fn() -> AdaptiveColor + Copy + 'static) -> im
 /// Compact overflow indicator (`+N`) opening the searchable tab list when more tabs are open than fit in the strip.
 fn overflow_pill(
     count: impl Fn() -> usize + Copy + 'static,
+    tab_style: impl Fn() -> TabStyle + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     view().window_drag(false).flex_shrink(0.0).child(
@@ -1494,7 +1574,11 @@ fn overflow_pill(
             .rounded(px(6.0))
             .items_center()
             .justify_center()
-            .bg(move || theme().sidebar_accent)
+            .bg(move || {
+                tab_style()
+                    .floating_palette()
+                    .map_or_else(|| theme().sidebar_accent, |p| p.hover_bg)
+            })
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.75))
             .child(
@@ -1502,7 +1586,11 @@ fn overflow_pill(
                     .tabular_nums()
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().sidebar_foreground),
+                    .text_color(move || {
+                        tab_style()
+                            .floating_palette()
+                            .map_or_else(|| theme().sidebar_foreground, |p| p.inactive_fg)
+                    }),
             ),
     )
 }
@@ -1511,6 +1599,7 @@ fn overflow_pill(
 fn strip_button(
     id: CommandId,
     run: impl Fn(CommandId) + Copy + 'static,
+    tab_style: impl Fn() -> TabStyle + Copy + 'static,
     glyph: impl IntoElement,
 ) -> impl IntoElement {
     view().window_drag(false).flex_shrink(0.0).child(
@@ -1524,7 +1613,13 @@ fn strip_button(
             .rounded(px(6.0))
             .items_center()
             .justify_center()
-            .hover(|s| s.bg(move || theme().sidebar_accent))
+            .hover(|s| {
+                s.bg(move || {
+                    tab_style()
+                        .floating_palette()
+                        .map_or_else(|| theme().sidebar_accent, |p| p.hover_bg)
+                })
+            })
             .active(|s| s.opacity(0.7))
             .child(glyph),
     )
@@ -1628,6 +1723,17 @@ mod tests {
                 (tab_slot_stride(true, 250.0, blended) - PINNED_TAB_WIDTH).abs() < f32::EPSILON
             );
             assert!((tab_slot_stride(false, 250.0, blended) - 250.0).abs() < f32::EPSILON);
+        }
+        for floating in [TabStyle::FloatingLight, TabStyle::FloatingDark] {
+            assert!(
+                (tab_slot_stride(true, 250.0, floating) - (PINNED_TAB_WIDTH + FLOATING_TAB_GAP))
+                    .abs()
+                    < f32::EPSILON
+            );
+            assert!(
+                (tab_slot_stride(false, 250.0, floating) - (250.0 + FLOATING_TAB_GAP)).abs()
+                    < f32::EPSILON
+            );
         }
         assert!((tab_slot_stride(false, 250.0, TabStyle::Capsules) - 253.0).abs() < f32::EPSILON);
         for icon in UnsavedTabIcon::ALL {
