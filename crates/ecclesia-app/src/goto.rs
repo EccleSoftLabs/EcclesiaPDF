@@ -33,13 +33,47 @@ fn goto_anchor_position() -> Option<Point<Points>> {
     Some(point(px(x), px(y)))
 }
 
+/// Compact storage for per-page dimensions reported by the page canvas: stays O(1) (16 bytes)
+/// for uniform or 100k-1M page documents instead of allocating millions of `(f32, f32)` entries.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum PageSizes {
+    #[default]
+    Empty,
+    Uniform((f32, f32), usize),
+    PerPage(Vec<(f32, f32)>),
+}
+
+impl PageSizes {
+    fn get(&self, index: usize) -> (f32, f32) {
+        match self {
+            Self::Empty => (0.0, 0.0),
+            Self::Uniform(size, count) => {
+                if index < *count {
+                    *size
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            Self::PerPage(vec) => vec.get(index).copied().unwrap_or_default(),
+        }
+    }
+
+    fn heights(&self) -> Vec<f32> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Uniform((_, height), count) => vec![*height; *count],
+            Self::PerPage(vec) => vec.iter().map(|(_, height)| *height).collect(),
+        }
+    }
+}
+
 /// What the canvas reported: the document's pages, the reader's page, and live zoom percentage.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PageState {
     pages: Signal<Pages>,
     current: Signal<usize>,
     /// Each page's size as laid out, in points (for the thumbnails' frames).
-    sizes: Signal<Vec<(f32, f32)>>,
+    sizes: Signal<PageSizes>,
     /// Live effective zoom percentage (`100.0` = 100 %), updated immediately from canvas `"view"` events.
     zoom_percent: Signal<f32>,
 }
@@ -49,7 +83,7 @@ impl PageState {
         Self {
             pages: signal(Pages::default()),
             current: signal(0),
-            sizes: signal(Vec::new()),
+            sizes: signal(PageSizes::Empty),
             zoom_percent: signal(100.0),
         }
     }
@@ -60,16 +94,28 @@ impl PageState {
             "pages" => {
                 let count = event.data.get("count").and_then(JsonValue::as_u64);
                 let count = count.and_then(|count| usize::try_from(count).ok());
+                let page_count = count.unwrap_or(0);
                 let labels = event.data.get("labels").and_then(JsonValue::as_array);
                 let labels = labels.map(|labels| {
                     let label = |value: &JsonValue| value.as_str().unwrap_or_default().to_owned();
                     labels.iter().map(label).collect()
                 });
-                let sizes = event.data.get("sizes").and_then(JsonValue::as_array);
-                let sizes =
-                    sizes.map_or_else(Vec::new, |sizes| sizes.iter().map(size_of).collect());
+                let sizes = if let Some(arr) = event.data.get("sizes").and_then(JsonValue::as_array)
+                {
+                    if arr.is_empty() {
+                        PageSizes::Empty
+                    } else {
+                        PageSizes::PerPage(arr.iter().map(size_of).collect())
+                    }
+                } else if page_count > 0
+                    && let Some(def) = event.data.get("defaultSize")
+                    && !def.is_null()
+                {
+                    PageSizes::Uniform(size_of(def), page_count)
+                } else {
+                    PageSizes::Empty
+                };
                 self.sizes.set(sizes);
-                let page_count = count.unwrap_or(0);
                 self.pages.set(Pages::new(page_count, labels));
                 self.current.set(0);
                 if page_count == 0 {
@@ -135,14 +181,12 @@ impl PageState {
 
     /// Page `index`'s size in points, or zero while it isn't reported.
     pub(crate) fn size(self, index: usize) -> (f32, f32) {
-        self.sizes
-            .with(|sizes| sizes.get(index).copied().unwrap_or_default())
+        self.sizes.with(|sizes| sizes.get(index))
     }
 
     /// Every page's height as laid out, in points, untracked (V.8: how far through the document a place is).
     pub(crate) fn heights(self) -> Vec<f32> {
-        self.sizes
-            .with_untracked(|sizes| sizes.iter().map(|(_, height)| *height).collect())
+        self.sizes.with_untracked(PageSizes::heights)
     }
 
     /// Whether a document with pages is shown.

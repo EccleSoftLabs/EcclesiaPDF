@@ -226,18 +226,40 @@ pub(crate) fn format_page_caption(index: usize, meta: Option<&OrganizerPageMeta>
 }
 
 /// Reads lightweight per-page dimensions and `/PageLabels` directly from `pdf_bytes`.
+///
+/// Caps eager per-page box probing at 4,096 pages (seeding remaining pages from Page 0) and
+/// eager `/PageLabels` extraction at 20,000 pages so 100k+ page PDFs open rapidly.
 fn inspect_pdf_pages(pdf_bytes: &[u8]) -> Vec<OrganizerPageMeta> {
+    const MAX_EAGER_BOXES: usize = 4_096;
+    const MAX_EAGER_LABELS: usize = 20_000;
+
     let Ok(doc) = ecclesia_mupdf::Document::from_bytes(pdf_bytes, "application/pdf") else {
         return Vec::new();
     };
     let count = doc.page_count().unwrap_or(0);
-    let labels = doc.page_labels().ok().flatten();
+    if count == 0 {
+        return Vec::new();
+    }
+    let labels = if count <= MAX_EAGER_LABELS {
+        doc.page_labels().ok().flatten()
+    } else {
+        None
+    };
+    let first_dim = doc.page_box(0, PageBox::Crop).ok().map_or((612.0, 792.0), |r| {
+        ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
+    });
+    let probe = count.min(MAX_EAGER_BOXES);
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
-        let rect = doc.page_box(idx, PageBox::Crop).ok();
-        let (w, h) = rect.map_or((612.0, 792.0), |r| {
-            ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
-        });
+        let (w, h) = if idx == 0 {
+            first_dim
+        } else if idx < probe {
+            doc.page_box(idx, PageBox::Crop).ok().map_or(first_dim, |r| {
+                ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
+            })
+        } else {
+            first_dim
+        };
         let custom_label = labels.as_ref().and_then(|v| v.get(idx).cloned());
         out.push(OrganizerPageMeta {
             width_pt: w,

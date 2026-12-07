@@ -668,20 +668,43 @@ impl<H: Host> PageCanvas<H> {
         &mut self.host
     }
 
-    /// Reports the document's pages (`pages`: `{count, labels, sizes}`, labels `null` when the pages go by number,
-    /// sizes `[width, height]` in points as laid out), and that no page is reported yet.
+    /// Reports the document's pages (`pages`: `{count, labels, sizes, defaultSize}`, labels `null`
+    /// when the pages go by number; `sizes` omitted with `defaultSize: [w, h]` when uniform or
+    /// above [`MAX_PER_PAGE_EVENT_SIZES`] so 100k-1M page PDFs stay O(1) over the event bridge),
+    /// and that no page is reported yet.
     fn report_pages(&mut self, labels: Option<Vec<String>>) {
         self.reported_page = None;
         let labels = labels.map_or(JsonValue::Null, |labels| labels.into());
-        let sizes: Vec<[f32; 2]> = self
-            .layout
-            .pages()
-            .iter()
-            .map(|page| [page.x1 - page.x0, page.y1 - page.y0])
-            .collect();
+        let pages = self.layout.pages();
+        let count = pages.len();
+        let first_size = pages
+            .first()
+            .map(|page| [page.x1 - page.x0, page.y1 - page.y0]);
+        let uniform = first_size.is_some_and(|[w0, h0]| {
+            pages.iter().all(|page| {
+                ((page.x1 - page.x0) - w0).abs() <= 0.01
+                    && ((page.y1 - page.y0) - h0).abs() <= 0.01
+            })
+        });
+        let (sizes_json, default_size_json) = if count == 0 {
+            (serde_json::json!([]), JsonValue::Null)
+        } else if uniform || count > MAX_PER_PAGE_EVENT_SIZES {
+            (JsonValue::Null, serde_json::json!(first_size))
+        } else {
+            let sizes: Vec<[f32; 2]> = pages
+                .iter()
+                .map(|page| [page.x1 - page.x0, page.y1 - page.y0])
+                .collect();
+            (serde_json::json!(sizes), serde_json::json!(first_size))
+        };
         self.emit(
             "pages",
-            serde_json::json!({ "count": self.layout.len(), "labels": labels, "sizes": sizes }),
+            serde_json::json!({
+                "count": count,
+                "labels": labels,
+                "sizes": sizes_json,
+                "defaultSize": default_size_json,
+            }),
         );
     }
 
@@ -2304,8 +2327,16 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// Launches deferred background measurement of remaining page boxes once Page 0 has rendered.
+    ///
+    /// Skipped for huge (`> 4,096`-page) documents so 100k-1M page PDFs never lock MuPDF in a
+    /// full-document scan; for moderate documents, releases the MuPDF mutex between 64-page chunks
+    /// so visible tile rendering never stalls.
     fn start_deferred_measure(&mut self) {
         if !self.bounds_approximate || self.measuring.is_some() {
+            return;
+        }
+        if self.bounds.len() > MAX_DEFERRED_MEASURE_PAGES {
+            self.bounds_approximate = false;
             return;
         }
         let Some(document) = self.document.clone() else {
@@ -2316,8 +2347,26 @@ impl<H: Host> PageCanvas<H> {
         self.bounds_approximate = false;
         self.measuring = self.in_background("measure-pages", move || {
             let mupdf = document.mupdf()?;
-            let mupdf = mupdf.lock().expect("document lock poisoned");
-            Ok(page_boxes(&mupdf, page_box)?)
+            let count = {
+                let guard = mupdf.lock().expect("document lock poisoned");
+                guard.page_count()?
+            };
+            let mut out = Vec::with_capacity(count);
+            let mut idx = 0usize;
+            while idx < count {
+                let end = (idx + 64).min(count);
+                {
+                    let guard = mupdf.lock().expect("document lock poisoned");
+                    for page in idx..end {
+                        out.push(guard.page_box(page, page_box)?);
+                    }
+                }
+                idx = end;
+                if idx < count {
+                    std::thread::yield_now();
+                }
+            }
+            Ok(out)
         });
     }
 
@@ -2758,14 +2807,27 @@ impl<H: Host> PageCanvas<H> {
         let reflow_style = self.reflow_style.clone();
         self.reloading = self.in_background("reload-document", move || {
             document.reflow_with_style(reflow, &reflow_style, None)?;
+            let is_pdf = document.is_editable();
             let mupdf = document.mupdf()?;
             let mupdf = mupdf.lock().expect("document lock poisoned");
-            let reflow = mupdf.is_reflowable()?.then_some(reflow);
-            let bounds = page_boxes(&mupdf, page_box)?;
-            let labels = mupdf.page_labels().unwrap_or_else(|err| {
-                log::warn!("cannot read the page labels on reload: {err}");
+            let is_reflowable = mupdf.is_reflowable()?;
+            let reflow = is_reflowable.then_some(reflow);
+            let probe = if is_reflowable {
+                PageBoxProbe::Uniform
+            } else if is_pdf {
+                PageBoxProbe::PdfPrefix
+            } else {
+                PageBoxProbe::FirstOnly
+            };
+            let (bounds, _) = page_boxes_initial(&mupdf, page_box, probe)?;
+            let labels = if bounds.len() <= MAX_EAGER_PAGE_LABELS {
+                mupdf.page_labels().unwrap_or_else(|err| {
+                    log::warn!("cannot read the page labels on reload: {err}");
+                    None
+                })
+            } else {
                 None
-            });
+            };
             Ok(Reloaded {
                 bounds,
                 labels,
@@ -2813,7 +2875,11 @@ impl<H: Host> PageCanvas<H> {
             let mupdf = document.mupdf()?;
             let mupdf = mupdf.lock().expect("document lock poisoned");
             let (bounds, _) = page_boxes_initial(&mupdf, page_box, PageBoxProbe::Uniform)?;
-            let labels = mupdf.page_labels().unwrap_or(None);
+            let labels = if bounds.len() <= MAX_EAGER_PAGE_LABELS {
+                mupdf.page_labels().unwrap_or(None)
+            } else {
+                None
+            };
             Ok(Some(Upgraded {
                 bounds,
                 labels,
@@ -3037,6 +3103,17 @@ pub enum ZoomChange {
     Out,
 }
 
+/// Maximum page count for sending per-page `[width, height]` arrays in the `"pages"` JSON event.
+/// Above this threshold (or whenever all pages share the same size), `"defaultSize"` is emitted
+/// instead so 100k-1M page PDFs never serialize hundreds of megabytes of JSON.
+const MAX_PER_PAGE_EVENT_SIZES: usize = 4_096;
+
+/// Maximum page count for eager full-document `/PageLabels` extraction on open/reload.
+const MAX_EAGER_PAGE_LABELS: usize = 20_000;
+
+/// Maximum page count for eager background `page_boxes` scanning across every page.
+const MAX_DEFERRED_MEASURE_PAGES: usize = 4_096;
+
 /// What a background thread sent on `slot`, once it has; the slot empties then, or when the thread died.
 fn take_sent<T>(slot: &mut Option<Receiver<T>>, thread: &str) -> Option<T> {
     let received = slot.as_ref()?.try_recv();
@@ -3144,10 +3221,14 @@ fn open_document(
             log::warn!("cannot read the reading direction: {err}");
             false
         });
-        let labels = mupdf.page_labels().unwrap_or_else(|err| {
-            log::warn!("cannot read the page labels: {err}");
+        let labels = if bounds.len() <= MAX_EAGER_PAGE_LABELS {
+            mupdf.page_labels().unwrap_or_else(|err| {
+                log::warn!("cannot read the page labels: {err}");
+                None
+            })
+        } else {
             None
-        });
+        };
         (bounds, bounds_approximate, right_to_left, labels, reflow)
     };
     Ok(Opened {
@@ -4071,6 +4152,125 @@ mod tests {
         assert!(
             !events.iter().any(|(name, _)| name == "margin"),
             "already-empty margin must not re-emit on close or empty paint"
+        );
+    }
+
+    #[test]
+    fn report_pages_uses_compact_default_size_for_uniform_and_huge_documents() {
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        // Synthetic 100,000-page uniform layout (like a 100k-page PDF).
+        let sizes = vec![
+            PageSize {
+                width: 612.0,
+                height: 792.0,
+            };
+            100_000
+        ];
+        canvas.layout = Layout::continuous(&sizes);
+        let _ = canvas.host().take_events();
+        canvas.report_pages(None);
+        let events = canvas.host().take_events();
+        let pages_ev = events
+            .iter()
+            .find(|(name, _)| name == "pages")
+            .expect("pages event emitted");
+        assert_eq!(pages_ev.1["count"], 100_000);
+        assert!(
+            pages_ev.1["sizes"].is_null(),
+            "huge/uniform documents must omit per-page sizes array"
+        );
+        assert_eq!(pages_ev.1["defaultSize"], serde_json::json!([612.0, 792.0]));
+    }
+
+    #[test]
+    #[ignore = "local stress test: set ECCLESIA_STRESS_DOC_PATH to a huge PDF/EPUB/CBZ/HTML/FB2"]
+    fn stress_open_and_render_large_document() {
+        use std::path::PathBuf;
+        use ecclesia_core::formats::{self, ReflowStyle};
+        use ecclesia_core::shared::pool;
+        use super::open_document;
+
+        let Some(raw_path) = std::env::var_os("ECCLESIA_STRESS_DOC_PATH") else {
+            return;
+        };
+        let path = PathBuf::from(raw_path);
+        assert!(path.exists(), "missing stress file: {}", path.display());
+
+        let t0 = Instant::now();
+        let reflow = formats::reflow_pages(884.0, 684.0, formats::DEFAULT_FONT_SIZE);
+        let opened = open_document(&path, PageBox::Crop, reflow, ReflowStyle::default())
+            .expect("open_document succeeds");
+        let t_open = t0.elapsed();
+        let count = opened.bounds.len();
+        assert!(count > 0, "document has 0 pages");
+
+        let (mut canvas, _wake_rx) = synthetic_canvas(1200.0, 900.0);
+        canvas.bounds = opened.bounds;
+        canvas.bounds_approximate = opened.bounds_approximate;
+        canvas.document = Some(Arc::clone(&opened.document));
+        let t_layout_start = Instant::now();
+        canvas.layout = Layout::new(&canvas.shown_sizes(), canvas.view.spec);
+        canvas.viewport.resize(1200.0, 900.0, &canvas.layout);
+        canvas.report_pages(opened.labels);
+        let t_layout = t_layout_start.elapsed();
+
+        let events = canvas.host().take_events();
+        let pages_ev = events
+            .iter()
+            .find(|(name, _)| name == "pages")
+            .expect("pages event");
+        assert_eq!(pages_ev.1["count"], count);
+        let sizes_is_compact = pages_ev.1["sizes"].is_null();
+
+        // Render Page 0, Middle Page, and Last Page through real MuPDF display lists.
+        let t_render_start = Instant::now();
+        let mupdf = opened.document.mupdf().expect("mupdf handle");
+        let probes = [0usize, count / 2, count.saturating_sub(1)];
+        let mut rendered_pages = 0usize;
+        for page_idx in probes {
+            let guard = mupdf.lock().expect("mupdf lock");
+            let page = guard.load_page(page_idx).expect("load probe page");
+            let list = page.display_list_without(&[], None).expect("display list");
+            let bounds = list.bounds().expect("bounds");
+            assert!(bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0);
+            rendered_pages += 1;
+        }
+        let t_render = t_render_start.elapsed();
+
+        // Render Home cover thumbnail for Page 0.
+        let cover_out = std::env::temp_dir().join(format!(
+            "ecclesia-doc-stress-cover-{}.png",
+            std::process::id()
+        ));
+        let t_cover_start = Instant::now();
+        let cover_path = ecclesia_core::thumbnail::render_cover(
+            pool(),
+            &opened.document,
+            Arc::clone(&mupdf),
+            0,
+            530,
+            750,
+            false,
+            cover_out,
+        )
+        .wait()
+        .expect("cover render")
+        .expect("cover write");
+        let t_cover = t_cover_start.elapsed();
+        let cover_len = std::fs::read(&cover_path).expect("cover png").len();
+        let _ = std::fs::remove_file(&cover_path);
+
+        eprintln!(
+            "[doc stress] file={} pages={} open={:.2}ms layout+event={:.2}ms (compact_sizes={}) 3_probe_renders={:.2}ms ({} pages) cover={:.2}ms ({} B)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            count,
+            t_open.as_secs_f64() * 1000.0,
+            t_layout.as_secs_f64() * 1000.0,
+            sizes_is_compact,
+            t_render.as_secs_f64() * 1000.0,
+            rendered_pages,
+            t_cover.as_secs_f64() * 1000.0,
+            cover_len,
         );
     }
 }

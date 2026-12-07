@@ -10,10 +10,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -56,6 +56,13 @@ const DISK_CHUNK_LRU_CAP: usize = 32;
 
 /// Maximum prepared (normalized / hyphenated) visible chunks kept in the reader's per-pane LRU.
 const RENDER_CHUNK_LRU_CAP: usize = 48;
+
+/// Initial Stage-1 prefix size scanned before showing the first screen of a huge (`> 2 MB`)
+/// Markdown file (~40-60 chunks = 100+ screens rendered in < 10 ms while Stage 2 indexes the rest).
+const STREAMING_PREFIX_BYTES: u64 = 256 * 1024;
+
+/// Raw I/O buffer size used by the single-pass byte-level streaming chunk scanner.
+const STREAMING_READ_BUF_BYTES: usize = 256 * 1024;
 
 /// Size above which Split-mode live preview re-chunking and line/word stats are debounced to keep
 /// typing zero-lag.
@@ -553,6 +560,7 @@ pub(crate) struct MarkdownState {
     notice: Signal<Option<String>>,
     load_error: Signal<Option<String>>,
     load_gen: Stored<u64>,
+    load_cancel: Stored<Option<Arc<AtomicBool>>>,
     load_task: Stored<Option<Spawned<()>>>,
     chunks_dirty: Stored<bool>,
     debounce_timer: Stored<Option<Spawned<()>>>,
@@ -588,6 +596,7 @@ impl MarkdownState {
             notice: signal(None),
             load_error: signal(None),
             load_gen: stored(0),
+            load_cancel: stored(None),
             load_task: stored(None),
             chunks_dirty: stored(false),
             debounce_timer: stored(None),
@@ -999,6 +1008,9 @@ impl MarkdownState {
             *g = g.wrapping_add(1);
             *g
         });
+        if let Some(prev_cancel) = self.load_cancel.replace(None) {
+            prev_cancel.store(true, Ordering::Release);
+        }
         if let Some(prev) = self.load_task.replace(None) {
             prev.cancel();
         }
@@ -1064,44 +1076,75 @@ impl MarkdownState {
 
         let path_bg = path.clone();
         let cur_mode = untracked(|| self.mode.get());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.load_cancel.replace(Some(Arc::clone(&cancel_flag)));
         // Spawn under the pane's long-lived `self.owner` rather than the caller's transient effect
         // scope so re-running the effect or mutating tabs cannot cancel an in-flight disk load.
         let task = self.owner.run(|| {
             spawn(async move {
-                enum LoadedDoc {
+                enum StageOneDoc {
                     InMemory {
                         shared: SharedString,
                         ranges: Vec<Range<u64>>,
                         stats: (usize, usize),
                     },
-                    DiskBacked {
+                    DiskComplete {
                         disk: Arc<DiskBackedMarkdown>,
                         ranges: Vec<Range<u64>>,
                         stats: (usize, usize),
                         force_read_only: bool,
                     },
+                    DiskPrefix {
+                        disk: Arc<DiskBackedMarkdown>,
+                        prefix_ranges: Vec<Range<u64>>,
+                        prefix_stats: (usize, usize),
+                        force_read_only: bool,
+                    },
                 }
 
-                let loaded = blocking(move || -> io::Result<LoadedDoc> {
-                    let file_len = fs::metadata(&path_bg)?.len();
+                let path_stage1 = path_bg.clone();
+                let cancel_stage1 = Arc::clone(&cancel_flag);
+                let loaded = blocking(move || -> io::Result<StageOneDoc> {
+                    let file_len = fs::metadata(&path_stage1)?.len();
                     let use_disk = file_len > MAX_IN_MEMORY_EDIT_BYTES
                         || (file_len > DISK_BACKED_THRESHOLD_BYTES
                             && cur_mode == MarkdownMode::Read);
                     if use_disk {
-                        let scanned =
-                            scan_markdown_file_streaming(&path_bg, VIRTUAL_CHUNK_BYTES)?;
-                        let disk = Arc::new(DiskBackedMarkdown::new(path_bg, scanned.file_len));
-                        return Ok(LoadedDoc::DiskBacked {
+                        if file_len > STREAMING_PREFIX_BYTES * 2 {
+                            // Stage 1: scan only the leading 256 KB (< 5 ms even on a 1 GB file)
+                            // so Page 1 mounts immediately while Stage 2 indexes the full file.
+                            let prefix = scan_markdown_file_streaming_bounded(
+                                &path_stage1,
+                                VIRTUAL_CHUNK_BYTES,
+                                Some(STREAMING_PREFIX_BYTES),
+                                Some(&cancel_stage1),
+                            )?;
+                            let disk = Arc::new(DiskBackedMarkdown::new(path_stage1, file_len));
+                            return Ok(StageOneDoc::DiskPrefix {
+                                disk,
+                                prefix_ranges: prefix.ranges,
+                                prefix_stats: prefix.stats,
+                                force_read_only: file_len > MAX_IN_MEMORY_EDIT_BYTES,
+                            });
+                        }
+                        let scanned = scan_markdown_file_streaming_bounded(
+                            &path_stage1,
+                            VIRTUAL_CHUNK_BYTES,
+                            None,
+                            Some(&cancel_stage1),
+                        )?;
+                        let disk = Arc::new(DiskBackedMarkdown::new(path_stage1, scanned.file_len));
+                        return Ok(StageOneDoc::DiskComplete {
                             disk,
                             ranges: scanned.ranges,
                             stats: scanned.stats,
                             force_read_only: scanned.file_len > MAX_IN_MEMORY_EDIT_BYTES,
                         });
                     }
-                    let content = fs::read_to_string(&path_bg)?;
+                    let content = fs::read_to_string(&path_stage1)?;
                     let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
                     let stats = compute_stats(&content);
-                    Ok(LoadedDoc::InMemory {
+                    Ok(StageOneDoc::InMemory {
                         shared: SharedString::from(content),
                         ranges,
                         stats,
@@ -1111,13 +1154,13 @@ impl MarkdownState {
                 if self.load_gen.with(|cur| *cur) != load_seq {
                     return;
                 }
-                self.load_task.replace(None);
                 match loaded {
-                    Ok(Ok(LoadedDoc::InMemory {
+                    Ok(Ok(StageOneDoc::InMemory {
                         shared,
                         ranges,
                         stats,
                     })) => {
+                        self.load_task.replace(None);
                         batch(|| {
                             self.loading.set(false);
                             self.backing.set(MarkdownBacking::InMemory(shared.clone()));
@@ -1135,12 +1178,13 @@ impl MarkdownState {
                             self.flash_notice(t!("markdown.status.reloaded"));
                         }
                     }
-                    Ok(Ok(LoadedDoc::DiskBacked {
+                    Ok(Ok(StageOneDoc::DiskComplete {
                         disk,
                         ranges,
                         stats,
                         force_read_only,
                     })) => {
+                        self.load_task.replace(None);
                         batch(|| {
                             self.loading.set(false);
                             if force_read_only {
@@ -1161,7 +1205,59 @@ impl MarkdownState {
                             self.flash_notice(t!("markdown.status.reloaded"));
                         }
                     }
+                    Ok(Ok(StageOneDoc::DiskPrefix {
+                        disk,
+                        prefix_ranges,
+                        prefix_stats,
+                        force_read_only,
+                    })) => {
+                        batch(|| {
+                            self.loading.set(false);
+                            if force_read_only {
+                                self.mode.set(MarkdownMode::Read);
+                            }
+                            self.backing.set(MarkdownBacking::DiskBacked(disk));
+                            self.source.set(SharedString::default());
+                            self.saved_source.set(SharedString::default());
+                            self.chunk_ranges.set(Arc::new(prefix_ranges));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                            self.stats.set(prefix_stats);
+                            self.load_error.set(None);
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                        self.tabs.set_dirty_resolved(&path, false);
+                        if flash_reloaded {
+                            self.flash_notice(t!("markdown.status.reloaded"));
+                        }
+                        // Stage 2: stream-index the full file off-thread without blocking Page 1.
+                        let path_stage2 = path_bg;
+                        let cancel_stage2 = cancel_flag;
+                        let full = blocking(move || {
+                            scan_markdown_file_streaming_bounded(
+                                &path_stage2,
+                                VIRTUAL_CHUNK_BYTES,
+                                None,
+                                Some(&cancel_stage2),
+                            )
+                        })
+                        .await;
+                        if self.load_gen.with(|cur| *cur) != load_seq {
+                            return;
+                        }
+                        self.load_task.replace(None);
+                        if let Ok(Ok(scanned)) = full
+                            && !scanned.cancelled
+                        {
+                            batch(|| {
+                                self.chunk_ranges.set(Arc::new(scanned.ranges));
+                                self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                                self.stats.set(scanned.stats);
+                            });
+                        }
+                    }
                     Ok(Err(err)) => {
+                        self.load_task.replace(None);
                         log::warn!("markdown: cannot read {}: {err}", path.display());
                         batch(|| {
                             self.loading.set(false);
@@ -1177,6 +1273,7 @@ impl MarkdownState {
                         });
                     }
                     Err(err) => {
+                        self.load_task.replace(None);
                         log::warn!("markdown: load task failed for {}: {err}", path.display());
                         batch(|| {
                             self.loading.set(false);
@@ -1815,155 +1912,6 @@ impl MarkdownChunkScanner {
         }
     }
 
-    fn push_line(&mut self, raw_line: &str) {
-        let line_start = self.offset;
-        self.offset += raw_line.len() as u64;
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let trimmed = line.trim();
-        let line_has_non_ws = !trimmed.is_empty();
-        let at_safe_boundary = self.in_fence.is_none()
-            && !self.in_dollar_block
-            && !self.in_bracket_math
-            && self.active_env_end.is_none();
-
-        if at_safe_boundary {
-            if !self.in_table && self.prev_line_has_pipe && is_gfm_table_separator(trimmed) {
-                self.saw_gfm_table = true;
-                if self.prev_line_start > self.chunk_start {
-                    if self.had_non_ws_before_prev_line {
-                        self.ranges.push(self.chunk_start..self.prev_line_start);
-                    }
-                    self.chunk_start = self.prev_line_start;
-                    self.chunk_has_non_ws = true;
-                }
-                self.in_table = true;
-                self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
-                self.chunk_has_non_ws = true;
-                self.prev_line_start = line_start;
-                self.prev_line_has_pipe = true;
-                return;
-            }
-            if self.in_table && (!line_has_non_ws || !trimmed.contains('|')) {
-                if line_start > self.chunk_start {
-                    if self.chunk_has_non_ws {
-                        self.ranges.push(self.chunk_start..line_start);
-                    }
-                    self.chunk_start = line_start;
-                    self.chunk_has_non_ws = false;
-                }
-                self.in_table = false;
-            }
-        }
-
-        let first_byte = trimmed.as_bytes().first().copied().unwrap_or(0);
-        if at_safe_boundary && !self.in_table && line_start > self.chunk_start {
-            let cur_len = (line_start - self.chunk_start) as usize;
-            let is_heading = first_byte == b'#'
-                && trimmed
-                    .trim_start_matches('#')
-                    .starts_with(char::is_whitespace);
-            let is_rule = matches!(first_byte, b'-' | b'*' | b'_') && is_thematic_break(trimmed);
-            let preferred_break = (is_heading || is_rule) && cur_len >= self.target / 2;
-            let blank_break = !line_has_non_ws && cur_len >= (self.target * 2) / 3;
-            let hard_break = cur_len >= self.target.saturating_mul(2);
-            if preferred_break || blank_break || hard_break {
-                if self.chunk_has_non_ws {
-                    self.ranges.push(self.chunk_start..line_start);
-                }
-                self.chunk_start = line_start;
-                self.chunk_has_non_ws = false;
-            }
-        }
-
-        self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
-        if line_has_non_ws {
-            self.chunk_has_non_ws = true;
-        }
-
-        if let Some((fch, flen)) = self.in_fence {
-            if is_closing_fence_line(trimmed, fch, flen) {
-                self.in_fence = None;
-            }
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if !self.in_dollar_block
-            && !self.in_bracket_math
-            && self.active_env_end.is_none()
-            && matches!(first_byte, b'`' | b'~')
-            && let Some(fence) = detect_opening_fence(line)
-        {
-            self.in_fence = Some(fence);
-            self.in_table = false;
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if self.in_dollar_block {
-            if trimmed.ends_with("$$") {
-                self.in_dollar_block = false;
-            }
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if self.in_bracket_math {
-            if trimmed.contains("\\]") {
-                self.in_bracket_math = false;
-            }
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if let Some(end_tag) = self.active_env_end {
-            if trimmed.contains(end_tag) {
-                self.active_env_end = None;
-            }
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if first_byte == b'$'
-            && let Some(after_open) = trimmed.strip_prefix("$$")
-        {
-            let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with("$$");
-            if !closed_same_line && !after_open.contains("$$") {
-                self.in_dollar_block = true;
-            }
-            self.in_table = false;
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if first_byte == b'\\' && trimmed.starts_with("\\[") {
-            if !trimmed.contains("\\]") {
-                self.in_bracket_math = true;
-            }
-            self.in_table = false;
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        if first_byte == b'\\'
-            && trimmed.starts_with("\\begin{")
-            && let Some((_, end_tag)) = LATEX_DISPLAY_ENVS
-                .iter()
-                .copied()
-                .find(|(begin, _)| trimmed.starts_with(begin))
-        {
-            if !trimmed.contains(end_tag) {
-                self.active_env_end = Some(end_tag);
-            }
-            self.in_table = false;
-            self.prev_line_start = line_start;
-            self.prev_line_has_pipe = false;
-            return;
-        }
-        self.prev_line_start = line_start;
-        self.prev_line_has_pipe = line_has_non_ws && trimmed.as_bytes().contains(&b'|');
-    }
-
     fn finish(mut self) -> Vec<Range<u64>> {
         let total_len = self.offset.saturating_sub(self.start_offset);
         if total_len == 0 {
@@ -1988,6 +1936,298 @@ pub(crate) struct ScannedMarkdown {
     pub(crate) ranges: Vec<Range<u64>>,
     pub(crate) stats: (usize, usize),
     pub(crate) file_len: u64,
+    pub(crate) cancelled: bool,
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn count_words_bytes_fast(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        let mut words = 0usize;
+        let mut in_word = false;
+        for &b in bytes {
+            let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+            if !ws && !in_word {
+                words += 1;
+            }
+            in_word = !ws;
+        }
+        return words;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.split_whitespace().count(),
+        Err(_) => String::from_utf8_lossy(bytes).split_whitespace().count(),
+    }
+}
+
+fn trim_line_end_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&last) = s.last() {
+        if last == b'\r' || last == b'\n' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_thematic_break_bytes(trimmed: &[u8]) -> bool {
+    let Some(&first) = trimmed.first() else {
+        return false;
+    };
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &b in trimmed {
+        if b == first {
+            count += 1;
+        } else if !b.is_ascii_whitespace() {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_gfm_table_separator_bytes(trimmed: &[u8]) -> bool {
+    if !trimmed.contains(&b'|') || !trimmed.contains(&b'-') {
+        return false;
+    }
+    let mut inner = trimmed;
+    while inner.first() == Some(&b'|') {
+        inner = &inner[1..];
+    }
+    while inner.last() == Some(&b'|') {
+        inner = &inner[..inner.len() - 1];
+    }
+    let inner = trim_ascii_bytes(inner);
+    if inner.is_empty() {
+        return false;
+    }
+    let mut cols = 0usize;
+    for cell in inner.split(|&b| b == b'|') {
+        let mut core = trim_ascii_bytes(cell);
+        while core.first() == Some(&b':') {
+            core = &core[1..];
+        }
+        while core.last() == Some(&b':') {
+            core = &core[..core.len() - 1];
+        }
+        if core.is_empty() || !core.iter().all(|&b| b == b'-') {
+            return false;
+        }
+        cols += 1;
+    }
+    cols >= 2
+}
+
+fn detect_opening_fence_bytes(line: &[u8]) -> Option<(char, usize)> {
+    let mut i = 0;
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let tstart = &line[i..];
+    let &first = tstart.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = tstart.iter().take_while(|&&b| b == first).count();
+    if count >= 3 && (first == b'~' || !tstart[count..].contains(&b'`')) {
+        Some((first as char, count))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence_bytes(trimmed: &[u8], fch: char, flen: usize) -> bool {
+    let fb = fch as u8;
+    let leading = trimmed.iter().take_while(|&&b| b == fb).count();
+    leading >= flen && trim_ascii_bytes(&trimmed[leading..]).is_empty()
+}
+
+impl MarkdownChunkScanner {
+    fn push_line_bytes(&mut self, raw_line: &[u8]) {
+        let line_start = self.offset;
+        self.offset += raw_line.len() as u64;
+        let line = trim_line_end_bytes(raw_line);
+        let trimmed = trim_ascii_bytes(line);
+        let line_has_non_ws = !trimmed.is_empty();
+        let at_safe_boundary = self.in_fence.is_none()
+            && !self.in_dollar_block
+            && !self.in_bracket_math
+            && self.active_env_end.is_none();
+
+        if at_safe_boundary {
+            if !self.in_table && self.prev_line_has_pipe && is_gfm_table_separator_bytes(trimmed) {
+                self.saw_gfm_table = true;
+                if self.prev_line_start > self.chunk_start {
+                    if self.had_non_ws_before_prev_line {
+                        self.ranges.push(self.chunk_start..self.prev_line_start);
+                    }
+                    self.chunk_start = self.prev_line_start;
+                    self.chunk_has_non_ws = true;
+                }
+                self.in_table = true;
+                self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
+                self.chunk_has_non_ws = true;
+                self.prev_line_start = line_start;
+                self.prev_line_has_pipe = true;
+                return;
+            }
+            if self.in_table && (!line_has_non_ws || !trimmed.contains(&b'|')) {
+                if line_start > self.chunk_start {
+                    if self.chunk_has_non_ws {
+                        self.ranges.push(self.chunk_start..line_start);
+                    }
+                    self.chunk_start = line_start;
+                    self.chunk_has_non_ws = false;
+                }
+                self.in_table = false;
+            }
+        }
+
+        let first_byte = trimmed.first().copied().unwrap_or(0);
+        if at_safe_boundary && !self.in_table && line_start > self.chunk_start {
+            let cur_len = (line_start - self.chunk_start) as usize;
+            let is_heading = if first_byte == b'#' {
+                let mut hashes = 0;
+                while hashes < trimmed.len() && trimmed[hashes] == b'#' {
+                    hashes += 1;
+                }
+                trimmed
+                    .get(hashes)
+                    .is_some_and(|&b| b == b' ' || b == b'\t')
+            } else {
+                false
+            };
+            let is_rule =
+                matches!(first_byte, b'-' | b'*' | b'_') && is_thematic_break_bytes(trimmed);
+            let preferred_break = (is_heading || is_rule) && cur_len >= self.target / 2;
+            let blank_break = !line_has_non_ws && cur_len >= (self.target * 2) / 3;
+            let hard_break = cur_len >= self.target.saturating_mul(2);
+            if preferred_break || blank_break || hard_break {
+                if self.chunk_has_non_ws {
+                    self.ranges.push(self.chunk_start..line_start);
+                }
+                self.chunk_start = line_start;
+                self.chunk_has_non_ws = false;
+            }
+        }
+
+        self.had_non_ws_before_prev_line = self.chunk_has_non_ws;
+        if line_has_non_ws {
+            self.chunk_has_non_ws = true;
+        }
+
+        if let Some((fch, flen)) = self.in_fence {
+            if is_closing_fence_bytes(trimmed, fch, flen) {
+                self.in_fence = None;
+            }
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if !self.in_dollar_block
+            && !self.in_bracket_math
+            && self.active_env_end.is_none()
+            && matches!(first_byte, b'`' | b'~')
+            && let Some(fence) = detect_opening_fence_bytes(line)
+        {
+            self.in_fence = Some(fence);
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if self.in_dollar_block {
+            if trimmed.ends_with(b"$$") {
+                self.in_dollar_block = false;
+            }
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if self.in_bracket_math {
+            if bytes_contains_subslice(trimmed, b"\\]") {
+                self.in_bracket_math = false;
+            }
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if let Some(end_tag) = self.active_env_end {
+            if bytes_contains_subslice(trimmed, end_tag.as_bytes()) {
+                self.active_env_end = None;
+            }
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if first_byte == b'$'
+            && let Some(after_open) = trimmed.strip_prefix(b"$$")
+        {
+            let closed_same_line = trimmed.len() >= 4 && trimmed.ends_with(b"$$");
+            if !closed_same_line && !bytes_contains_subslice(after_open, b"$$") {
+                self.in_dollar_block = true;
+            }
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if first_byte == b'\\' && trimmed.starts_with(b"\\[") {
+            if !bytes_contains_subslice(trimmed, b"\\]") {
+                self.in_bracket_math = true;
+            }
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        if first_byte == b'\\'
+            && trimmed.starts_with(b"\\begin{")
+            && let Some((_, end_tag)) = LATEX_DISPLAY_ENVS
+                .iter()
+                .copied()
+                .find(|(begin, _)| trimmed.starts_with(begin.as_bytes()))
+        {
+            if !bytes_contains_subslice(trimmed, end_tag.as_bytes()) {
+                self.active_env_end = Some(end_tag);
+            }
+            self.in_table = false;
+            self.prev_line_start = line_start;
+            self.prev_line_has_pipe = false;
+            return;
+        }
+        self.prev_line_start = line_start;
+        self.prev_line_has_pipe = line_has_non_ws && trimmed.contains(&b'|');
+    }
 }
 
 /// Computes top-level chunk byte ranges (`Range<u64>`) inside `markdown` without copying chunk text.
@@ -2005,55 +2245,125 @@ pub(crate) fn split_markdown_ranges(markdown: &str, chunk_bytes: usize) -> Vec<R
     }
     let mut scanner = MarkdownChunkScanner::new(target, bom_offset);
     for raw_line in source.split_inclusive('\n') {
-        scanner.push_line(raw_line);
+        scanner.push_line_bytes(raw_line.as_bytes());
     }
     scanner.finish()
 }
 
-/// Streams `path` in a single 64 KB buffered pass, building exact chunk byte ranges (`Range<u64>`)
-/// and `(lines, words)` statistics with O(1) working memory regardless of file size.
-pub(crate) fn scan_markdown_file_streaming(
+/// Streams `path` in a single 256 KB raw-byte buffered pass, building exact chunk byte ranges
+/// (`Range<u64>`) and `(lines, words)` statistics with O(1) working memory regardless of file size.
+///
+/// When `max_bytes` is `Some(limit)`, stops cleanly at the first line boundary at or after `limit`
+/// (Stage-1 instant prefix open). When `cancel` flips to `true`, aborts promptly.
+pub(crate) fn scan_markdown_file_streaming_bounded(
     path: &Path,
     chunk_bytes: usize,
+    max_bytes: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<ScannedMarkdown> {
-    let file = fs::File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line_buf = String::with_capacity(512);
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; STREAMING_READ_BUF_BYTES];
+    let mut carry: Vec<u8> = Vec::new();
     let mut scanner: Option<MarkdownChunkScanner> = None;
     let mut lines = 0usize;
     let mut words = 0usize;
     let mut total_bytes = 0u64;
+    let mut cancelled = false;
+    let mut stopped_at_limit = false;
 
-    loop {
-        line_buf.clear();
-        let read = reader.read_line(&mut line_buf)?;
-        if read == 0 {
-            break;
-        }
+    let mut feed_line = |raw: &[u8]| -> bool {
         let slice = if total_bytes == 0 {
-            if let Some(stripped) = line_buf.strip_prefix('\u{feff}') {
+            if let Some(stripped) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
                 scanner = Some(MarkdownChunkScanner::new(chunk_bytes, 3));
                 stripped
             } else {
                 scanner = Some(MarkdownChunkScanner::new(chunk_bytes, 0));
-                line_buf.as_str()
+                raw
             }
         } else {
-            line_buf.as_str()
+            raw
         };
-        total_bytes += read as u64;
+        total_bytes += raw.len() as u64;
         lines += 1;
-        words += count_words_fast(slice);
+        words += count_words_bytes_fast(slice);
         if let Some(sc) = scanner.as_mut() {
-            sc.push_line(slice);
+            sc.push_line_bytes(slice);
+        }
+        max_bytes.is_some_and(|limit| total_bytes >= limit)
+    };
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            cancelled = true;
+            break;
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let data = &buf[..n];
+        let mut cursor = 0usize;
+
+        if !carry.is_empty() {
+            if let Some(nl) = data.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&data[..=nl]);
+                let hit_limit = feed_line(&carry);
+                carry.clear();
+                cursor = nl + 1;
+                if hit_limit {
+                    stopped_at_limit = true;
+                    break;
+                }
+            } else {
+                carry.extend_from_slice(data);
+                continue;
+            }
+        }
+
+        while cursor < data.len() {
+            let rem = &data[cursor..];
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                let line = &rem[..=nl];
+                let hit_limit = feed_line(line);
+                cursor += nl + 1;
+                if hit_limit {
+                    stopped_at_limit = true;
+                    break;
+                }
+            } else {
+                carry.extend_from_slice(rem);
+                break;
+            }
+        }
+        if stopped_at_limit {
+            break;
         }
     }
-    let ranges = scanner.map_or_else(Vec::new, MarkdownChunkScanner::finish);
+
+    if !cancelled && !stopped_at_limit && !carry.is_empty() {
+        let _ = feed_line(&carry);
+    }
+
+    let ranges = if cancelled {
+        Vec::new()
+    } else {
+        scanner.map_or_else(Vec::new, MarkdownChunkScanner::finish)
+    };
     Ok(ScannedMarkdown {
         ranges,
         stats: (lines, words),
         file_len: total_bytes,
+        cancelled,
     })
+}
+
+/// Streams the entire file at `path` in a single 256 KB buffered pass.
+#[cfg(test)]
+pub(crate) fn scan_markdown_file_streaming(
+    path: &Path,
+    chunk_bytes: usize,
+) -> io::Result<ScannedMarkdown> {
+    scan_markdown_file_streaming_bounded(path, chunk_bytes, None, None)
 }
 
 /// Splits `markdown` into clean top-level slices (~`chunk_bytes` each) without ever splitting
@@ -4937,18 +5247,22 @@ mod tests {
         if !path.exists() {
             return;
         }
+        let file_len = fs::metadata(&path).expect("stat").len();
         let t0 = std::time::Instant::now();
-        let scanned =
-            scan_markdown_file_streaming(&path, VIRTUAL_CHUNK_BYTES).expect("streaming scan");
-        let t_scan = t0.elapsed();
-        let backing = MarkdownBacking::DiskBacked(Arc::new(DiskBackedMarkdown::new(
-            path.clone(),
-            scanned.file_len,
-        )));
+        // Stage 1: instant 256 KB prefix scan + first 4 hyphenated/parsed visible rows.
+        let prefix = scan_markdown_file_streaming_bounded(
+            &path,
+            VIRTUAL_CHUNK_BYTES,
+            Some(STREAMING_PREFIX_BYTES),
+            None,
+        )
+        .expect("stage-1 prefix scan");
+        let t_prefix = t0.elapsed();
+        let backing =
+            MarkdownBacking::DiskBacked(Arc::new(DiskBackedMarkdown::new(path.clone(), file_len)));
         let parser = nsh_base::text_view::Parser::new();
-        // Prepare (with hyphenation ON!) and parse only the first 4 visible virtual rows.
         let mut parsed_blocks = 0usize;
-        for range in scanned.ranges.iter().take(4) {
+        for range in prefix.ranges.iter().take(4) {
             let prepared = backing
                 .prepare_chunk(range.clone(), true)
                 .expect("prepare visible chunk");
@@ -4956,17 +5270,69 @@ mod tests {
             parsed_blocks += doc.blocks.len();
         }
         let t_first_screen = t0.elapsed();
+
+        // Stage 2: full raw-byte streaming scan of the entire file.
+        let t_full_start = std::time::Instant::now();
+        let scanned =
+            scan_markdown_file_streaming(&path, VIRTUAL_CHUNK_BYTES).expect("streaming scan");
+        let t_full = t_full_start.elapsed();
+
+        // Random seeks across 0%, 25%, 50%, 75%, 100% of the file with hyphenation + math parse.
+        let t_seek_start = std::time::Instant::now();
+        let n = scanned.ranges.len();
+        let mut seek_blocks = 0usize;
+        for idx in [0, n / 4, n / 2, (n * 3) / 4, n.saturating_sub(1)] {
+            if let Some(range) = scanned.ranges.get(idx) {
+                let prepared = backing
+                    .prepare_chunk(range.clone(), true)
+                    .expect("prepare random-seek chunk");
+                seek_blocks += parser.markdown(&prepared).blocks.len();
+            }
+        }
+        let t_seeks = t_seek_start.elapsed();
+
+        // Also benchmark Home cover thumbnail generation on this huge file!
+        let cover_out = std::env::temp_dir().join(format!(
+            "ecclesia-md-stress-cover-{}.png",
+            std::process::id()
+        ));
+        let t_cover_start = std::time::Instant::now();
+        let cover_path = ecclesia_core::thumbnail::render_markdown_cover(
+            ecclesia_core::shared::pool(),
+            path.clone(),
+            530,
+            750,
+            false,
+            cover_out.clone(),
+        )
+        .wait()
+        .expect("cover job")
+        .expect("cover png written");
+        let t_cover = t_cover_start.elapsed();
+        let cover_bytes = fs::read(&cover_path).expect("read cover png").len();
+        let _ = fs::remove_file(&cover_path);
+
         eprintln!(
-            "[streaming markdown bench] bytes={} chunks={} lines={} words={} scan={:.2}ms first_4_hyphenated_parsed={:.2}ms (blocks={})",
+            "[streaming markdown bench] bytes={} ({:.1} MB) stage1_chunks={} stage1_scan={:.2}ms first_4_screen={:.2}ms (blocks={}) | full_chunks={} lines={} words={} full_scan={:.2}ms | 5_random_seeks={:.2}ms (blocks={}) | home_cover={:.2}ms ({} B)",
             scanned.file_len,
+            scanned.file_len as f64 / (1024.0 * 1024.0),
+            prefix.ranges.len(),
+            t_prefix.as_secs_f64() * 1000.0,
+            t_first_screen.as_secs_f64() * 1000.0,
+            parsed_blocks,
             scanned.ranges.len(),
             scanned.stats.0,
             scanned.stats.1,
-            t_scan.as_secs_f64() * 1000.0,
-            t_first_screen.as_secs_f64() * 1000.0,
-            parsed_blocks
+            t_full.as_secs_f64() * 1000.0,
+            t_seeks.as_secs_f64() * 1000.0,
+            seek_blocks,
+            t_cover.as_secs_f64() * 1000.0,
+            cover_bytes,
         );
+        assert!(!prefix.ranges.is_empty());
         assert!(!scanned.ranges.is_empty());
         assert!(parsed_blocks > 0);
+        assert!(seek_blocks > 0);
+        assert!(cover_bytes > 100);
     }
 }
