@@ -119,17 +119,36 @@ impl Editing {
         self.revision.get()
     }
 
-    /// The shown document, when it can be edited.
-    pub(crate) fn document(self) -> Option<Arc<Document>> {
-        let path = untracked(|| self.tabs.shown_path())?;
+    /// The currently shown tab's path (tracked), or `None` when no document is shown.
+    pub(crate) fn shown_path(self) -> Option<PathBuf> {
+        self.tabs.shown_path()
+    }
+
+    /// The currently shown editable document's resolved path (tracked), or `None` for non-PDF/Markdown tabs.
+    pub(crate) fn shown_resolved_path(self) -> Option<PathBuf> {
+        let path = self.tabs.shown_path()?;
         if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
             return None;
         }
-        let resolved = crate::expdf::resolve_open_path(&path);
+        Some(crate::expdf::resolve_open_path(&path))
+    }
+
+    /// The editable document at `path`, if it is openable and editable.
+    pub(crate) fn document_at(self, path: &Path) -> Option<Arc<Document>> {
+        if ecclesia_core::markdown_pdf::is_markdown_path(path) {
+            return None;
+        }
+        let resolved = crate::expdf::resolve_open_path(path);
         registry()
             .open(&resolved)
             .ok()
             .filter(|document| document.is_editable())
+    }
+
+    /// The shown document, when it can be edited.
+    pub(crate) fn document(self) -> Option<Arc<Document>> {
+        let path = untracked(|| self.tabs.shown_path())?;
+        self.document_at(&path)
     }
 
     /// Has the views draw the shown document again, its file unchanged: which annotations it hides changed (A.19).
@@ -208,12 +227,9 @@ impl Editing {
         self.document().is_some()
     }
 
-    /// Makes `operation` on the shown document, as one step of undo. Returns whether it was made; a failure is shown
-    /// to the reader.
-    pub(crate) fn apply(self, operation: &Operation) -> bool {
-        let Some(document) = self.document() else {
-            return false;
-        };
+    /// Makes `operation` on `document` explicitly, as one step of undo. Returns whether it was made; a failure is
+    /// shown to the reader.
+    pub(crate) fn apply_to(self, document: Arc<Document>, operation: &Operation) -> bool {
         let operation = on_author_layers(&document, operation);
         match document.apply(&operation) {
             Ok(()) => {
@@ -225,6 +241,15 @@ impl Editing {
                 false
             }
         }
+    }
+
+    /// Makes `operation` on the shown document, as one step of undo. Returns whether it was made; a failure is shown
+    /// to the reader.
+    pub(crate) fn apply(self, operation: &Operation) -> bool {
+        let Some(document) = self.document() else {
+            return false;
+        };
+        self.apply_to(document, operation)
     }
 
     /// Takes back the shown document's last edit.

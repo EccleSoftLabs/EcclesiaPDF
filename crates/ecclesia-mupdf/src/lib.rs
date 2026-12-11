@@ -59,7 +59,7 @@ pub use error::{MuError, Result};
 pub use geometry::{DevicePoint, DeviceRect, Matrix, PageBox, PagePoint, PageRect, Quad};
 pub use html::{
     A4_HEIGHT_PT, A4_WIDTH_PT, html_to_a4_pdf, html_to_a4_pdf_chunk, html_to_a4_pdf_with_options,
-    html_to_a4_pdf_with_orientation, html_to_pdf, merge_pdf_chunks_with_footers,
+    html_to_a4_pdf_with_orientation, html_to_paged_pdf, html_to_pdf, merge_pdf_chunks_with_footers,
 };
 pub use image::PageImage;
 pub use layer::Layer;

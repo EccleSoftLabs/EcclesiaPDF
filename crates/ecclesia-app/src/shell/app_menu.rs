@@ -477,6 +477,8 @@ pub(crate) fn app_menu_button(
         Some(CommandId::Bookmark(BookmarkAction::ToOutline)),
     ];
     let tool_items = vec![
+        Some(CommandId::AllTools),
+        None,
         Some(CommandId::OpenPalette),
         Some(CommandId::OpenLibrary),
         Some(CommandId::HighlightSummary),
@@ -508,6 +510,11 @@ pub(crate) fn app_menu_button(
         .open(move || Some(open.get()))
         .align(Align::Start)
         .offset(px(4.0))
+        .on_open_change(move |ev: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
         .on_open(move || open.set(true))
         .on_close(move || open.set(false))
         .popup_class(MENU_POPUP_CLASS)
@@ -656,8 +663,49 @@ mod tests {
             count += 1;
         }
         assert!(
-            count >= 43,
-            "all embedded SVG UI, workspace, and tab-list icons must rasterize cleanly (found {count})"
+            count >= 46,
+            "all embedded SVG UI, workspace, Cupertino row-action, and tab-list icons must rasterize cleanly (found {count})"
         );
+    }
+
+    #[test]
+    fn clicking_app_menu_trigger_opens_dropdown_with_settings() {
+        use std::time::Duration;
+
+        #[component]
+        fn Probe() -> impl IntoElement {
+            let open = signal(false);
+            let live = crate::settings::Live::new();
+            let chosen = signal(String::from("none"));
+            view()
+                .w(px(600.0))
+                .h(px(480.0))
+                .p_4()
+                .child(app_menu_button(
+                    open,
+                    live,
+                    move |cmd| chosen.set(format!("{cmd:?}")),
+                    || false,
+                ))
+                .child(text(move || format!("open={} chosen={}", open.get(), chosen.get())))
+        }
+
+        let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(640.0), nsh_core::geometry::px(520.0));
+        let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
+        app.wait_for_within("text:open=false chosen=none", Duration::from_secs(3))
+            .expect("app menu starts closed");
+        app.press("label:Menu")
+            .expect("press app menu trigger");
+        app.wait_for_within("text:open=true chosen=none", Duration::from_secs(3))
+            .expect("clicking app menu trigger must open the controlled dropdown");
+        app.wait_for_within("text:Settings", Duration::from_secs(3))
+            .expect("open app menu must render Settings item");
+        app.press("text:Settings")
+            .expect("press Settings item in open app menu");
+        app.wait_for_within("text:open=false chosen=OpenSettings", Duration::from_secs(3))
+            .expect("clicking Settings must run OpenSettings and close the dropdown");
     }
 }

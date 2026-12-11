@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "third_party/djvu-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,13 +21,13 @@ bindgen = "0.73"
 
 # UI: NSH (semver range matching the installed CLI, AGENTS D2). Opt into `editor` (rope-backed Markdown source
 # editor) and `math` (RaTeX pure-Rust KaTeX Direct2D vector math outlines) while skipping QuickJS/plots/terminal.
-nsh-core = { version = "0.8", features = ["svg"] }
-nsh-base = { version = "0.8", default-features = false, features = ["editor", "math"] }
-nsh-platform-windows = { version = "0.8", default-features = false, features = ["svg"] }
-nsh-platform-macos = { version = "0.8", default-features = false, features = ["svg"] }
-nsh-platform-linux = { version = "0.8", default-features = false, features = ["svg"] }
-nsh-engine = { version = "0.8", default-features = false }
-nsh-testing = { version = "0.8", default-features = false }
+nsh-core = { version = "0.9", features = ["svg"] }
+nsh-base = { version = "0.9", default-features = false, features = ["editor", "math"] }
+nsh-platform-windows = { version = "0.9", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
+nsh-platform-linux = { version = "0.9", default-features = false, features = ["svg"] }
+nsh-engine = { version = "0.9", default-features = false }
+nsh-testing = { version = "0.9", default-features = false }
 # The macOS page canvas (K.9): the AppKit, Core Graphics and dispatch crates NSH's macOS backend already uses, at
 # its versions, with the parts the canvas calls.
 objc2 = "0.6.5"
@@ -75,6 +75,12 @@ ed25519-dalek = "2.2"
 sha2 = "0.10"
 ureq = "3.5"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
+# DjVu and ebook conversion dependencies (already cached in Cargo.lock).
+djvu-rs = { path = "third_party/djvu-rs", default-features = false, features = ["std", "epub"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
+image-webp = "0.2"
+png = "0.18"
+thiserror = "2"
 # A snapshot goes on the clipboard as a `data:` URI (O.23); NSH already has this version.
 base64 = "0.22"
 toml = "1"
@@ -151,7 +157,7 @@ opt-level = 3
 [profile.release.package.ecclesia-ink]
 opt-level = 3
 
-# Patch nsh-platform-windows (0.8.1) for visible '-' hyphens at U+00AD soft-hyphen line breaks
+# Patch nsh-platform-windows (0.9.0) for visible '-' hyphens at U+00AD soft-hyphen line breaks
 # and live process-wide interface zoom (50%-300%) and UI font scaling.
 [patch.crates-io]
 nsh-platform-windows = { path = "third_party/nsh-platform-windows" }

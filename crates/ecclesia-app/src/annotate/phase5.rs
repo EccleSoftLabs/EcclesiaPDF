@@ -22,7 +22,9 @@ use ecclesia_features::handwriting::{
     convert_lasso_to_text,
 };
 use ecclesia_features::ocr::{
-    AutoOcrEngine, ExistingTextPolicy, OcrConfig, ocr_pdf_file, standard_language_packs,
+    AutoOcrEngine, DEFAULT_TESSERACT_ZIP_URL, ExistingTextPolicy, OcrConfig, TesseractStatus,
+    discover_tesseract, download_portable_tesseract, ocr_pdf_file, resolve_tesseract_in_path,
+    standard_language_packs,
 };
 use ecclesia_ink::beautify::{BeautifyOptions, LetterNormalization, beautify_ink};
 use ecclesia_ink::brushes::{PatternBrush, PatternKind, to_pdf_appearance_stream};
@@ -30,14 +32,14 @@ use ecclesia_ink::stroke::InkPoint;
 use ecclesia_ink::symmetry::{RadialMode, SymmetryAxis, guide_segments, mirror_stroke};
 use ecclesia_mupdf::PagePoint;
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::{AnnotateState, author};
 use crate::bookmarks::{caption, field};
 use crate::editing::show_message;
 use crate::list_dialog::{card, list_dialog};
-use crate::settings::{self, write_atomically};
+use crate::settings::{self, Live, write_atomically};
 use crate::settings_window::{segment_of, segment_owned, segmented};
 use crate::tabs::{Tone, action_button};
 
@@ -860,7 +862,7 @@ pub(crate) fn handwriting_convert_dialog(state: AnnotateState) -> impl IntoEleme
                     state.editing.apply(&op);
                     close();
                 } else if !outcome.text.is_empty() {
-                    drop(set_clipboard(outcome.text));
+                    drop(set_clipboard_text(outcome.text));
                 }
             }
             Err(err) => preview.set(err.to_string()),
@@ -909,16 +911,143 @@ pub(crate) fn handwriting_convert_dialog(state: AnnotateState) -> impl IntoEleme
     list_dialog(t!("command.handwriting_to_text"), close, card(body))
 }
 
+/// `settings.toml` key persisting a user-chosen Tesseract folder or `tesseract.exe` path.
+pub(crate) const OCR_TESSERACT_PATH_KEY: &str = "ocr_tesseract_path";
+
+/// Managed directory where EcclesiaPDF extracts its on-demand portable Tesseract OCR download.
+#[must_use]
+pub(crate) fn managed_tesseract_dir() -> PathBuf {
+    settings::folder()
+        .unwrap_or_else(|| std::env::temp_dir().join("ecclesiapdf"))
+        .join("ocr")
+        .join("tesseract")
+}
+
+/// Reads any custom Tesseract folder or executable path configured in `settings.toml`.
+#[must_use]
+pub(crate) fn configured_tesseract_path(live: Live) -> Option<PathBuf> {
+    live.read(|s| {
+        s.text(OCR_TESSERACT_PATH_KEY)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// Detects the active Tesseract installation across custom path, managed folder, PATH, and standard OS paths.
+#[must_use]
+pub(crate) fn current_tesseract_status(live: Live) -> TesseractStatus {
+    let custom = configured_tesseract_path(live);
+    let managed = managed_tesseract_dir();
+    discover_tesseract(custom.as_deref(), Some(&managed))
+}
+
+/// Builds an [`AutoOcrEngine`] wired to the configured or managed Tesseract binary (with Windows OCR fallback).
+#[must_use]
+pub(crate) fn current_auto_ocr_engine(live: Live) -> AutoOcrEngine {
+    let custom = configured_tesseract_path(live);
+    let managed = managed_tesseract_dir();
+    AutoOcrEngine::with_discovered(custom.as_deref(), Some(&managed))
+}
+
+/// Validates that `picked` (folder or executable) contains a working Tesseract binary and persists it.
+pub(crate) fn save_custom_tesseract_path(
+    live: Live,
+    picked: &Path,
+) -> Result<TesseractStatus, String> {
+    if resolve_tesseract_in_path(picked).is_none() {
+        return Err(format!(
+            "No tesseract executable found in '{}'. Select the folder containing tesseract.exe (or pick tesseract.exe directly).",
+            picked.display()
+        ));
+    }
+    let status = discover_tesseract(Some(picked), None);
+    if !status.available {
+        return Err(format!(
+            "Found Tesseract in '{}', but running --version failed (check companion DLLs).",
+            picked.display()
+        ));
+    }
+    let stored = picked.to_string_lossy().into_owned();
+    live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, Some(&stored)));
+    Ok(status)
+}
+
+/// Formats a concise one-line summary of [`TesseractStatus`] for dialogs and tool panels.
+#[must_use]
+pub(crate) fn format_tesseract_status(status: &TesseractStatus) -> String {
+    if status.available {
+        let exe = status
+            .executable
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "tesseract".to_owned());
+        let ver = status.version.as_deref().unwrap_or("Tesseract OCR");
+        format!("Tesseract ready ({}): {ver} [{exe}]", status.source.label())
+    } else {
+        "Tesseract OCR not detected (built-in Windows OCR will be used as fallback). Download portable Tesseract from GitHub or locate a folder containing tesseract.exe.".to_owned()
+    }
+}
+
 /// Dialog: OCR to Searchable PDF (plan O.4).
 pub(crate) fn ocr_dialog(
     state: AnnotateState,
     reload_path: impl Fn(PathBuf) + Copy + 'static,
 ) -> impl IntoElement {
     let close = move || state.ocr_open.set(false);
+    let live = state.live;
     let lang_idx = signal(0_usize);
     let skip_text = signal(true);
     let status = signal(String::new());
+    let tess_rev = signal(0_u64);
+    let downloading = signal(false);
     let packs = standard_language_packs();
+
+    let download_tess = move || {
+        if downloading.get_untracked() {
+            return;
+        }
+        downloading.set(true);
+        status.set("Downloading portable Tesseract OCR from GitHub...".to_owned());
+        let managed = managed_tesseract_dir();
+        spawn(async move {
+            let res = blocking(move || {
+                download_portable_tesseract(DEFAULT_TESSERACT_ZIP_URL, &managed)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            downloading.set(false);
+            match res {
+                Ok(Ok(info)) => {
+                    tess_rev.update(|r| *r = r.wrapping_add(1));
+                    status.set(format_tesseract_status(&info));
+                }
+                Ok(Err(err)) => status.set(format!("Tesseract download failed: {err}")),
+                Err(err) => status.set(format!("Tesseract download failed: {err}")),
+            }
+        });
+    };
+
+    let locate_folder = move || {
+        let pick = pick_paths(
+            OpenDialog::folders().title("Select Folder Containing tesseract.exe"),
+        );
+        spawn(async move {
+            let Ok(Some(dirs)) = pick.await else {
+                return;
+            };
+            let Some(dir) = dirs.into_iter().next() else {
+                return;
+            };
+            match save_custom_tesseract_path(live, &dir) {
+                Ok(info) => {
+                    tess_rev.update(|r| *r = r.wrapping_add(1));
+                    status.set(format_tesseract_status(&info));
+                }
+                Err(err) => status.set(err),
+            }
+        });
+    };
 
     let run_ocr = move || {
         let Some(doc) = state.editing.document() else {
@@ -936,28 +1065,34 @@ pub(crate) fn ocr_dialog(
             ExistingTextPolicy::ForceAllPages
         };
         let out_path = src.with_extension("ocr.pdf");
-        let engine = AutoOcrEngine::default();
+        let engine = current_auto_ocr_engine(live);
         let cfg = OcrConfig {
             languages: vec![lang],
             existing_text: policy,
             ..OcrConfig::default()
         };
-        match ocr_pdf_file(&src, &out_path, &engine, &cfg) {
-            Ok(report) => {
-                status.set(t!(
-                    "ocr.done",
-                    ocr = report.pages_ocred,
-                    skipped = report.page_count.saturating_sub(report.pages_ocred)
-                ));
-                close();
-                reload_path(out_path);
+        status.set("Running OCR...".to_owned());
+        spawn(async move {
+            let out_open = out_path.clone();
+            let res = blocking(move || ocr_pdf_file(&src, &out_path, &engine, &cfg)).await;
+            match res {
+                Ok(Ok(report)) => {
+                    status.set(t!(
+                        "ocr.done",
+                        ocr = report.pages_ocred,
+                        skipped = report.page_count.saturating_sub(report.pages_ocred)
+                    ));
+                    close();
+                    reload_path(out_open);
+                }
+                Ok(Err(err)) => status.set(err.to_string()),
+                Err(err) => status.set(err.to_string()),
             }
-            Err(err) => status.set(err.to_string()),
-        }
+        });
     };
 
     let body = view()
-        .w(px(500.0))
+        .w(px(540.0))
         .p_4()
         .gap_3()
         .child(
@@ -966,6 +1101,45 @@ pub(crate) fn ocr_dialog(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
+        .child(dynamic(move || {
+            let _rev = tess_rev.get();
+            let info = current_tesseract_status(live);
+            let msg = format_tesseract_status(&info);
+            view()
+                .w_full()
+                .p_2p5()
+                .gap_2()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+                .child(
+                    text(msg)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(crate::shell::ai_ui::pill_button(
+                            if info.available {
+                                "Re-download Tesseract (GitHub)"
+                            } else {
+                                "Download Tesseract OCR (GitHub)"
+                            },
+                            !info.available,
+                            download_tess,
+                        ))
+                        .child(crate::shell::ai_ui::pill_button(
+                            "Locate Folder with tesseract.exe...",
+                            false,
+                            locate_folder,
+                        )),
+                )
+                .into_element()
+        }))
         .child(caption("ocr.language"))
         .child(
             packs

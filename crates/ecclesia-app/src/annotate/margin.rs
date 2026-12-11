@@ -129,6 +129,7 @@ impl AnnotateState {
         let Some(document) = self.editing.document() else {
             return Vec::new();
         };
+        let doc_path = document.path().to_path_buf();
         let Ok(shared) = document.mupdf() else {
             return Vec::new();
         };
@@ -139,7 +140,7 @@ impl AnnotateState {
             .flat_map(|&page| super::layers::shown_on_page(&mupdf, page))
             .filter(margin::has_card)
             .map(|annotation| Card {
-                noting: Noting::of(&annotation),
+                noting: Noting::of(doc_path.clone(), &annotation),
                 author: annotation.author.clone(),
                 text: notes::normalize(&annotation.contents),
                 callout: CommentKind::from_pdf_name(&annotation.icon),
@@ -157,6 +158,7 @@ pub(crate) fn margin_column(state: AnnotateState) -> impl IntoElement {
             return Vec::new();
         }
         let pages = state.shown_pages.get();
+        let _shown = state.editing.shown_path();
         state.editing.revision();
         state.cards(&pages)
     });
@@ -214,13 +216,14 @@ fn card_view(
     top: impl Fn() -> Option<f32> + Copy + 'static,
 ) -> AnyElement {
     let target = card.target().clone();
+    let doc_path = card.noting.doc_path.clone();
     let open = {
         let target = target.clone();
         computed(move || {
             state.noting.with(|noting| {
                 noting
                     .as_ref()
-                    .is_some_and(|noting| noting.target == target)
+                    .is_some_and(|noting| noting.doc_path == doc_path && noting.target == target)
             })
         })
     };

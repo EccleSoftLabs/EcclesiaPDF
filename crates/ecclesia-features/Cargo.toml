@@ -9,6 +9,7 @@ description = "One module per feature tag: model, view and tests"
 
 [dependencies]
 base64.workspace = true
+djvu-rs.workspace = true
 ed25519-dalek.workspace = true
 ecclesia-ai.workspace = true
 ecclesia-core.workspace = true
@@ -18,6 +19,9 @@ ecclesia-platform.workspace = true
 ecclesia-store.workspace = true
 ecclesia-text.workspace = true
 flate2.workspace = true
+image.workspace = true
+image-webp.workspace = true
+png.workspace = true
 quick-xml.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

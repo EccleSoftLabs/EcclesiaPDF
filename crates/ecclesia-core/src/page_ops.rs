@@ -8,7 +8,8 @@
 
 pub(crate) mod pdf_doc;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use ecclesia_mupdf::{
     Background, Document, Matrix, MergeOutlineMode, MergeSourceBytes, PageBox, PageRect,
@@ -16,7 +17,12 @@ use ecclesia_mupdf::{
     read_pdf_page_labels, rearrange_pdf_bytes, rotate_pages_pdf_bytes, set_pdf_page_boxes_bytes,
     set_pdf_page_labels_bytes, uncrop_pdf_pages_bytes,
 };
+use flate2::Compression;
 
+use pdf_doc::{
+    ParsedPdf, PdfVal, StreamEncoding, fmt_f32, make_stream, read_file_bytes, rect_val,
+    rewrite_clean, write_file_atomically,
+};
 pub use pdf_doc::PdfDocError;
 
 /// Convenience result alias for page operations.
@@ -1050,12 +1056,423 @@ fn detect_non_white_rect(pix: &ecclesia_mupdf::Pixmap, bounds: PageRect) -> Page
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tool 7 & 14: Page Boxes, Margin Cropping, Page Scaling, Replace Pages, Split by Size
+// ---------------------------------------------------------------------------
+
+/// All five ISO 32000 page boundary boxes (Tool 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PageBoxKind {
+    /// Physical medium boundaries (`/MediaBox`).
+    Media,
+    /// Visible region when displayed or printed (`/CropBox`).
+    Crop,
+    /// Extended print bleed boundary (`/BleedBox`).
+    Bleed,
+    /// Intended finished trim size (`/TrimBox`).
+    Trim,
+    /// Meaningful artwork boundary (`/ArtBox`).
+    Art,
+}
+
+impl PageBoxKind {
+    const fn pdf_key(self) -> &'static str {
+        match self {
+            Self::Media => "MediaBox",
+            Self::Crop => "CropBox",
+            Self::Bleed => "BleedBox",
+            Self::Trim => "TrimBox",
+            Self::Art => "ArtBox",
+        }
+    }
+}
+
+/// Page boundary rectangles in PDF user-space points `[x0, y0, x1, y1]` (Tool 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageBoxes {
+    /// Effective `/MediaBox`.
+    pub media: [f32; 4],
+    /// Explicit `/CropBox` if declared on the page (or inherited).
+    pub crop: Option<[f32; 4]>,
+    /// Explicit `/BleedBox` if declared on the page.
+    pub bleed: Option<[f32; 4]>,
+    /// Explicit `/TrimBox` if declared on the page.
+    pub trim: Option<[f32; 4]>,
+    /// Explicit `/ArtBox` if declared on the page.
+    pub art: Option<[f32; 4]>,
+}
+
+/// Reads all five ISO 32000 page geometry boxes for zero-based `page` from raw PDF bytes.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `pdf_bytes` cannot be parsed or `page` is out of range.
+pub fn read_page_boxes_bytes(pdf_bytes: &[u8], page: usize) -> Result<PageBoxes> {
+    let doc = ParsedPdf::parse(pdf_bytes)?;
+    let pages = doc.page_objects()?;
+    let &pid = pages.get(page).ok_or_else(|| {
+        PdfDocError::OutOfRange(format!("page {page} out of range (count {})", pages.len()))
+    })?;
+    let pdict = doc
+        .get_dict(pid)
+        .ok_or_else(|| PdfDocError::InvalidPdf("page dict missing".into()))?;
+    let media = doc
+        .effective_box(pid, "MediaBox")
+        .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let opt_box = |key: &str| {
+        pdict
+            .get(key)
+            .and_then(|v| doc.resolve_val(v))
+            .and_then(|v| v.as_rect())
+    };
+    let crop = doc.effective_box(pid, "CropBox").ok();
+    Ok(PageBoxes {
+        media,
+        crop,
+        bleed: opt_box("BleedBox"),
+        trim: opt_box("TrimBox"),
+        art: opt_box("ArtBox"),
+    })
+}
+
+/// Reads all five ISO 32000 page geometry boxes for zero-based `page` from `pdf_path`.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if the file cannot be read, parsed, or `page` is out of range.
+pub fn read_page_boxes(pdf_path: &Path, page: usize) -> Result<PageBoxes> {
+    let bytes = read_file_bytes(pdf_path)?;
+    read_page_boxes_bytes(&bytes, page)
+}
+
+/// Sets any of the five ISO 32000 page boxes (`/MediaBox`, `/CropBox`, `/BleedBox`, `/TrimBox`,
+/// `/ArtBox`) on `scope` and writes the updated PDF atomically to `out_path`.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `rect` is degenerate, any target page is out of range, or I/O fails.
+pub fn set_page_boxes(
+    pdf_path: &Path,
+    out_path: &Path,
+    kind: PageBoxKind,
+    rect: [f32; 4],
+    scope: &PageApplyScope,
+) -> Result<()> {
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return Err(PdfDocError::InvalidOperation(
+            "page box must have positive width and height".into(),
+        ));
+    }
+    let bytes = read_file_bytes(pdf_path)?;
+    let updated = match kind {
+        PageBoxKind::Media => {
+            let doc = ParsedPdf::parse(&bytes)?;
+            let pages = doc.page_objects()?;
+            let indices = scope.resolve(pages.len())?;
+            let mut overrides = BTreeMap::new();
+            for idx in indices {
+                let pid = pages[idx];
+                if let Some(mut pdict) = doc.get_dict(pid) {
+                    pdict.insert(kind.pdf_key().into(), rect_val(rect));
+                    overrides.insert(pid, PdfVal::Dict(pdict));
+                }
+            }
+            rewrite_clean(&doc, &overrides, &BTreeMap::new(), &BTreeSet::new())
+        }
+        PageBoxKind::Crop => set_page_box(&bytes, CropBoxTarget::Crop, rect, scope)?,
+        PageBoxKind::Bleed => set_page_box(&bytes, CropBoxTarget::Bleed, rect, scope)?,
+        PageBoxKind::Trim => set_page_box(&bytes, CropBoxTarget::Trim, rect, scope)?,
+        PageBoxKind::Art => set_page_box(&bytes, CropBoxTarget::Art, rect, scope)?,
+    };
+    write_file_atomically(out_path, &updated)
+}
+
+/// Crops pages in `scope` inward by `margins_pt` (`[left, bottom, right, top]` in PDF points)
+/// relative to each page's effective `/CropBox` (or `/MediaBox`) and writes atomically to
+/// `out_path`.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if any margin is negative, cropping collapses a page to zero area, or
+/// I/O fails.
+pub fn crop_margins(
+    pdf_path: &Path,
+    out_path: &Path,
+    margins_pt: [f32; 4],
+    scope: &PageApplyScope,
+) -> Result<()> {
+    if margins_pt.iter().any(|m| !m.is_finite() || *m < 0.0) {
+        return Err(PdfDocError::InvalidOperation(
+            "crop margins must be finite and non-negative".into(),
+        ));
+    }
+    let bytes = read_file_bytes(pdf_path)?;
+    let doc = ParsedPdf::parse(&bytes)?;
+    let pages = doc.page_objects()?;
+    let indices = scope.resolve(pages.len())?;
+
+    let mut edits = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let pid = pages[idx];
+        let cur = doc
+            .effective_box(pid, "CropBox")
+            .or_else(|_| doc.effective_box(pid, "MediaBox"))
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let next = [
+            cur[0] + margins_pt[0],
+            cur[1] + margins_pt[1],
+            cur[2] - margins_pt[2],
+            cur[3] - margins_pt[3],
+        ];
+        if next[2] <= next[0] || next[3] <= next[1] {
+            return Err(PdfDocError::InvalidOperation(format!(
+                "crop margins collapse page {} to empty area",
+                idx + 1
+            )));
+        }
+        edits.push(PdfPageBoxEdit {
+            page: idx,
+            rect: next,
+        });
+    }
+
+    let updated =
+        set_pdf_page_boxes_bytes(&bytes, PdfPageBoxKind::Crop, &edits).map_err(map_mu_error)?;
+    write_file_atomically(out_path, &updated)
+}
+
+/// Uniformly scales and centers page graphics and annotations in `scope` to fit `target_w_pt` x
+/// `target_h_pt`, updating `/MediaBox` and `/CropBox`, and writes atomically to `out_path`.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if target dimensions are invalid, any page index is out of range, or
+/// I/O fails.
+pub fn scale_pages_to_size(
+    pdf_path: &Path,
+    out_path: &Path,
+    target_w_pt: f32,
+    target_h_pt: f32,
+    scope: &PageApplyScope,
+) -> Result<()> {
+    if !target_w_pt.is_finite()
+        || !target_h_pt.is_finite()
+        || target_w_pt < 36.0
+        || target_h_pt < 36.0
+    {
+        return Err(PdfDocError::InvalidOperation(
+            "target page dimensions must be finite and at least 36 pt".into(),
+        ));
+    }
+    let bytes = read_file_bytes(pdf_path)?;
+    let doc = ParsedPdf::parse(&bytes)?;
+    let pages = doc.page_objects()?;
+    let indices = scope.resolve(pages.len())?;
+
+    let mut next_id = doc.next_obj_id();
+    let mut overrides = BTreeMap::new();
+    let mut extra = BTreeMap::new();
+
+    for idx in indices {
+        let pid = pages[idx];
+        let Some(mut pdict) = doc.get_dict(pid) else {
+            continue;
+        };
+        let src_box = doc
+            .effective_box(pid, "CropBox")
+            .or_else(|_| doc.effective_box(pid, "MediaBox"))
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let src_w = (src_box[2] - src_box[0]).max(1.0);
+        let src_h = (src_box[3] - src_box[1]).max(1.0);
+        let scale = (target_w_pt / src_w).min(target_h_pt / src_h);
+        let tx = (target_w_pt - src_w * scale) * 0.5 - src_box[0] * scale;
+        let ty = (target_h_pt - src_h * scale) * 0.5 - src_box[1] * scale;
+
+        let streams = doc.page_decoded_content_streams(pid)?;
+        let mut wrapped = format!(
+            "q\n{} 0 0 {} {} {} cm\n",
+            fmt_f32(scale),
+            fmt_f32(scale),
+            fmt_f32(tx),
+            fmt_f32(ty)
+        )
+        .into_bytes();
+        for stm in streams {
+            wrapped.extend_from_slice(&stm);
+            if !wrapped.ends_with(b"\n") {
+                wrapped.push(b'\n');
+            }
+        }
+        wrapped.extend_from_slice(b"Q\n");
+
+        let cid = next_id;
+        next_id += 1;
+        extra.insert(
+            cid,
+            make_stream(
+                BTreeMap::new(),
+                &wrapped,
+                StreamEncoding::Flate(Compression::default()),
+            )?,
+        );
+        pdict.insert("Contents".into(), PdfVal::Ref(cid, 0));
+        let target_rect = rect_val([0.0, 0.0, target_w_pt, target_h_pt]);
+        pdict.insert("MediaBox".into(), target_rect.clone());
+        pdict.insert("CropBox".into(), target_rect);
+        pdict.remove("TrimBox");
+        pdict.remove("BleedBox");
+        pdict.remove("ArtBox");
+
+        // Scale page annotation rectangles so links/comments remain aligned with scaled content.
+        if let Some(PdfVal::Array(annots)) = pdict.get("Annots").and_then(|v| doc.resolve_val(v)) {
+            let mut updated_annots = Vec::with_capacity(annots.len());
+            for item in annots {
+                if let Some(mut adict) = doc.resolve_val(&item).and_then(|v| v.as_dict().cloned())
+                    && let Some(r) = adict
+                        .get("Rect")
+                        .and_then(|v| doc.resolve_val(v))
+                        .and_then(|v| v.as_rect())
+                {
+                    let scaled_r = [
+                        r[0] * scale + tx,
+                        r[1] * scale + ty,
+                        r[2] * scale + tx,
+                        r[3] * scale + ty,
+                    ];
+                    adict.insert("Rect".into(), rect_val(scaled_r));
+                    if let Some(aid) = item.as_ref_id() {
+                        overrides.insert(aid, PdfVal::Dict(adict));
+                        updated_annots.push(item);
+                    } else {
+                        updated_annots.push(PdfVal::Dict(adict));
+                    }
+                } else {
+                    updated_annots.push(item);
+                }
+            }
+            pdict.insert("Annots".into(), PdfVal::Array(updated_annots));
+        }
+
+        overrides.insert(pid, PdfVal::Dict(pdict));
+    }
+
+    let updated = rewrite_clean(&doc, &overrides, &extra, &BTreeSet::new());
+    write_file_atomically(out_path, &updated)
+}
+
+/// Replaces consecutive pages in `target_pdf` starting at `target_start_0based` with
+/// `source_pages` (or all pages of `source_pdf` if `source_pages` is empty), preserving existing
+/// outlines and `/Info` metadata where possible, and writes atomically to `out_path`.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if either file is invalid, any page index is out of range, or I/O fails.
+pub fn replace_pages(
+    target_pdf: &Path,
+    source_pdf: &Path,
+    target_start_0based: usize,
+    source_pages: &[usize],
+    out_path: &Path,
+) -> Result<()> {
+    let target_bytes = read_file_bytes(target_pdf)?;
+    let source_bytes = read_file_bytes(source_pdf)?;
+    let target_count = pdf_page_count(&target_bytes)?;
+    if target_start_0based >= target_count {
+        return Err(PdfDocError::OutOfRange(format!(
+            "target_start {target_start_0based} out of range (count {target_count})"
+        )));
+    }
+    let src_count = pdf_page_count(&source_bytes)?;
+    let chosen: Vec<usize> = if source_pages.is_empty() {
+        (0..src_count).collect()
+    } else {
+        for &idx in source_pages {
+            if idx >= src_count {
+                return Err(PdfDocError::OutOfRange(format!(
+                    "source page {idx} out of range (count {src_count})"
+                )));
+            }
+        }
+        source_pages.to_vec()
+    };
+    let replace_end = target_start_0based
+        .saturating_add(chosen.len())
+        .min(target_count);
+
+    let mut merge_sources = Vec::new();
+    if target_start_0based > 0 {
+        merge_sources.push(MergeSource {
+            title: String::new(),
+            bytes: target_bytes.clone(),
+            page_indices: Some((0..target_start_0based).collect()),
+        });
+    }
+    merge_sources.push(MergeSource {
+        title: String::new(),
+        bytes: source_bytes,
+        page_indices: Some(chosen),
+    });
+    if replace_end < target_count {
+        merge_sources.push(MergeSource {
+            title: String::new(),
+            bytes: target_bytes.clone(),
+            page_indices: Some((replace_end..target_count).collect()),
+        });
+    }
+
+    let mut merged = merge_pdfs(&merge_sources, OutlineSynthesis::PreserveExisting)?;
+
+    // Preserve target `/Info` dictionary metadata when present.
+    if let Ok(target_parsed) = ParsedPdf::parse(&target_bytes)
+        && let Some(info_id) = target_parsed.info_id
+        && let Some(info_dict) = target_parsed.get_dict(info_id)
+        && !info_dict.is_empty()
+        && let Ok(mut merged_parsed) = ParsedPdf::parse(&merged)
+    {
+        let mut overrides = BTreeMap::new();
+        let mut extra = BTreeMap::new();
+        if let Some(existing_info_id) = merged_parsed.info_id {
+            overrides.insert(existing_info_id, PdfVal::Dict(info_dict));
+        } else {
+            let new_info_id = merged_parsed.next_obj_id();
+            extra.insert(new_info_id, PdfVal::Dict(info_dict));
+            merged_parsed.info_id = Some(new_info_id);
+        }
+        merged = rewrite_clean(&merged_parsed, &overrides, &extra, &BTreeSet::new());
+    }
+
+    write_file_atomically(out_path, &merged)
+}
+
+/// Splits `pdf_path` into standalone PDF files no larger than `max_bytes` (best effort per page)
+/// written atomically into `out_dir`, returning the created file paths in order.
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if reading, splitting, or writing any part fails.
+pub fn split_pdf_by_max_bytes(
+    pdf_path: &Path,
+    out_dir: &Path,
+    max_bytes: usize,
+) -> Result<Vec<PathBuf>> {
+    let bytes = read_file_bytes(pdf_path)?;
+    let parts = split_pdf(&bytes, &SplitStrategy::ByMaxBytes(max_bytes))?;
+    let stem = pdf_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("split");
+    let mut written = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.into_iter().enumerate() {
+        let dest = out_dir.join(format!("{stem}-part-{:03}.pdf", idx + 1));
+        write_file_atomically(&dest, &part.bytes)?;
+        written.push(dest);
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use ecclesia_mupdf::{Document, PageBox};
-
     use super::*;
     use crate::notebook::pdf_ops::{
         OutlineEntrySpec, PdfBuilder, PdfLinkSpec, PdfLinkTarget, PdfPageInput,
@@ -1280,5 +1697,85 @@ mod tests {
         let adoc = Document::from_bytes(&auto, "application/pdf").expect("open auto");
         let acb = adoc.page_box(0, PageBox::Crop).expect("auto crop box");
         assert!(acb.width() <= mb.width() && acb.height() <= mb.height());
+    }
+
+    #[test]
+    fn page_boxes_crop_margins_scale_replace_and_split_by_size_on_zlib() {
+        let corpus_zlib =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let tmp =
+            std::env::temp_dir().join(format!("ecclesia-pageops-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+
+        let boxes0 = read_page_boxes(&corpus_zlib, 0).expect("read boxes");
+        assert!(boxes0.media[2] > boxes0.media[0]);
+
+        let trimmed_pdf = tmp.join("trimmed.pdf");
+        set_page_boxes(
+            &corpus_zlib,
+            &trimmed_pdf,
+            PageBoxKind::Trim,
+            [18.0, 18.0, 580.0, 760.0],
+            &PageApplyScope::Single(0),
+        )
+        .expect("set trim box");
+        let after_trim = read_page_boxes(&trimmed_pdf, 0).expect("read after trim");
+        assert_eq!(after_trim.trim, Some([18.0, 18.0, 580.0, 760.0]));
+
+        let cropped_pdf = tmp.join("margin_cropped.pdf");
+        crop_margins(
+            &corpus_zlib,
+            &cropped_pdf,
+            [20.0, 20.0, 20.0, 20.0],
+            &PageApplyScope::Single(0),
+        )
+        .expect("crop margins");
+        let cropped_boxes = read_page_boxes(&cropped_pdf, 0).expect("read cropped");
+        let cb = cropped_boxes.crop.expect("crop box set");
+        assert!((cb[2] - cb[0]) < (boxes0.media[2] - boxes0.media[0]) - 35.0);
+
+        let scaled_pdf = tmp.join("scaled_a4.pdf");
+        scale_pages_to_size(
+            &corpus_zlib,
+            &scaled_pdf,
+            595.28,
+            841.89,
+            &PageApplyScope::Single(0),
+        )
+        .expect("scale");
+        let scaled_boxes = read_page_boxes(&scaled_pdf, 0).expect("scaled boxes");
+        assert!((scaled_boxes.media[2] - 595.28).abs() < 0.5);
+        assert!((scaled_boxes.media[3] - 841.89).abs() < 0.5);
+
+        let replacement_src = tmp.join("replacement.pdf");
+        std::fs::write(&replacement_src, sample_two_page_pdf()).expect("write replacement");
+        let replaced_pdf = tmp.join("replaced.pdf");
+        let orig_count = Document::open(&corpus_zlib)
+            .expect("open")
+            .page_count()
+            .expect("c");
+        replace_pages(&corpus_zlib, &replacement_src, 0, &[0], &replaced_pdf).expect("replace");
+        let rep_doc = Document::open(&replaced_pdf).expect("open replaced");
+        assert_eq!(rep_doc.page_count().expect("rc"), orig_count);
+        let p0_text = rep_doc
+            .load_page(0)
+            .expect("p0")
+            .text(None)
+            .expect("st")
+            .text()
+            .expect("t");
+        assert!(p0_text.contains("Page Alpha"), "got {p0_text}");
+
+        let split_dir = tmp.join("split_parts");
+        let parts = split_pdf_by_max_bytes(&corpus_zlib, &split_dir, 12_000).expect("split size");
+        assert!(parts.len() >= 2, "expected multiple parts, got {}", parts.len());
+        let mut total_pages = 0usize;
+        for part in &parts {
+            let pdoc = Document::open(part).expect("open part");
+            total_pages += pdoc.page_count().expect("pc");
+        }
+        assert_eq!(total_pages, orig_count);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -9,6 +9,8 @@
 //! locked one keeps only its note and lock. The models are `ecclesia-features`' `annotate::notes`,
 //! `annotate::sticky`, `annotate::freetext`, `annotate::shapes` and `annotate::inspector`.
 
+use std::path::PathBuf;
+
 use ecclesia_core::annot::{Align, Annotation, Font, LineEnd, Markup, Shape, TextStyle};
 use ecclesia_features::annotate::freetext::{self, Kind};
 use ecclesia_features::annotate::notes::{self, Target};
@@ -22,9 +24,11 @@ use crate::bookmarks::{caption, field};
 use crate::settings_window::{on_off, segment, segment_of, segmented};
 use crate::tabs::{Tone, action_button};
 
-/// The note open in the inspector: whose it is, and what the panel shows of its markup.
+/// The note open in the inspector: whose document and annotation it belongs to, and what the panel shows of its markup.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Noting {
+    /// Resolved path of the document owning `target`, preventing cross-tab inspector leaks.
+    pub(super) doc_path: PathBuf,
     pub(super) target: Target,
     kind: Option<Markup>,
     /// The text under the markup, when it was kept (K.28).
@@ -58,12 +62,13 @@ impl Noting {
         }
     }
 
-    pub(super) fn of(annotation: &Annotation) -> Self {
+    pub(super) fn of(doc_path: PathBuf, annotation: &Annotation) -> Self {
         let kind = match annotation.shape {
             Shape::Markup(kind, _) => Some(kind),
             _ => None,
         };
         Self {
+            doc_path,
             target: Target {
                 page: annotation.page,
                 id: annotation.id.clone(),
@@ -104,16 +109,23 @@ const QUOTE: usize = 160;
 /// The inspector's content for a pane: where a sticky note or text box goes while one is being placed, the open
 /// note or text, or what the inspector will show.
 pub(crate) fn note_panel(state: AnnotateState) -> impl IntoElement {
-    dynamic(move || match (state.placing.get(), state.noting.get()) {
-        (Some(Placing::Stamp), _) => super::stamps::picker(state).into_element(),
-        (Some(what), _) => placing(what).into_element(),
-        (None, Some(noting)) => untracked(|| editor(state, noting).into_element()),
-        (None, None) if state.selected.with(|s| s.len() > 1) => {
-            untracked(|| super::lasso::selection_panel(state)).into_element()
-        }
-        (None, None) => {
-            crate::shell::empty_message(|| t!("inspector.empty"), || t!("note.empty_hint"))
-                .into_element()
+    dynamic(move || {
+        let shown = state.editing.shown_resolved_path();
+        let noting = state
+            .noting
+            .get()
+            .filter(|noting| shown.as_deref() == Some(noting.doc_path.as_path()));
+        match (state.placing.get(), noting) {
+            (Some(Placing::Stamp), _) => super::stamps::picker(state).into_element(),
+            (Some(what), _) => placing(what).into_element(),
+            (None, Some(noting)) => untracked(|| editor(state, noting).into_element()),
+            (None, None) if shown.is_some() && state.selected.with(|s| s.len() > 1) => {
+                untracked(|| super::lasso::selection_panel(state)).into_element()
+            }
+            (None, None) => {
+                crate::shell::empty_message(|| t!("inspector.empty"), || t!("note.empty_hint"))
+                    .into_element()
+            }
         }
     })
 }
@@ -241,10 +253,14 @@ fn editor(state: AnnotateState, noting: Noting) -> View {
         .auto_focus(true);
     // The annotation as the document has it now: read again after every edit, and after undo (A.12).
     let current = {
+        let doc_path = noting.doc_path.clone();
         let target = noting.target.clone();
         computed(move || {
             state.editing.revision();
-            untracked(|| state.annotation(&target))
+            if state.editing.shown_resolved_path().as_deref() != Some(doc_path.as_path()) {
+                return None;
+            }
+            untracked(|| state.annotation_in(&doc_path, &target))
         })
     };
     let locked = move || current.with(|a| a.as_ref().is_some_and(|a| a.locked));
@@ -308,7 +324,7 @@ fn controls(state: AnnotateState, annotation: &Annotation) -> View {
     if annotation.locked {
         controls = controls.child(inspector::locked_hint());
     } else {
-        let noting = Noting::of(annotation);
+        let noting = Noting::of(PathBuf::new(), annotation);
         if let Some((icon, open)) = noting.sticky {
             controls = controls.child(sticky_controls(state, icon, open));
         }
@@ -703,7 +719,9 @@ mod tests {
             suffix: String::new(),
             start: 0,
         });
-        let noting = Noting::of(&highlight);
+        let doc = PathBuf::from("paper.pdf");
+        let noting = Noting::of(doc.clone(), &highlight);
+        assert_eq!(noting.doc_path, doc);
         assert_eq!(noting.color, 0xff_8000);
         assert_eq!(noting.quote, "the words");
         assert_eq!(noting.kind, Some(Markup::Underline));
@@ -717,8 +735,11 @@ mod tests {
         );
         note.icon = "Key".to_owned();
         note.open = true;
-        assert_eq!(Noting::of(&note).sticky, Some((Icon::Key, true)));
-        assert_eq!(Noting::of(&note).text, None);
+        assert_eq!(
+            Noting::of(doc.clone(), &note).sticky,
+            Some((Icon::Key, true))
+        );
+        assert_eq!(Noting::of(doc.clone(), &note).text, None);
         let mut boxed = Annotation::new(
             2,
             Shape::Boxed(ecclesia_core::annot::Boxed::FreeText, Default::default()),
@@ -729,7 +750,7 @@ mod tests {
             "me",
         );
         boxed.text.size = 18.0;
-        let noting = Noting::of(&boxed);
+        let noting = Noting::of(doc, &boxed);
         assert_eq!(
             noting.text,
             Some((Kind::Box, boxed.text, true, LineEnd::None))

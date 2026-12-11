@@ -2,6 +2,7 @@
 //!
 //! See plan §5.4. Models live here; their views are in the app until each feature's view moves with it.
 
+pub mod accessibility;
 pub mod ai;
 pub mod annotate;
 pub mod attachments;
@@ -9,11 +10,16 @@ pub mod audio;
 pub mod bookmarks;
 pub mod camera_scan;
 pub mod canvas_board;
+pub mod cert_sign;
 pub mod citations;
 pub mod classroom;
 pub mod compare;
+pub mod compare_pro;
+pub mod customize_tools;
 pub mod dictionary;
+pub mod djvu_convert;
 pub mod extract;
+pub mod form_builder;
 pub mod forms;
 pub mod grading;
 pub mod graph;
@@ -32,11 +38,15 @@ pub mod ocr;
 pub mod onboarding;
 pub mod outline;
 pub mod outline_extra;
+mod pdf_obj;
 pub mod plugins;
 pub mod present;
+pub mod pro_edit;
 pub mod read;
 pub mod read_aloud;
+pub mod redact_pro;
 pub mod reflow;
+pub mod scan_ocr;
 pub mod screencast;
 pub mod search;
 pub mod signing;

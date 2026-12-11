@@ -18,6 +18,7 @@ use crate::commands::{self, COMMANDS, CommandId, MarkdownCommand};
 use crate::find::FindAction;
 use crate::links::{Tone, dialog_button};
 use crate::list_dialog::{card, list_dialog};
+use crate::pro_tool_icons::{ProToolIconPack, ProToolId};
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ChromeIcon, chrome_icon};
 use crate::toolbar_icons::{
@@ -606,6 +607,7 @@ where
                 .gap_1()
                 .overflow_hidden()
                 .child(switcher(modes, run))
+                .child(all_tools_bar_button(modes, on, run))
                 .child(dynamic(move || rule(modes.icon_size()).into_element()))
                 // A narrow window scrolls the tools sideways rather than clipping the last ones.
                 .child(
@@ -629,6 +631,69 @@ where
             move || right_open.get(),
             run,
         ))
+}
+
+/// Acrobat-style quick button on the mode bar that opens the unified 34-tool All Tools Hub.
+fn all_tools_bar_button(
+    modes: Modes,
+    on: impl Fn(CommandId) -> bool + Copy + 'static,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
+    dynamic(move || {
+        let icon_px = (modes.icon_size() * 0.82).clamp(15.0, 22.0);
+        let btn_h = (modes.icon_size() + 10.0).max(28.0);
+        let pro_pack = ProToolIconPack::from_live(modes.live);
+        let label = t!("command.all_tools");
+        let tip = commands::label_with_shortcut(CommandId::AllTools);
+        untracked(move || {
+            with_tooltip(
+                tip,
+                button()
+                    .accessibility_label(label.clone())
+                    .on_press(move || run(CommandId::AllTools))
+                    .h(px(btn_h))
+                    .px_2p5()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if on(CommandId::AllTools) {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if on(CommandId::AllTools) {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .hover(|s| s.opacity(0.9))
+                    .active(|s| s.opacity(0.75))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(ProToolId::OrganizePages.icon_element_for(pro_pack, icon_px))
+                    .child(
+                        text(label)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .text_color(move || {
+                                if on(CommandId::AllTools) {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    ),
+            )
+            .into_element()
+        })
+    })
 }
 
 /// Single-click Day / Night appearance toggle button immediately left of the Customize toolbar button.
@@ -1390,7 +1455,68 @@ fn bar_text_button(label: String, spoken: String, press: impl Fn() + 'static) ->
         )
 }
 
-/// A small square button with a glyph (a move or remove arrow), named for screen readers.
+const CUPERTINO_ARROW_UP_SVG: &[u8] = include_bytes!("../assets/icons/cupertino-arrow-up.svg");
+const CUPERTINO_ARROW_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/cupertino-arrow-down.svg");
+const CUPERTINO_XMARK_SVG: &[u8] = include_bytes!("../assets/icons/cupertino-xmark.svg");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowActionIcon {
+    MoveUp,
+    MoveDown,
+    Remove,
+}
+
+impl RowActionIcon {
+    fn uri(self) -> String {
+        use base64::Engine as _;
+        use std::sync::OnceLock;
+
+        static CACHE: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+        let (slot, bytes): (usize, &[u8]) = match self {
+            Self::MoveUp => (0, CUPERTINO_ARROW_UP_SVG),
+            Self::MoveDown => (1, CUPERTINO_ARROW_DOWN_SVG),
+            Self::Remove => (2, CUPERTINO_XMARK_SVG),
+        };
+        CACHE[slot]
+            .get_or_init(|| {
+                format!(
+                    "data:image/svg+xml;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+            .clone()
+    }
+}
+
+/// A small square button with a crisp Cupertino vector icon (move up, move down, remove).
+fn cupertino_row_button(
+    icon: RowActionIcon,
+    label: String,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .accessibility_label(label)
+        .on_press(press)
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.7))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(
+            image(icon.uri())
+                .w(px(14.5))
+                .h(px(14.5))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
+                .tint_color(move || theme().popover_foreground)
+                .accessibility_elements_hidden(true),
+        )
+}
+
+/// A small square button with a glyph (icon-size stepper), named for screen readers.
 fn glyph_button(
     glyph: &'static str,
     label: String,
@@ -1409,8 +1535,9 @@ fn glyph_button(
         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
         .child(
             text(glyph)
-                .text_size(px(13.0))
-                .text_color(move || theme().muted_foreground),
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().popover_foreground),
         )
 }
 
@@ -1947,21 +2074,21 @@ fn toolbar_row(
         })
         .child(handle);
     if at > 0 {
-        row = row.child(glyph_button(
-            "↑",
+        row = row.child(cupertino_row_button(
+            RowActionIcon::MoveUp,
             t!("toolbar.move_up", name = name.clone()),
             move || modes.edit(mode, |toolbar| toolbar.move_item(at, at - 1)),
         ));
     }
     if at + 1 < count {
-        row = row.child(glyph_button(
-            "↓",
+        row = row.child(cupertino_row_button(
+            RowActionIcon::MoveDown,
             t!("toolbar.move_down", name = name.clone()),
             move || modes.edit(mode, |toolbar| toolbar.move_item(at, at + 1)),
         ));
     }
-    row.child(glyph_button(
-        "×",
+    row.child(cupertino_row_button(
+        RowActionIcon::Remove,
         t!("toolbar.remove", name = name),
         move || modes.edit(mode, |toolbar| toolbar.remove(at)),
     ))

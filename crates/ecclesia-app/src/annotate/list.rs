@@ -111,10 +111,13 @@ impl AnnotateState {
     fn read_list(self) {
         let listing = self.listing;
         let Some(document) = self.editing.document() else {
+            listing.reading.with(|reading| *reading = None);
+            listing.path.with(|shown| *shown = None);
             listing.rows.set(Some(Vec::new()));
             return;
         };
-        listing.show_file(document.path());
+        let doc_path = document.path().to_path_buf();
+        listing.show_file(&doc_path);
         let mupdf = match document.mupdf() {
             Ok(mupdf) => mupdf,
             Err(err) => {
@@ -125,7 +128,14 @@ impl AnnotateState {
         let job = load_all(pool(), mupdf);
         let task = spawn(async move {
             match job.await {
-                Ok(annotations) => listing.rows.set(Some(list::rows(&annotations))),
+                Ok(annotations) => {
+                    if listing
+                        .path
+                        .with(|shown| shown.as_deref() == Some(doc_path.as_path()))
+                    {
+                        listing.rows.set(Some(list::rows(&annotations)));
+                    }
+                }
                 Err(err) if !err.is_aborted() => log::warn!("annotation list: {err}"),
                 Err(_) => {}
             }
@@ -151,7 +161,8 @@ pub(crate) fn annotation_list(
     // Read when the panel shows, again when another document is shown, and after every edit.
     effect(move || {
         state.editing.revision();
-        if pages.count() > 0 {
+        let shown = state.editing.shown_path();
+        if shown.is_none() || pages.count() > 0 {
             untracked(|| state.read_list());
         }
     });
@@ -213,7 +224,7 @@ pub(crate) fn annotation_list(
             when(
                 move || !shown.with(Vec::is_empty),
                 move || {
-                    virtual_list(
+                    nsh_core::prelude::list(
                         move || shown.with(Vec::len),
                         move |at: Position| entry(state, listing, pages, shown, at, go),
                     )

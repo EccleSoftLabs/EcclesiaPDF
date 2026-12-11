@@ -1381,6 +1381,55 @@ fn is_delim(b: u8) -> bool {
     )
 }
 
+pub(crate) fn read_file_bytes(path: &std::path::Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
+        PdfDocError::InvalidOperation(format!("failed to read {}: {e}", path.display()))
+    })
+}
+
+pub(crate) fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PdfDocError::InvalidOperation(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{seq}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ecclesia"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes).map_err(|e| {
+        PdfDocError::InvalidOperation(format!("failed to write {}: {e}", tmp_path.display()))
+    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        // On Windows, rename fails if target exists; fall back to direct replace.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PdfDocError::InvalidOperation(format!(
+            "failed to commit {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;

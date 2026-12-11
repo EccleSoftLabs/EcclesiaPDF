@@ -4285,7 +4285,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                     });
                 },
             );
-            let list = virtual_list(count, move |pos| {
+            let list = list(count, move |pos| {
                 let slot_chunk = move |slot: usize| {
                     computed(move || {
                         let row_idx = pos.index();

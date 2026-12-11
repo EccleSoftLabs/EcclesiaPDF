@@ -668,7 +668,7 @@ impl TabState {
             .tabs
             .with_untracked(|tabs| tabs.get(id).map(|tab| tab.path.clone()))
         {
-            drop(set_clipboard(path.to_string_lossy().into_owned()));
+            drop(set_clipboard_text(path.to_string_lossy().into_owned()));
         }
     }
 
@@ -1361,6 +1361,15 @@ impl Restore {
 pub(crate) fn reveal_in_folder(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
+        if let Some(efm_exe) = ecclesia_platform::associations::default_ecclesia_file_manager_exe()
+            && std::process::Command::new(&efm_exe)
+                .arg("/select,")
+                .arg(path)
+                .spawn()
+                .is_ok()
+        {
+            return;
+        }
         if let Err(err) = std::process::Command::new("explorer.exe")
             .arg("/select,")
             .arg(path)

@@ -469,8 +469,7 @@ fn build_block_text_and_spans(
         let mut page_indices = Vec::new();
         let mut line_quads = Vec::new();
 
-        for idx in start..end {
-            let tc = &layout.chars[idx];
+        for (idx, tc) in layout.chars.iter().enumerate().take(end).skip(start) {
             if tc.c.is_control() && tc.c != '\t' {
                 continue;
             }

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none">
+<defs><linearGradient id="g" x1="28" y1="6" x2="44" y2="22" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#A855F7"/><stop offset="100%" stop-color="#7C3AED"/></linearGradient></defs>
+      <rect x="5" y="13" width="34" height="26" fill="#F5F3FF" stroke="#7C3AED" stroke-width="2.4"/>
+      <polyline points="6,14 22,27 38,14" stroke="#7C3AED" stroke-width="2.4" stroke-linejoin="miter"/>
+      <circle cx="36" cy="14" r="8.5" fill="url(#g)" stroke="#FFFFFF" stroke-width="2.2"/>
+      <path d="M31.5 14h7.5M36.2 10.5L40 14l-3.8 3.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

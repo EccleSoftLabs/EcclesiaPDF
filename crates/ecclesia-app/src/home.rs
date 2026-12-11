@@ -2204,7 +2204,7 @@ fn home_document_context_menu(
             t!("home.menu.copy_path"),
             false,
             Box::new(move || {
-                drop(set_clipboard(path_copy.to_string_lossy().into_owned()));
+                drop(set_clipboard_text(path_copy.to_string_lossy().into_owned()));
             }),
         ))
         .child(item_row(

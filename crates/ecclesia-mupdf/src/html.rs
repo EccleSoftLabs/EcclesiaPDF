@@ -33,6 +33,61 @@ pub fn html_to_pdf(html: &str, css: &str, width: f32) -> Result<Vec<u8>> {
     })
 }
 
+/// Lays `html`, styled by `css`, out across pages of arbitrary dimensions (`page_width_pt` x
+/// `page_height_pt`) at `font_size` points with optional centered `1/n` page footers.
+///
+/// # Errors
+///
+/// The dimensions are non-positive, the HTML or CSS contains an interior NUL, or MuPDF fails to
+/// lay out or write the PDF.
+pub fn html_to_paged_pdf(
+    html: &str,
+    css: &str,
+    page_width_pt: f32,
+    page_height_pt: f32,
+    font_size: f32,
+    page_numbers: bool,
+) -> Result<Vec<u8>> {
+    if !page_width_pt.is_finite()
+        || !page_height_pt.is_finite()
+        || page_width_pt < 36.0
+        || page_height_pt < 36.0
+    {
+        return Err(MuError::argument(
+            "page dimensions must be finite and at least 36 pt",
+        ));
+    }
+    let html = CString::new(html).map_err(|_| MuError::argument("the HTML contains a NUL"))?;
+    let css = CString::new(css).map_err(|_| MuError::argument("the CSS contains a NUL"))?;
+    let margin_x = (page_width_pt * 0.09).clamp(18.0, 54.0);
+    let margin_top = (page_height_pt * 0.065).clamp(18.0, 54.0);
+    let margin_bottom = (page_height_pt * 0.07).clamp(24.0, 60.0);
+    let mode = if page_numbers { 1 } else { -1 };
+    with_context(|ctx| {
+        let mut buf = ptr::null_mut();
+        // SAFETY: both strings are NUL-terminated and outlive the call; `buf` receives a new buffer.
+        check(|err| unsafe {
+            ex_html_to_paged_pdf(
+                ctx,
+                html.as_ptr(),
+                css.as_ptr(),
+                page_width_pt,
+                page_height_pt,
+                margin_x,
+                margin_top,
+                margin_bottom,
+                font_size.clamp(6.0, 48.0),
+                mode,
+                ptr::null(),
+                &mut buf,
+                err,
+            )
+        })?;
+        // SAFETY: `buf` is a new buffer we own.
+        Ok(unsafe { buffer::into_vec(ctx, buf) })
+    })
+}
+
 /// Lays `html`, styled by `css`, out across standard A4 (`595.28 × 841.89 pt`) PDF pages at
 /// `font_size` points (typically `12.0`) with generous document margins and centered `1/n` page
 /// numbers at the bottom of every page.

@@ -1100,7 +1100,7 @@ fn dialog_body(
             move || {
                 let fonts = untracked(|| effective_fonts.get());
                 let summary = props.with(|p| format_copy_info(p, &fonts));
-                drop(set_clipboard(summary));
+                drop(set_clipboard_text(summary));
             },
         ))
         .child(action_button(

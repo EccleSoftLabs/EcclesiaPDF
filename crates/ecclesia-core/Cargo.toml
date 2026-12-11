@@ -12,6 +12,7 @@ ed25519-dalek.workspace = true
 ecclesia-ink.workspace = true
 ecclesia-mupdf.workspace = true
 flate2.workspace = true
+image.workspace = true
 log.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

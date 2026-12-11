@@ -755,6 +755,42 @@ pub fn open_default_apps() -> std::io::Result<()> {
     }
 }
 
+/// Returns the installed Ecclesia File Manager executable when it is registered as the user's
+/// default Windows file manager (`HKCU\Software\Classes\Directory\shell` ==
+/// `EcclesiaFileManager.DefaultOpen`), so "Show in Folder" can invoke `ecclesia-fm.exe /select,`
+/// directly instead of letting `explorer.exe` strip the selected file path.
+#[cfg(windows)]
+#[must_use]
+pub fn default_ecclesia_file_manager_exe() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    let verb = read_reg_sz(HKEY_CURRENT_USER, r"Software\Classes\Directory\shell", "")?;
+    if !verb.trim().eq_ignore_ascii_case("EcclesiaFileManager.DefaultOpen") {
+        return None;
+    }
+    let cmd = read_reg_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Directory\shell\EcclesiaFileManager.DefaultOpen\command",
+        "",
+    )?;
+    let exe_str = parse_command_exe_path(&cmd)?;
+    let path = std::path::PathBuf::from(exe_str);
+    path.is_file().then_some(path)
+}
+
+#[cfg(any(windows, test))]
+fn parse_command_exe_path(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = &rest[..end];
+        (!exe.is_empty()).then_some(exe)
+    } else {
+        let exe = trimmed.split_whitespace().next()?;
+        (!exe.is_empty()).then_some(exe)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -980,5 +1016,18 @@ mod tests {
             Some(FileTypeIconStyle::GnomeG2)
         );
         assert_eq!(FileTypeIconStyle::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn parse_command_exe_path_extracts_quoted_and_unquoted_paths() {
+        assert_eq!(
+            parse_command_exe_path(r#""C:\Program Files\EcclesiaFileManager\ecclesia-fm.exe" "%1""#),
+            Some(r"C:\Program Files\EcclesiaFileManager\ecclesia-fm.exe")
+        );
+        assert_eq!(
+            parse_command_exe_path(r"C:\Tools\ecclesia-fm.exe %1"),
+            Some(r"C:\Tools\ecclesia-fm.exe")
+        );
+        assert_eq!(parse_command_exe_path(""), None);
     }
 }

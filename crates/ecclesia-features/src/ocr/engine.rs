@@ -3,13 +3,461 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Cursor, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
+use zip::ZipArchive;
+
+/// Default GitHub Releases URL for EcclesiaPDF's self-contained portable Windows x64 Tesseract ZIP
+/// (`tesseract.exe` + companion DLLs + `tessdata/eng.traineddata`).
+pub const DEFAULT_TESSERACT_ZIP_URL: &str =
+    "https://github.com/abelokoj/ExcellentPDF/releases/download/ocr-assets/tesseract-win-x64.zip";
+
+/// Base URL for official lightweight Tesseract LSTM language models (`tessdata_fast`).
+pub const TESSDATA_FAST_BASE_URL: &str =
+    "https://github.com/tesseract-ocr/tessdata_fast/raw/main";
+
+/// Safety upper bound (250 MiB) for downloaded portable Tesseract archives.
+const MAX_TESSERACT_ARCHIVE_BYTES: u64 = 250 * 1024 * 1024;
+
+/// Safety upper bound (80 MiB) for a single `.traineddata` language pack.
+const MAX_TESSDATA_FILE_BYTES: u64 = 80 * 1024 * 1024;
+
+/// Where a detected Tesseract installation was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TesseractSource {
+    /// Explicitly configured by the user (folder or executable path in Settings).
+    CustomPath,
+    /// Downloaded by EcclesiaPDF into its managed app-data OCR folder.
+    ManagedAppData,
+    /// Discovered on the system `PATH`.
+    SystemPath,
+    /// Discovered in a standard OS installation folder (e.g. `Program Files\Tesseract-OCR`).
+    StandardInstall,
+    /// No working Tesseract binary was found.
+    NotFound,
+}
+
+impl TesseractSource {
+    /// Short human-readable label for OCR status readouts.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CustomPath => "Custom folder/path",
+            Self::ManagedAppData => "EcclesiaPDF managed OCR",
+            Self::SystemPath => "System PATH",
+            Self::StandardInstall => "System installation",
+            Self::NotFound => "Not installed",
+        }
+    }
+}
+
+/// Detection report returned by [`discover_tesseract`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TesseractStatus {
+    /// Whether a working Tesseract executable was found and verified via `--version`.
+    pub available: bool,
+    /// Resolved executable path, when available.
+    pub executable: Option<PathBuf>,
+    /// Resolved `tessdata` directory, when located beside the executable.
+    pub tessdata_dir: Option<PathBuf>,
+    /// Discovery source.
+    pub source: TesseractSource,
+    /// First line of `tesseract --version`, when available.
+    pub version: Option<String>,
+}
+
+fn probe_tesseract_version(exe: &Path) -> Option<String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("tesseract");
+    Some(first.to_owned())
+}
+
+fn find_sibling_tessdata(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    let direct = parent.join("tessdata");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let share = parent.parent().map(|p| p.join("share").join("tessdata"));
+    if let Some(dir) = share
+        && dir.is_dir()
+    {
+        return Some(dir);
+    }
+    None
+}
+
+/// Resolves a user-supplied folder or executable path into `(executable_path, optional_tessdata_dir)`.
+///
+/// Accepts either:
+/// - a direct path to `tesseract.exe` / `tesseract`,
+/// - a folder containing `tesseract.exe` / `tesseract` directly, or
+/// - a folder containing `bin/tesseract.exe` or one nested subfolder (e.g. unzipped archive root).
+#[must_use]
+pub fn resolve_tesseract_in_path(user_path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let candidate_names: &[&str] = if cfg!(windows) {
+        &["tesseract.exe", "tesseract"]
+    } else {
+        &["tesseract", "tesseract.exe"]
+    };
+
+    if user_path.is_file() {
+        let tessdata = find_sibling_tessdata(user_path);
+        return Some((user_path.to_path_buf(), tessdata));
+    }
+    if !user_path.is_dir() {
+        return None;
+    }
+
+    // 1. Direct child (`<dir>/tesseract.exe`)
+    for name in candidate_names {
+        let p = user_path.join(name);
+        if p.is_file() {
+            let tessdata = find_sibling_tessdata(&p);
+            return Some((p, tessdata));
+        }
+    }
+    // 2. `<dir>/bin/tesseract.exe`
+    let bin_dir = user_path.join("bin");
+    if bin_dir.is_dir() {
+        for name in candidate_names {
+            let p = bin_dir.join(name);
+            if p.is_file() {
+                let tessdata = find_sibling_tessdata(&p).or_else(|| {
+                    let td = user_path.join("tessdata");
+                    td.is_dir().then_some(td)
+                });
+                return Some((p, tessdata));
+            }
+        }
+    }
+    // 3. One level nested directory (e.g. `<dir>/tesseract-win-x64/tesseract.exe`)
+    if let Ok(entries) = fs::read_dir(user_path) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            for name in candidate_names {
+                let p = sub.join(name);
+                if p.is_file() {
+                    let tessdata = find_sibling_tessdata(&p).or_else(|| {
+                        let td = user_path.join("tessdata");
+                        td.is_dir().then_some(td)
+                    });
+                    return Some((p, tessdata));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discovers a working Tesseract installation in priority order:
+/// 1. User-specified `custom_path` (folder or executable)
+/// 2. EcclesiaPDF's managed portable folder (`managed_dir`)
+/// 3. System `PATH` (`tesseract`)
+/// 4. Standard OS install folders (`C:\Program Files\Tesseract-OCR`, etc.)
+#[must_use]
+pub fn discover_tesseract(
+    custom_path: Option<&Path>,
+    managed_dir: Option<&Path>,
+) -> TesseractStatus {
+    // 1. User custom path
+    if let Some(custom) = custom_path
+        && !custom.as_os_str().is_empty()
+        && let Some((exe, tessdata)) = resolve_tesseract_in_path(custom)
+        && let Some(ver) = probe_tesseract_version(&exe)
+    {
+        return TesseractStatus {
+            available: true,
+            executable: Some(exe),
+            tessdata_dir: tessdata,
+            source: TesseractSource::CustomPath,
+            version: Some(ver),
+        };
+    }
+
+    // 2. Managed portable folder inside app data
+    if let Some(managed) = managed_dir
+        && let Some((exe, tessdata)) = resolve_tesseract_in_path(managed)
+        && let Some(ver) = probe_tesseract_version(&exe)
+    {
+        return TesseractStatus {
+            available: true,
+            executable: Some(exe),
+            tessdata_dir: tessdata,
+            source: TesseractSource::ManagedAppData,
+            version: Some(ver),
+        };
+    }
+
+    // 3. System PATH
+    let path_exe = PathBuf::from("tesseract");
+    if let Some(ver) = probe_tesseract_version(&path_exe) {
+        return TesseractStatus {
+            available: true,
+            executable: Some(path_exe),
+            tessdata_dir: None,
+            source: TesseractSource::SystemPath,
+            version: Some(ver),
+        };
+    }
+
+    // 4. Standard OS install locations
+    let standard_dirs: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Program Files\Tesseract-OCR",
+            r"C:\Program Files (x86)\Tesseract-OCR",
+        ]
+    } else {
+        &["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+    };
+    for raw_dir in standard_dirs {
+        let dir = Path::new(raw_dir);
+        if let Some((exe, tessdata)) = resolve_tesseract_in_path(dir)
+            && let Some(ver) = probe_tesseract_version(&exe)
+        {
+            return TesseractStatus {
+                available: true,
+                executable: Some(exe),
+                tessdata_dir: tessdata,
+                source: TesseractSource::StandardInstall,
+                version: Some(ver),
+            };
+        }
+    }
+
+    TesseractStatus {
+        available: false,
+        executable: None,
+        tessdata_dir: None,
+        source: TesseractSource::NotFound,
+        version: None,
+    }
+}
+
+/// Safely extracts a portable Tesseract ZIP archive into `dest_dir`, defending against zip-slip
+/// traversal paths, and returns the located `(executable, optional_tessdata_dir)`.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] if the archive is corrupt, contains unsafe paths, lacks `tesseract.exe` /
+/// `tesseract`, or fails I/O.
+pub fn extract_portable_tesseract_zip(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), OcrError> {
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| OcrError::BackendUnavailable(format!("invalid Tesseract ZIP archive: {e}")))?;
+
+    let stage_dir = dest_dir.with_file_name(format!(
+        ".{}-stage-{}",
+        dest_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tesseract"),
+        std::process::id()
+    ));
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    fs::create_dir_all(&stage_dir)?;
+
+    let extract_res: Result<(), OcrError> = (|| {
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx).map_err(|e| {
+                OcrError::BackendUnavailable(format!("failed reading ZIP entry #{idx}: {e}"))
+            })?;
+            let rel = entry.enclosed_name().ok_or_else(|| {
+                OcrError::InvalidInput(format!(
+                    "unsafe path in Tesseract ZIP archive: {:?}",
+                    entry.name()
+                ))
+            })?;
+            if rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                return Err(OcrError::InvalidInput(format!(
+                    "unsafe component in archive path: {}",
+                    rel.display()
+                )));
+            }
+            let out_path = stage_dir.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut file = fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut file)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    if resolve_tesseract_in_path(&stage_dir).is_none() {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(OcrError::BackendUnavailable(
+            "downloaded archive did not contain a tesseract executable".to_owned(),
+        ));
+    }
+
+    if let Some(parent) = dest_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dest_dir.exists() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    fs::rename(&stage_dir, dest_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&stage_dir);
+        OcrError::Io(e)
+    })?;
+
+    resolve_tesseract_in_path(dest_dir).ok_or_else(|| {
+        OcrError::BackendUnavailable("extracted Tesseract binary could not be located".to_owned())
+    })
+}
+
+/// Downloads and extracts a self-contained portable Tesseract ZIP from HTTPS `url` into
+/// `managed_dir`, then verifies the binary with `--version`.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] on non-HTTPS URLs, network failures, oversize payloads, invalid ZIPs,
+/// or if the extracted binary fails `--version`.
+pub fn download_portable_tesseract(
+    url: &str,
+    managed_dir: &Path,
+) -> Result<TesseractStatus, OcrError> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err(OcrError::InvalidInput(
+            "Tesseract download URL must use HTTPS".to_owned(),
+        ));
+    }
+    let response = ureq::get(trimmed)
+        .call()
+        .map_err(|e| OcrError::BackendUnavailable(format!("download failed from {trimmed}: {e}")))?;
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(MAX_TESSERACT_ARCHIVE_BYTES + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TESSERACT_ARCHIVE_BYTES {
+        return Err(OcrError::InvalidInput(
+            "Tesseract archive exceeded 250 MiB safety limit".to_owned(),
+        ));
+    }
+
+    let (exe, tessdata) = extract_portable_tesseract_zip(&bytes, managed_dir)?;
+    let version = probe_tesseract_version(&exe).ok_or_else(|| {
+        OcrError::BackendUnavailable(format!(
+            "extracted {} failed to run --version (missing DLLs or incompatible architecture)",
+            exe.display()
+        ))
+    })?;
+
+    Ok(TesseractStatus {
+        available: true,
+        executable: Some(exe),
+        tessdata_dir: tessdata,
+        source: TesseractSource::ManagedAppData,
+        version: Some(version),
+    })
+}
+
+/// Validates a Tesseract language pack code (e.g. `"eng"`, `"ara"`, `"chi_sim"`).
+///
+/// # Errors
+///
+/// Returns [`OcrError::InvalidInput`] if empty or containing characters outside `[A-Za-z0-9_-]`.
+pub fn validate_tessdata_lang_code(lang_code: &str) -> Result<String, OcrError> {
+    let clean = lang_code.trim();
+    if clean.is_empty()
+        || clean.len() > 24
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(OcrError::InvalidInput(format!(
+            "invalid Tesseract language code '{lang_code}'"
+        )));
+    }
+    Ok(clean.to_owned())
+}
+
+/// Downloads a single `.traineddata` model for `lang_code` from `tessdata_fast` into `tessdata_dir`.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] on invalid language codes, network errors, or write failures.
+pub fn download_tessdata_language(
+    lang_code: &str,
+    tessdata_dir: &Path,
+) -> Result<PathBuf, OcrError> {
+    let clean = validate_tessdata_lang_code(lang_code)?;
+    let url = format!("{TESSDATA_FAST_BASE_URL}/{clean}.traineddata");
+    let response = ureq::get(&url)
+        .call()
+        .map_err(|e| OcrError::BackendUnavailable(format!("failed downloading {clean}.traineddata: {e}")))?;
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(MAX_TESSDATA_FILE_BYTES + 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_TESSDATA_FILE_BYTES {
+        return Err(OcrError::InvalidInput(format!(
+            "unexpected size for {clean}.traineddata"
+        )));
+    }
+
+    fs::create_dir_all(tessdata_dir)?;
+    let dest = tessdata_dir.join(format!("{clean}.traineddata"));
+    let tmp = tessdata_dir.join(format!(".{clean}.traineddata.tmp-{}", std::process::id()));
+    fs::write(&tmp, &bytes)?;
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
 
 use super::model::{
     LanguagePack, OcrConfig, OcrError, OcrPageResult, PageImageInput, PixelFormat, WordBox,
@@ -468,6 +916,28 @@ pub struct AutoOcrEngine {
     pub windows: WindowsOcrEngine,
 }
 
+impl AutoOcrEngine {
+    /// Builds an [`AutoOcrEngine`] wired to the best discovered Tesseract binary across
+    /// `custom_path`, `managed_dir`, `PATH`, and standard OS install folders (falling back to
+    /// Windows OCR if no Tesseract binary is present).
+    #[must_use]
+    pub fn with_discovered(custom_path: Option<&Path>, managed_dir: Option<&Path>) -> Self {
+        let status = discover_tesseract(custom_path, managed_dir);
+        let tesseract = if let Some(exe) = status.executable {
+            TesseractCliEngine {
+                executable: exe,
+                tessdata_dir: status.tessdata_dir,
+            }
+        } else {
+            TesseractCliEngine::default()
+        };
+        Self {
+            tesseract,
+            windows: WindowsOcrEngine::new(),
+        }
+    }
+}
+
 impl OcrEngine for AutoOcrEngine {
     fn name(&self) -> &str {
         "auto-ocr"
@@ -800,5 +1270,99 @@ mod tests {
         let ppm = encode_ppm(&img).expect("ppm");
         assert!(ppm.starts_with(b"P5\n2 2\n255\n"));
         assert_eq!(ppm.len(), b"P5\n2 2\n255\n".len() + 4);
+    }
+
+    #[test]
+    fn resolve_tesseract_finds_exe_in_folder_or_file_with_sibling_tessdata() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("ecclesia_tess_resolve_{nanos}"));
+        let tessdata = root.join("tessdata");
+        fs::create_dir_all(&tessdata).expect("create tessdata");
+        let exe_name = if cfg!(windows) {
+            "tesseract.exe"
+        } else {
+            "tesseract"
+        };
+        let exe_path = root.join(exe_name);
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let from_dir = resolve_tesseract_in_path(&root).expect("resolve from dir");
+        assert_eq!(from_dir.0, exe_path);
+        assert_eq!(from_dir.1.as_deref(), Some(tessdata.as_path()));
+
+        let from_file = resolve_tesseract_in_path(&exe_path).expect("resolve from file");
+        assert_eq!(from_file.0, exe_path);
+        assert_eq!(from_file.1.as_deref(), Some(tessdata.as_path()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_portable_tesseract_zip_handles_nested_root_and_blocks_zip_slip() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use zip::write::SimpleFileOptions;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!("ecclesia_tess_zip_{nanos}"));
+        let exe_name = if cfg!(windows) {
+            "tesseract.exe"
+        } else {
+            "tesseract"
+        };
+
+        // 1. Valid nested portable archive
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            zw.start_file(
+                format!("tesseract-win-x64/{exe_name}"),
+                SimpleFileOptions::default(),
+            )
+            .expect("start exe");
+            zw.write_all(b"portable-bin").expect("write exe");
+            zw.start_file(
+                "tesseract-win-x64/tessdata/eng.traineddata",
+                SimpleFileOptions::default(),
+            )
+            .expect("start tessdata");
+            zw.write_all(b"eng-model").expect("write tessdata");
+            zw.finish().expect("finish zip");
+        }
+        let (exe, td) =
+            extract_portable_tesseract_zip(cursor.get_ref(), &dest).expect("extract valid zip");
+        assert!(exe.is_file());
+        assert!(td.as_ref().is_some_and(|p| p.join("eng.traineddata").is_file()));
+
+        // 2. Zip-slip archive must be rejected
+        let mut bad = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut bad);
+            zw.start_file("../escape.exe", SimpleFileOptions::default())
+                .expect("start bad");
+            zw.write_all(b"evil").expect("write bad");
+            zw.finish().expect("finish bad");
+        }
+        assert!(extract_portable_tesseract_zip(bad.get_ref(), &dest).is_err());
+
+        // 3. Language code validation
+        assert_eq!(
+            validate_tessdata_lang_code("eng").ok().as_deref(),
+            Some("eng")
+        );
+        assert_eq!(
+            validate_tessdata_lang_code("chi_sim").ok().as_deref(),
+            Some("chi_sim")
+        );
+        assert!(validate_tessdata_lang_code("../etc").is_err());
+        assert!(validate_tessdata_lang_code("").is_err());
+
+        let _ = fs::remove_dir_all(&dest);
     }
 }

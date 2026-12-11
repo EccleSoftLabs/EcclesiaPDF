@@ -2076,7 +2076,7 @@ fn thumbnail_workspace_canvas(org: OrganizerUiState) -> impl IntoElement {
                     .child(dynamic(move || {
                         let cols = cols_sig.get();
                         untracked(move || {
-                            virtual_list(
+                            list(
                                 move || org.page_meta.with(Vec::len).div_ceil(cols),
                                 move |at: Position| organizer_grid_row(at, cols, org),
                             )

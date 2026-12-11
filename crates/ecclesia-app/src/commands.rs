@@ -431,6 +431,8 @@ pub(crate) enum CommandId {
     LiveClassroom,
     /// Opens Sandboxed Plugins & capability permissions manager (E.5).
     PluginsManager,
+    /// Opens the unified Adobe-style All Tools Hub with all 30 Pro PDF tools.
+    AllTools,
     /// Native Markdown mode toolbar command.
     Markdown(MarkdownCommand),
 }
@@ -3409,6 +3411,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         label: "command.plugins",
         group: "command.group.file",
         keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::AllTools,
+        name: "tools.all_tools",
+        label: "command.all_tools",
+        group: "command.group.file",
+        keys: &["mod+shift+j"],
         page_keys: &[],
     },
     Command {

@@ -1,16 +1,25 @@
 //! Execution of every `ecclesia-cli` subcommand (plan E.1, E.2, E.3, E.4).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use ecclesia_core::ebook_pdf::{
+    EbookPdfOptions, convert_ebook_to_pdf_file, is_convertible_ebook_or_markup_ext,
+};
 use ecclesia_core::tools::builtin::parse_page_spec_1based;
 use ecclesia_core::tools::control::{
     ControlCapability, ControlClient, ControlCommand, ControlEndpoint, ControlToken,
     DocumentControlHost, FrameCodec, LoopbackControlServer, LoopbackTransport, MockAppControlHost,
 };
 use ecclesia_core::tools::{ScriptFailurePolicy, ToolCall, ToolContext};
+use ecclesia_features::djvu_convert::{
+    DjvuConvertOptions, DjvuOcrMode, DjvuOutputFormat, DjvuPdfPreset, EpubLayout,
+    convert_djvu_batch, convert_djvu_file, discover_djvu_inputs,
+};
 use ecclesia_mupdf::Document as MuDocument;
 use serde_json::{Value, json};
 
@@ -18,6 +27,10 @@ use crate::args::{Command, ControlAction, HELP_TEXT, ParsedCli};
 use crate::build_full_tool_registry;
 use crate::error::{CliError, CliExit};
 use crate::mcp;
+use crate::ocr_tools::{
+    djvu_report_to_json, is_djvu_path, parse_djvu_ocr_backend, parse_dpi_target, parse_mask_codec,
+    parse_orientation, parse_pages_1based_range, parse_paper_size,
+};
 
 /// Executes a parsed CLI command, writing formatted text or JSON to `stdout`.
 ///
@@ -85,6 +98,8 @@ pub fn execute<W: Write>(cli: &ParsedCli, stdout: &mut W) -> Result<(), CliError
             output,
         } => cmd_export(input, format, output.as_deref(), cli.json, stdout),
         Command::Render { .. } => cmd_render(&cli.command, cli.json, stdout),
+        Command::DjvuConvert { .. } => cmd_djvu_convert(&cli.command, cli.json, stdout),
+        Command::ConvertPdf { .. } => cmd_convert_pdf(&cli.command, cli.json, stdout),
         Command::Run {
             target,
             json_arg,
@@ -572,6 +587,493 @@ fn cmd_render<W: Write>(cmd: &Command, json_out: bool, stdout: &mut W) -> Result
             "Rendered page {} ({}x{}, {} bytes base64 PNG)",
             page, res["width"], res["height"], res["bytes"]
         )?;
+    }
+    Ok(())
+}
+
+fn cmd_djvu_convert<W: Write>(
+    cmd: &Command,
+    json_out: bool,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let Command::DjvuConvert {
+        inputs,
+        output,
+        out_dir,
+        format,
+        epub_layout,
+        preset,
+        mask_codec,
+        dpi,
+        quality,
+        pages,
+        ocr,
+        languages,
+        ocr_engine,
+        test_text,
+        preserve_bookmarks,
+        preserve_links,
+        preserve_text,
+        threads,
+        recursive,
+    } = cmd
+    else {
+        return Err(CliError::usage("expected djvu-convert command"));
+    };
+
+    let parsed_epub_layout =
+        EpubLayout::from_str(epub_layout).map_err(|e| CliError::usage(e.to_string()))?;
+    let parsed_preset =
+        DjvuPdfPreset::from_str(preset).map_err(|e| CliError::usage(e.to_string()))?;
+    let parsed_mask_codec = match mask_codec.as_deref() {
+        Some(raw) => Some(parse_mask_codec(raw).map_err(CliError::usage)?),
+        None => None,
+    };
+    let parsed_dpi = parse_dpi_target(dpi).map_err(CliError::usage)?;
+    let parsed_pages = match pages.as_deref() {
+        Some(spec) => Some(parse_pages_1based_range(spec)?),
+        None => None,
+    };
+    let parsed_ocr_mode =
+        DjvuOcrMode::from_str(ocr).map_err(|e| CliError::usage(e.to_string()))?;
+    let parsed_ocr_backend =
+        parse_djvu_ocr_backend(ocr_engine, test_text.as_deref()).map_err(CliError::usage)?;
+
+    if let Some(out_path) = output {
+        if inputs.len() > 1 {
+            return Err(CliError::usage(
+                "djvu-convert with multiple inputs requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+        let input = inputs
+            .first()
+            .ok_or_else(|| CliError::usage("djvu-convert requires at least one <input>"))?;
+        if input.is_dir() {
+            return Err(CliError::usage(
+                "djvu-convert with a directory input requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+
+        let resolved_format = match format.as_deref() {
+            Some(raw) => {
+                DjvuOutputFormat::from_str(raw).map_err(|e| CliError::usage(e.to_string()))?
+            }
+            None => out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(DjvuOutputFormat::from_extension)
+                .unwrap_or(DjvuOutputFormat::Pdf),
+        };
+
+        let opts = DjvuConvertOptions {
+            format: resolved_format,
+            epub_layout: parsed_epub_layout,
+            preset: parsed_preset,
+            mask_codec: parsed_mask_codec,
+            dpi: parsed_dpi,
+            jpeg_quality: *quality,
+            pages: parsed_pages,
+            preserve_bookmarks: *preserve_bookmarks,
+            preserve_links: *preserve_links,
+            preserve_text: *preserve_text,
+            ocr_mode: parsed_ocr_mode,
+            ocr_languages: languages.clone(),
+            ocr_backend: parsed_ocr_backend,
+            ocr_tesseract_path: None,
+            threads: *threads,
+            allowed_root: None,
+        };
+
+        let report = convert_djvu_file(input, out_path, &opts, None, None)?;
+        if json_out {
+            return write_json(stdout, &djvu_report_to_json(&report));
+        }
+        if report.pages_ocred > 0 {
+            writeln!(
+                stdout,
+                "Converted {} -> {} ({}, {}/{} page(s), {} OCR'd, {} bytes, {} ms)",
+                report.input.display(),
+                report.output.display(),
+                report.format.label(),
+                report.converted_pages,
+                report.total_pages,
+                report.pages_ocred,
+                report.output_bytes,
+                report.elapsed_ms,
+            )?;
+        } else {
+            writeln!(
+                stdout,
+                "Converted {} -> {} ({}, {}/{} page(s), {} bytes, {} ms)",
+                report.input.display(),
+                report.output.display(),
+                report.format.label(),
+                report.converted_pages,
+                report.total_pages,
+                report.output_bytes,
+                report.elapsed_ms,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let dir = out_dir
+        .as_deref()
+        .ok_or_else(|| CliError::usage("djvu-convert requires -o <output> or --out-dir <dir>"))?;
+    let resolved_format = match format.as_deref() {
+        Some(raw) => DjvuOutputFormat::from_str(raw).map_err(|e| CliError::usage(e.to_string()))?,
+        None => DjvuOutputFormat::Pdf,
+    };
+    let opts = DjvuConvertOptions {
+        format: resolved_format,
+        epub_layout: parsed_epub_layout,
+        preset: parsed_preset,
+        mask_codec: parsed_mask_codec,
+        dpi: parsed_dpi,
+        jpeg_quality: *quality,
+        pages: parsed_pages,
+        preserve_bookmarks: *preserve_bookmarks,
+        preserve_links: *preserve_links,
+        preserve_text: *preserve_text,
+        ocr_mode: parsed_ocr_mode,
+        ocr_languages: languages.clone(),
+        ocr_backend: parsed_ocr_backend,
+        ocr_tesseract_path: None,
+        threads: *threads,
+        allowed_root: None,
+    };
+
+    let batch = convert_djvu_batch(inputs, dir, *recursive, &opts, None, None)?;
+    if json_out {
+        let outcomes: Vec<Value> = batch
+            .outcomes
+            .iter()
+            .map(|o| {
+                json!({
+                    "input": o.input.to_string_lossy(),
+                    "output": o.output.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "report": o.report.as_ref().map(djvu_report_to_json),
+                    "error": o.error,
+                })
+            })
+            .collect();
+        write_json(
+            stdout,
+            &json!({
+                "ok": batch.failed == 0,
+                "out_dir": dir.to_string_lossy(),
+                "format": resolved_format.extension(),
+                "succeeded": batch.succeeded,
+                "failed": batch.failed,
+                "outcomes": outcomes,
+            }),
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "Converted {} DjVu file(s) ({} failed) -> {}",
+            batch.succeeded,
+            batch.failed,
+            dir.display()
+        )?;
+        for outcome in &batch.outcomes {
+            if let Some(err) = &outcome.error {
+                writeln!(stdout, "  FAILED {}: {err}", outcome.input.display())?;
+            }
+        }
+    }
+
+    if batch.failed > 0 {
+        return Err(CliError::processing(format!(
+            "{} of {} DjVu file(s) failed to convert",
+            batch.failed,
+            batch.outcomes.len()
+        )));
+    }
+    Ok(())
+}
+
+struct ConvertedPdfMetrics {
+    page_count: usize,
+    input_bytes: u64,
+    output_bytes: u64,
+    outline_entries: usize,
+}
+
+fn convert_single_to_pdf(
+    input: &Path,
+    output: &Path,
+    ebook_opts: &EbookPdfOptions,
+) -> Result<ConvertedPdfMetrics, CliError> {
+    if is_djvu_path(input) {
+        let djvu_opts = DjvuConvertOptions {
+            format: DjvuOutputFormat::Pdf,
+            preset: DjvuPdfPreset::Balanced,
+            pages: ebook_opts.pages.clone(),
+            ..DjvuConvertOptions::default()
+        };
+        let report = convert_djvu_file(input, output, &djvu_opts, None, None)?;
+        Ok(ConvertedPdfMetrics {
+            page_count: report.converted_pages,
+            input_bytes: report.input_bytes,
+            output_bytes: report.output_bytes,
+            outline_entries: 0,
+        })
+    } else {
+        let report = convert_ebook_to_pdf_file(input, output, ebook_opts)?;
+        Ok(ConvertedPdfMetrics {
+            page_count: report.page_count,
+            input_bytes: report.input_bytes,
+            output_bytes: report.output_bytes,
+            outline_entries: report.outline_entries,
+        })
+    }
+}
+
+fn collect_ebook_files_in_dir(
+    dir: &Path,
+    recursive: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if recursive {
+                collect_ebook_files_in_dir(&path, true, out)?;
+            }
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_convertible_ebook_or_markup_ext)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn discover_convert_pdf_inputs(
+    inputs: &[PathBuf],
+    recursive: bool,
+) -> Result<Vec<PathBuf>, CliError> {
+    let mut candidates = Vec::new();
+    let mut dir_inputs = Vec::new();
+    let mut djvu_file_inputs = Vec::new();
+
+    for input in inputs {
+        let meta = fs::metadata(input)?;
+        if meta.is_dir() {
+            collect_ebook_files_in_dir(input, recursive, &mut candidates)?;
+            dir_inputs.push(input.clone());
+        } else if meta.is_file() {
+            if is_djvu_path(input) {
+                djvu_file_inputs.push(input.clone());
+            } else {
+                candidates.push(input.clone());
+            }
+        }
+    }
+
+    if !dir_inputs.is_empty() || !djvu_file_inputs.is_empty() {
+        let mut djvu_roots = dir_inputs;
+        djvu_roots.extend(djvu_file_inputs);
+        let djvu_discovered = discover_djvu_inputs(&djvu_roots, recursive)?;
+        candidates.extend(djvu_discovered);
+    }
+
+    candidates.sort();
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(candidates.len());
+    for path in candidates {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            unique.push(path);
+        }
+    }
+    Ok(unique)
+}
+
+fn allocate_pdf_output_path(
+    out_dir: &Path,
+    input: &Path,
+    used_names: &mut HashSet<String>,
+) -> PathBuf {
+    let base_stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    let mut suffix = 1usize;
+    loop {
+        let candidate = if suffix == 1 {
+            format!("{base_stem}.pdf")
+        } else {
+            format!("{base_stem}-{suffix}.pdf")
+        };
+        if used_names.insert(candidate.to_ascii_lowercase()) {
+            return out_dir.join(candidate);
+        }
+        suffix += 1;
+    }
+}
+
+fn cmd_convert_pdf<W: Write>(
+    cmd: &Command,
+    json_out: bool,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let Command::ConvertPdf {
+        inputs,
+        output,
+        out_dir,
+        paper,
+        orientation,
+        margin,
+        font_size,
+        font_family,
+        pages,
+        recursive,
+    } = cmd
+    else {
+        return Err(CliError::usage("expected convert-pdf command"));
+    };
+
+    let parsed_paper = parse_paper_size(paper).map_err(CliError::usage)?;
+    let parsed_orientation = parse_orientation(orientation).map_err(CliError::usage)?;
+    let parsed_pages = match pages.as_deref() {
+        Some(spec) => Some(parse_pages_1based_range(spec)?),
+        None => None,
+    };
+
+    let ebook_opts = EbookPdfOptions {
+        paper: parsed_paper,
+        orientation: parsed_orientation,
+        margins_pt: [*margin, *margin, *margin, *margin],
+        font_size_pt: *font_size,
+        font_family: font_family.clone(),
+        pages: parsed_pages,
+    };
+
+    if let Some(out_path) = output {
+        if inputs.len() > 1 {
+            return Err(CliError::usage(
+                "convert-pdf with multiple inputs requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+        let input = inputs
+            .first()
+            .ok_or_else(|| CliError::usage("convert-pdf requires at least one <input>"))?;
+        if input.is_dir() {
+            return Err(CliError::usage(
+                "convert-pdf with a directory input requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+        let metrics = convert_single_to_pdf(input, out_path, &ebook_opts)?;
+        if json_out {
+            return write_json(
+                stdout,
+                &json!({
+                    "input": input.to_string_lossy(),
+                    "output": out_path.to_string_lossy(),
+                    "page_count": metrics.page_count,
+                    "input_bytes": metrics.input_bytes,
+                    "output_bytes": metrics.output_bytes,
+                    "outline_entries": metrics.outline_entries,
+                }),
+            );
+        }
+        writeln!(
+            stdout,
+            "Converted {} -> {} ({} page(s), {} bytes, {} outline entries)",
+            input.display(),
+            out_path.display(),
+            metrics.page_count,
+            metrics.output_bytes,
+            metrics.outline_entries,
+        )?;
+        return Ok(());
+    }
+
+    let dir = out_dir
+        .as_deref()
+        .ok_or_else(|| CliError::usage("convert-pdf requires -o <output> or --out-dir <dir>"))?;
+    let discovered = discover_convert_pdf_inputs(inputs, *recursive)?;
+    fs::create_dir_all(dir)?;
+
+    let mut used_names = HashSet::new();
+    let mut outcomes = Vec::with_capacity(discovered.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for input_path in discovered {
+        let out_path = allocate_pdf_output_path(dir, &input_path, &mut used_names);
+        match convert_single_to_pdf(&input_path, &out_path, &ebook_opts) {
+            Ok(metrics) => {
+                succeeded += 1;
+                outcomes.push(json!({
+                    "input": input_path.to_string_lossy(),
+                    "output": out_path.to_string_lossy(),
+                    "page_count": metrics.page_count,
+                    "input_bytes": metrics.input_bytes,
+                    "output_bytes": metrics.output_bytes,
+                    "outline_entries": metrics.outline_entries,
+                    "error": Value::Null,
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                outcomes.push(json!({
+                    "input": input_path.to_string_lossy(),
+                    "output": Value::Null,
+                    "page_count": Value::Null,
+                    "input_bytes": Value::Null,
+                    "output_bytes": Value::Null,
+                    "outline_entries": Value::Null,
+                    "error": err.message,
+                }));
+            }
+        }
+    }
+
+    if json_out {
+        write_json(
+            stdout,
+            &json!({
+                "ok": failed == 0,
+                "out_dir": dir.to_string_lossy(),
+                "succeeded": succeeded,
+                "failed": failed,
+                "outcomes": outcomes,
+            }),
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "Converted {} file(s) ({} failed) -> {}",
+            succeeded,
+            failed,
+            dir.display()
+        )?;
+        for outcome in &outcomes {
+            if let Some(err) = outcome["error"].as_str() {
+                writeln!(
+                    stdout,
+                    "  FAILED {}: {err}",
+                    outcome["input"].as_str().unwrap_or("")
+                )?;
+            }
+        }
+    }
+
+    if failed > 0 {
+        return Err(CliError::processing(format!(
+            "{failed} of {} file(s) failed to convert",
+            outcomes.len()
+        )));
     }
     Ok(())
 }

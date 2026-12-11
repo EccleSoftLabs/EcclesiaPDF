@@ -401,7 +401,7 @@ pub(crate) fn thumbnail_list(
         .child(dynamic(move || {
             let cols = cols_sig.get();
             untracked(move || {
-                virtual_list(
+                list(
                     move || pages.count().div_ceil(cols),
                     move |at: Position| {
                         grid_row(at, cols, effective_width, scale_sig, thumbs, pages, go)

@@ -321,7 +321,7 @@ fn pen_button(
         .on_pan_end(move |event: &PanEvent| {
             let places = (event.translation.x.0 / SLOT).round() as isize;
             offset.set(0.0);
-            if places != 0 {
+            if !event.cancelled && places != 0 {
                 let to = index.saturating_add_signed(places);
                 change(state.live, |bar| bar.move_to(index, to));
             }

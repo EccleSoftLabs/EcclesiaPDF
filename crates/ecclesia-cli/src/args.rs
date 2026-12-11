@@ -135,6 +135,70 @@ pub enum Command {
         /// Use transparent background instead of white.
         transparent: bool,
     },
+    /// Convert DjVu files or folders to PDF, EPUB, CBZ, TIFF, images, text, or Markdown.
+    DjvuConvert {
+        /// One or more input DjVu files or directories.
+        inputs: Vec<PathBuf>,
+        /// Single-file or image-directory output path (`-o`).
+        output: Option<PathBuf>,
+        /// Batch output directory (`--out-dir`).
+        out_dir: Option<PathBuf>,
+        /// Optional explicit output format (`pdf|epub|cbz|tiff|png|jpg|webp|txt|md`).
+        format: Option<String>,
+        /// EPUB 3 layout mode (`fixed|reflowable`).
+        epub_layout: String,
+        /// PDF compression preset (`ultra-small|balanced|high-clarity|lossless`).
+        preset: String,
+        /// Optional 1-bit mask codec override (`jbig2|ccitt|flate`).
+        mask_codec: Option<String>,
+        /// Target resolution (`native` or `72..=600`).
+        dpi: String,
+        /// Optional JPEG quality override (`40..=98`).
+        quality: Option<u8>,
+        /// Optional 1-based page range (e.g. `"1-10,15"`).
+        pages: Option<String>,
+        /// OCR execution mode (`off|missing|force`).
+        ocr: String,
+        /// OCR language codes (e.g. `["eng", "deu"]`).
+        languages: Vec<String>,
+        /// OCR backend (`auto|tesseract|windows|test`).
+        ocr_engine: String,
+        /// Optional deterministic OCR text when `--ocr-engine test`.
+        test_text: Option<String>,
+        /// Preserve DjVu `NAVM` bookmarks unless `--no-bookmarks` is passed.
+        preserve_bookmarks: bool,
+        /// Preserve DjVu `ANTz`/`ANTa` hyperlinks unless `--no-links` is passed.
+        preserve_links: bool,
+        /// Preserve invisible searchable text layer unless `--no-text-layer` is passed.
+        preserve_text: bool,
+        /// Optional worker thread count (`1..=16`).
+        threads: Option<usize>,
+        /// Recurse into subdirectories for folder inputs.
+        recursive: bool,
+    },
+    /// Convert ebooks and documents (EPUB, MOBI, PRC, FB2, XPS, OXPS, CBZ, SVG, DjVu) to PDF.
+    ConvertPdf {
+        /// One or more input ebook/document files or directories.
+        inputs: Vec<PathBuf>,
+        /// Single-file PDF output path (`-o`).
+        output: Option<PathBuf>,
+        /// Batch output directory (`--out-dir`).
+        out_dir: Option<PathBuf>,
+        /// Target paper size (`a4|letter|legal|a3|a5`).
+        paper: String,
+        /// Page orientation (`portrait|landscape`).
+        orientation: String,
+        /// Uniform page margin in points (default `54.0`).
+        margin: f32,
+        /// Base reflow font size in points (default `11.0`).
+        font_size: f32,
+        /// Optional reflow body font family name.
+        font_family: Option<String>,
+        /// Optional 1-based page range (e.g. `"1-10,15"`).
+        pages: Option<String>,
+        /// Recurse into subdirectories for folder inputs.
+        recursive: bool,
+    },
     /// Run a registered E.2 tool (`run <tool> --json <args>` or `run <script.json>` or `run --list`).
     Run {
         /// Tool name or path to a JSON call/script file.
@@ -256,6 +320,8 @@ where
         "redact" => parse_redact(rest)?,
         "export" => parse_export(rest)?,
         "render" => parse_render(rest)?,
+        "djvu-convert" => parse_djvu_convert(rest)?,
+        "convert-pdf" => parse_convert_pdf(rest)?,
         "run" => parse_run(rest)?,
         "mcp" => parse_mcp(rest)?,
         "control" => parse_control(rest)?,
@@ -284,6 +350,23 @@ fn parse_u32(val: &str, flag: &str) -> Result<u32, CliError> {
 fn parse_usize(val: &str, flag: &str) -> Result<usize, CliError> {
     val.parse::<usize>()
         .map_err(|_| CliError::usage(format!("invalid integer for {flag}: '{val}'")))
+}
+
+fn parse_u8(val: &str, flag: &str) -> Result<u8, CliError> {
+    val.parse::<u8>()
+        .map_err(|_| CliError::usage(format!("invalid integer for {flag}: '{val}'")))
+}
+
+fn parse_f32(val: &str, flag: &str) -> Result<f32, CliError> {
+    let parsed = val
+        .parse::<f32>()
+        .map_err(|_| CliError::usage(format!("invalid number for {flag}: '{val}'")))?;
+    if !parsed.is_finite() {
+        return Err(CliError::usage(format!(
+            "non-finite number for {flag}: '{val}'"
+        )));
+    }
+    Ok(parsed)
 }
 
 fn reject_flag(tok: &str) -> Result<(), CliError> {
@@ -634,6 +717,343 @@ fn parse_render(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+fn parse_djvu_convert(args: &[String]) -> Result<Command, CliError> {
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut out_dir = None;
+    let mut format = None;
+    let mut epub_layout = String::from("fixed");
+    let mut preset = String::from("balanced");
+    let mut mask_codec = None;
+    let mut dpi = String::from("native");
+    let mut quality = None;
+    let mut pages = None;
+    let mut ocr = String::from("off");
+    let mut languages = Vec::new();
+    let mut ocr_engine = String::from("auto");
+    let mut test_text = None;
+    let mut preserve_bookmarks = true;
+    let mut preserve_links = true;
+    let mut preserve_text = true;
+    let mut threads = None;
+    let mut recursive = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(next_val(args, &mut i, "--output")?));
+            }
+            "--out-dir" | "-d" => {
+                out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out-dir")?));
+            }
+            "--format" | "-f" => {
+                format = Some(
+                    next_val(args, &mut i, "--format")?
+                        .trim()
+                        .to_ascii_lowercase(),
+                );
+            }
+            "--epub-layout" => {
+                epub_layout = next_val(args, &mut i, "--epub-layout")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--preset" => {
+                preset = next_val(args, &mut i, "--preset")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--mask-codec" => {
+                mask_codec = Some(
+                    next_val(args, &mut i, "--mask-codec")?
+                        .trim()
+                        .to_ascii_lowercase(),
+                );
+            }
+            "--dpi" => {
+                dpi = next_val(args, &mut i, "--dpi")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--quality" => {
+                let q = parse_u8(next_val(args, &mut i, "--quality")?, "--quality")?;
+                if !(40..=98).contains(&q) {
+                    return Err(CliError::usage(format!(
+                        "invalid --quality '{q}' (expected 40..=98)"
+                    )));
+                }
+                quality = Some(q);
+            }
+            "--pages" | "-p" => {
+                pages = Some(next_val(args, &mut i, "--pages")?.to_owned());
+            }
+            "--ocr" => {
+                ocr = next_val(args, &mut i, "--ocr")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--lang" | "-l" => {
+                let raw = next_val(args, &mut i, "--lang")?;
+                for part in raw
+                    .split([',', '+'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    languages.push(part.to_owned());
+                }
+            }
+            "--ocr-engine" => {
+                ocr_engine = next_val(args, &mut i, "--ocr-engine")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--test-text" => {
+                test_text = Some(next_val(args, &mut i, "--test-text")?.to_owned());
+            }
+            "--no-bookmarks" => preserve_bookmarks = false,
+            "--no-links" => preserve_links = false,
+            "--no-text-layer" => preserve_text = false,
+            "--threads" => {
+                let n = parse_usize(next_val(args, &mut i, "--threads")?, "--threads")?;
+                if !(1..=16).contains(&n) {
+                    return Err(CliError::usage(format!(
+                        "invalid --threads '{n}' (expected 1..=16)"
+                    )));
+                }
+                threads = Some(n);
+            }
+            "--recursive" | "-r" => recursive = true,
+            tok => {
+                reject_flag(tok)?;
+                inputs.push(PathBuf::from(tok));
+            }
+        }
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        return Err(CliError::usage(
+            "djvu-convert requires at least one <input>",
+        ));
+    }
+    match (&output, &out_dir) {
+        (None, None) => {
+            return Err(CliError::usage(
+                "djvu-convert requires either -o <output> or --out-dir <dir>",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "djvu-convert accepts either -o <output> or --out-dir <dir>, not both",
+            ));
+        }
+        (Some(_), None) if inputs.len() > 1 => {
+            return Err(CliError::usage(
+                "djvu-convert with multiple inputs requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+        _ => {}
+    }
+
+    if let Some(fmt) = format.as_deref()
+        && !matches!(
+            fmt,
+            "pdf"
+                | "epub"
+                | "cbz"
+                | "tiff"
+                | "tif"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "txt"
+                | "text"
+                | "md"
+                | "markdown"
+        )
+    {
+        return Err(CliError::usage(format!(
+            "invalid --format '{fmt}' (expected pdf, epub, cbz, tiff, png, jpg, webp, txt, or md)"
+        )));
+    }
+    if !matches!(epub_layout.as_str(), "fixed" | "reflowable") {
+        return Err(CliError::usage(format!(
+            "invalid --epub-layout '{epub_layout}' (expected fixed or reflowable)"
+        )));
+    }
+    if !matches!(
+        preset.as_str(),
+        "ultra-small" | "balanced" | "high-clarity" | "lossless"
+    ) {
+        return Err(CliError::usage(format!(
+            "invalid --preset '{preset}' (expected ultra-small, balanced, high-clarity, or lossless)"
+        )));
+    }
+    if let Some(codec) = mask_codec.as_deref()
+        && !matches!(codec, "jbig2" | "ccitt" | "ccitt-g4" | "ccitt_g4" | "flate")
+    {
+        return Err(CliError::usage(format!(
+            "invalid --mask-codec '{codec}' (expected jbig2, ccitt, or flate)"
+        )));
+    }
+    if dpi != "native" {
+        let parsed_dpi = parse_u32(&dpi, "--dpi")?;
+        if !(72..=600).contains(&parsed_dpi) {
+            return Err(CliError::usage(format!(
+                "invalid --dpi '{dpi}' (expected native or 72..=600)"
+            )));
+        }
+    }
+    if !matches!(ocr.as_str(), "off" | "missing" | "force") {
+        return Err(CliError::usage(format!(
+            "invalid --ocr '{ocr}' (expected off, missing, or force)"
+        )));
+    }
+    if !matches!(ocr_engine.as_str(), "auto" | "tesseract" | "windows" | "test") {
+        return Err(CliError::usage(format!(
+            "invalid --ocr-engine '{ocr_engine}' (expected auto, tesseract, windows, or test)"
+        )));
+    }
+    if languages.is_empty() {
+        languages.push("eng".to_owned());
+    }
+
+    Ok(Command::DjvuConvert {
+        inputs,
+        output,
+        out_dir,
+        format,
+        epub_layout,
+        preset,
+        mask_codec,
+        dpi,
+        quality,
+        pages,
+        ocr,
+        languages,
+        ocr_engine,
+        test_text,
+        preserve_bookmarks,
+        preserve_links,
+        preserve_text,
+        threads,
+        recursive,
+    })
+}
+
+fn parse_convert_pdf(args: &[String]) -> Result<Command, CliError> {
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut out_dir = None;
+    let mut paper = String::from("a4");
+    let mut orientation = String::from("portrait");
+    let mut margin = 54.0f32;
+    let mut font_size = 11.0f32;
+    let mut font_family = None;
+    let mut pages = None;
+    let mut recursive = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(next_val(args, &mut i, "--output")?));
+            }
+            "--out-dir" | "-d" => {
+                out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out-dir")?));
+            }
+            "--paper" => {
+                paper = next_val(args, &mut i, "--paper")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--orientation" => {
+                orientation = next_val(args, &mut i, "--orientation")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--margin" => {
+                margin = parse_f32(next_val(args, &mut i, "--margin")?, "--margin")?;
+                if margin < 0.0 {
+                    return Err(CliError::usage(format!(
+                        "invalid --margin '{margin}' (must be >= 0)"
+                    )));
+                }
+            }
+            "--font-size" => {
+                font_size = parse_f32(next_val(args, &mut i, "--font-size")?, "--font-size")?;
+                if !(6.0..=48.0).contains(&font_size) {
+                    return Err(CliError::usage(format!(
+                        "invalid --font-size '{font_size}' (expected 6..=48)"
+                    )));
+                }
+            }
+            "--font-family" => {
+                font_family = Some(next_val(args, &mut i, "--font-family")?.to_owned());
+            }
+            "--pages" | "-p" => {
+                pages = Some(next_val(args, &mut i, "--pages")?.to_owned());
+            }
+            "--recursive" | "-r" => recursive = true,
+            tok => {
+                reject_flag(tok)?;
+                inputs.push(PathBuf::from(tok));
+            }
+        }
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        return Err(CliError::usage(
+            "convert-pdf requires at least one <input>",
+        ));
+    }
+    match (&output, &out_dir) {
+        (None, None) => {
+            return Err(CliError::usage(
+                "convert-pdf requires either -o <output> or --out-dir <dir>",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "convert-pdf accepts either -o <output> or --out-dir <dir>, not both",
+            ));
+        }
+        (Some(_), None) if inputs.len() > 1 => {
+            return Err(CliError::usage(
+                "convert-pdf with multiple inputs requires --out-dir <dir> instead of -o <output>",
+            ));
+        }
+        _ => {}
+    }
+
+    if !matches!(paper.as_str(), "a4" | "letter" | "legal" | "a3" | "a5") {
+        return Err(CliError::usage(format!(
+            "invalid --paper '{paper}' (expected a4, letter, legal, a3, or a5)"
+        )));
+    }
+    if !matches!(orientation.as_str(), "portrait" | "landscape") {
+        return Err(CliError::usage(format!(
+            "invalid --orientation '{orientation}' (expected portrait or landscape)"
+        )));
+    }
+
+    Ok(Command::ConvertPdf {
+        inputs,
+        output,
+        out_dir,
+        paper,
+        orientation,
+        margin,
+        font_size,
+        font_family,
+        pages,
+        recursive,
+    })
+}
+
 fn parse_run(args: &[String]) -> Result<Command, CliError> {
     let mut target = None;
     let mut json_arg = None;
@@ -819,6 +1239,8 @@ SUBCOMMANDS:
   redact <input> -o <out.pdf> --pattern ... Redact text/regions and verify zero matches
   export <input> --format <fmt> [-o out]    Export xfdf|fdf|w3c|json|markdown|flattened
   render <input> --page <n> -o <out.png>    Render page to PNG
+  djvu-convert <in>... (-o out|--out-dir d) Convert DjVu to pdf|epub|cbz|tiff|png|jpg|webp|txt|md
+  convert-pdf <in>... (-o out|--out-dir d)  Convert EPUB/MOBI/PRC/FB2/XPS/CBZ/SVG/DjVu to PDF
   run <tool|script.json> [--json '<args>']  Execute E.2 JSON-Schema tool(s) (--list)
   mcp [--root <dir>]                        Serve E.3 MCP JSON-RPC 2.0 over stdio
   control <serve|send|ping|state|open|...>  Host or drive E.4 UI control channel
@@ -864,5 +1286,156 @@ mod tests {
                 root: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_djvu_convert_with_all_flags() {
+        let parsed = parse_args([
+            "ecclesia-cli",
+            "djvu-convert",
+            "books",
+            "--out-dir",
+            "out",
+            "--format",
+            "epub",
+            "--epub-layout",
+            "reflowable",
+            "--preset",
+            "ultra-small",
+            "--mask-codec",
+            "ccitt",
+            "--dpi",
+            "300",
+            "--quality",
+            "80",
+            "--pages",
+            "1-5,8",
+            "--ocr",
+            "force",
+            "--lang",
+            "eng+deu",
+            "--ocr-engine",
+            "test",
+            "--test-text",
+            "Sample OCR",
+            "--no-bookmarks",
+            "--no-links",
+            "--no-text-layer",
+            "--threads",
+            "4",
+            "--recursive",
+            "--json",
+        ])
+        .expect("parse djvu-convert");
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            Command::DjvuConvert {
+                inputs: vec![PathBuf::from("books")],
+                output: None,
+                out_dir: Some(PathBuf::from("out")),
+                format: Some("epub".into()),
+                epub_layout: "reflowable".into(),
+                preset: "ultra-small".into(),
+                mask_codec: Some("ccitt".into()),
+                dpi: "300".into(),
+                quality: Some(80),
+                pages: Some("1-5,8".into()),
+                ocr: "force".into(),
+                languages: vec!["eng".into(), "deu".into()],
+                ocr_engine: "test".into(),
+                test_text: Some("Sample OCR".into()),
+                preserve_bookmarks: false,
+                preserve_links: false,
+                preserve_text: false,
+                threads: Some(4),
+                recursive: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_convert_pdf_with_all_flags() {
+        let parsed = parse_args([
+            "ecclesia-cli",
+            "--json",
+            "convert-pdf",
+            "novel.epub",
+            "-o",
+            "novel.pdf",
+            "--paper",
+            "letter",
+            "--orientation",
+            "landscape",
+            "--margin",
+            "36",
+            "--font-size",
+            "12",
+            "--font-family",
+            "Georgia",
+            "--pages",
+            "1-3,5",
+            "--recursive",
+        ])
+        .expect("parse convert-pdf");
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            Command::ConvertPdf {
+                inputs: vec![PathBuf::from("novel.epub")],
+                output: Some(PathBuf::from("novel.pdf")),
+                out_dir: None,
+                paper: "letter".into(),
+                orientation: "landscape".into(),
+                margin: 36.0,
+                font_size: 12.0,
+                font_family: Some("Georgia".into()),
+                pages: Some("1-3,5".into()),
+                recursive: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_multi_input_with_single_output_for_both_converters() {
+        let djvu_err = parse_args([
+            "ecclesia-cli",
+            "djvu-convert",
+            "a.djvu",
+            "b.djvu",
+            "-o",
+            "out.pdf",
+        ])
+        .expect_err("djvu-convert must reject multiple inputs with -o");
+        assert_eq!(djvu_err.exit, crate::error::CliExit::Usage);
+        assert!(djvu_err.message.contains("--out-dir"));
+
+        let ebook_err = parse_args([
+            "ecclesia-cli",
+            "convert-pdf",
+            "a.epub",
+            "b.epub",
+            "-o",
+            "out.pdf",
+        ])
+        .expect_err("convert-pdf must reject multiple inputs with -o");
+        assert_eq!(ebook_err.exit, crate::error::CliExit::Usage);
+        assert!(ebook_err.message.contains("--out-dir"));
+
+        let neither_djvu = parse_args(["ecclesia-cli", "djvu-convert", "a.djvu"])
+            .expect_err("djvu-convert requires -o or --out-dir");
+        assert_eq!(neither_djvu.exit, crate::error::CliExit::Usage);
+
+        let both_ebook = parse_args([
+            "ecclesia-cli",
+            "convert-pdf",
+            "a.epub",
+            "-o",
+            "a.pdf",
+            "--out-dir",
+            "out",
+        ])
+        .expect_err("convert-pdf rejects both -o and --out-dir");
+        assert_eq!(both_ebook.exit, crate::error::CliExit::Usage);
     }
 }

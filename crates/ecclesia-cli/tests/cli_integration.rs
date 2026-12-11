@@ -1,7 +1,7 @@
 //! Integration tests for `ecclesia-cli` subcommands, tool scripts, MCP server, and control channel.
 
 use std::fs;
-use std::io::{Cursor, Write as _};
+use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -11,9 +11,11 @@ use ecclesia_core::tools::control::{
     ControlCapability, ControlClient, ControlCommand, ControlErrorCode, ControlToken,
     DocumentControlHost, FrameCodec, LoopbackControlServer, LoopbackTransport,
 };
-use ecclesia_core::tools::{ToolContext, validate_json};
+use ecclesia_core::tools::{ToolContext, ToolError, validate_json};
 use ecclesia_mupdf::Document as MuDocument;
 use serde_json::{Value, json};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 fn corpus(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -416,4 +418,689 @@ fn document_control_host_and_mcp_work_together() {
     );
 
     handle.join().expect("join");
+}
+
+/// Minimal valid 279-byte bi-level DjVu (`192x256 @ 300 DPI`).
+const SAMPLE_BILEVEL_DJVU: &[u8] = &[
+    0x41, 0x54, 0x26, 0x54, 0x46, 0x4f, 0x52, 0x4d, 0x00, 0x00, 0x01, 0x0b, 0x44, 0x4a, 0x56, 0x55,
+    0x49, 0x4e, 0x46, 0x4f, 0x00, 0x00, 0x00, 0x0a, 0x00, 0xc0, 0x01, 0x00, 0x18, 0x00, 0x2c, 0x01,
+    0x16, 0x01, 0x53, 0x6a, 0x62, 0x7a, 0x00, 0x00, 0x00, 0xed, 0x80, 0xbe, 0xd4, 0x52, 0x02, 0x66,
+    0xe0, 0xa6, 0xfc, 0xbb, 0x1a, 0xf4, 0x41, 0x63, 0x9a, 0x98, 0x32, 0xcb, 0xc0, 0xf0, 0x64, 0xc8,
+    0x58, 0x79, 0x6b, 0x24, 0x30, 0x08, 0x79, 0x99, 0x4b, 0x25, 0x59, 0xda, 0x08, 0xcc, 0x97, 0x66,
+    0x1d, 0x81, 0xd9, 0x61, 0xa4, 0x27, 0xf9, 0x2b, 0xec, 0x93, 0x09, 0xa5, 0x94, 0x9d, 0xa3, 0x4d,
+    0xad, 0xb4, 0x8f, 0xdc, 0xee, 0x8a, 0x0a, 0xb0, 0x6a, 0xb5, 0xd7, 0xbe, 0x26, 0xdd, 0x30, 0x25,
+    0xc1, 0x66, 0x55, 0xaf, 0xaf, 0xc2, 0x6a, 0x28, 0xae, 0xbd, 0xc4, 0x19, 0x92, 0xbe, 0x12, 0x86,
+    0x7c, 0x54, 0xd1, 0xaa, 0xf8, 0x73, 0x3c, 0x16, 0x44, 0x63, 0x75, 0x98, 0x08, 0xeb, 0xed, 0x4a,
+    0xde, 0xf9, 0x4b, 0x15, 0xbd, 0x65, 0x39, 0x6c, 0x22, 0xda, 0xe6, 0xc8, 0x7d, 0x94, 0xab, 0x6a,
+    0xa7, 0x1c, 0x16, 0xe9, 0xea, 0xa8, 0x0c, 0x37, 0x65, 0xb8, 0xf3, 0x41, 0xc9, 0xfa, 0xa9, 0xcd,
+    0x5c, 0xe3, 0xd9, 0xb0, 0xbf, 0x18, 0x45, 0x00, 0xe5, 0x9c, 0x9b, 0x70, 0x68, 0x47, 0x0a, 0xb1,
+    0xb9, 0x85, 0x4d, 0xef, 0x57, 0xfe, 0x99, 0xbc, 0xcd, 0xda, 0x1c, 0x8a, 0xbe, 0x21, 0x7b, 0xb4,
+    0x65, 0xfc, 0xed, 0x62, 0x56, 0x93, 0x2c, 0xa5, 0x82, 0x07, 0x99, 0xd9, 0x88, 0x6b, 0x81, 0x37,
+    0xa5, 0x9c, 0x71, 0x12, 0xbc, 0xb4, 0xe2, 0xa8, 0x82, 0x8b, 0x15, 0x7d, 0x96, 0x42, 0x46, 0x1d,
+    0x57, 0xc9, 0x09, 0x6b, 0x64, 0xa8, 0x17, 0x0a, 0x39, 0x01, 0xa2, 0x62, 0x6d, 0x6a, 0x7d, 0x7b,
+    0x91, 0xa9, 0xc7, 0x13, 0xaf, 0x6e, 0x59, 0xb9, 0xb9, 0xdb, 0x73, 0xac, 0x2f, 0x7d, 0xce, 0x0d,
+    0x29, 0x93, 0x5c, 0x31, 0x07, 0x8d, 0xdf,
+];
+
+fn build_minimal_epub() -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        zip.start_file("mimetype", stored).expect("mimetype");
+        zip.write_all(b"application/epub+zip").expect("write mime");
+
+        zip.start_file("META-INF/container.xml", deflated)
+            .expect("container");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .expect("write container");
+
+        zip.start_file("OEBPS/content.opf", deflated).expect("opf");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:ecclesia-cli-epub</dc:identifier>
+    <dc:title>CLI Ebook Fixture</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#,
+        )
+        .expect("write opf");
+
+        zip.start_file("OEBPS/ch1.xhtml", deflated).expect("ch1");
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Chapter One</title></head>
+  <body>
+    <h1>Chapter One</h1>
+    <p>CLI EPUB conversion fixture text.</p>
+  </body>
+</html>"#,
+        )
+        .expect("write ch1");
+
+        zip.finish().expect("finish epub");
+    }
+    cursor.into_inner()
+}
+
+fn build_minimal_svg() -> Vec<u8> {
+    br##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="150" viewBox="0 0 300 150">
+  <rect x="0" y="0" width="300" height="150" fill="#ffffff"/>
+  <text x="24" y="80" font-size="20" fill="#111111">CLI SVG Fixture</text>
+</svg>"##
+        .to_vec()
+}
+
+struct TestZpEncoder {
+    a: u32,
+    low: u32,
+    bits: Vec<u8>,
+}
+
+impl TestZpEncoder {
+    fn new() -> Self {
+        Self {
+            a: 0,
+            low: 0,
+            bits: Vec::new(),
+        }
+    }
+
+    fn add_low(&mut self, delta: u32) {
+        self.low += delta;
+        if self.low >= 0x10000 {
+            self.low -= 0x10000;
+            let mut i = self.bits.len();
+            while i > 0 {
+                i -= 1;
+                if self.bits[i] == 0 {
+                    self.bits[i] = 1;
+                    return;
+                }
+                self.bits[i] = 0;
+            }
+        }
+    }
+
+    fn shift_out(&mut self, count: u32) {
+        for _ in 0..count {
+            let bit = ((self.low >> 15) & 1) as u8;
+            self.bits.push(bit);
+            self.low = (self.low << 1) & 0xffff;
+        }
+    }
+
+    fn count_leading_ones_u16(mut x: u16) -> u32 {
+        let mut n = 0u32;
+        while (x & 0x8000) != 0 {
+            n += 1;
+            x <<= 1;
+        }
+        n
+    }
+
+    fn encode_passthrough(&mut self, bit: bool) {
+        let z = 0x8000u32 + (self.a >> 1);
+        if bit {
+            let a_tmp = (self.a + (0x10000 - z)) as u16;
+            let shift = Self::count_leading_ones_u16(a_tmp);
+            self.shift_out(shift);
+            self.a = ((u32::from(a_tmp)) << shift) & 0xffff;
+        } else {
+            self.add_low(z - self.a);
+            self.shift_out(1);
+            self.a = (z << 1) & 0xffff;
+        }
+    }
+
+    fn encode_bit(&mut self, bit: bool, ctx: &mut u8) {
+        use djvu_rs::zp::tables::{DN, M, P, UP};
+        let st = usize::from(*ctx);
+        let mps = (st & 1) != 0;
+        let z = self.a + u32::from(P[st]);
+        let boundary = 0x6000 + ((self.a + z) >> 2);
+        let z_clamped = z.min(boundary);
+
+        if bit == mps {
+            if z <= 0x7fff {
+                self.add_low(z - self.a);
+                self.a = z;
+            } else {
+                if self.a >= u32::from(M[st]) {
+                    *ctx = UP[st];
+                }
+                self.add_low(z_clamped - self.a);
+                self.shift_out(1);
+                self.a = (z_clamped << 1) & 0xffff;
+            }
+        } else {
+            let a_tmp = (self.a + (0x10000 - z_clamped)) as u16;
+            *ctx = DN[st];
+            let shift = Self::count_leading_ones_u16(a_tmp);
+            self.shift_out(shift);
+            self.a = ((u32::from(a_tmp)) << shift) & 0xffff;
+        }
+    }
+
+    fn encode_raw_bits(&mut self, val: u32, bit_count: u32) {
+        for shift in (0..bit_count).rev() {
+            self.encode_passthrough(((val >> shift) & 1) != 0);
+        }
+    }
+
+    fn encode_context_bits(&mut self, ctx: &mut [u8], ctx_base: usize, val: u32, bit_count: u32) {
+        let subtree_offset = ctx_base - 1;
+        let mut n = 1usize;
+        for shift in (0..bit_count).rev() {
+            let bit = ((val >> shift) & 1) != 0;
+            self.encode_bit(bit, &mut ctx[subtree_offset + n]);
+            n = (n << 1) | usize::from(bit);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let half = (0x10000 - self.a) >> 1;
+        self.add_low(half.max(1));
+        self.shift_out(16);
+        while !self.bits.len().is_multiple_of(8) {
+            self.bits.push(0);
+        }
+        let mut out = Vec::with_capacity(self.bits.len() / 8 + 2);
+        for chunk in self.bits.as_chunks::<8>().0 {
+            let mut byte = 0u8;
+            for &b in chunk {
+                byte = (byte << 1) | b;
+            }
+            out.push(byte);
+        }
+        out.extend_from_slice(&[0x00, 0x00]);
+        out
+    }
+}
+
+fn test_bzz_encode(input: &[u8]) -> Vec<u8> {
+    let mut zp = TestZpEncoder::new();
+    let mut ctx = [0u8; 300];
+    if !input.is_empty() {
+        let n = input.len() + 1;
+        let mut rotations: Vec<usize> = (0..n).collect();
+        let sym_at = |idx: usize| -> i16 {
+            if idx == input.len() {
+                -1
+            } else {
+                i16::from(input[idx])
+            }
+        };
+        rotations.sort_by(|&a, &b| {
+            for off in 0..n {
+                let sa = sym_at((a + off) % n);
+                let sb = sym_at((b + off) % n);
+                if sa != sb {
+                    return sa.cmp(&sb);
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        let mut bwt_syms = Vec::with_capacity(n);
+        for &start in &rotations {
+            let prev = if start == 0 { n - 1 } else { start - 1 };
+            bwt_syms.push(sym_at(prev));
+        }
+
+        zp.encode_raw_bits(n as u32, 24);
+        zp.encode_passthrough(false);
+
+        let mut mtf_order: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let mut freq_counts = [0u32; 4];
+        let mut freq_add: u32 = 4;
+        let mut last_mtf_pos: u32 = 3;
+
+        for sym in bwt_syms {
+            let mtf_pos: u32 = if sym < 0 {
+                256
+            } else {
+                let b = sym as u8;
+                mtf_order
+                    .iter()
+                    .position(|&x| x == b)
+                    .expect("byte in mtf") as u32
+            };
+            let ctx_id = last_mtf_pos.min(2) as usize;
+            let mut ctx_offset = 0usize;
+            if mtf_pos == 0 {
+                zp.encode_bit(true, &mut ctx[ctx_offset + ctx_id]);
+            } else {
+                zp.encode_bit(false, &mut ctx[ctx_offset + ctx_id]);
+                ctx_offset += 3;
+                if mtf_pos == 1 {
+                    zp.encode_bit(true, &mut ctx[ctx_offset + ctx_id]);
+                } else {
+                    zp.encode_bit(false, &mut ctx[ctx_offset + ctx_id]);
+                    ctx_offset += 3;
+                    let levels: [(u32, u32, u32, usize); 7] = [
+                        (2, 3, 1, 2),
+                        (4, 7, 2, 4),
+                        (8, 15, 3, 8),
+                        (16, 31, 4, 16),
+                        (32, 63, 5, 32),
+                        (64, 127, 6, 64),
+                        (128, 255, 7, 128),
+                    ];
+                    for (lo, hi, bits, step) in levels {
+                        if mtf_pos >= lo && mtf_pos <= hi {
+                            zp.encode_bit(true, &mut ctx[ctx_offset]);
+                            zp.encode_context_bits(&mut ctx, ctx_offset + 1, mtf_pos - lo, bits);
+                            break;
+                        }
+                        zp.encode_bit(false, &mut ctx[ctx_offset]);
+                        ctx_offset += step;
+                    }
+                }
+            }
+            last_mtf_pos = mtf_pos;
+            if sym >= 0 {
+                let b = sym as u8;
+                freq_add = freq_add.wrapping_add(freq_add);
+                if freq_add > 0x1000_0000 {
+                    freq_add >>= 24;
+                    for f in &mut freq_counts {
+                        *f >>= 24;
+                    }
+                }
+                let mut combined = freq_add;
+                if (mtf_pos as usize) < 4 {
+                    combined = combined.saturating_add(freq_counts[mtf_pos as usize]);
+                }
+                let mut insert_at = mtf_pos as usize;
+                while insert_at >= 4 {
+                    mtf_order[insert_at] = mtf_order[insert_at - 1];
+                    insert_at -= 1;
+                }
+                while insert_at > 0 && combined >= freq_counts[insert_at - 1] {
+                    mtf_order[insert_at] = mtf_order[insert_at - 1];
+                    freq_counts[insert_at] = freq_counts[insert_at - 1];
+                    insert_at -= 1;
+                }
+                mtf_order[insert_at] = b;
+                if insert_at < 4 {
+                    freq_counts[insert_at] = combined;
+                }
+            }
+        }
+    }
+    zp.encode_raw_bits(0, 24);
+    zp.finish()
+}
+
+fn build_indirect_djvm(component_names: &[&str]) -> Vec<u8> {
+    let n = component_names.len();
+    let mut meta = Vec::new();
+    for _ in 0..n {
+        meta.extend_from_slice(&[0u8, 0u8, 0u8]);
+    }
+    meta.extend(std::iter::repeat_n(1u8, n));
+    for name in component_names {
+        meta.extend_from_slice(name.as_bytes());
+        meta.push(0);
+    }
+    let bzz_meta = test_bzz_encode(&meta);
+
+    let mut dirm = Vec::new();
+    dirm.push(0x00); // indirect
+    dirm.extend_from_slice(&(n as u16).to_be_bytes());
+    dirm.extend_from_slice(&bzz_meta);
+
+    let mut form_body = Vec::new();
+    form_body.extend_from_slice(b"DJVM");
+    form_body.extend_from_slice(b"DIRM");
+    form_body.extend_from_slice(&(dirm.len() as u32).to_be_bytes());
+    form_body.extend_from_slice(&dirm);
+    if !dirm.len().is_multiple_of(2) {
+        form_body.push(0);
+    }
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"AT&TFORM");
+    file.extend_from_slice(&(form_body.len() as u32).to_be_bytes());
+    file.extend_from_slice(&form_body);
+    file
+}
+
+#[test]
+fn djvu_convert_and_convert_pdf_cli_end_to_end() {
+    let dir = temp_dir("converters-cli");
+    let djvu_path = dir.join("scan.djvu");
+    let epub_path = dir.join("book.epub");
+    let svg_path = dir.join("diagram.svg");
+    fs::write(&djvu_path, SAMPLE_BILEVEL_DJVU).expect("write djvu");
+    fs::write(&epub_path, build_minimal_epub()).expect("write epub");
+    fs::write(&svg_path, build_minimal_svg()).expect("write svg");
+
+    let djvu_str = djvu_path.to_string_lossy().into_owned();
+    let epub_str = epub_path.to_string_lossy().into_owned();
+    let svg_str = svg_path.to_string_lossy().into_owned();
+
+    // 1. djvu-convert --json -> PDF with forced deterministic OCR
+    let djvu_pdf = dir.join("scan_ocr.pdf");
+    let djvu_pdf_str = djvu_pdf.to_string_lossy().into_owned();
+    let pdf_out = run_ok(&[
+        "ecclesia-cli",
+        "djvu-convert",
+        &djvu_str,
+        "-o",
+        &djvu_pdf_str,
+        "--ocr",
+        "force",
+        "--ocr-engine",
+        "test",
+        "--test-text",
+        "CLI OCR",
+        "--json",
+    ]);
+    let pdf_json: Value = serde_json::from_str(&pdf_out).expect("djvu pdf json");
+    assert_eq!(pdf_json["format"], "pdf");
+    assert_eq!(pdf_json["converted_pages"], 1);
+    assert_eq!(pdf_json["pages_ocred"], 1);
+
+    let mupdf = MuDocument::open(&djvu_pdf).expect("open djvu pdf");
+    let extracted = mupdf
+        .load_page(0)
+        .expect("p0")
+        .text(None)
+        .expect("stext")
+        .text()
+        .expect("text");
+    assert!(
+        extracted.contains("CLI") && extracted.contains("OCR"),
+        "expected OCR text in converted PDF, got: {extracted:?}"
+    );
+
+    // 2. djvu-convert --json -> Reflowable EPUB (format inferred from .epub extension)
+    let djvu_epub = dir.join("scan_reflow.epub");
+    let djvu_epub_str = djvu_epub.to_string_lossy().into_owned();
+    let reflow_out = run_ok(&[
+        "ecclesia-cli",
+        "djvu-convert",
+        &djvu_str,
+        "-o",
+        &djvu_epub_str,
+        "--epub-layout",
+        "reflowable",
+        "--ocr",
+        "force",
+        "--ocr-engine",
+        "test",
+        "--test-text",
+        "CLI OCR",
+        "--json",
+    ]);
+    let reflow_json: Value = serde_json::from_str(&reflow_out).expect("djvu epub json");
+    assert_eq!(reflow_json["format"], "epub");
+    assert_eq!(reflow_json["pages_ocred"], 1);
+    {
+        let bytes = fs::read(&djvu_epub).expect("read reflow epub");
+        let mut zip = ZipArchive::new(Cursor::new(bytes)).expect("open epub zip");
+        let mut opf = String::new();
+        zip.by_name("OEBPS/content.opf")
+            .expect("opf")
+            .read_to_string(&mut opf)
+            .expect("read opf");
+        assert!(opf.contains("reflowable"));
+        let mut ch1 = String::new();
+        zip.by_name("OEBPS/chapter-0001.xhtml")
+            .expect("ch1")
+            .read_to_string(&mut ch1)
+            .expect("read ch1");
+        assert!(ch1.contains("CLI OCR"));
+    }
+
+    // 3. djvu-convert batch with 1 valid + 1 corrupt file -> emits JSON summary AND non-zero exit
+    let batch_in = dir.join("batch_in");
+    fs::create_dir_all(&batch_in).expect("create batch_in");
+    fs::write(batch_in.join("good.djvu"), SAMPLE_BILEVEL_DJVU).expect("write good");
+    fs::write(batch_in.join("broken.djvu"), b"NOT_DJVU").expect("write broken");
+    let batch_out = dir.join("batch_out");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli_with_io(
+        [
+            "ecclesia-cli",
+            "--json",
+            "djvu-convert",
+            &batch_in.to_string_lossy(),
+            "--out-dir",
+            &batch_out.to_string_lossy(),
+        ],
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(code, CliExit::Processing);
+    let batch_json: Value = serde_json::from_slice(&stdout).expect("valid batch json");
+    assert_eq!(batch_json["ok"], false);
+    assert_eq!(batch_json["succeeded"], 1);
+    assert_eq!(batch_json["failed"], 1);
+
+    // 4. Directory input with -o returns CliExit::Usage
+    let mut out_dir_err = Vec::new();
+    let mut err_dir_err = Vec::new();
+    let dir_code = run_cli_with_io(
+        [
+            "ecclesia-cli",
+            "djvu-convert",
+            &batch_in.to_string_lossy(),
+            "-o",
+            &dir.join("invalid.pdf").to_string_lossy(),
+        ],
+        &mut out_dir_err,
+        &mut err_dir_err,
+    );
+    assert_eq!(dir_code, CliExit::Usage);
+
+    // 5. convert-pdf --json on EPUB, SVG, and DjVu delegation
+    let epub_pdf = dir.join("book.pdf");
+    let epub_pdf_str = epub_pdf.to_string_lossy().into_owned();
+    let epub_res = run_ok(&[
+        "ecclesia-cli",
+        "--json",
+        "convert-pdf",
+        &epub_str,
+        "-o",
+        &epub_pdf_str,
+        "--paper",
+        "letter",
+        "--orientation",
+        "portrait",
+        "--margin",
+        "36",
+        "--font-size",
+        "12",
+    ]);
+    let epub_json: Value = serde_json::from_str(&epub_res).expect("epub pdf json");
+    assert!(epub_json["page_count"].as_u64().is_some_and(|n| n >= 1));
+    assert!(MuDocument::open(&epub_pdf).is_ok());
+
+    let svg_pdf = dir.join("diagram.pdf");
+    let svg_pdf_str = svg_pdf.to_string_lossy().into_owned();
+    let svg_res = run_ok(&[
+        "ecclesia-cli",
+        "--json",
+        "convert-pdf",
+        &svg_str,
+        "-o",
+        &svg_pdf_str,
+    ]);
+    let svg_json: Value = serde_json::from_str(&svg_res).expect("svg pdf json");
+    assert_eq!(svg_json["page_count"], 1);
+    let svg_doc = MuDocument::open(&svg_pdf).expect("open svg pdf");
+    let svg_text = svg_doc
+        .load_page(0)
+        .expect("p0")
+        .text(None)
+        .expect("stext")
+        .text()
+        .expect("text");
+    assert!(svg_text.contains("CLI SVG Fixture"));
+
+    let djvu_via_convert_pdf = dir.join("djvu_delegated.pdf");
+    let djvu_del_str = djvu_via_convert_pdf.to_string_lossy().into_owned();
+    let djvu_del_res = run_ok(&[
+        "ecclesia-cli",
+        "--json",
+        "convert-pdf",
+        &djvu_str,
+        "-o",
+        &djvu_del_str,
+    ]);
+    let djvu_del_json: Value = serde_json::from_str(&djvu_del_res).expect("djvu delegated json");
+    assert_eq!(djvu_del_json["page_count"], 1);
+    assert!(MuDocument::open(&djvu_via_convert_pdf).is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_tools_djvu_convert_and_convert_to_pdf_enforce_root_confinement() {
+    let dir = temp_dir("tools-confinement");
+    let root = dir.join("sandbox");
+    fs::create_dir_all(&root).expect("create sandbox");
+
+    let secret_djvu = dir.join("secret.djvu");
+    fs::write(&secret_djvu, SAMPLE_BILEVEL_DJVU).expect("write secret.djvu");
+    let secret_svg = dir.join("secret.svg");
+    fs::write(&secret_svg, build_minimal_svg()).expect("write secret.svg");
+
+    let good_djvu = root.join("good.djvu");
+    fs::write(&good_djvu, SAMPLE_BILEVEL_DJVU).expect("write good.djvu");
+    let good_epub = root.join("good.epub");
+    fs::write(&good_epub, build_minimal_epub()).expect("write good.epub");
+    let evil_indirect = root.join("evil_indirect.djvu");
+    fs::write(&evil_indirect, build_indirect_djvm(&["../secret.djvu"]))
+        .expect("write evil_indirect.djvu");
+
+    let reg = build_full_tool_registry();
+    let ctx = ToolContext::with_root(&root).expect("with_root");
+
+    // 1. doc.djvu_convert succeeds inside root
+    let djvu_res = reg
+        .execute(
+            &ctx,
+            "doc.djvu_convert",
+            &json!({
+                "path": "good.djvu",
+                "output": "out/good.pdf",
+                "preset": "balanced",
+                "ocr": "force",
+                "ocr_engine": "test",
+                "test_text": "TOOL OCR"
+            }),
+        )
+        .expect("doc.djvu_convert inside root");
+    assert_eq!(djvu_res["converted_pages"], 1);
+    assert_eq!(djvu_res["pages_ocred"], 1);
+    assert!(root.join("out/good.pdf").exists());
+
+    // 2. doc.convert_to_pdf succeeds inside root
+    let ebook_res = reg
+        .execute(
+            &ctx,
+            "doc.convert_to_pdf",
+            &json!({
+                "path": "good.epub",
+                "output": "out/book.pdf",
+                "paper": "a5",
+                "orientation": "portrait",
+                "margin_pt": 36.0,
+                "font_size_pt": 11.0
+            }),
+        )
+        .expect("doc.convert_to_pdf inside root");
+    assert!(ebook_res["page_count"].as_u64().is_some_and(|n| n >= 1));
+    assert!(root.join("out/book.pdf").exists());
+
+    // 3. Direct `..` path escape rejected for doc.djvu_convert
+    let djvu_escape = reg
+        .execute(
+            &ctx,
+            "doc.djvu_convert",
+            &json!({
+                "path": "../secret.djvu",
+                "output": "out/escaped.pdf"
+            }),
+        )
+        .expect_err("direct .. escape must fail for doc.djvu_convert");
+    assert!(
+        matches!(djvu_escape, ToolError::PathDenied { .. }),
+        "expected PathDenied, got {djvu_escape:?}"
+    );
+
+    // 4. Direct `..` path escape rejected for doc.convert_to_pdf
+    let ebook_escape = reg
+        .execute(
+            &ctx,
+            "doc.convert_to_pdf",
+            &json!({
+                "path": "../secret.svg",
+                "output": "out/escaped_svg.pdf"
+            }),
+        )
+        .expect_err("direct .. escape must fail for doc.convert_to_pdf");
+    assert!(
+        matches!(ebook_escape, ToolError::PathDenied { .. }),
+        "expected PathDenied, got {ebook_escape:?}"
+    );
+
+    // 5. Indirect DjVu DIRM `../secret.djvu` escape rejected by allowed_root confinement
+    let indirect_escape = reg
+        .execute(
+            &ctx,
+            "doc.djvu_convert",
+            &json!({
+                "path": "evil_indirect.djvu",
+                "output": "out/indirect_escaped.pdf"
+            }),
+        )
+        .expect_err("indirect DIRM ../secret.djvu escape must fail");
+    assert!(
+        matches!(indirect_escape, ToolError::PathDenied { .. }),
+        "expected PathDenied for indirect DIRM escape, got {indirect_escape:?}"
+    );
+    assert!(!root.join("out/indirect_escaped.pdf").exists());
+
+    // 6. Indirect DjVu DIRM escape ALSO rejected when routed through doc.convert_to_pdf
+    let indirect_pdf_escape = reg
+        .execute(
+            &ctx,
+            "doc.convert_to_pdf",
+            &json!({
+                "path": "evil_indirect.djvu",
+                "output": "out/indirect_pdf_escaped.pdf"
+            }),
+        )
+        .expect_err("indirect DIRM escape via doc.convert_to_pdf must fail");
+    assert!(
+        matches!(indirect_pdf_escape, ToolError::PathDenied { .. }),
+        "expected PathDenied for indirect DIRM escape via doc.convert_to_pdf, got {indirect_pdf_escape:?}"
+    );
+    assert!(!root.join("out/indirect_pdf_escaped.pdf").exists());
+
+    let _ = fs::remove_dir_all(&dir);
 }

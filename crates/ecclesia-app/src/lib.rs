@@ -32,6 +32,7 @@ mod packs;
 mod panes;
 mod present_ui;
 mod print;
+mod pro_tool_icons;
 mod reading;
 mod reading_theme_bar;
 mod recent;

@@ -49,6 +49,7 @@ use crate::onboarding::SHOW_TIPS;
 use crate::packs::{self, PACKS_INDEX_URL, PacksState, format_size};
 use crate::panes::{CLOSE_PANE_TABS, ClosingTabs, SYNC_SCROLL, SYNC_ZOOM};
 use crate::print::{PRINT_ANNOTATIONS, PRINT_SCALING};
+use crate::pro_tool_icons::{PRO_TOOLS_ICON_PACK, ProToolIconPack};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
     EBOOK_PAGE_NUMBER_FORMAT, EBOOK_PAGE_NUMBER_POSITION, EbookPageNumberFormat,
@@ -265,6 +266,10 @@ impl SettingsSection {
                 ),
                 ("settings.app_icon", "settings.app_icon_hint"),
                 ("settings.file_type_icons", "settings.file_type_icons_hint"),
+                (
+                    "settings.pro_tools_icon_pack",
+                    "settings.pro_tools_icon_pack_hint",
+                ),
                 ("settings.default_viewer", "settings.default_viewer_hint"),
             ],
             Self::Reading => &[
@@ -1644,6 +1649,23 @@ fn appearance_cards(
             "settings.file_type_icons",
             "settings.file_type_icons_hint",
             file_type_icon_pack_picker(live),
+        ),
+        RowItem::new(
+            "settings.pro_tools_icon_pack",
+            "settings.pro_tools_icon_pack_hint",
+            ProToolIconPack::ALL
+                .into_iter()
+                .fold(segmented(), |bar, choice| {
+                    bar.child(segment(
+                        choice.label_key(),
+                        move || live.read(ProToolIconPack::from_settings) == choice,
+                        move || {
+                            live.change(|s| {
+                                s.set_text(PRO_TOOLS_ICON_PACK, choice.setting_value());
+                            });
+                        },
+                    ))
+                }),
         ),
         RowItem::new(
             "settings.default_viewer",

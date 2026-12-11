@@ -501,6 +501,200 @@ fn segment_intersection(a: VectorSegment, b: VectorSegment) -> Option<PagePoint>
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pro Tool 28: Candidate Snapping, Ortho Constraint & Geospatial Calibration
+// ---------------------------------------------------------------------------
+
+/// Snapping target classification for interactive CAD/architectural measurement (Tool 28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SnapPointKind {
+    /// Vector segment endpoint.
+    Endpoint,
+    /// Vector segment midpoint.
+    Midpoint,
+    /// Intersection of two vector segments.
+    Intersection,
+    /// Orthogonal horizontal/vertical projection relative to an origin point.
+    Ortho,
+}
+
+/// One precomputed snap target point on a PDF page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapCandidate {
+    /// Candidate coordinates in page points.
+    pub point: PagePoint,
+    /// Geometric feature kind represented by this candidate.
+    pub kind: SnapPointKind,
+}
+
+/// Closest candidate matched by [`snap_point_to_candidates`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapCandidateHit {
+    /// Snapped coordinates in page points.
+    pub point: PagePoint,
+    /// Feature kind of the matched candidate.
+    pub kind: SnapPointKind,
+    /// Euclidean distance in points from the cursor to the snapped point.
+    pub distance_pt: f32,
+}
+
+/// Snaps `cursor` to the closest candidate in `candidates` within `threshold_pt` (inclusive).
+#[must_use]
+pub fn snap_point_to_candidates(
+    cursor: PagePoint,
+    candidates: &[SnapCandidate],
+    threshold_pt: f32,
+) -> Option<SnapCandidateHit> {
+    if !threshold_pt.is_finite() || threshold_pt < 0.0 {
+        return None;
+    }
+    let mut best: Option<SnapCandidateHit> = None;
+    for cand in candidates {
+        let dist = (cand.point.x - cursor.x).hypot(cand.point.y - cursor.y);
+        if dist <= threshold_pt && best.is_none_or(|b| dist < b.distance_pt) {
+            best = Some(SnapCandidateHit {
+                point: cand.point,
+                kind: cand.kind,
+                distance_pt: dist,
+            });
+        }
+    }
+    best
+}
+
+/// Constrains `cursor` orthogonally (purely horizontal or purely vertical) relative to `origin`.
+#[must_use]
+pub fn ortho_constrain(origin: PagePoint, cursor: PagePoint) -> PagePoint {
+    let dx = (cursor.x - origin.x).abs();
+    let dy = (cursor.y - origin.y).abs();
+    if dx >= dy {
+        PagePoint {
+            x: cursor.x,
+            y: origin.y,
+        }
+    } else {
+        PagePoint {
+            x: origin.x,
+            y: cursor.y,
+        }
+    }
+}
+
+/// Geographic WGS-84 latitude and longitude coordinate in decimal degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoCoord {
+    /// Latitude in decimal degrees (`-90.0..=90.0`).
+    pub lat_deg: f64,
+    /// Longitude in decimal degrees (`-180.0..=180.0`).
+    pub lon_deg: f64,
+}
+
+/// Linear 2-tie-point geospatial map calibration mapping PDF page points to latitude/longitude
+/// coordinates (Tool 28).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeospatialCalibration {
+    /// First reference tie point in page points.
+    pub tie_a_page: PagePoint,
+    /// Geographic coordinates at `tie_a_page`.
+    pub tie_a_geo: GeoCoord,
+    /// Second reference tie point in page points.
+    pub tie_b_page: PagePoint,
+    /// Geographic coordinates at `tie_b_page`.
+    pub tie_b_geo: GeoCoord,
+}
+
+impl GeospatialCalibration {
+    /// Builds a linear geospatial transform from two non-collinear (distinct X and Y) tie points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeasureError::DegenerateGeometry`] if the tie points coincide along either X or Y
+    /// or contain non-finite coordinates.
+    pub fn from_tie_points(
+        tie_a_page: PagePoint,
+        tie_a_geo: GeoCoord,
+        tie_b_page: PagePoint,
+        tie_b_geo: GeoCoord,
+    ) -> Result<Self> {
+        let dx = f64::from(tie_b_page.x - tie_a_page.x);
+        let dy = f64::from(tie_b_page.y - tie_a_page.y);
+        if !dx.is_finite()
+            || !dy.is_finite()
+            || !tie_a_geo.lat_deg.is_finite()
+            || !tie_a_geo.lon_deg.is_finite()
+            || !tie_b_geo.lat_deg.is_finite()
+            || !tie_b_geo.lon_deg.is_finite()
+        {
+            return Err(MeasureError::DegenerateGeometry(
+                "geospatial tie points must be finite".into(),
+            ));
+        }
+        if dx.abs() < 1e-3 || dy.abs() < 1e-3 {
+            return Err(MeasureError::DegenerateGeometry(
+                "tie points must span non-zero width and height on the page".into(),
+            ));
+        }
+        Ok(Self {
+            tie_a_page,
+            tie_a_geo,
+            tie_b_page,
+            tie_b_geo,
+        })
+    }
+
+    /// Converts a PDF page point into calibrated WGS-84 latitude/longitude degrees.
+    #[must_use]
+    pub fn page_to_geo(&self, pt: PagePoint) -> GeoCoord {
+        let tx = f64::from(pt.x - self.tie_a_page.x)
+            / f64::from(self.tie_b_page.x - self.tie_a_page.x);
+        let ty = f64::from(pt.y - self.tie_a_page.y)
+            / f64::from(self.tie_b_page.y - self.tie_a_page.y);
+        GeoCoord {
+            lon_deg: self.tie_a_geo.lon_deg + tx * (self.tie_b_geo.lon_deg - self.tie_a_geo.lon_deg),
+            lat_deg: self.tie_a_geo.lat_deg + ty * (self.tie_b_geo.lat_deg - self.tie_a_geo.lat_deg),
+        }
+    }
+
+    /// Converts a WGS-84 latitude/longitude coordinate back into PDF page points.
+    #[must_use]
+    pub fn geo_to_page(&self, coord: GeoCoord) -> PagePoint {
+        let dlon = self.tie_b_geo.lon_deg - self.tie_a_geo.lon_deg;
+        let dlat = self.tie_b_geo.lat_deg - self.tie_a_geo.lat_deg;
+        let tx = if dlon.abs() < 1e-12 {
+            0.0
+        } else {
+            (coord.lon_deg - self.tie_a_geo.lon_deg) / dlon
+        };
+        let ty = if dlat.abs() < 1e-12 {
+            0.0
+        } else {
+            (coord.lat_deg - self.tie_a_geo.lat_deg) / dlat
+        };
+        PagePoint {
+            x: (f64::from(self.tie_a_page.x) + tx * f64::from(self.tie_b_page.x - self.tie_a_page.x))
+                as f32,
+            y: (f64::from(self.tie_a_page.y) + ty * f64::from(self.tie_b_page.y - self.tie_a_page.y))
+                as f32,
+        }
+    }
+
+    /// Computes great-circle ground distance in meters between two PDF page points using the
+    /// Haversine formula over a mean Earth radius of 6,371,008.8 m.
+    #[must_use]
+    pub fn distance_meters(&self, a: PagePoint, b: PagePoint) -> f64 {
+        const EARTH_RADIUS_M: f64 = 6_371_008.8;
+        let ga = self.page_to_geo(a);
+        let gb = self.page_to_geo(b);
+        let dlat = (gb.lat_deg - ga.lat_deg).to_radians();
+        let dlon = (gb.lon_deg - ga.lon_deg).to_radians();
+        let lat1 = ga.lat_deg.to_radians();
+        let lat2 = gb.lat_deg.to_radians();
+        let h = (dlat * 0.5).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
+        2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +752,53 @@ mod tests {
 
         let end_hit = snap_to_vector(PagePoint { x: 98.0, y: 99.0 }, &segs, 6.0).expect("end");
         assert_eq!(end_hit.kind, SnapKind::Endpoint);
+    }
+
+    #[test]
+    fn ortho_candidate_snap_and_geospatial_calibration_round_trip() {
+        let candidates = [
+            SnapCandidate {
+                point: PagePoint { x: 10.0, y: 20.0 },
+                kind: SnapPointKind::Endpoint,
+            },
+            SnapCandidate {
+                point: PagePoint { x: 50.0, y: 50.0 },
+                kind: SnapPointKind::Midpoint,
+            },
+        ];
+        let hit = snap_point_to_candidates(PagePoint { x: 48.0, y: 51.0 }, &candidates, 5.0)
+            .expect("candidate snap");
+        assert_eq!(hit.kind, SnapPointKind::Midpoint);
+
+        let horiz = ortho_constrain(
+            PagePoint { x: 10.0, y: 10.0 },
+            PagePoint { x: 90.0, y: 18.0 },
+        );
+        assert_eq!(horiz, PagePoint { x: 90.0, y: 10.0 });
+        let vert = ortho_constrain(
+            PagePoint { x: 10.0, y: 10.0 },
+            PagePoint { x: 14.0, y: 80.0 },
+        );
+        assert_eq!(vert, PagePoint { x: 10.0, y: 80.0 });
+
+        let geo = GeospatialCalibration::from_tie_points(
+            PagePoint { x: 0.0, y: 0.0 },
+            GeoCoord {
+                lat_deg: 40.0,
+                lon_deg: -74.0,
+            },
+            PagePoint { x: 100.0, y: 100.0 },
+            GeoCoord {
+                lat_deg: 41.0,
+                lon_deg: -73.0,
+            },
+        )
+        .expect("geo");
+        let mid = geo.page_to_geo(PagePoint { x: 50.0, y: 50.0 });
+        assert!((mid.lat_deg - 40.5).abs() < 1e-6);
+        assert!((mid.lon_deg - (-73.5)).abs() < 1e-6);
+        let back = geo.geo_to_page(mid);
+        assert!((back.x - 50.0).abs() < 0.01 && (back.y - 50.0).abs() < 0.01);
+        assert!(geo.distance_meters(PagePoint { x: 0.0, y: 0.0 }, PagePoint { x: 0.0, y: 100.0 }) > 100_000.0);
     }
 }

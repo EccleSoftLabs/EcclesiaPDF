@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 
+use ecclesia_mupdf::{Background, Document, Matrix};
 use flate2::Compression;
 
 use crate::page_ops::PageApplyScope;
@@ -22,6 +23,19 @@ pub const HEADER_FOOTER_OCG: &str = "EcclesiaPDF_HeaderFooter";
 pub const WATERMARK_OCG: &str = "EcclesiaPDF_Watermark";
 /// OCG layer name used for Bates numbering stamps.
 pub const BATES_OCG: &str = "EcclesiaPDF_Bates";
+/// OCG layer name used for page backgrounds so they can be found and removed cleanly.
+pub const BACKGROUND_OCG: &str = "EcclesiaPDF_Background";
+
+/// Whether existing page content should shrink slightly so headers and footers never overlap it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum HeaderFooterShrinkMode {
+    /// Leave existing page content geometry untouched.
+    #[default]
+    None,
+    /// Scale existing page content inward to clear the top and bottom header/footer bands.
+    ShrinkToFit,
+}
 
 /// Whether a watermark sits behind existing page content or above it (plan O.18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -141,6 +155,53 @@ pub enum WatermarkContent {
         /// Interleaved RGB bytes (`width * height * 3`).
         samples: Vec<u8>,
     },
+    /// Encoded image watermark (PNG, JPEG, WebP, GIF, BMP, TIFF) decoded via MuPDF with alpha
+    /// transparency preserved as a PDF `/SMask`.
+    Image {
+        /// File name hint for format detection (e.g. `"logo.png"`, `"stamp.jpg"`).
+        filename_hint: String,
+        /// Raw encoded image bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Content rendered behind pages as a removable page background (Tool 10).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum BackgroundContent {
+    /// Solid RGB fill (`0.0..=1.0`) covering the full page.
+    SolidColor([f32; 3]),
+    /// Encoded background image (PNG, JPEG, WebP, etc.) centered and scaled to cover or fit the page.
+    Image {
+        /// File name hint (e.g. `"paper.png"`, `"backdrop.jpg"`).
+        filename_hint: String,
+        /// Raw encoded image bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Page background placement and appearance specification (Tool 10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundSpec {
+    /// Solid color or image background payload.
+    pub content: BackgroundContent,
+    /// Opacity (`0.0..=1.0`).
+    pub opacity: f32,
+    /// Scale multiplier for image backgrounds (`1.0` fits page dimensions cleanly).
+    pub scale: f32,
+    /// Target pages.
+    pub scope: PageApplyScope,
+}
+
+impl Default for BackgroundSpec {
+    fn default() -> Self {
+        Self {
+            content: BackgroundContent::SolidColor([0.98, 0.96, 0.90]),
+            opacity: 1.0,
+            scale: 1.0,
+            scope: PageApplyScope::All,
+        }
+    }
 }
 
 /// Watermark placement and appearance specification (plan O.18).
@@ -168,6 +229,8 @@ pub(crate) struct OverlayInjection<'a> {
     pub(crate) layer: WatermarkLayer,
     pub(crate) per_page_ops: &'a BTreeMap<usize, String>,
     pub(crate) extra_xobj: Option<(&'a str, PdfVal)>,
+    pub(crate) extra_smask: Option<PdfVal>,
+    pub(crate) existing_content_ctm: Option<&'a BTreeMap<usize, [f32; 6]>>,
 }
 
 /// Applies headers and footers to `pdf_bytes` inside an OCG-tagged stream so they can be
@@ -181,6 +244,21 @@ pub fn apply_headers_footers(
     spec: &HeaderFooterSpec,
     ctx: &TemplateContext,
 ) -> Result<Vec<u8>> {
+    apply_headers_footers_with_shrink(pdf_bytes, spec, ctx, HeaderFooterShrinkMode::None)
+}
+
+/// Applies 6-zone headers and footers to `pdf_bytes`, optionally shrinking existing page content
+/// so headers and footers never overlap document text (Tool 8).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `pdf_bytes` is malformed or any target page is out of range.
+pub fn apply_headers_footers_with_shrink(
+    pdf_bytes: &[u8],
+    spec: &HeaderFooterSpec,
+    ctx: &TemplateContext,
+    shrink: HeaderFooterShrinkMode,
+) -> Result<Vec<u8>> {
     let doc = ParsedPdf::parse(pdf_bytes)?;
     let pages = doc.page_objects()?;
     let target_indices = resolve_scope(&spec.scope, pages.len())?;
@@ -189,14 +267,30 @@ pub fn apply_headers_footers(
     let [r, g, b] = spec.color_rgb.map(|c| c.clamp(0.0, 1.0));
     let alpha = spec.opacity.clamp(0.0, 1.0);
     let margin = spec.margin_pt.max(4.0);
+    let has_top =
+        spec.top_left.is_some() || spec.top_center.is_some() || spec.top_right.is_some();
+    let has_bottom =
+        spec.bottom_left.is_some() || spec.bottom_center.is_some() || spec.bottom_right.is_some();
 
     let mut per_page_ops: BTreeMap<usize, String> = BTreeMap::new();
+    let mut shrink_ctms: BTreeMap<usize, [f32; 6]> = BTreeMap::new();
     for idx in target_indices {
         let pid = pages[idx];
         let media = doc
             .effective_box(pid, "MediaBox")
             .unwrap_or([0.0, 0.0, 612.0, 792.0]);
-        let w = media[2] - media[0];
+        let w = (media[2] - media[0]).max(1.0);
+        let h = (media[3] - media[1]).max(1.0);
+        if shrink == HeaderFooterShrinkMode::ShrinkToFit && (has_top || has_bottom) {
+            let band = margin + font_size + 6.0;
+            let top_pad = if has_top { band } else { 0.0 };
+            let bot_pad = if has_bottom { band } else { 0.0 };
+            let avail_h = (h - top_pad - bot_pad).max(h * 0.5);
+            let s = (avail_h / h).clamp(0.5, 1.0);
+            let tx = media[0] + (w - w * s) * 0.5 - media[0] * s;
+            let ty = media[1] + bot_pad + (avail_h - h * s) * 0.5 - media[1] * s;
+            shrink_ctms.insert(idx, [s, 0.0, 0.0, s, tx, ty]);
+        }
         let mut ops = String::new();
         let _ = writeln!(
             ops,
@@ -257,8 +351,113 @@ pub fn apply_headers_footers(
             layer: WatermarkLayer::Foreground,
             per_page_ops: &per_page_ops,
             extra_xobj: None,
+            extra_smask: None,
+            existing_content_ctm: if shrink_ctms.is_empty() {
+                None
+            } else {
+                Some(&shrink_ctms)
+            },
         },
     )
+}
+
+fn decode_encoded_image_xobject(
+    bytes: &[u8],
+    filename_hint: &str,
+) -> Result<(u32, u32, PdfVal, Option<PdfVal>)> {
+    if bytes.is_empty() {
+        return Err(PdfDocError::InvalidOperation(
+            "image bytes must not be empty".into(),
+        ));
+    }
+    let hint = if filename_hint.trim().is_empty() {
+        "image.png"
+    } else {
+        filename_hint.trim()
+    };
+    let img_doc = Document::from_bytes(bytes, hint)
+        .map_err(|e| PdfDocError::InvalidPdf(format!("failed to decode image `{hint}`: {e}")))?;
+    let page = img_doc
+        .load_page(0)
+        .map_err(|e| PdfDocError::InvalidPdf(e.to_string()))?;
+    let pix = page
+        .render(&Matrix::IDENTITY, Background::Transparent)
+        .map_err(|e| PdfDocError::InvalidPdf(e.to_string()))?;
+    let w = pix.width();
+    let h = pix.height();
+    let comp = pix.components();
+    let stride = pix.stride();
+    let samples = pix.samples();
+    let pixels = (w as usize) * (h as usize);
+
+    // Fast path for opaque JPEG bytes: preserve DCT stream directly without re-encoding.
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    if is_jpeg && !pix.has_alpha() {
+        let mut dict = BTreeMap::new();
+        dict.insert("Type".into(), PdfVal::Name("XObject".into()));
+        dict.insert("Subtype".into(), PdfVal::Name("Image".into()));
+        dict.insert("Width".into(), PdfVal::Int(i64::from(w)));
+        dict.insert("Height".into(), PdfVal::Int(i64::from(h)));
+        dict.insert("ColorSpace".into(), PdfVal::Name("DeviceRGB".into()));
+        dict.insert("BitsPerComponent".into(), PdfVal::Int(8));
+        dict.insert("Filter".into(), PdfVal::Name("DCTDecode".into()));
+        let stm = make_stream(dict, bytes, StreamEncoding::Raw)?;
+        return Ok((w, h, stm, None));
+    }
+
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    let mut has_transparency = false;
+    for y in 0..h as usize {
+        let row = &samples[y * stride..y * stride + (w as usize) * comp];
+        for px in row.chunks_exact(comp) {
+            if comp >= 4 {
+                let a = px[3];
+                if a < 255 {
+                    has_transparency = true;
+                }
+                // Un-premultiply RGB from MuPDF's premultiplied Transparent render.
+                if a > 0 && a < 255 {
+                    let af = f32::from(a) / 255.0;
+                    rgb.push(((f32::from(px[0]) / af).round().clamp(0.0, 255.0)) as u8);
+                    rgb.push(((f32::from(px[1]) / af).round().clamp(0.0, 255.0)) as u8);
+                    rgb.push(((f32::from(px[2]) / af).round().clamp(0.0, 255.0)) as u8);
+                } else {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                alpha.push(a);
+            } else {
+                rgb.extend_from_slice(&px[..3]);
+            }
+        }
+    }
+
+    let smask = if has_transparency {
+        let mut sdict = BTreeMap::new();
+        sdict.insert("Type".into(), PdfVal::Name("XObject".into()));
+        sdict.insert("Subtype".into(), PdfVal::Name("Image".into()));
+        sdict.insert("Width".into(), PdfVal::Int(i64::from(w)));
+        sdict.insert("Height".into(), PdfVal::Int(i64::from(h)));
+        sdict.insert("ColorSpace".into(), PdfVal::Name("DeviceGray".into()));
+        sdict.insert("BitsPerComponent".into(), PdfVal::Int(8));
+        Some(make_stream(
+            sdict,
+            &alpha,
+            StreamEncoding::Flate(Compression::default()),
+        )?)
+    } else {
+        None
+    };
+
+    let mut dict = BTreeMap::new();
+    dict.insert("Type".into(), PdfVal::Name("XObject".into()));
+    dict.insert("Subtype".into(), PdfVal::Name("Image".into()));
+    dict.insert("Width".into(), PdfVal::Int(i64::from(w)));
+    dict.insert("Height".into(), PdfVal::Int(i64::from(h)));
+    dict.insert("ColorSpace".into(), PdfVal::Name("DeviceRGB".into()));
+    dict.insert("BitsPerComponent".into(), PdfVal::Int(8));
+    let img_stm = make_stream(dict, &rgb, StreamEncoding::Flate(Compression::default()))?;
+    Ok((w, h, img_stm, smask))
 }
 
 /// Applies a watermark (text, PDF overlay, or raster image) to `pdf_bytes` inside an OCG-tagged
@@ -284,6 +483,7 @@ pub fn apply_watermark(
 
     let mut per_page_ops: BTreeMap<usize, String> = BTreeMap::new();
     let mut xobj_payload: Option<(&str, PdfVal)> = None;
+    let mut smask_payload: Option<PdfVal> = None;
 
     match &spec.content {
         WatermarkContent::Text {
@@ -351,6 +551,37 @@ pub fn apply_watermark(
 
             let base_w = (*width as f32).max(1.0) * scale;
             let base_h = (*height as f32).max(1.0) * scale;
+            for idx in target_indices {
+                let pid = pages[idx];
+                let media = doc
+                    .effective_box(pid, "MediaBox")
+                    .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let cx = (media[0] + media[2]) * 0.5;
+                let cy = (media[1] + media[3]) * 0.5;
+                let tx = cx - 0.5 * base_w * cos + 0.5 * base_h * sin;
+                let ty = cy - 0.5 * base_w * sin - 0.5 * base_h * cos;
+                let ops = format!(
+                    "q\n/ExGsWm gs\n{} {} {} {} {} {} cm\n/ExWmX0 Do\nQ\n",
+                    fmt_f32(base_w * cos),
+                    fmt_f32(base_w * sin),
+                    fmt_f32(-base_h * sin),
+                    fmt_f32(base_h * cos),
+                    fmt_f32(tx),
+                    fmt_f32(ty)
+                );
+                per_page_ops.insert(idx, ops);
+            }
+        }
+        WatermarkContent::Image {
+            filename_hint,
+            bytes,
+        } => {
+            let (w, h, img_val, smask_val) = decode_encoded_image_xobject(bytes, filename_hint)?;
+            xobj_payload = Some(("ExWmX0", img_val));
+            smask_payload = smask_val;
+
+            let base_w = (w as f32).max(1.0) * scale;
+            let base_h = (h as f32).max(1.0) * scale;
             for idx in target_indices {
                 let pid = pages[idx];
                 let media = doc
@@ -450,8 +681,110 @@ pub fn apply_watermark(
             layer: spec.layer,
             per_page_ops: &per_page_ops,
             extra_xobj: xobj_payload,
+            extra_smask: smask_payload,
+            existing_content_ctm: None,
         },
     )
+}
+
+/// Applies a removable solid-color or image background behind pages in `spec.scope` tagged with
+/// [`BACKGROUND_OCG`] (Tool 10).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `pdf_bytes` or image bytes are invalid or any target page is out of
+/// range.
+pub fn apply_background(pdf_bytes: &[u8], spec: &BackgroundSpec) -> Result<Vec<u8>> {
+    let doc = ParsedPdf::parse(pdf_bytes)?;
+    let pages = doc.page_objects()?;
+    let target_indices = resolve_scope(&spec.scope, pages.len())?;
+    let alpha = spec.opacity.clamp(0.0, 1.0);
+    let scale = spec.scale.max(0.05);
+
+    let mut per_page_ops: BTreeMap<usize, String> = BTreeMap::new();
+    let mut xobj_payload: Option<(&str, PdfVal)> = None;
+    let mut smask_payload: Option<PdfVal> = None;
+
+    match &spec.content {
+        BackgroundContent::SolidColor(rgb) => {
+            let [r, g, b] = rgb.map(|c| c.clamp(0.0, 1.0));
+            for idx in target_indices {
+                let pid = pages[idx];
+                let media = doc
+                    .effective_box(pid, "MediaBox")
+                    .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let w = media[2] - media[0];
+                let h = media[3] - media[1];
+                let ops = format!(
+                    "q\n/ExGsBg gs\n{} {} {} rg\n{} {} {} {} re f\nQ\n",
+                    fmt_f32(r),
+                    fmt_f32(g),
+                    fmt_f32(b),
+                    fmt_f32(media[0]),
+                    fmt_f32(media[1]),
+                    fmt_f32(w),
+                    fmt_f32(h),
+                );
+                per_page_ops.insert(idx, ops);
+            }
+        }
+        BackgroundContent::Image {
+            filename_hint,
+            bytes,
+        } => {
+            let (iw, ih, img_val, smask_val) = decode_encoded_image_xobject(bytes, filename_hint)?;
+            xobj_payload = Some(("ExBgX0", img_val));
+            smask_payload = smask_val;
+            let iw_f = (iw as f32).max(1.0);
+            let ih_f = (ih as f32).max(1.0);
+            for idx in target_indices {
+                let pid = pages[idx];
+                let media = doc
+                    .effective_box(pid, "MediaBox")
+                    .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+                let pw = (media[2] - media[0]).max(1.0);
+                let ph = (media[3] - media[1]).max(1.0);
+                let fit = (pw / iw_f).min(ph / ih_f) * scale;
+                let drawn_w = iw_f * fit;
+                let drawn_h = ih_f * fit;
+                let tx = media[0] + (pw - drawn_w) * 0.5;
+                let ty = media[1] + (ph - drawn_h) * 0.5;
+                let ops = format!(
+                    "q\n/ExGsBg gs\n{} 0 0 {} {} {} cm\n/ExBgX0 Do\nQ\n",
+                    fmt_f32(drawn_w),
+                    fmt_f32(drawn_h),
+                    fmt_f32(tx),
+                    fmt_f32(ty),
+                );
+                per_page_ops.insert(idx, ops);
+            }
+        }
+    }
+
+    inject_ocg_overlays(
+        &doc,
+        OverlayInjection {
+            ocg_name: BACKGROUND_OCG,
+            oc_res_key: "ExOcBg",
+            gs_res_key: "ExGsBg",
+            alpha,
+            layer: WatermarkLayer::Background,
+            per_page_ops: &per_page_ops,
+            extra_xobj: xobj_payload,
+            extra_smask: smask_payload,
+            existing_content_ctm: None,
+        },
+    )
+}
+
+/// Removes all [`BACKGROUND_OCG`] page background overlays previously added by
+/// [`apply_background`] (Tool 10).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `pdf_bytes` cannot be parsed.
+pub fn remove_background(pdf_bytes: &[u8]) -> Result<Vec<u8>> {
+    remove_ocg_overlays(pdf_bytes, BACKGROUND_OCG)
 }
 
 /// Removes all content blocks tagged with `ocg_name` (e.g. [`WATERMARK_OCG`],
@@ -558,7 +891,19 @@ pub(crate) fn inject_ocg_overlays(doc: &ParsedPdf, inj: OverlayInjection<'_>) ->
     ocg_dict.insert("Name".into(), PdfVal::Str(inj.ocg_name.as_bytes().to_vec()));
     extra.insert(ocg_id, PdfVal::Dict(ocg_dict));
 
-    let xobj_entry = inj.extra_xobj.map(|(name, val)| {
+    let smask_id = inj.extra_smask.map(|smask_val| {
+        let id = next_id;
+        next_id += 1;
+        extra.insert(id, smask_val);
+        id
+    });
+
+    let xobj_entry = inj.extra_xobj.map(|(name, mut val)| {
+        if let Some(sid) = smask_id
+            && let PdfVal::Stream { ref mut dict, .. } = val
+        {
+            dict.insert("SMask".into(), PdfVal::Ref(sid, 0));
+        }
         let id = next_id;
         next_id += 1;
         extra.insert(id, val);
@@ -637,9 +982,25 @@ pub(crate) fn inject_ocg_overlays(doc: &ParsedPdf, inj: OverlayInjection<'_>) ->
             "{marker_begin}\n/OC /{} BDC\n{ops}EMC\n{marker_end}\n",
             inj.oc_res_key
         );
+        let wrapped_existing = if let Some(ctm) = inj
+            .existing_content_ctm
+            .and_then(|map| map.get(page_idx))
+        {
+            format!(
+                "q\n{} {} {} {} {} {} cm\n{existing}Q\n",
+                fmt_f32(ctm[0]),
+                fmt_f32(ctm[1]),
+                fmt_f32(ctm[2]),
+                fmt_f32(ctm[3]),
+                fmt_f32(ctm[4]),
+                fmt_f32(ctm[5]),
+            )
+        } else {
+            format!("q\n{existing}Q\n")
+        };
         let combined = match inj.layer {
-            WatermarkLayer::Background => format!("{tagged_overlay}q\n{existing}Q\n"),
-            WatermarkLayer::Foreground => format!("q\n{existing}Q\n{tagged_overlay}"),
+            WatermarkLayer::Background => format!("{tagged_overlay}{wrapped_existing}"),
+            WatermarkLayer::Foreground => format!("{wrapped_existing}{tagged_overlay}"),
         };
 
         let cid = next_id;
@@ -728,8 +1089,6 @@ pub(crate) fn resolve_scope(scope: &PageApplyScope, count: usize) -> Result<Vec<
 
 #[cfg(test)]
 mod tests {
-    use ecclesia_mupdf::{Background, Document, Matrix};
-
     use super::*;
     use crate::notebook::pdf_ops::{PdfBuilder, PdfPageInput};
 
@@ -814,5 +1173,104 @@ mod tests {
             .render(&Matrix::IDENTITY, Background::White)
             .expect("render");
         assert_eq!(orig_pix.samples(), restored_pix.samples());
+    }
+
+    #[test]
+    fn shrink_to_fit_headers_image_watermark_and_removable_background() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+        let pdf_bytes = std::fs::read(corpus.join("zlib-manual.pdf")).expect("zlib");
+        let png_bytes = std::fs::read(corpus.join("formats.png")).expect("png");
+
+        let spec = HeaderFooterSpec {
+            top_left: Some("Left {title}".into()),
+            top_center: Some("Center".into()),
+            top_right: Some("Page {page}/{pages}".into()),
+            bottom_left: Some("Bottom L".into()),
+            bottom_center: Some("Bottom C".into()),
+            bottom_right: Some("Bottom R".into()),
+            ..HeaderFooterSpec::default()
+        };
+        let ctx = TemplateContext {
+            title: "Zlib".into(),
+            ..TemplateContext::default()
+        };
+        let shrunk = apply_headers_footers_with_shrink(
+            &pdf_bytes,
+            &spec,
+            &ctx,
+            HeaderFooterShrinkMode::ShrinkToFit,
+        )
+        .expect("shrink hf");
+        let doc = Document::from_bytes(&shrunk, "application/pdf").expect("open shrunk");
+        let p0 = doc
+            .load_page(0)
+            .expect("p0")
+            .text(None)
+            .expect("st")
+            .text()
+            .expect("t");
+        assert!(p0.contains("Left Zlib"));
+        assert!(p0.contains("Bottom R"));
+
+        let img_wm = apply_watermark(
+            &pdf_bytes,
+            &WatermarkSpec {
+                content: WatermarkContent::Image {
+                    filename_hint: "formats.png".into(),
+                    bytes: png_bytes.clone(),
+                },
+                opacity: 0.4,
+                angle_deg: 30.0,
+                scale: 0.5,
+                layer: WatermarkLayer::Foreground,
+                scope: PageApplyScope::Single(0),
+            },
+            &ctx,
+        )
+        .expect("image wm");
+        let wm_doc = Document::from_bytes(&img_wm, "application/pdf").expect("open img wm");
+        assert!(
+            wm_doc
+                .layers()
+                .expect("layers")
+                .iter()
+                .any(|l| l.name == WATERMARK_OCG)
+        );
+
+        let with_bg = apply_background(
+            &pdf_bytes,
+            &BackgroundSpec {
+                content: BackgroundContent::SolidColor([0.96, 0.94, 0.88]),
+                opacity: 0.8,
+                scale: 1.0,
+                scope: PageApplyScope::Single(0),
+            },
+        )
+        .expect("apply solid bg");
+        let bg_doc = Document::from_bytes(&with_bg, "application/pdf").expect("open bg");
+        assert!(
+            bg_doc
+                .layers()
+                .expect("layers")
+                .iter()
+                .any(|l| l.name == BACKGROUND_OCG)
+        );
+
+        let with_img_bg = apply_background(
+            &pdf_bytes,
+            &BackgroundSpec {
+                content: BackgroundContent::Image {
+                    filename_hint: "formats.png".into(),
+                    bytes: png_bytes,
+                },
+                opacity: 0.25,
+                scale: 1.0,
+                scope: PageApplyScope::Single(0),
+            },
+        )
+        .expect("apply img bg");
+        let cleaned = remove_background(&with_img_bg).expect("remove bg");
+        let clean_doc = Document::from_bytes(&cleaned, "application/pdf").expect("open cleaned");
+        assert!(clean_doc.page_count().expect("c") >= 1);
     }
 }

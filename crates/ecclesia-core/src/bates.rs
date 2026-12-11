@@ -3,12 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use crate::headers::{
-    BATES_OCG, OverlayInjection, WatermarkLayer, inject_ocg_overlays, resolve_scope,
+    BATES_OCG, OverlayInjection, WatermarkLayer, inject_ocg_overlays, remove_ocg_overlays,
+    resolve_scope,
 };
 use crate::page_ops::PageApplyScope;
-use crate::page_ops::pdf_doc::{ParsedPdf, PdfDocError, escape_pdf_string, fmt_f32};
+use crate::page_ops::pdf_doc::{
+    ParsedPdf, PdfDocError, escape_pdf_string, fmt_f32, read_file_bytes, write_file_atomically,
+};
 
 /// Result alias for Bates numbering operations.
 pub type Result<T> = std::result::Result<T, PdfDocError>;
@@ -173,6 +177,8 @@ pub fn apply_bates_to_pdf(pdf_bytes: &[u8], config: &BatesConfig) -> Result<Bate
             layer: WatermarkLayer::Foreground,
             per_page_ops: &per_page_ops,
             extra_xobj: None,
+            extra_smask: None,
+            existing_content_ctm: None,
         },
     )?;
 
@@ -199,6 +205,120 @@ pub fn apply_bates_batch(files: &[&[u8]], config: &BatesConfig) -> Result<Vec<Ba
         results.push(out);
     }
     Ok(results)
+}
+
+/// One file stamped during [`apply_batch_bates`] (Tool 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchBatesEntry {
+    /// Original input PDF path.
+    pub input_path: PathBuf,
+    /// Stamped output PDF path written in `out_dir`.
+    pub output_path: PathBuf,
+    /// Number of pages stamped in this file.
+    pub pages_stamped: usize,
+    /// First Bates label applied in this file.
+    pub first_label: Option<String>,
+    /// Last Bates label applied in this file.
+    pub last_label: Option<String>,
+}
+
+/// Summary report returned by [`apply_batch_bates`] (Tool 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchBatesReport {
+    /// Per-file stamping results in input order.
+    pub entries: Vec<BatchBatesEntry>,
+    /// Total pages stamped across all files.
+    pub total_pages_stamped: usize,
+    /// First Bates label applied across the entire batch.
+    pub first_label: Option<String>,
+    /// Last Bates label applied across the entire batch.
+    pub last_label: Option<String>,
+    /// Next sequential Bates number after the final stamped page.
+    pub next_number: u64,
+}
+
+/// Applies continuous sequential Bates numbering across `files`, writing each stamped PDF
+/// atomically into `out_dir` (Tool 11).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `files` is empty or any file cannot be read, stamped, or written.
+pub fn apply_batch_bates(
+    files: &[PathBuf],
+    out_dir: &Path,
+    config: &BatesConfig,
+) -> Result<BatchBatesReport> {
+    if files.is_empty() {
+        return Err(PdfDocError::InvalidOperation(
+            "apply_batch_bates requires at least one PDF file".into(),
+        ));
+    }
+    let mut current_cfg = config.clone();
+    let mut entries = Vec::with_capacity(files.len());
+    let mut total_pages_stamped = 0usize;
+    let mut first_label: Option<String> = None;
+    let mut last_label: Option<String> = None;
+
+    for (idx, path) in files.iter().enumerate() {
+        let bytes = read_file_bytes(path)?;
+        let stamped = apply_bates_to_pdf(&bytes, &current_cfg)?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document");
+        let out_name = if files.len() == 1 {
+            format!("{stem}-bates.pdf")
+        } else {
+            format!("{:03}-{stem}-bates.pdf", idx + 1)
+        };
+        let output_path = out_dir.join(out_name);
+        write_file_atomically(&output_path, &stamped.bytes)?;
+
+        if first_label.is_none() {
+            first_label = stamped.first_label.clone();
+        }
+        if stamped.last_label.is_some() {
+            last_label = stamped.last_label.clone();
+        }
+        total_pages_stamped += stamped.pages_stamped;
+        current_cfg.start_number = stamped.next_number;
+        entries.push(BatchBatesEntry {
+            input_path: path.clone(),
+            output_path,
+            pages_stamped: stamped.pages_stamped,
+            first_label: stamped.first_label,
+            last_label: stamped.last_label,
+        });
+    }
+
+    Ok(BatchBatesReport {
+        entries,
+        total_pages_stamped,
+        first_label,
+        last_label,
+        next_number: current_cfg.start_number,
+    })
+}
+
+/// Removes all [`BATES_OCG`] Bates numbering overlays from raw PDF bytes (Tool 11).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if `pdf_bytes` cannot be parsed.
+pub fn remove_bates_bytes(pdf_bytes: &[u8]) -> Result<Vec<u8>> {
+    remove_ocg_overlays(pdf_bytes, BATES_OCG)
+}
+
+/// Removes all [`BATES_OCG`] Bates numbering overlays from `pdf_path` and writes the cleaned PDF
+/// atomically to `out_path` (Tool 11).
+///
+/// # Errors
+///
+/// Returns [`PdfDocError`] if reading, parsing, or writing fails.
+pub fn remove_bates(pdf_path: &Path, out_path: &Path) -> Result<()> {
+    let bytes = read_file_bytes(pdf_path)?;
+    let cleaned = remove_bates_bytes(&bytes)?;
+    write_file_atomically(out_path, &cleaned)
 }
 
 #[cfg(test)]
@@ -239,5 +359,40 @@ mod tests {
             .text()
             .expect("t");
         assert!(text.contains("CASE-00129-PROD"), "got {text}");
+    }
+
+    #[test]
+    fn batch_bates_disk_and_remove_bates_round_trip() {
+        let corpus_zlib =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let tmp = std::env::temp_dir().join(format!("ecclesia-bates-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+
+        let cfg = BatesConfig {
+            prefix: "EXH-".into(),
+            digits: 4,
+            start_number: 1,
+            ..BatesConfig::default()
+        };
+        let report =
+            apply_batch_bates(&[corpus_zlib.clone(), corpus_zlib.clone()], &tmp, &cfg)
+                .expect("batch bates");
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.first_label.as_deref(), Some("EXH-0001"));
+        assert!(report.total_pages_stamped >= 4);
+
+        let cleaned_path = tmp.join("cleaned.pdf");
+        remove_bates(&report.entries[0].output_path, &cleaned_path).expect("remove bates");
+        let clean_doc = Document::open(&cleaned_path).expect("open cleaned");
+        let text = clean_doc
+            .load_page(0)
+            .expect("p0")
+            .text(None)
+            .expect("st")
+            .text()
+            .expect("t");
+        assert!(!text.contains("EXH-0001"), "bates should be removed: {text}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

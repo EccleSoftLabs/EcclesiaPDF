@@ -237,7 +237,7 @@ pub(crate) struct AnnotateState {
 
 impl AnnotateState {
     pub(crate) fn new(editing: Editing, live: Live) -> Self {
-        Self {
+        let state = Self {
             editing,
             live,
             asking: signal(None),
@@ -286,7 +286,41 @@ impl AnnotateState {
             popup_comment_editing: signal(false),
             pinned_comments: signal(Vec::new()),
             comment_popup_positions: signal(Vec::new()),
+        };
+        let prev_doc = stored(untracked(|| editing.shown_path()));
+        effect(move || {
+            let current = editing.shown_path();
+            if prev_doc.with(|prev| *prev != current) {
+                prev_doc.replace(current);
+                untracked(|| state.on_document_changed());
+            }
+        });
+        state
+    }
+
+    /// Flushes any open note/text-box draft back to its owning document and clears document-scoped
+    /// annotation UI state when the pane switches tabs or closes the active document.
+    fn on_document_changed(self) {
+        if untracked(|| self.noting.with(Option::is_some)) {
+            self.save_note();
+            self.editing.save_now();
         }
+        batch(move || {
+            self.noting.set(None);
+            self.draft.set(String::new());
+            self.selected.set(Vec::new());
+            self.placing.set(None);
+            self.asking.set(None);
+            if untracked(|| self.picking_target.with(Option::is_some)) {
+                self.picking_target.set(None);
+                self.picking.set(None);
+            }
+            self.pending_callout_icon.set(None);
+            self.dismiss_selection_popup();
+            self.shown_pages.set(Vec::new());
+            self.page_maps.set(Vec::new());
+            self.current_page.set(0);
+        });
     }
 
     /// Current floating text-selection popup anchor (tracked).
@@ -915,20 +949,27 @@ impl AnnotateState {
 
     /// Deletes the open text box (A.6) or line (A.8), as one step of undo named `name`, and closes it.
     fn delete_open(self, name: String) {
-        if let Some(noting) = untracked(|| self.noting.get()) {
+        if let Some(noting) = untracked(|| self.noting.get())
+            && untracked(|| self.editing.shown_resolved_path()).as_deref()
+                == Some(noting.doc_path.as_path())
+        {
             if self
-                .annotation(&noting.target)
+                .annotation_in(&noting.doc_path, &noting.target)
                 .is_some_and(|annotation| annotation.locked)
             {
                 return;
             }
-            let change = Change::DeleteAnnotation {
-                page: noting.target.page,
-                id: noting.target.id.clone(),
-            };
-            self.editing.apply(&Operation::new(name, vec![change]));
+            if let Some(document) = self.editing.document_at(&noting.doc_path) {
+                let change = Change::DeleteAnnotation {
+                    page: noting.target.page,
+                    id: noting.target.id.clone(),
+                };
+                self.editing
+                    .apply_to(document, &Operation::new(name, vec![change]));
+            }
         }
         self.noting.set(None);
+        self.draft.set(String::new());
     }
 
     /// Turns the zoom writing pad on or off (H.12).
@@ -1117,12 +1158,21 @@ impl AnnotateState {
         let Some(noting) = untracked(|| self.noting.get()) else {
             return;
         };
+        if untracked(|| self.editing.shown_resolved_path()).as_deref()
+            != Some(noting.doc_path.as_path())
+        {
+            return;
+        }
+        let Some(document) = self.editing.document_at(&noting.doc_path) else {
+            return;
+        };
         // A locked annotation takes only its note and its lock (A.12).
         if let Some(change) = self
-            .annotation(&noting.target)
+            .annotation_in(&noting.doc_path, &noting.target)
             .and_then(|a| change(&a).filter(|change| rules::allows(&a, change)))
         {
-            self.editing.apply(&Operation::new(name, vec![change]));
+            self.editing
+                .apply_to(document, &Operation::new(name, vec![change]));
         }
     }
 
@@ -1134,21 +1184,29 @@ impl AnnotateState {
     /// Opens the note of the markup `target` (A.4), keeping the one open first.
     fn open_note(self, target: &Target) {
         self.save_note();
-        let Some(annotation) = self.annotation(target) else {
+        let Some(document) = self.editing.document() else {
+            return;
+        };
+        let doc_path = document.path().to_path_buf();
+        let Some(annotation) = self.annotation_in(&doc_path, target) else {
             return;
         };
         self.draft.set(annotation.contents.clone());
-        self.noting.set(Some(note::Noting::of(&annotation)));
+        self.noting
+            .set(Some(note::Noting::of(doc_path, &annotation)));
         self.reveals.update(|count| *count += 1);
     }
 
     /// Saves the open note's text into its markup, or a text box's into the box, as one step of undo, when it
-    /// changed. A text box just placed and left empty is deleted.
+    /// changed. A text box just placed and left empty is deleted. Always writes back to the note's owning document.
     fn save_note(self) {
         let Some(noting) = untracked(|| self.noting.get()) else {
             return;
         };
-        let Some(annotation) = self.annotation(&noting.target) else {
+        let Some(document) = self.editing.document_at(&noting.doc_path) else {
+            return;
+        };
+        let Some(annotation) = self.annotation_in(&noting.doc_path, &noting.target) else {
             // Undone, or the document changed: there is nothing to write it to.
             return;
         };
@@ -1165,7 +1223,8 @@ impl AnnotateState {
             (t!("text.edit"), freetext::set_text(&annotation, &draft))
         };
         if let Some(change) = change {
-            self.editing.apply(&Operation::new(name, vec![change]));
+            self.editing
+                .apply_to(document, &Operation::new(name, vec![change]));
         }
     }
 
@@ -1173,11 +1232,12 @@ impl AnnotateState {
     fn close_note(self) {
         self.save_note();
         self.noting.set(None);
+        self.draft.set(String::new());
     }
 
-    /// The annotation `target` names, as the shown document has it now.
-    fn annotation(self, target: &Target) -> Option<Annotation> {
-        let document = self.editing.document()?;
+    /// The annotation `target` names in the document at `doc_path`.
+    fn annotation_in(self, doc_path: &std::path::Path, target: &Target) -> Option<Annotation> {
+        let document = self.editing.document_at(doc_path)?;
         let shared = document
             .mupdf()
             .map_err(|err| log::warn!("note: cannot read the document: {err}"))
@@ -1193,6 +1253,12 @@ impl AnnotateState {
             .ok()?
             .into_iter()
             .find(|annotation| annotation.id == target.id)
+    }
+
+    /// The annotation `target` names, as the shown document has it now.
+    fn annotation(self, target: &Target) -> Option<Annotation> {
+        let document = self.editing.document()?;
+        self.annotation_in(document.path(), target)
     }
 
     /// A plain click on the page (`pagePress`): a sticky note or text box goes there when one is being placed; else
@@ -1397,6 +1463,7 @@ impl AnnotateState {
         {
             if untracked(|| self.noting.get()).is_some_and(|noting| noting.target == *target) {
                 self.noting.set(None);
+                self.draft.set(String::new());
             }
             self.prune_comment_popup_state(target);
             self.clear_selection();
@@ -1416,7 +1483,7 @@ impl AnnotateState {
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| annotation.contents.trim());
         if !quote.is_empty() {
-            drop(set_clipboard(quote.to_owned()));
+            drop(set_clipboard_text(quote.to_owned()));
         }
     }
 
@@ -1944,6 +2011,151 @@ mod tests {
 
         drop(shared);
         drop(document);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn switching_tabs_clears_inspector_note_and_flushes_draft_to_previous_pdf() {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Duration;
+
+        use ecclesia_core::annot::{Annotation, Style};
+        use ecclesia_core::edit::Change;
+        use ecclesia_features::annotate::notes::Target;
+        use ecclesia_mupdf::PageRect;
+        use nsh_core::prelude::*;
+
+        use super::AnnotateState;
+
+        static TEST_INPUT: OnceLock<
+            Mutex<Option<(std::path::PathBuf, std::path::PathBuf, Target)>>,
+        > = OnceLock::new();
+
+        let corpus =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ecclesia_inspector_switch_{}_{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let pdf_a = temp_dir.join("doc_a.pdf");
+        let pdf_b = temp_dir.join("doc_b.pdf");
+        std::fs::copy(&corpus, &pdf_a).expect("copy doc_a.pdf");
+        std::fs::copy(&corpus, &pdf_b).expect("copy doc_b.pdf");
+
+        let doc_a = Document::open(&pdf_a).expect("open doc_a.pdf");
+        let mut text_box = Annotation::new(
+            0,
+            Shape::Boxed(
+                Boxed::FreeText,
+                PageRect {
+                    x0: 72.0,
+                    y0: 100.0,
+                    x1: 300.0,
+                    y1: 160.0,
+                },
+            ),
+            Style::default(),
+            "tester",
+        );
+        text_box.contents = "Initial text in PDF A".to_owned();
+        let target = Target {
+            page: 0,
+            id: text_box.id.clone(),
+        };
+        doc_a
+            .apply(&Operation::new(
+                "Text box",
+                vec![Change::CreateAnnotation(text_box)],
+            ))
+            .expect("create text box on doc_a");
+        doc_a.save().expect("save doc_a");
+        drop(doc_a);
+
+        *TEST_INPUT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("test input lock") = Some((pdf_a.clone(), pdf_b.clone(), target.clone()));
+
+        #[nsh_core::prelude::component]
+        fn Probe() -> impl IntoElement {
+            let (pdf_a, pdf_b, target) = TEST_INPUT
+                .get()
+                .expect("test input initialized")
+                .lock()
+                .expect("test input lock")
+                .clone()
+                .expect("test input set");
+            let pages = crate::goto::PageState::new();
+            let live = crate::settings::Live::new();
+            let recent = crate::recent::RecentState::new();
+            let tabs =
+                crate::tabs::TabState::new(crate::tabs::Tabs::default(), pages, live, recent);
+            let revision = signal(0u64);
+            let editing = crate::editing::Editing::new(tabs, revision);
+            let annotate = AnnotateState::new(editing, live);
+
+            tabs.open_at(pdf_a.clone(), 0);
+            assert_eq!(
+                untracked(|| tabs.shown_path()).as_deref(),
+                Some(pdf_a.as_path())
+            );
+            annotate.open_note(&target);
+            assert!(
+                untracked(|| annotate.noting.get())
+                    .is_some_and(|n| n.target == target && n.doc_path == pdf_a),
+                "opening text box on PDF A must bind Noting to PDF A"
+            );
+
+            // User edits text in the Inspector while viewing PDF A, then opens/switches to PDF B.
+            annotate.draft.set("Updated draft for PDF A".to_owned());
+            annotate.selected.set(vec![target.clone()]);
+            tabs.open_at(pdf_b.clone(), 0);
+            assert_eq!(
+                untracked(|| tabs.shown_path()).as_deref(),
+                Some(pdf_b.as_path())
+            );
+
+            let status = signal(String::from("pending"));
+            let owner = Owner::current();
+            owner.run(|| {
+                spawn(async move {
+                    next_frame().await;
+                    let noting_none = untracked(|| annotate.noting.get()).is_none();
+                    let draft_empty = untracked(|| annotate.draft.get()).is_empty();
+                    let selected_empty = untracked(|| annotate.selected.get()).is_empty();
+                    let a_contents = annotate
+                        .annotation_in(&pdf_a, &target)
+                        .map(|a| a.contents)
+                        .unwrap_or_default();
+                    let b_count = editing
+                        .document_at(&pdf_b)
+                        .and_then(|d| d.mupdf().ok())
+                        .and_then(|m| page_annotations(&m.lock().unwrap(), 0).ok())
+                        .map_or(usize::MAX, |list| list.len());
+                    status.set(format!(
+                        "ok noting_none={noting_none} draft_empty={draft_empty} selected_empty={selected_empty} a={a_contents} b_count={b_count}"
+                    ));
+                });
+            });
+            view().child(text(move || status.get()))
+        }
+
+        let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(400.0), nsh_core::geometry::px(120.0));
+        let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
+        app.wait_for_within(
+            "text:ok noting_none=true draft_empty=true selected_empty=true a=Updated draft for PDF A b_count=0",
+            Duration::from_secs(5),
+        )
+        .expect("tab switch must clear Inspector state and flush draft to PDF A without touching PDF B");
+        drop(app);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

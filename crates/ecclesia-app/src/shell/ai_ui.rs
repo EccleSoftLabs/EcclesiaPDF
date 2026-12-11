@@ -1675,7 +1675,7 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
     let confirm_copy = move || {
         let expr = state.math_input_expr.get_untracked();
         let formatted = format!("$$\n{}\n$$", expr.trim());
-        drop(set_clipboard(formatted.clone()));
+        drop(set_clipboard_text(formatted.clone()));
         state.math_result.with(|opt| {
             if let Some(r) = opt {
                 r.confirm_copy();

@@ -530,7 +530,7 @@ pub(crate) fn language_learning_dialog(state: StudyState) -> impl IntoElement {
     if !untracked(|| word.get()).trim().is_empty() {
         inspect_action();
     } else {
-        let clip = clipboard_string();
+        let clip = clipboard_text();
         spawn(async move {
             let text = clip.await;
             let candidate = compact_lookup_text(&text);
@@ -735,7 +735,7 @@ pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
     let translated = signal(String::new());
 
     if untracked(|| source_text.get()).trim().is_empty() {
-        let clip = clipboard_string();
+        let clip = clipboard_text();
         spawn(async move {
             let text = clip.await;
             let candidate = bounded_translate_text(&text);

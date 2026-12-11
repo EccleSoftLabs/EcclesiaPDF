@@ -9,8 +9,11 @@ pub mod model;
 pub mod pdf_layer;
 
 pub use engine::{
-    AutoOcrEngine, DeterministicTestEngine, OcrEngine, TesseractCliEngine, WindowsOcrEngine,
-    encode_ppm, parse_hocr,
+    AutoOcrEngine, DEFAULT_TESSERACT_ZIP_URL, DeterministicTestEngine, OcrEngine,
+    TESSDATA_FAST_BASE_URL, TesseractCliEngine, TesseractSource, TesseractStatus, WindowsOcrEngine,
+    discover_tesseract, download_portable_tesseract, download_tessdata_language, encode_ppm,
+    extract_portable_tesseract_zip, parse_hocr, resolve_tesseract_in_path,
+    validate_tessdata_lang_code,
 };
 pub use model::{
     BinarizeMode, DenoiseMode, DeskewMode, ExistingTextPolicy, LanguagePack, OcrConfig, OcrError,

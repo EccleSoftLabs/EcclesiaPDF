@@ -201,7 +201,7 @@ impl AnnotateState {
         if clip.is_empty() {
             return;
         }
-        drop(set_clipboard(clip.text())); // the write happens whether or not the answer is awaited
+        drop(set_clipboard_text(clip.text())); // the write happens whether or not the answer is awaited
         *CLIP.lock().expect("clipboard lock poisoned") = Some(clip);
     }
 

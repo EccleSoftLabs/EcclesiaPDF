@@ -66,8 +66,8 @@ impl SpokenPage {
             if joined && is_hyphen(layout.chars[end - 1].c) {
                 end -= 1;
             }
-            for idx in start..end {
-                let ch = layout.chars[idx].c;
+            for (idx, tc) in layout.chars.iter().enumerate().take(end).skip(start) {
+                let ch = tc.c;
                 if ch.is_control() && ch != '\t' {
                     continue;
                 }

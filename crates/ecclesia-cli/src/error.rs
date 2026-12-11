@@ -3,7 +3,9 @@
 use std::fmt;
 use std::process::ExitCode;
 
+use ecclesia_core::page_ops::PdfDocError;
 use ecclesia_core::tools::ToolError;
+use ecclesia_features::djvu_convert::DjvuConvertError;
 use ecclesia_features::ocr::OcrError;
 use ecclesia_mupdf::MuError;
 
@@ -25,7 +27,6 @@ pub enum CliExit {
 
 impl CliExit {
     /// Converts to [`std::process::ExitCode`].
-    #[must_use]
     pub fn code(self) -> ExitCode {
         ExitCode::from(self as u8)
     }
@@ -90,6 +91,27 @@ impl From<OcrError> for CliError {
     fn from(err: OcrError) -> Self {
         let exit = match err {
             OcrError::Io(_) => CliExit::Io,
+            _ => CliExit::Processing,
+        };
+        Self::new(exit, err.to_string())
+    }
+}
+
+impl From<DjvuConvertError> for CliError {
+    fn from(err: DjvuConvertError) -> Self {
+        let exit = match &err {
+            DjvuConvertError::InvalidOption(_) => CliExit::Usage,
+            DjvuConvertError::Io(_) | DjvuConvertError::PathTraversal(_) => CliExit::Io,
+            _ => CliExit::Processing,
+        };
+        Self::new(exit, err.to_string())
+    }
+}
+
+impl From<PdfDocError> for CliError {
+    fn from(err: PdfDocError) -> Self {
+        let exit = match &err {
+            PdfDocError::OutOfRange(_) => CliExit::Usage,
             _ => CliExit::Processing,
         };
         Self::new(exit, err.to_string())

@@ -15,6 +15,8 @@
 //! hide ([`FullScreen`]).
 
 pub(crate) mod ai_ui;
+pub(crate) mod all_tools_panels;
+pub(crate) mod all_tools_ui;
 pub(crate) mod app_menu;
 pub(crate) mod control_channel;
 pub(crate) mod ecosystem_ui;
@@ -589,6 +591,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     let ai_ui = ai_ui::AiUiState::new();
     let forms_sign_ui = forms_sign_ui::FormsSignUiState::new();
     let pro_pdf_ui = pro_pdf_ui::ProPdfUiState::new();
+    let all_tools_ui = all_tools_ui::AllToolsUiState::new();
     let ecosystem_ui = ecosystem_ui::EcosystemUiState::new();
     let printing = Printing::new();
     let shared = Shared {
@@ -679,6 +682,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 || ai_ui.any_dialog_open()
                 || forms_sign_ui.any_dialog_open()
                 || pro_pdf_ui.any_dialog_open()
+                || all_tools_ui.is_open()
                 || ecosystem_ui.any_dialog_open()
                 || panes.slots().into_iter().any(Pane::covers_pages)
                 || panes.sync_menu_open()
@@ -1429,6 +1433,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::PluginsManager => {
                 ecosystem_ui.open_dialog(ecosystem_ui::EcoDialog::Plugins, panes);
             }
+            CommandId::AllTools => {
+                all_tools_ui.toggle();
+            }
             CommandId::Markdown(cmd) => {
                 pane.markdown.run_command(cmd, reading);
             }
@@ -1689,6 +1696,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             || (id == CommandId::ReflowMode && pane.reading_extra.is_reflow_open())
                             || (id == CommandId::BionicReading && pane.reading_extra.is_bionic_on())
                             || (id == CommandId::PageOrganizer && pro_pdf_ui.is_organizer_open())
+                            || (id == CommandId::AllTools && all_tools_ui.is_open())
                             || (id == CommandId::CadView && pro_pdf_ui.is_cad_active(live))
                             || (id == CommandId::MeasureTool && pro_pdf_ui.is_measure_active())
                             || (id == CommandId::ScreencastRecord
@@ -1754,6 +1762,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             panes,
             shared,
             run,
+        ))
+        .child(when(
+            move || all_tools_ui.is_open(),
+            move || {
+                all_tools_ui::all_tools_workspace(all_tools_ui, panes, workspaces, live, run)
+            },
         ))
         .child(when(
             move || pro_pdf_ui.is_organizer_open(),
