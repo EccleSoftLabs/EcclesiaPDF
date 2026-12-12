@@ -659,6 +659,26 @@ pub(crate) fn dictionary_studio_content(
         }
     };
 
+    let last_pending_seq = stored(0_u64);
+    effect(move || {
+        let (seq, term) = state.dict_pending_lookup.get();
+        if seq == 0 || term.is_empty() {
+            return;
+        }
+        let is_new = last_pending_seq.with(|prev| {
+            if *prev == seq {
+                false
+            } else {
+                *prev = seq;
+                true
+            }
+        });
+        if is_new {
+            active_tab.set(DictTab::Meanings);
+            run_lookup(term, true);
+        }
+    });
+
     let persist_bookmarks = move || {
         let dest = live.read(resolved_bookmarks_file);
         let save_res = state.dict_bookmarks.with(|store| store.save_to_file(&dest));

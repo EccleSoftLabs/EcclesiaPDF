@@ -1363,6 +1363,13 @@ impl<H: Host> PageCanvas<H> {
         None
     }
 
+    /// Emits `dictionaryLookup` with the currently selected text (or empty string if none) so
+    /// `Shift+D` and the selection popup's Dictionary button look up the highlighted word directly.
+    pub fn lookup_dictionary(&mut self) {
+        let text = self.selected_text().unwrap_or_default();
+        self.emit("dictionaryLookup", serde_json::json!({ "text": text }));
+    }
+
     /// Copies the selected text: the canvas sends it to the app (`copy`: `{text}`), which puts it on the clipboard.
     /// An active Reference Hover Popup selection takes priority over any background page selection.
     /// Pages of a main-page selection whose text isn't read yet are waited for.

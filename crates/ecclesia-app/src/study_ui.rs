@@ -147,6 +147,7 @@ pub(crate) struct StudyState {
     review_open: Signal<bool>,
     dict_open: Signal<bool>,
     dict_detached: Stored<Option<WindowRef>>,
+    pub(crate) dict_pending_lookup: Signal<(u64, String)>,
     pub(crate) dict_overlay_rev: Signal<u64>,
     dict_bookmarks_loaded: Stored<bool>,
     vocab_open: Signal<bool>,
@@ -184,6 +185,7 @@ impl StudyState {
             review_open: signal(false),
             dict_open: signal(false),
             dict_detached: stored(None),
+            dict_pending_lookup: signal((0, String::new())),
             dict_overlay_rev: signal(0),
             dict_bookmarks_loaded: stored(false),
             vocab_open: signal(false),
@@ -331,6 +333,78 @@ impl StudyState {
             "wordWise": word_wise.overlay_token(),
             "entries": entries,
         })
+    }
+
+    /// Cleans a raw highlighted selection into a dictionary lookup term, trimming outer
+    /// whitespace/punctuation, collapsing internal whitespace, and capping very long selections.
+    #[must_use]
+    pub(crate) fn clean_dictionary_query(raw: &str) -> Option<String> {
+        let collapsed: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = collapsed.trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\u{2018}'
+                        | '\u{2019}'
+                        | '\u{201c}'
+                        | '\u{201d}'
+                        | '.'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '/'
+                        | '\\'
+                        | '|'
+                        | '*'
+                )
+        });
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.chars().count() <= 120 {
+            return Some(trimmed.to_owned());
+        }
+        let clipped: String = trimmed.chars().take(120).collect();
+        let shortened = clipped
+            .rsplit_once(' ')
+            .map_or(clipped.as_str(), |(head, _)| head)
+            .trim();
+        (!shortened.is_empty()).then(|| shortened.to_owned())
+    }
+
+    /// Queues a lookup term for the open (or opening) Dictionary window.
+    pub(crate) fn queue_dictionary_lookup(self, raw: &str) {
+        if let Some(term) = Self::clean_dictionary_query(raw) {
+            self.dict_pending_lookup.update(|(seq, q)| {
+                *seq = seq.wrapping_add(1);
+                if *seq == 0 {
+                    *seq = 1;
+                }
+                *q = term;
+            });
+        }
+    }
+
+    /// Opens or focuses the Offline Dictionary window and automatically looks up `raw` when present.
+    pub(crate) fn open_dictionary_with_term(self, raw: Option<&str>) {
+        if let Some(text) = raw {
+            self.queue_dictionary_lookup(text);
+        }
+        self.open_dictionary();
     }
 
     pub(crate) fn open_dictionary(self) {
@@ -1707,5 +1781,18 @@ mod tests {
         assert!(dict.add_entry("run", "move rapidly", "test", "Test Dict", None));
         let found = dict.lookup("running");
         assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn clean_dictionary_query_trims_punctuation_and_collapses_whitespace() {
+        assert_eq!(
+            StudyState::clean_dictionary_query("  \"Stability,\"\n"),
+            Some("Stability".to_owned())
+        );
+        assert_eq!(
+            StudyState::clean_dictionary_query("  in\t  situ. "),
+            Some("in situ".to_owned())
+        );
+        assert_eq!(StudyState::clean_dictionary_query("  ...  "), None);
     }
 }

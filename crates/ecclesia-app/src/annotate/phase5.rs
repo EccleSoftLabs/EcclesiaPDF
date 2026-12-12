@@ -116,9 +116,18 @@ impl AnnotateState {
         strokes
     }
 
-    /// Returns the currently selected or active annotation's quoted text (falling back to comment
-    /// contents) for Study tools (`language_learning`, `translate_selection`).
+    /// Returns the currently highlighted raw text selection or active annotation's quoted text
+    /// (falling back to comment contents) for Study tools (Dictionary, Language Learning, Translate).
     pub(crate) fn selected_text_for_study(self) -> Option<String> {
+        if let Some(raw) = untracked(|| {
+            self.selection_popup
+                .with(|anchor| anchor.as_ref().and_then(|a| a.selected_text.clone()))
+        }) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
         let target = untracked(|| {
             self.selection_popup
                 .with(|anchor| anchor.as_ref().and_then(|a| a.annotation.clone()))

@@ -669,6 +669,14 @@ impl MarkdownState {
         self.focus_ref
     }
 
+    /// Returns the currently selected Markdown editor text when non-empty.
+    pub(crate) fn selected_text(self) -> Option<String> {
+        let api = untracked(|| self.editor_ref.api::<EditorApi>())?;
+        let text = api.selected_text();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
     /// Scrolls the Markdown reader vertically by `delta` points, clamping to content bounds.
     fn scroll_vertical_by(self, delta: f32) {
         let next = self

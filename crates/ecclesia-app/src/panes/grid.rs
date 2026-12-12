@@ -854,6 +854,7 @@ fn build_page_canvas(
         bookmarks,
         find,
         annotate,
+        study,
         present,
         snapshot,
         ..
@@ -928,6 +929,19 @@ fn build_page_canvas(
                     }
                 }
                 "snapshot" => snapshot.taken(&event.data),
+                "dictionaryLookup" => {
+                    let from_canvas = event
+                        .data
+                        .get("text")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let term = from_canvas.or_else(|| annotate.selected_text_for_study());
+                    if let Some(word) = term {
+                        study.open_dictionary_with_term(Some(&word));
+                    }
+                }
                 _ => {}
             }
             on_event(event);

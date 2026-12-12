@@ -122,6 +122,7 @@ struct SelectionPopupGeometry {
     editable: bool,
     block: bool,
     annotation: Option<(usize, String, usize)>,
+    selected_text: Option<String>,
 }
 
 /// The bar's state.
@@ -308,6 +309,10 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         let editable = self.can_mark();
+        let selected_text = self
+            .selected_text()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let next = SelectionPopupGeometry {
             x: center_x.round() as i32,
             top_y: top_y.round() as i32,
@@ -317,12 +322,13 @@ impl<H: Host> PageCanvas<H> {
             editable,
             block,
             annotation: annotation.clone(),
+            selected_text: selected_text.clone(),
         };
         if self.markbar.last_popup.as_ref() == Some(&next) {
             return;
         }
         self.markbar.last_popup = Some(next);
-        let payload = match annotation {
+        let mut payload = match annotation {
             Some((page, id, count)) => serde_json::json!({
                 "visible": true,
                 "x": center_x,
@@ -345,6 +351,9 @@ impl<H: Host> PageCanvas<H> {
                 "block": block,
             }),
         };
+        if let (Some(text), Some(obj)) = (selected_text, payload.as_object_mut()) {
+            obj.insert("text".to_owned(), serde_json::Value::String(text));
+        }
         self.emit("selectionPopup", payload);
     }
 

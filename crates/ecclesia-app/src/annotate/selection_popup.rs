@@ -97,6 +97,8 @@ impl ColorPickerIcon {
 const POPUP_COMMENT_SVG: &[u8] = include_bytes!("../../assets/icons/popup-comment.svg");
 /// Embedded white-on-transparent SVG for the copy overlapping-squares action.
 const POPUP_COPY_SVG: &[u8] = include_bytes!("../../assets/icons/popup-copy.svg");
+/// Embedded white-on-transparent SVG for the open-book dictionary lookup action.
+const POPUP_DICTIONARY_SVG: &[u8] = include_bytes!("../../assets/icons/popup-dictionary.svg");
 /// Embedded multi-color SVG for the rainbow color wheel picker icon.
 const PICKER_WHEEL_SVG: &[u8] = include_bytes!("../../assets/icons/color-picker-wheel.svg");
 /// Embedded multi-color SVG for the artist palette picker icon.
@@ -241,9 +243,14 @@ pub(crate) enum PopupItem {
 }
 
 impl PopupItem {
-    /// Default four items shown in the floating pill (matching the reference screenshot).
-    pub(crate) const DEFAULT: [Self; 4] =
-        [Self::Highlight, Self::Underline, Self::Comment, Self::Copy];
+    /// Default five items shown in the floating pill (Highlight, Underline, Comment, Copy, Dictionary).
+    pub(crate) const DEFAULT: [Self; 5] = [
+        Self::Highlight,
+        Self::Underline,
+        Self::Comment,
+        Self::Copy,
+        Self::Dictionary,
+    ];
 
     /// Every customizable item in canonical display order.
     pub(crate) const ALL: [Self; 13] = [
@@ -384,6 +391,8 @@ pub(crate) struct SelectionPopupAnchor {
     pub(crate) annotation: Option<Target>,
     /// Number of selected annotations reported in `annotation.count` (default `1` when present, `0` otherwise).
     pub(crate) annotation_count: usize,
+    /// Highlighted text reported directly by the canvas's `selectionPopup` event, when available.
+    pub(crate) selected_text: Option<String>,
 }
 
 impl SelectionPopupAnchor {
@@ -428,6 +437,12 @@ impl SelectionPopupAnchor {
                 .unwrap_or(false),
             annotation,
             annotation_count,
+            selected_text: data
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 
@@ -592,6 +607,12 @@ fn comment_icon_src() -> String {
 fn copy_icon_src() -> String {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| svg_data_uri(POPUP_COPY_SVG)).clone()
+}
+
+fn dictionary_icon_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| svg_data_uri(POPUP_DICTIONARY_SVG))
+        .clone()
 }
 
 fn picker_wheel_icon_src() -> String {
@@ -3302,7 +3323,11 @@ fn run_item(
             canvas.command("insertText", JsonValue::Null);
         }
         PopupItem::Dictionary => {
-            study.open_dictionary();
+            let term = annotate.selected_text_for_study();
+            study.open_dictionary_with_term(term.as_deref());
+            if term.is_none() {
+                canvas.command("lookupDictionary", JsonValue::Null);
+            }
         }
         PopupItem::Translate => {
             study.open_translate();
@@ -3411,10 +3436,11 @@ fn item_glyph(item: PopupItem, picker_icon: ColorPickerIcon) -> AnyElement {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme().popover_foreground)
             .into_element(),
-        PopupItem::Dictionary => text("Aa")
-            .text_size(px(19.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || theme().popover_foreground)
+        PopupItem::Dictionary => image(dictionary_icon_src())
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
+            .object_fit(ResizeMode::Contain)
+            .tint_color(move || theme().popover_foreground)
             .into_element(),
         PopupItem::Translate => text("文")
             .text_size(px(20.0))
@@ -3685,6 +3711,7 @@ mod tests {
                 PopupItem::Underline,
                 PopupItem::Comment,
                 PopupItem::Copy,
+                PopupItem::Dictionary,
             ]
         );
     }
@@ -3697,7 +3724,7 @@ mod tests {
         assert!(settings.text(SELECTION_POPUP_ITEMS).is_some());
 
         toggle_item_in(&mut settings, PopupItem::Dictionary);
-        assert!(enabled_items(&settings).contains(&PopupItem::Dictionary));
+        assert!(!enabled_items(&settings).contains(&PopupItem::Dictionary));
 
         toggle_item_in(&mut settings, PopupItem::Translate);
         toggle_item_in(&mut settings, PopupItem::Dictionary);
@@ -3721,6 +3748,7 @@ mod tests {
             block: false,
             annotation: None,
             annotation_count: 0,
+            selected_text: None,
         };
         let (left, top) = popup_position(centered, width);
         assert!((top - (220.0 - PILL_HEIGHT - GAP)).abs() < 0.01);
@@ -3736,6 +3764,7 @@ mod tests {
             block: false,
             annotation: None,
             annotation_count: 0,
+            selected_text: None,
         };
         let (clamped_left, flipped_top) = popup_position(near_top, width);
         assert!((flipped_top - (44.0 + GAP)).abs() < 0.01);
@@ -3828,10 +3857,12 @@ mod tests {
             "viewW": 1000.0,
             "viewH": 800.0,
             "editable": true,
+            "text": "  Stability  ",
         }))
         .expect("plain anchor parses");
         assert!(!plain.block);
         assert_eq!(plain.selection_kind(), SelectionKind::Text);
+        assert_eq!(plain.selected_text.as_deref(), Some("Stability"));
 
         let block_items: Vec<PopupItem> = PopupItem::ALL
             .into_iter()

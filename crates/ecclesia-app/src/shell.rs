@@ -1306,7 +1306,19 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::ImageOcclusion => pane.study.open_occlusion(),
             CommandId::MakeCloze => pane.study.open_cloze(),
             CommandId::DailyReview => pane.study.open_review(),
-            CommandId::Dictionary => pane.study.open_dictionary(),
+            CommandId::Dictionary => {
+                let is_md = untracked(|| pane.tabs.shown_path())
+                    .is_some_and(|p| ecclesia_core::markdown_pdf::is_markdown_path(&p));
+                let immediate = if is_md {
+                    pane.markdown.selected_text()
+                } else {
+                    pane.annotate.selected_text_for_study()
+                };
+                pane.study.open_dictionary_with_term(immediate.as_deref());
+                if !is_md && immediate.is_none() && untracked(|| pane.tabs.has_shown()) {
+                    pane.canvas.command("lookupDictionary", JsonValue::Null);
+                }
+            }
             CommandId::Vocabulary => pane.study.open_vocabulary(),
             CommandId::StudyExport => pane.study.open_export(),
             CommandId::ExamMode => pane.study.toggle_exam_mode(),

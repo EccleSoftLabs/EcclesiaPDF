@@ -219,6 +219,7 @@ impl<H: Host> PageCanvas<H> {
             "firstPage" => canvas.first_page(),
             "lastPage" => canvas.last_page(),
             "copy" => canvas.copy(),
+            "lookupDictionary" => canvas.lookup_dictionary(),
             "highlight" => canvas.mark(Markup::Highlight),
             "blockHighlight" => canvas.mark(Markup::Highlight),
             "underline" => canvas.mark(Markup::Underline),

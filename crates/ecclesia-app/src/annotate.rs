@@ -532,6 +532,7 @@ impl AnnotateState {
                 id: annotation.id.clone(),
             }),
             annotation_count: 1,
+            selected_text: None,
         })
     }
 
@@ -1868,6 +1869,7 @@ fn parse_popover_anchor(
         block: false,
         annotation: None,
         annotation_count: 0,
+        selected_text: None,
     })
 }
 
