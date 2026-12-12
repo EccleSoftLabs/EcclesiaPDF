@@ -8,6 +8,7 @@
 mod canvas;
 mod clicks;
 mod component;
+mod dict_overlay;
 pub mod gestures;
 pub mod host;
 mod near;

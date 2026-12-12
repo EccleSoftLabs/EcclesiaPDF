@@ -76,11 +76,12 @@ use crate::shell::{
 };
 use crate::study_ui::dict_settings::{
     DEFAULT_DICTIONARY_FONT_SIZE, DEFAULT_DICTIONARY_LINE_SPACING, DICTIONARY_BOOKMARKS_DIR,
-    DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY, DICTIONARY_FONT_SIZE, DICTIONARY_LINE_SPACING,
+    DICTIONARY_COLOR_CODING, DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY,
+    DICTIONARY_FONT_SIZE, DICTIONARY_LINE_SPACING, DICTIONARY_PDF_HIGHLIGHTS,
     DICTIONARY_SHOW_RELATIONS, DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle,
     LINE_SPACING_PRESETS, MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, WordWiseDensity,
-    disabled_pack_ids, resolved_bookmarks_dir, resolved_bookmarks_file, resolved_download_dir,
-    show_relations_upfront, toggle_pack_enabled,
+    color_coding_enabled, disabled_pack_ids, pdf_highlights_enabled, resolved_bookmarks_dir,
+    resolved_bookmarks_file, resolved_download_dir, show_relations_upfront, toggle_pack_enabled,
 };
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
@@ -382,6 +383,14 @@ impl SettingsSection {
                 (
                     "settings.dict_show_relations",
                     "settings.dict_show_relations_hint",
+                ),
+                (
+                    "settings.dict_color_coding",
+                    "settings.dict_color_coding_hint",
+                ),
+                (
+                    "settings.dict_pdf_highlights",
+                    "settings.dict_pdf_highlights_hint",
                 ),
                 ("settings.dict_word_wise", "settings.dict_word_wise_hint"),
                 (
@@ -3836,6 +3845,32 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     move |on| {
                         live.change(|s| {
                             s.set_flag(DICTIONARY_SHOW_RELATIONS, (!on).then_some(false));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.dict_color_coding",
+                "settings.dict_color_coding_hint",
+                on_off(
+                    "settings.dict_color_coding",
+                    move || live.read(color_coding_enabled),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(DICTIONARY_COLOR_CODING, (!on).then_some(false));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.dict_pdf_highlights",
+                "settings.dict_pdf_highlights_hint",
+                on_off(
+                    "settings.dict_pdf_highlights",
+                    move || live.read(pdf_highlights_enabled),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(DICTIONARY_PDF_HIGHLIGHTS, (!on).then_some(false));
                         });
                     },
                 ),

@@ -320,6 +320,11 @@ impl DictionaryBookmarkStore {
             .clamp(MIN_FAMILIARITY, MAX_FAMILIARITY)
     }
 
+    /// Returns all stored familiarity entries as `(normalized_key, level)` pairs.
+    pub fn familiarity_entries(&self) -> impl Iterator<Item = (&str, u8)> {
+        self.familiarity.iter().map(|(k, &v)| (k.as_str(), v))
+    }
+
     /// Persists a LingQ-style familiarity mastery level (`1..=5`) for `word`.
     pub fn set_familiarity(&mut self, word: &str, level: u8, now_secs: i64) {
         let key = norm_key(word);

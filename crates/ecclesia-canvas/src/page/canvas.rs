@@ -36,6 +36,7 @@ use nsh_core::JsonValue;
 
 use super::host::{Host, InkPixel, Quad as ScreenQuad, Wake, Wash};
 use crate::page::clicks::{ClickLimits, Clicks};
+use crate::page::dict_overlay::{DictOverlayConfig, DictOverlayFrame};
 use crate::page::near::Near;
 use crate::page::placement::Placement;
 use crate::page::saved::SavedView;
@@ -305,6 +306,8 @@ pub struct PageCanvas<H: Host> {
     page_colors: Option<PageColors>,
     /// The reading ruler, focus mode and auto-scroll (R.19–R.21).
     reading: reading::Reading,
+    /// Live dictionary word mastery highlights & Word Wise ruby glosses on visible pages.
+    dict_overlay: DictOverlayConfig,
     /// A reflowable book's or Markdown document's text size, in points (R.28).
     font_size: f32,
     /// Text size in points last applied to the currently open reflowable or Markdown document.
@@ -459,6 +462,7 @@ impl<H: Host> PageCanvas<H> {
             background: BACKGROUND,
             page_colors: None,
             reading: reading::Reading::default(),
+            dict_overlay: DictOverlayConfig::default(),
             font_size: formats::DEFAULT_FONT_SIZE,
             applied_font_size: formats::DEFAULT_FONT_SIZE,
             reflow_style: ReflowStyle::default(),
@@ -2569,11 +2573,28 @@ impl<H: Host> PageCanvas<H> {
         });
     }
 
+    /// Updates the live dictionary PDF word-mastery highlight and Word Wise ruby overlay config.
+    pub(super) fn set_dict_overlay(&mut self, value: Option<&JsonValue>) {
+        let next = DictOverlayConfig::from_json(value);
+        if self.dict_overlay != next {
+            self.dict_overlay = next;
+            self.invalidate();
+        }
+    }
+
     /// Draws the pages: paper first, then any older zoom's tiles while this zoom's render, then this zoom's; then the
     /// selection, find's hits, the reading aids and the ink. The frame is begun and ended by [`Self::paint`].
     fn draw(&mut self, needed: &[TileKey]) -> Result<(), H::Error> {
         let aids = self.aids();
         let found = self.found_on_screen();
+        let dict_overlays = DictOverlayFrame::collect(
+            &self.dict_overlay,
+            &self.layout,
+            &self.bounds,
+            self.view.rotation,
+            &self.viewport,
+            |page| self.texts.get(page),
+        );
         let (paper, wash) = (self.paper(), self.wash());
         let swath = self.eraser_swath();
         let guide = self.guide_shapes();
@@ -2640,6 +2661,7 @@ impl<H: Host> PageCanvas<H> {
         if !selected.is_empty() {
             host.highlight(&selected, SELECTION, wash)?;
         }
+        dict_overlays.draw(host, wash)?;
         found.draw(host, wash)?;
         aids.draw_under(host)?;
         // Drop committed overlay strokes only once all visible tiles for their page are fresh,

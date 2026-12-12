@@ -744,11 +744,13 @@ fn apply_annotate_canvas_props(
     let Pane {
         annotate,
         snapshot,
+        study,
         tabs,
         ..
     } = pane;
     canvas
         .prop("annotationColors", move || annotate.colors_prop())
+        .prop("dictionaryOverlay", move || study.dictionary_overlay_prop())
         .prop("drawing", move || annotate.drawing_prop())
         .prop("pen", move || annotate.pen_prop())
         .prop("eraser", move || annotate.eraser_prop())

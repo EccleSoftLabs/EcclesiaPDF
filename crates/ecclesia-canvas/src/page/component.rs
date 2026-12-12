@@ -59,6 +59,7 @@ impl<H: Host> PageCanvas<H> {
         let text = value.and_then(JsonValue::as_str);
         match name {
             "readingRuler" => self.set_ruler_style(value.map_or_else(Style::default, ruler_style)),
+            "dictionaryOverlay" => self.set_dict_overlay(value),
             "focusScope" => self.set_focus_scope(text.and_then(Scope::parse).unwrap_or_default()),
             "autoScrollSpeed" => {
                 if let Some(speed) = value.and_then(JsonValue::as_f64) {

@@ -26,8 +26,8 @@ use nsh_core::prelude::*;
 use super::StudyState;
 use super::dict_settings::{
     DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle, DictionaryTypography, WordWiseDensity,
-    disabled_pack_ids, resolved_bookmarks_file, resolved_download_dir, show_relations_upfront,
-    toggle_pack_enabled,
+    color_coding_enabled, disabled_pack_ids, resolved_bookmarks_file, resolved_download_dir,
+    show_relations_upfront, toggle_pack_enabled,
 };
 use crate::bookmarks::field;
 use crate::editing::show_message;
@@ -65,6 +65,336 @@ enum PillTone {
     Primary,
     Destructive,
     Link,
+    Synonym,
+    Antonym,
+    Related,
+    /// LingQ 1-5 word mastery level (`1..=5`, `active`).
+    Mastery(u8, bool),
+}
+
+fn adaptive(light: u32, dark: u32) -> AdaptiveColor {
+    AdaptiveColor::new(rgb(light), rgb(dark))
+}
+
+/// Returns `(background, border, foreground)` for a LingQ 1-5 mastery pill.
+fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, AdaptiveColor) {
+    match (level, active) {
+        (1, true) => (
+            adaptive(0x0284C7, 0x0284C7),
+            adaptive(0x0369A1, 0x38BDF8),
+            adaptive(0xFFFFFF, 0xFFFFFF),
+        ),
+        (1, false) => (
+            adaptive(0xE0F2FE, 0x0C4A6E),
+            adaptive(0x7DD3FC, 0x0284C7),
+            adaptive(0x0369A1, 0xBAE6FD),
+        ),
+        (2, true) => (
+            adaptive(0xD97706, 0xD97706),
+            adaptive(0xB45309, 0xFBBF24),
+            adaptive(0xFFFFFF, 0xFFFFFF),
+        ),
+        (2, false) => (
+            adaptive(0xFEF3C7, 0x78350F),
+            adaptive(0xFCD34D, 0xD97706),
+            adaptive(0xB45309, 0xFDE68A),
+        ),
+        (3, true) => (
+            adaptive(0xCA8A04, 0xCA8A04),
+            adaptive(0xA16207, 0xFACC15),
+            adaptive(0xFFFFFF, 0xFFFFFF),
+        ),
+        (3, false) => (
+            adaptive(0xFEF9C3, 0x713F12),
+            adaptive(0xFDE047, 0xCA8A04),
+            adaptive(0xA16207, 0xFEF08A),
+        ),
+        (4, true) => (
+            adaptive(0x059669, 0x059669),
+            adaptive(0x047857, 0x34D399),
+            adaptive(0xFFFFFF, 0xFFFFFF),
+        ),
+        (4, false) => (
+            adaptive(0xD1FAE5, 0x064E3B),
+            adaptive(0x6EE7B7, 0x059669),
+            adaptive(0x047857, 0xA7F3D0),
+        ),
+        (_, true) => (
+            adaptive(0x0F766E, 0x0D9488),
+            adaptive(0x115E59, 0x2DD4BF),
+            adaptive(0xFFFFFF, 0xFFFFFF),
+        ),
+        (_, false) => (
+            adaptive(0xF0FDFA, 0x134E4A),
+            adaptive(0x99F6E4, 0x0D9488),
+            adaptive(0x115E59, 0xCCFBF1),
+        ),
+    }
+}
+
+/// Returns `(background, foreground)` for a semantic Part-of-Speech badge.
+fn pos_badge_colors(pos: &str) -> (AdaptiveColor, AdaptiveColor) {
+    let low = pos.trim().to_ascii_lowercase();
+    if low.starts_with("noun") || low == "n" || low == "n." {
+        (
+            adaptive(0xDBEAFE, 0x1E3A8A),
+            adaptive(0x1D4ED8, 0xBFDBFE),
+        )
+    } else if low.starts_with("verb") || low == "v" || low == "v." {
+        (
+            adaptive(0xF3E8FF, 0x4C1D95),
+            adaptive(0x7E22CE, 0xDDD6FE),
+        )
+    } else if low.starts_with("adj") {
+        (
+            adaptive(0xFEF3C7, 0x78350F),
+            adaptive(0xB45309, 0xFDE68A),
+        )
+    } else if low.starts_with("adv") {
+        (
+            adaptive(0xCCFBF1, 0x134E4A),
+            adaptive(0x0F766E, 0x99F6E4),
+        )
+    } else {
+        (
+            adaptive(0xF1F5F9, 0x1E293B),
+            adaptive(0x475569, 0xCBD5E1),
+        )
+    }
+}
+
+/// Semantic highlight category for clickable inline words inside definitions and examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineHighlight {
+    None,
+    Synonym,
+    Antonym,
+    Related,
+    Mastery(u8),
+    Notable,
+}
+
+fn is_common_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "about"
+            | "above"
+            | "after"
+            | "again"
+            | "against"
+            | "being"
+            | "below"
+            | "between"
+            | "could"
+            | "during"
+            | "every"
+            | "first"
+            | "found"
+            | "great"
+            | "having"
+            | "however"
+            | "other"
+            | "should"
+            | "since"
+            | "small"
+            | "still"
+            | "their"
+            | "there"
+            | "these"
+            | "thing"
+            | "think"
+            | "those"
+            | "three"
+            | "through"
+            | "under"
+            | "using"
+            | "where"
+            | "which"
+            | "while"
+            | "within"
+            | "without"
+            | "would"
+    )
+}
+
+fn clean_lookup_token(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
+        .to_owned()
+}
+
+/// Context used to color-code clickable words inside definitions and examples.
+struct InlineColorCtx {
+    headword_low: String,
+    synonyms: HashSet<String>,
+    antonyms: HashSet<String>,
+    related: HashSet<String>,
+    mastery: std::collections::HashMap<String, u8>,
+}
+
+impl InlineColorCtx {
+    fn from_entry(agg: &AggregatedEntry, bookmarks: &DictionaryBookmarkStore) -> Self {
+        let synonyms = agg
+            .synonyms
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let antonyms = agg
+            .antonyms
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let related = agg
+            .related
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let mastery = bookmarks
+            .familiarity_entries()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        Self {
+            headword_low: agg.headword.to_ascii_lowercase(),
+            synonyms,
+            antonyms,
+            related,
+            mastery,
+        }
+    }
+
+    fn classify(&self, cleaned: &str) -> InlineHighlight {
+        if cleaned.len() < 3 {
+            return InlineHighlight::None;
+        }
+        let low = cleaned.to_ascii_lowercase();
+        if low == self.headword_low {
+            return InlineHighlight::None;
+        }
+        if let Some(&lvl) = self.mastery.get(&low)
+            && (1..=4).contains(&lvl)
+        {
+            return InlineHighlight::Mastery(lvl);
+        }
+        if self.synonyms.contains(&low) {
+            return InlineHighlight::Synonym;
+        }
+        if self.antonyms.contains(&low) {
+            return InlineHighlight::Antonym;
+        }
+        if self.related.contains(&low) {
+            return InlineHighlight::Related;
+        }
+        if cleaned.len() >= 7
+            && cleaned.chars().all(|c| c.is_ascii_alphabetic())
+            && !is_common_stopword(&low)
+        {
+            return InlineHighlight::Notable;
+        }
+        InlineHighlight::None
+    }
+}
+
+/// Renders a definition or example sentence with clickable color-coded inline words when
+/// `color_coding` is enabled, or standard fluent text when disabled or very long.
+fn interactive_prose(
+    content: &str,
+    typo: &DictionaryTypography,
+    size_px: f32,
+    italic: bool,
+    color_coding: bool,
+    ctx: &InlineColorCtx,
+    on_lookup: impl Fn(String) + Copy + 'static,
+) -> View {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    if !color_coding || words.is_empty() || words.len() > 65 {
+        let mut el = styled_text(content.to_owned(), typo, size_px);
+        if italic {
+            el = el.italic().text_color(move || theme().muted_foreground);
+        } else {
+            el = el.text_color(move || theme().foreground);
+        }
+        return view().child(el);
+    }
+
+    let has_any_highlight = words
+        .iter()
+        .any(|raw| ctx.classify(&clean_lookup_token(raw)) != InlineHighlight::None);
+    if !has_any_highlight {
+        let mut el = styled_text(content.to_owned(), typo, size_px);
+        if italic {
+            el = el.italic().text_color(move || theme().muted_foreground);
+        } else {
+            el = el.text_color(move || theme().foreground);
+        }
+        return view().child(el);
+    }
+
+    let mut flow = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(4.0))
+        .gap_y(px(2.0));
+    let mut highlight_budget = 14_usize;
+
+    for raw in words {
+        let cleaned = clean_lookup_token(raw);
+        let kind = if highlight_budget > 0 {
+            ctx.classify(&cleaned)
+        } else {
+            InlineHighlight::None
+        };
+        if kind != InlineHighlight::None {
+            highlight_budget = highlight_budget.saturating_sub(1);
+            let (bg_col, fg_col) = match kind {
+                InlineHighlight::Synonym => (
+                    adaptive(0xECFDF5, 0x064E3B),
+                    adaptive(0x047857, 0xA7F3D0),
+                ),
+                InlineHighlight::Antonym => (
+                    adaptive(0xFFF1F2, 0x4C0519),
+                    adaptive(0xBE123C, 0xFECDD3),
+                ),
+                InlineHighlight::Related => (
+                    adaptive(0xEEF2FF, 0x312E81),
+                    adaptive(0x4338CA, 0xE0E7FF),
+                ),
+                InlineHighlight::Mastery(lvl) => {
+                    let (bg, _, fg) = mastery_palette(lvl, false);
+                    (bg, fg)
+                }
+                InlineHighlight::Notable => (
+                    adaptive(0xF0F9FF, 0x0F2942),
+                    adaptive(0x0369A1, 0x7DD3FC),
+                ),
+                InlineHighlight::None => unreachable!(),
+            };
+            let lookup_term = cleaned;
+            let mut word_el = styled_text(raw.to_owned(), typo, size_px)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg_col);
+            if italic {
+                word_el = word_el.italic();
+            }
+            flow = flow.child(
+                button()
+                    .on_press(move || on_lookup(lookup_term.clone()))
+                    .px(px(3.5))
+                    .py(px(0.5))
+                    .rounded(px(4.0))
+                    .bg(bg_col)
+                    .child(word_el),
+            );
+        } else {
+            let mut plain = styled_text(raw.to_owned(), typo, size_px);
+            if italic {
+                plain = plain.italic().text_color(move || theme().muted_foreground);
+            } else {
+                plain = plain.text_color(move || theme().foreground);
+            }
+            flow = flow.child(plain);
+        }
+    }
+    flow
 }
 
 /// Extracted multi-dictionary summary aggregated across all returned [`OfflineMeaning`] records.
@@ -200,11 +530,31 @@ fn pill_button(
             .border_color(move || theme().border)
             .bg(move || theme().background),
         PillTone::Link => b,
+        PillTone::Synonym => b
+            .border_1()
+            .border_color(adaptive(0xA7F3D0, 0x10B981))
+            .bg(adaptive(0xECFDF5, 0x064E3B)),
+        PillTone::Antonym => b
+            .border_1()
+            .border_color(adaptive(0xFECDD3, 0xF43F5E))
+            .bg(adaptive(0xFFF1F2, 0x4C0519)),
+        PillTone::Related => b
+            .border_1()
+            .border_color(adaptive(0xC7D2FE, 0x818CF8))
+            .bg(adaptive(0xEEF2FF, 0x312E81)),
+        PillTone::Mastery(lvl, active) => {
+            let (bg, border, _) = mastery_palette(lvl, active);
+            b.border_1().border_color(border).bg(bg)
+        }
     };
+    let bold_weight = matches!(
+        tone,
+        PillTone::Primary | PillTone::Link | PillTone::Mastery(_, true)
+    );
     b.child(
         text(label)
             .text_size(px(size_px))
-            .font_weight(if tone == PillTone::Primary || tone == PillTone::Link {
+            .font_weight(if bold_weight {
                 FontWeight::SEMIBOLD
             } else {
                 FontWeight::MEDIUM
@@ -214,6 +564,10 @@ fn pill_button(
                 PillTone::Outline => theme().foreground,
                 PillTone::Destructive => theme().destructive,
                 PillTone::Link => theme().primary,
+                PillTone::Synonym => adaptive(0x047857, 0xA7F3D0),
+                PillTone::Antonym => adaptive(0xBE123C, 0xFECDD3),
+                PillTone::Related => adaptive(0x4338CA, 0xE0E7FF),
+                PillTone::Mastery(lvl, active) => mastery_palette(lvl, active).2,
             }),
     )
 }
@@ -312,6 +666,7 @@ pub(crate) fn dictionary_studio_content(
             status_note.set(format!("Could not save bookmarks: {err}"));
         }
         bm_rev.update(|n| *n += 1);
+        state.dict_overlay_rev.update(|n| *n += 1);
     };
 
     let toggle_bookmark_for = move |entry: AggregatedEntry| {
@@ -460,6 +815,7 @@ pub(crate) fn dictionary_studio_content(
         let style = live.read(|s| DictionaryStyle::from_setting(s.text(DICTIONARY_STYLE)));
         let typo = live.read(DictionaryTypography::from_settings);
         let show_rel = live.read(show_relations_upfront);
+        let color_coding = live.read(color_coding_enabled);
         let ww = live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
         let download_dir = live.read(resolved_download_dir);
         let disabled = live.read(disabled_pack_ids);
@@ -468,6 +824,9 @@ pub(crate) fn dictionary_studio_content(
         let cur_query = query.get();
         let list = results.get();
         let agg = AggregatedEntry::from_meanings(&cur_query, list);
+        let inline_ctx = state
+            .dict_bookmarks
+            .with(|store| InlineColorCtx::from_entry(&agg, store));
         let elapsed = lookup_us.get();
         let saved_count = state.dict_bookmarks.with(|s| s.len());
         let is_saved = !agg.headword.is_empty()
@@ -729,7 +1088,11 @@ pub(crate) fn dictionary_studio_content(
                                         bm.headword, bm.part_of_speech, bm.familiarity
                                     ),
                                     typo.font_size,
-                                    PillTone::Link,
+                                    if color_coding {
+                                        PillTone::Mastery(bm.familiarity, false)
+                                    } else {
+                                        PillTone::Link
+                                    },
                                     move || {
                                         active_tab.set(DictTab::Meanings);
                                         run_lookup(hw_open.clone(), true);
@@ -961,19 +1324,25 @@ pub(crate) fn dictionary_studio_content(
                             text("Synonyms:")
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().primary),
+                                .text_color(move || {
+                                    if color_coding {
+                                        adaptive(0x047857, 0x34D399)
+                                    } else {
+                                        theme().primary
+                                    }
+                                }),
                         ),
                         |r, w| {
                             let w_click = w.clone();
-                            r.child(pill_button(
-                                w.clone(),
-                                typo.meta_size(),
-                                PillTone::Outline,
-                                move || {
-                                    active_tab.set(DictTab::Meanings);
-                                    run_lookup(w_click.clone(), true);
-                                },
-                            ))
+                            let tone = if color_coding {
+                                PillTone::Synonym
+                            } else {
+                                PillTone::Outline
+                            };
+                            r.child(pill_button(w.clone(), typo.meta_size(), tone, move || {
+                                active_tab.set(DictTab::Meanings);
+                                run_lookup(w_click.clone(), true);
+                            }))
                         },
                     );
                     box_el = box_el.child(row);
@@ -984,19 +1353,25 @@ pub(crate) fn dictionary_studio_content(
                             text("Antonyms:")
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().destructive),
+                                .text_color(move || {
+                                    if color_coding {
+                                        adaptive(0xBE123C, 0xFB7185)
+                                    } else {
+                                        theme().destructive
+                                    }
+                                }),
                         ),
                         |r, w| {
                             let w_click = w.clone();
-                            r.child(pill_button(
-                                w.clone(),
-                                typo.meta_size(),
-                                PillTone::Destructive,
-                                move || {
-                                    active_tab.set(DictTab::Meanings);
-                                    run_lookup(w_click.clone(), true);
-                                },
-                            ))
+                            let tone = if color_coding {
+                                PillTone::Antonym
+                            } else {
+                                PillTone::Destructive
+                            };
+                            r.child(pill_button(w.clone(), typo.meta_size(), tone, move || {
+                                active_tab.set(DictTab::Meanings);
+                                run_lookup(w_click.clone(), true);
+                            }))
                         },
                     );
                     box_el = box_el.child(row);
@@ -1007,19 +1382,25 @@ pub(crate) fn dictionary_studio_content(
                             text("Related:")
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().muted_foreground),
+                                .text_color(move || {
+                                    if color_coding {
+                                        adaptive(0x4338CA, 0x818CF8)
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
                         ),
                         |r, w| {
                             let w_click = w.clone();
-                            r.child(pill_button(
-                                w.clone(),
-                                typo.meta_size(),
-                                PillTone::Outline,
-                                move || {
-                                    active_tab.set(DictTab::Meanings);
-                                    run_lookup(w_click.clone(), true);
-                                },
-                            ))
+                            let tone = if color_coding {
+                                PillTone::Related
+                            } else {
+                                PillTone::Outline
+                            };
+                            r.child(pill_button(w.clone(), typo.meta_size(), tone, move || {
+                                active_tab.set(DictTab::Meanings);
+                                run_lookup(w_click.clone(), true);
+                            }))
                         },
                     );
                     box_el = box_el.child(row);
@@ -1129,7 +1510,9 @@ pub(crate) fn dictionary_studio_content(
                         4 => "4 Familiar",
                         _ => "5 Known",
                     };
-                    let tone = if cur_level == lvl {
+                    let tone = if color_coding {
+                        PillTone::Mastery(lvl, cur_level == lvl)
+                    } else if cur_level == lvl {
                         PillTone::Primary
                     } else {
                         PillTone::Outline
@@ -1154,39 +1537,82 @@ pub(crate) fn dictionary_studio_content(
                         .text_color(move || theme().muted_foreground),
                 );
             }
+            let click_word = move |word: String| {
+                active_tab.set(DictTab::Meanings);
+                run_lookup(word, true);
+            };
             meanings.iter().enumerate().fold(view().gap_2(), |col, (i, m)| {
+                let pos_header = if color_coding {
+                    let (pos_bg, pos_fg) = pos_badge_colors(&m.part_of_speech);
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(format!("{}.", i + 1))
+                                .text_size(px(typo.meta_size()))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            view()
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded(px(99.0))
+                                .bg(pos_bg)
+                                .child(
+                                    text(m.part_of_speech.clone())
+                                        .text_size(px((typo.meta_size() - 1.0).max(10.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pos_fg),
+                                ),
+                        )
+                } else {
+                    view().child(
+                        text(format!("{}. {}", i + 1, m.part_of_speech))
+                            .text_size(px(typo.meta_size()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().primary),
+                    )
+                };
                 let mut item = view()
                     .p(px(10.0))
                     .rounded(px(7.0))
                     .border_1()
                     .border_color(move || theme().border)
-                    .gap_1()
+                    .gap(px(5.0))
                     .child(
                         view()
                             .flex_row()
+                            .items_center()
                             .justify_between()
-                            .child(
-                                text(format!("{}. {}", i + 1, m.part_of_speech))
-                                    .text_size(px(typo.meta_size()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().primary),
-                            )
+                            .child(pos_header)
                             .child(
                                 text(m.dictionary.clone())
                                     .text_size(px(11.0))
                                     .text_color(move || theme().muted_foreground),
                             ),
                     )
-                    .child(
-                        styled_text(m.definition.clone(), typo, typo.font_size)
-                            .text_color(move || theme().foreground),
-                    );
+                    .child(interactive_prose(
+                        &m.definition,
+                        typo,
+                        typo.font_size,
+                        false,
+                        color_coding,
+                        &inline_ctx,
+                        click_word,
+                    ));
                 if !m.example.trim().is_empty() {
-                    item = item.child(
-                        styled_text(format!("\"{}\"", m.example.trim()), typo, typo.meta_size())
-                            .italic()
-                            .text_color(move || theme().muted_foreground),
-                    );
+                    let quote = format!("\"{}\"", m.example.trim());
+                    item = item.child(interactive_prose(
+                        &quote,
+                        typo,
+                        typo.meta_size(),
+                        true,
+                        color_coding,
+                        &inline_ctx,
+                        click_word,
+                    ));
                 }
                 col.child(item)
             })
@@ -1277,11 +1703,24 @@ pub(crate) fn dictionary_studio_content(
                             .px_2()
                             .py(px(2.0))
                             .rounded(px(99.0))
-                            .bg(move || theme().accent)
+                            .bg(move || {
+                                if color_coding && ww != WordWiseDensity::Off {
+                                    adaptive(0xFEF3C7, 0x78350F)
+                                } else {
+                                    theme().accent
+                                }
+                            })
                             .child(
                                 text(ww_label)
                                     .text_size(px(10.5))
-                                    .text_color(move || theme().accent_foreground),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if color_coding && ww != WordWiseDensity::Off {
+                                            adaptive(0xB45309, 0xFDE68A)
+                                        } else {
+                                            theme().accent_foreground
+                                        }
+                                    }),
                             ),
                     );
 
@@ -1432,11 +1871,24 @@ pub(crate) fn dictionary_studio_content(
                             .px_2()
                             .py(px(2.0))
                             .rounded(px(99.0))
-                            .bg(move || theme().accent)
+                            .bg(move || {
+                                if color_coding && ww != WordWiseDensity::Off {
+                                    adaptive(0xFEF3C7, 0x78350F)
+                                } else {
+                                    theme().accent
+                                }
+                            })
                             .child(
                                 text(ww_label)
                                     .text_size(px(10.5))
-                                    .text_color(move || theme().accent_foreground),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if color_coding && ww != WordWiseDensity::Off {
+                                            adaptive(0xB45309, 0xFDE68A)
+                                        } else {
+                                            theme().accent_foreground
+                                        }
+                                    }),
                             ),
                     );
 
@@ -1478,10 +1930,15 @@ pub(crate) fn dictionary_studio_content(
                     ),
                     |col, bm| {
                         let hw = bm.headword.clone();
+                        let tone = if color_coding {
+                            PillTone::Mastery(bm.familiarity, false)
+                        } else {
+                            PillTone::Outline
+                        };
                         col.child(pill_button(
                             format!("{}  [{}/5]", bm.headword, bm.familiarity),
                             11.5,
-                            PillTone::Outline,
+                            tone,
                             move || run_lookup(hw.clone(), true),
                         ))
                     },

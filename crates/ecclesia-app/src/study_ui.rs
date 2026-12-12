@@ -147,6 +147,8 @@ pub(crate) struct StudyState {
     review_open: Signal<bool>,
     dict_open: Signal<bool>,
     dict_detached: Stored<Option<WindowRef>>,
+    pub(crate) dict_overlay_rev: Signal<u64>,
+    dict_bookmarks_loaded: Stored<bool>,
     vocab_open: Signal<bool>,
     export_open: Signal<bool>,
     stats_open: Signal<bool>,
@@ -182,6 +184,8 @@ impl StudyState {
             review_open: signal(false),
             dict_open: signal(false),
             dict_detached: stored(None),
+            dict_overlay_rev: signal(0),
+            dict_bookmarks_loaded: stored(false),
             vocab_open: signal(false),
             export_open: signal(false),
             stats_open: signal(false),
@@ -277,6 +281,58 @@ impl StudyState {
     pub(crate) fn open_review(self) {
         self.review_open.set(true);
     }
+    pub(crate) fn ensure_dict_bookmarks_loaded(self) {
+        if self.dict_bookmarks_loaded.with(|loaded| {
+            let was = *loaded;
+            *loaded = true;
+            was
+        }) {
+            return;
+        }
+        let path = self.live.read(dict_settings::resolved_bookmarks_file);
+        if let Ok(loaded) = DictionaryBookmarkStore::load_from_file(&path) {
+            self.dict_bookmarks.with(|slot| *slot = loaded);
+        }
+    }
+
+    /// Reactive JSON payload driving live PDF page LingQ 1-5 word mastery highlights and Word Wise glosses.
+    pub(crate) fn dictionary_overlay_prop(self) -> nsh_core::JsonValue {
+        let _ = self.dict_overlay_rev.get();
+        self.ensure_dict_bookmarks_loaded();
+        let highlights = self.live.read(dict_settings::pdf_highlights_enabled);
+        let word_wise = self.live.read(|s| {
+            dict_settings::WordWiseDensity::from_setting(s.text(dict_settings::DICTIONARY_WORD_WISE))
+        });
+        if !highlights && word_wise == dict_settings::WordWiseDensity::Off {
+            return nsh_core::JsonValue::Null;
+        }
+        let entries: Vec<nsh_core::JsonValue> = self.dict_bookmarks.with(|store| {
+            let mut by_key: std::collections::BTreeMap<String, (u8, String)> =
+                std::collections::BTreeMap::new();
+            for (k, lvl) in store.familiarity_entries() {
+                by_key.insert(k.to_owned(), (lvl, String::new()));
+            }
+            for bm in store.list_recent() {
+                by_key.insert(bm.key.clone(), (bm.familiarity, bm.definition.clone()));
+            }
+            by_key
+                .into_iter()
+                .map(|(key, (level, gloss))| {
+                    serde_json::json!({
+                        "key": key,
+                        "level": level,
+                        "gloss": gloss,
+                    })
+                })
+                .collect()
+        });
+        serde_json::json!({
+            "highlightsEnabled": highlights,
+            "wordWise": word_wise.overlay_token(),
+            "entries": entries,
+        })
+    }
+
     pub(crate) fn open_dictionary(self) {
         self.ensure_vocabulary_loaded();
         if let Some(existing) = self.dict_detached.get() {

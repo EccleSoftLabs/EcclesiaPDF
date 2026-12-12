@@ -30,6 +30,12 @@ pub(crate) const DICTIONARY_WORD_WISE: &str = "dictionary_word_wise";
 /// `settings.toml` key controlling whether Synonyms/Antonyms/Related show above the fold.
 pub(crate) const DICTIONARY_SHOW_RELATIONS: &str = "dictionary_show_relations";
 
+/// `settings.toml` key enabling rich semantic color coding inside the Dictionary window.
+pub(crate) const DICTIONARY_COLOR_CODING: &str = "dictionary_color_coding";
+
+/// `settings.toml` key enabling live LingQ 1-5 word mastery highlights on the PDF page canvas.
+pub(crate) const DICTIONARY_PDF_HIGHLIGHTS: &str = "dictionary_pdf_highlights";
+
 /// `settings.toml` key holding comma-separated `.edp` pack IDs disabled by the user.
 pub(crate) const DICTIONARY_DISABLED_PACKS: &str = "dictionary_disabled_packs";
 
@@ -132,6 +138,17 @@ impl WordWiseDensity {
             Self::RareC2 => None,
             Self::AcademicC1 => Some("academic_c1"),
             Self::All => Some("all"),
+        }
+    }
+
+    /// Wire token sent to the PDF page canvas `dictionaryOverlay` prop.
+    #[must_use]
+    pub(crate) const fn overlay_token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::RareC2 => "rare_c2",
+            Self::AcademicC1 => "academic_c1",
+            Self::All => "all",
         }
     }
 }
@@ -245,6 +262,22 @@ pub(crate) fn resolved_bookmarks_file(s: &Settings) -> PathBuf {
 #[must_use]
 pub(crate) fn show_relations_upfront(s: &Settings) -> bool {
     s.value(DICTIONARY_SHOW_RELATIONS)
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Returns whether rich semantic color coding is enabled inside the Dictionary window (default `true`).
+#[must_use]
+pub(crate) fn color_coding_enabled(s: &Settings) -> bool {
+    s.value(DICTIONARY_COLOR_CODING)
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Returns whether live LingQ 1-5 word mastery highlights are enabled on the PDF canvas (default `true`).
+#[must_use]
+pub(crate) fn pdf_highlights_enabled(s: &Settings) -> bool {
+    s.value(DICTIONARY_PDF_HIGHLIGHTS)
         .and_then(toml::Value::as_bool)
         .unwrap_or(true)
 }
