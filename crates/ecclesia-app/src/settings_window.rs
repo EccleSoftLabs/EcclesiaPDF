@@ -3943,44 +3943,193 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 )),
         );
 
-    let installed_packs_ctrl = dynamic(move || {
-        let _ = pack_rev.get();
-        let dir = live.read(resolved_download_dir);
-        let disabled = live.read(disabled_pack_ids);
-        let packs = scan_edp_directory(&dir);
-        if packs.is_empty() {
-            return view().max_w(px(340.0)).child(
-                text(move || t!("settings.dict_no_packs"))
-                    .text_size(px(11.5))
-                    .text_color(move || theme().muted_foreground),
-            );
-        }
-        packs.into_iter().fold(view().gap_1().w(px(340.0)), |col, info| {
-            let pid = info.id.clone();
-            let pid_check = info.id.clone();
-            let enabled_now = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&pid_check));
-            let label = format!(
-                "{} ({}, {} entries)",
-                info.title,
-                format_size(info.file_bytes),
-                info.entry_count
-            );
-            col.child(
+    let packs_expanded = signal(false);
+    let installed_packs_block = view()
+        .border_t_1()
+        .border_t_color(move || theme().border)
+        .px(px(16.0))
+        .py(px(12.0))
+        .gap(px(10.0))
+        .child(dynamic(move || {
+            let _ = pack_rev.get();
+            let dir = live.read(resolved_download_dir);
+            let disabled = live.read(disabled_pack_ids);
+            let packs = scan_edp_directory(&dir);
+            let total_count = packs.len();
+            let active_count = packs
+                .iter()
+                .filter(|p| !disabled.iter().any(|d| d.eq_ignore_ascii_case(&p.id)))
+                .count();
+            let total_bytes: u64 = packs.iter().map(|p| p.file_bytes).sum();
+            let expanded = packs_expanded.get();
+
+            let all_ids: Vec<String> = packs.iter().map(|p| p.id.clone()).collect();
+            let all_ids_off = all_ids.clone();
+
+            let summary = if total_count == 0 {
+                t!("settings.dict_installed_packs_hint")
+            } else {
+                format!(
+                    "{active_count}/{total_count} active  ({})",
+                    format_size(total_bytes)
+                )
+            };
+
+            let header = view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(move || t!("settings.dict_installed_packs"))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(summary)
+                                .text_size(px(12.5))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    live.change(|s| {
+                                        s.set_text(
+                                            crate::study_ui::dict_settings::DICTIONARY_DISABLED_PACKS,
+                                            None,
+                                        );
+                                    });
+                                    pack_rev.update(|n| *n += 1);
+                                })
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    text("All on")
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let joined = all_ids_off.join(",");
+                                    live.change(|s| {
+                                        s.set_text(
+                                            crate::study_ui::dict_settings::DICTIONARY_DISABLED_PACKS,
+                                            (!joined.is_empty()).then_some(joined.as_str()),
+                                        );
+                                    });
+                                    pack_rev.update(|n| *n += 1);
+                                })
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    text("All off")
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || packs_expanded.update(|v| *v = !*v))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().secondary)
+                                .child(
+                                    text(if expanded { "Hide" } else { "Show" })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                ),
+                        ),
+                );
+
+            if !expanded {
+                return view().child(header);
+            }
+            if packs.is_empty() {
+                return view().gap(px(8.0)).child(header).child(
+                    text(move || t!("settings.dict_no_packs"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+
+            let format_entries = |n: u64| -> String {
+                if n >= 1_000_000 {
+                    format!("{:.2}M", n as f64 / 1_000_000.0)
+                } else if n >= 1_000 {
+                    format!("{:.1}K", n as f64 / 1_000.0)
+                } else {
+                    n.to_string()
+                }
+            };
+
+            let make_cell = |info: ecclesia_features::dictionary::InstalledEdpInfo| -> View {
+                let pid = info.id.clone();
+                let enabled_now = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&info.id));
+                let meta = format!(
+                    "{} | {}",
+                    format_size(info.file_bytes),
+                    format_entries(info.entry_count)
+                );
                 view()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(move || theme().border)
+                    .bg(move || theme().background)
                     .child(
-                        text(label)
+                        view()
                             .flex_1()
-                            .text_size(px(11.5))
-                            .text_color(move || theme().foreground),
+                            .min_w(px(0.0))
+                            .child(
+                                text(info.title)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if enabled_now {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            )
+                            .child(
+                                text(meta)
+                                    .text_size(px(10.5))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
                     )
                     .child(
                         button()
@@ -3988,7 +4137,7 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                                 live.change(|s| toggle_pack_enabled(s, &pid));
                                 pack_rev.update(|n| *n += 1);
                             })
-                            .px_2()
+                            .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .border_1()
@@ -4002,7 +4151,7 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                             })
                             .child(
                                 text(if enabled_now { "On" } else { "Off" })
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(move || {
                                         if enabled_now {
                                             theme().primary_foreground
@@ -4011,27 +4160,55 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                                         }
                                     }),
                             ),
+                    )
+            };
+
+            let mut grid = view().gap(px(6.0));
+            let mut iter = packs.into_iter();
+            while let Some(left) = iter.next() {
+                let mut pair = view()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(8.0))
+                    .child(make_cell(left));
+                if let Some(right) = iter.next() {
+                    pair = pair.child(make_cell(right));
+                } else {
+                    pair = pair.child(view().flex_1());
+                }
+                grid = grid.child(pair);
+            }
+
+            view()
+                .gap(px(8.0))
+                .child(header)
+                .child(crate::scroll_bar::popup_scroll(grid).max_h(px(240.0)))
+        }));
+
+    let storage_card = {
+        let card_matches = query.is_none()
+            || query.is_some_and(|q| {
+                matches_query(&t!("settings.dict.group_storage"), q)
+                    || matches_query(&t!("settings.dict_download_dir"), q)
+                    || matches_query(&t!("settings.dict_download_dir_hint"), q)
+                    || matches_query(&t!("settings.dict_installed_packs"), q)
+                    || matches_query(&t!("settings.dict_installed_packs_hint"), q)
+            });
+        card_matches.then(|| {
+            settings_card(
+                "settings.dict.group_storage",
+                vec![
+                    card_row(
+                        RowDivider::First,
+                        "settings.dict_download_dir",
+                        "settings.dict_download_dir_hint",
+                        download_dir_ctrl,
                     ),
+                    installed_packs_block,
+                ],
             )
         })
-    });
-
-    let storage_card = card_from_rows(
-        "settings.dict.group_storage",
-        query,
-        vec![
-            RowItem::new(
-                "settings.dict_download_dir",
-                "settings.dict_download_dir_hint",
-                download_dir_ctrl,
-            ),
-            RowItem::new(
-                "settings.dict_installed_packs",
-                "settings.dict_installed_packs_hint",
-                installed_packs_ctrl,
-            ),
-        ],
-    );
+    };
 
     let bookmarks_dir_ctrl = view()
         .gap_2()

@@ -41,7 +41,10 @@ use ecclesia_platform::speech::{SpeechError, SpeechEvent, SpeechSynth, VoiceInfo
 use ecclesia_store::study::{self, DeckRecord, StudyGoalsRecord};
 use ecclesia_text::PageText;
 use nsh_base::{input, theme};
+use nsh_core::desktop::WindowKind;
+use nsh_core::element::desktop::{OpenChange, WindowRef, open_window};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use crate::annotate::AnnotateState;
@@ -143,6 +146,7 @@ pub(crate) struct StudyState {
     cloze_open: Signal<bool>,
     review_open: Signal<bool>,
     dict_open: Signal<bool>,
+    dict_detached: Stored<Option<WindowRef>>,
     vocab_open: Signal<bool>,
     export_open: Signal<bool>,
     stats_open: Signal<bool>,
@@ -177,6 +181,7 @@ impl StudyState {
             cloze_open: signal(false),
             review_open: signal(false),
             dict_open: signal(false),
+            dict_detached: stored(None),
             vocab_open: signal(false),
             export_open: signal(false),
             stats_open: signal(false),
@@ -274,7 +279,64 @@ impl StudyState {
     }
     pub(crate) fn open_dictionary(self) {
         self.ensure_vocabulary_loaded();
-        self.dict_open.set(true);
+        if let Some(existing) = self.dict_detached.get() {
+            existing.focus();
+            return;
+        }
+        let live = self.live;
+        let win = nsh_core::element::desktop::window()
+            .id("dictionary")
+            .kind(WindowKind::Normal)
+            .title(move || t!("command.dictionary"))
+            .default_size(size(px(880.0), px(640.0)))
+            .restore_bounds(true)
+            .on_open_change(move |event: &OpenChange| {
+                if event.open {
+                    crate::app_icon::apply_current_window_icon(live);
+                } else {
+                    let _ = self.dict_detached.try_with(|slot| *slot = None);
+                }
+            })
+            .content(move || {
+                spawn(async move {
+                    next_frame().await;
+                    crate::app_icon::apply_current_window_icon(live);
+                });
+                let close = move || self.close_dictionary();
+                let in_fields = KeyOptions {
+                    when: When::Always,
+                    ..KeyOptions::default()
+                };
+                on_key_with("escape", in_fields, move |_| close());
+                view()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .direction(move || live.read(crate::l10n::direction))
+                    .bg(move || theme().popover)
+                    .child(dictionary_view::dictionary_studio_content(
+                        self,
+                        close,
+                        dictionary_view::DictionaryHost::StandaloneWindow,
+                    ))
+            });
+
+        match open_window(win) {
+            Some(window_ref) => {
+                let _ = self.dict_detached.replace(Some(window_ref));
+                self.dict_open.set(false);
+            }
+            None => {
+                self.dict_open.set(true);
+            }
+        }
+    }
+
+    pub(crate) fn close_dictionary(self) {
+        if let Some(win) = self.dict_detached.try_with(Option::take).flatten() {
+            win.close();
+        }
+        self.dict_open.set(false);
     }
     pub(crate) fn open_vocabulary(self) {
         self.ensure_vocabulary_loaded();

@@ -35,8 +35,17 @@ use crate::library;
 use crate::list_dialog::{card, list_dialog};
 use crate::packs::format_size;
 use crate::settings_window::{segment_of, segmented};
-use crate::shell::app_menu::{ChromeIcon, chrome_icon};
+use crate::shell::app_menu::{ChromeIcon, check_mark, chrome_icon};
 use crate::tabs::{Tone, action_button};
+
+/// Hosting mode for the Dictionary & Study Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictionaryHost {
+    /// Standalone resizable native OS window (movable beside the PDF, resizable from all angles).
+    StandaloneWindow,
+    /// Centered in-window modal fallback when multi-window hosting is unavailable (e.g. headless tests).
+    ModalFallback,
+}
 
 /// Active sub-tab inside Hybrid, Codex Marginalia, and Lumina Lens views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,9 +227,19 @@ fn speak_word(word: &str) {
     }
 }
 
-/// Full native Dictionary & Study Studio dialog supporting all 4 switchable designs.
+/// Modal fallback dialog wrapper for headless tests or platforms without multi-window hosting.
 pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
-    let close = move || state.dict_open.set(false);
+    let close = move || state.close_dictionary();
+    let content = dictionary_studio_content(state, close, DictionaryHost::ModalFallback);
+    list_dialog(t!("command.dictionary"), close, card(content))
+}
+
+/// Full native Dictionary & Study Studio content supporting all 4 switchable designs.
+pub(crate) fn dictionary_studio_content(
+    state: StudyState,
+    close: impl Fn() + Copy + 'static,
+    host: DictionaryHost,
+) -> View {
     let live = state.live;
 
     let query = signal(String::new());
@@ -517,6 +536,7 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
 
         let header = view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -1220,6 +1240,7 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
                 let tab = active_tab.get();
                 let tab_bar = view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1374,6 +1395,7 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
                 let tab = active_tab.get();
                 let tab_bar = view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -1465,38 +1487,93 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
                     },
                 );
 
-                let left_packs = installed_packs.iter().take(10).fold(
-                    view().gap_1().child(
+                let left_packs_list = installed_packs.iter().fold(view().gap_1(), |col, info| {
+                    let pid = info.id.clone();
+                    let on = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&info.id));
+                    let title = info.title.clone();
+                    let size_lbl = format_size(info.file_bytes);
+                    let tick_box = {
+                        let mut bx = view()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(move || {
+                                if on {
+                                    theme().primary
+                                } else {
+                                    theme().border
+                                }
+                            })
+                            .bg(move || {
+                                if on {
+                                    theme().primary
+                                } else {
+                                    theme().background
+                                }
+                            });
+                        if on {
+                            bx = bx.child(check_mark(10.0, move || theme().primary_foreground));
+                        }
+                        bx
+                    };
+                    col.child(
+                        button()
+                            .on_press(move || {
+                                live.change(|s| toggle_pack_enabled(s, &pid));
+                                let q = untracked(|| query.get());
+                                run_lookup(q, false);
+                            })
+                            .w_full()
+                            .px(px(7.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().background)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(tick_box)
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(title)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if on {
+                                                            theme().foreground
+                                                        } else {
+                                                            theme().muted_foreground
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text(size_lbl)
+                                                    .text_size(px(10.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
+                                    ),
+                            ),
+                    )
+                });
+                let left_packs = view()
+                    .gap_1()
+                    .child(
                         text(format!("Active EDP Packs ({})", installed_packs.len()))
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(move || theme().muted_foreground),
-                    ),
-                    |col, info| {
-                        let pid = info.id.clone();
-                        let on = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&info.id));
-                        let lbl = format!(
-                            "{} {} ({})",
-                            if on { "[x]" } else { "[ ]" },
-                            info.title,
-                            format_size(info.file_bytes)
-                        );
-                        col.child(pill_button(
-                            lbl,
-                            10.5,
-                            if on {
-                                PillTone::Outline
-                            } else {
-                                PillTone::Link
-                            },
-                            move || {
-                                live.change(|s| toggle_pack_enabled(s, &pid));
-                                let q = untracked(|| query.get());
-                                run_lookup(q, false);
-                            },
-                        ))
-                    },
-                );
+                    )
+                    .child(left_packs_list);
 
                 let left_pane = view()
                     .w(px(210.0))
@@ -1565,14 +1642,27 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
             )
         };
 
-        view()
-            .w(px(dialog_width))
-            .p_4()
-            .gap_3()
+        let scroll_area = match host {
+            DictionaryHost::StandaloneWindow => {
+                crate::scroll_bar::popup_scroll(main_content)
+                    .flex_1()
+                    .min_h(px(0.0))
+            }
+            DictionaryHost::ModalFallback => {
+                crate::scroll_bar::popup_scroll(main_content).max_h(px(460.0))
+            }
+        };
+
+        let container = match host {
+            DictionaryHost::StandaloneWindow => view().flex_1().w_full().h_full().p_4().gap_3(),
+            DictionaryHost::ModalFallback => view().w(px(dialog_width)).p_4().gap_3(),
+        };
+
+        container
             .child(header)
             .child(search_row)
             .child(trail_bar)
-            .child(crate::scroll_bar::popup_scroll(main_content).max_h(px(460.0)))
+            .child(scroll_area)
             .child(
                 view()
                     .flex_row()
@@ -1593,5 +1683,8 @@ pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
             )
     });
 
-    list_dialog(t!("command.dictionary"), close, card(view().child(body)))
+    match host {
+        DictionaryHost::StandaloneWindow => view().flex_1().w_full().h_full().child(body),
+        DictionaryHost::ModalFallback => view().child(body),
+    }
 }
