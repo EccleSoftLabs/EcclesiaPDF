@@ -220,6 +220,51 @@ pub enum Command {
         /// Control sub-action.
         action: ControlAction,
     },
+    /// Pack a dictionary corpus into an `EDP1` columnar wire archive (`dict-pack ...`).
+    DictPack {
+        /// Input dictionary file or directory.
+        input: PathBuf,
+        /// Source format (`auto|kaikki|wordnet|oewn|webster|gcide|century|moby|stardict|wmdict|wmvocab`).
+        format: String,
+        /// Output directory or wire file path.
+        output: PathBuf,
+        /// Stable pack identifier.
+        id: String,
+        /// Human-readable pack title.
+        title: String,
+        /// ISO language or bilingual pair code (default `"en"`).
+        language: String,
+        /// Licence attribution summary.
+        license: String,
+        /// Optional canonical attribution URL.
+        source_url: String,
+        /// Wire compression codec (`brotli|zstd|raw`, default `"brotli"`).
+        wire_codec: String,
+        /// Optional compression level override (Brotli `1..=11`, Zstd `1..=22`).
+        level: Option<u32>,
+        /// Optional prose pre-compression transform (`none|word-table`, default `"none"`).
+        transform: String,
+    },
+    /// Install an `EDP1` wire archive into a seekable `EDPS` `.edp` pack (`dict-install ...`).
+    DictInstall {
+        /// Input wire archive (`.edp.br`, `.edp.zst`, or `.edp.raw`).
+        wire: PathBuf,
+        /// Destination seekable `.edp` file path.
+        dest: PathBuf,
+        /// Target raw block size in bytes (default `65536`).
+        block_size: Option<usize>,
+        /// Zstd compression level for seekable blocks (default `9`).
+        zstd_level: Option<i32>,
+        /// Dictionary training mode (`auto` or `off`).
+        dict_mode: String,
+    },
+    /// Query a word in an installed seekable `.edp` pack or directory (`dict-lookup ...`).
+    DictLookup {
+        /// Path to an installed `.edp` file or directory of `.edp` files.
+        pack: PathBuf,
+        /// Word or inflected form to look up.
+        word: String,
+    },
 }
 
 /// Sub-actions under `ecclesia-cli control`.
@@ -325,6 +370,9 @@ where
         "run" => parse_run(rest)?,
         "mcp" => parse_mcp(rest)?,
         "control" => parse_control(rest)?,
+        "dict-pack" => parse_dict_pack(rest)?,
+        "dict-install" => parse_dict_install(rest)?,
+        "dict-lookup" => parse_dict_lookup(rest)?,
         other => {
             return Err(CliError::usage(format!(
                 "unknown subcommand '{other}' (run with --help for usage)"
@@ -772,9 +820,7 @@ fn parse_djvu_convert(args: &[String]) -> Result<Command, CliError> {
                 );
             }
             "--dpi" => {
-                dpi = next_val(args, &mut i, "--dpi")?
-                    .trim()
-                    .to_ascii_lowercase();
+                dpi = next_val(args, &mut i, "--dpi")?.trim().to_ascii_lowercase();
             }
             "--quality" => {
                 let q = parse_u8(next_val(args, &mut i, "--quality")?, "--quality")?;
@@ -789,9 +835,7 @@ fn parse_djvu_convert(args: &[String]) -> Result<Command, CliError> {
                 pages = Some(next_val(args, &mut i, "--pages")?.to_owned());
             }
             "--ocr" => {
-                ocr = next_val(args, &mut i, "--ocr")?
-                    .trim()
-                    .to_ascii_lowercase();
+                ocr = next_val(args, &mut i, "--ocr")?.trim().to_ascii_lowercase();
             }
             "--lang" | "-l" => {
                 let raw = next_val(args, &mut i, "--lang")?;
@@ -911,7 +955,10 @@ fn parse_djvu_convert(args: &[String]) -> Result<Command, CliError> {
             "invalid --ocr '{ocr}' (expected off, missing, or force)"
         )));
     }
-    if !matches!(ocr_engine.as_str(), "auto" | "tesseract" | "windows" | "test") {
+    if !matches!(
+        ocr_engine.as_str(),
+        "auto" | "tesseract" | "windows" | "test"
+    ) {
         return Err(CliError::usage(format!(
             "invalid --ocr-engine '{ocr_engine}' (expected auto, tesseract, windows, or test)"
         )));
@@ -1006,9 +1053,7 @@ fn parse_convert_pdf(args: &[String]) -> Result<Command, CliError> {
     }
 
     if inputs.is_empty() {
-        return Err(CliError::usage(
-            "convert-pdf requires at least one <input>",
-        ));
+        return Err(CliError::usage("convert-pdf requires at least one <input>"));
     }
     match (&output, &out_dir) {
         (None, None) => {
@@ -1221,6 +1266,194 @@ fn parse_control(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
+fn parse_dict_pack(args: &[String]) -> Result<Command, CliError> {
+    let mut input = None;
+    let mut format = String::from("auto");
+    let mut output = None;
+    let mut id = None;
+    let mut title = None;
+    let mut language = String::from("en");
+    let mut license = None;
+    let mut source_url = String::new();
+    let mut wire_codec = String::from("brotli");
+    let mut level = None;
+    let mut transform = String::from("none");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => {
+                input = Some(PathBuf::from(next_val(args, &mut i, "--input")?));
+            }
+            "--format" | "-f" => {
+                format = next_val(args, &mut i, "--format")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(next_val(args, &mut i, "--output")?));
+            }
+            "--id" => id = Some(next_val(args, &mut i, "--id")?.to_owned()),
+            "--title" => title = Some(next_val(args, &mut i, "--title")?.to_owned()),
+            "--language" | "--lang" => {
+                language = next_val(args, &mut i, "--language")?.to_owned();
+            }
+            "--license" => license = Some(next_val(args, &mut i, "--license")?.to_owned()),
+            "--source-url" => source_url = next_val(args, &mut i, "--source-url")?.to_owned(),
+            "--wire-codec" | "--codec" => {
+                wire_codec = next_val(args, &mut i, "--wire-codec")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--level" => {
+                level = Some(parse_u32(next_val(args, &mut i, "--level")?, "--level")?);
+            }
+            "--transform" => {
+                transform = next_val(args, &mut i, "--transform")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            tok => {
+                reject_flag(tok)?;
+                if input.is_none() {
+                    input = Some(PathBuf::from(tok));
+                } else {
+                    return Err(CliError::usage(format!("unexpected argument '{tok}'")));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !matches!(wire_codec.as_str(), "brotli" | "zstd" | "raw") {
+        return Err(CliError::usage(format!(
+            "invalid --wire-codec '{wire_codec}' (expected brotli, zstd, or raw)"
+        )));
+    }
+    if !matches!(transform.as_str(), "none" | "word-table") {
+        return Err(CliError::usage(format!(
+            "invalid --transform '{transform}' (expected none or word-table)"
+        )));
+    }
+
+    Ok(Command::DictPack {
+        input: input.ok_or_else(|| CliError::usage("dict-pack requires --input <path>"))?,
+        format,
+        output: output.ok_or_else(|| CliError::usage("dict-pack requires --output <dir|file>"))?,
+        id: id.ok_or_else(|| CliError::usage("dict-pack requires --id <id>"))?,
+        title: title.ok_or_else(|| CliError::usage("dict-pack requires --title <title>"))?,
+        language,
+        license: license
+            .ok_or_else(|| CliError::usage("dict-pack requires --license <license>"))?,
+        source_url,
+        wire_codec,
+        level,
+        transform,
+    })
+}
+
+fn parse_dict_install(args: &[String]) -> Result<Command, CliError> {
+    let mut wire = None;
+    let mut dest = None;
+    let mut block_size = None;
+    let mut zstd_level = None;
+    let mut dict_mode = String::from("auto");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wire" | "-i" => {
+                wire = Some(PathBuf::from(next_val(args, &mut i, "--wire")?));
+            }
+            "--dest" | "-o" => {
+                dest = Some(PathBuf::from(next_val(args, &mut i, "--dest")?));
+            }
+            "--block-size" => {
+                block_size = Some(parse_usize(
+                    next_val(args, &mut i, "--block-size")?,
+                    "--block-size",
+                )?);
+            }
+            "--zstd-level" => {
+                let raw = next_val(args, &mut i, "--zstd-level")?;
+                let parsed = raw.parse::<i32>().map_err(|_| {
+                    CliError::usage(format!("invalid integer for --zstd-level: '{raw}'"))
+                })?;
+                if !(1..=22).contains(&parsed) {
+                    return Err(CliError::usage(format!(
+                        "invalid --zstd-level '{parsed}' (expected 1..=22)"
+                    )));
+                }
+                zstd_level = Some(parsed);
+            }
+            "--dict-mode" => {
+                dict_mode = next_val(args, &mut i, "--dict-mode")?
+                    .trim()
+                    .to_ascii_lowercase();
+            }
+            "--no-dict" => dict_mode = String::from("off"),
+            tok => {
+                reject_flag(tok)?;
+                if wire.is_none() {
+                    wire = Some(PathBuf::from(tok));
+                } else if dest.is_none() {
+                    dest = Some(PathBuf::from(tok));
+                } else {
+                    return Err(CliError::usage(format!("unexpected argument '{tok}'")));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !matches!(dict_mode.as_str(), "auto" | "off") {
+        return Err(CliError::usage(format!(
+            "invalid --dict-mode '{dict_mode}' (expected auto or off)"
+        )));
+    }
+
+    Ok(Command::DictInstall {
+        wire: wire.ok_or_else(|| CliError::usage("dict-install requires --wire <file>"))?,
+        dest: dest.ok_or_else(|| CliError::usage("dict-install requires --dest <file.edp>"))?,
+        block_size,
+        zstd_level,
+        dict_mode,
+    })
+}
+
+fn parse_dict_lookup(args: &[String]) -> Result<Command, CliError> {
+    let mut pack = None;
+    let mut word = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pack" | "-p" => {
+                pack = Some(PathBuf::from(next_val(args, &mut i, "--pack")?));
+            }
+            "--word" | "-w" => {
+                word = Some(next_val(args, &mut i, "--word")?.to_owned());
+            }
+            tok => {
+                reject_flag(tok)?;
+                if pack.is_none() {
+                    pack = Some(PathBuf::from(tok));
+                } else if word.is_none() {
+                    word = Some(tok.to_owned());
+                } else {
+                    return Err(CliError::usage(format!("unexpected argument '{tok}'")));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Command::DictLookup {
+        pack: pack.ok_or_else(|| CliError::usage("dict-lookup requires --pack <file.edp>"))?,
+        word: word.ok_or_else(|| CliError::usage("dict-lookup requires --word <word>"))?,
+    })
+}
+
 /// Help text printed by `ecclesia-cli --help`.
 pub const HELP_TEXT: &str = "\
 ecclesia-cli - Batch PDF tools, Agent Tool runner, MCP server, and UI control client
@@ -1244,6 +1477,9 @@ SUBCOMMANDS:
   run <tool|script.json> [--json '<args>']  Execute E.2 JSON-Schema tool(s) (--list)
   mcp [--root <dir>]                        Serve E.3 MCP JSON-RPC 2.0 over stdio
   control <serve|send|ping|state|open|...>  Host or drive E.4 UI control channel
+  dict-pack --input <p> --output <d> ...    Pack dictionary corpus to .edp.br / .edp.zst
+  dict-install --wire <f> --dest <out.edp>  Install wire pack to seekable .edp runtime
+  dict-lookup --pack <f.edp> --word <w>     Look up a word in an installed .edp pack
 ";
 
 #[cfg(test)]
@@ -1437,5 +1673,89 @@ mod tests {
         ])
         .expect_err("convert-pdf rejects both -o and --out-dir");
         assert_eq!(both_ebook.exit, crate::error::CliExit::Usage);
+    }
+
+    #[test]
+    fn parses_dict_pack_install_and_lookup_subcommands() {
+        let pack = parse_args([
+            "ecclesia-cli",
+            "--json",
+            "dict-pack",
+            "--input",
+            "wordnet-3.0",
+            "--format",
+            "wordnet",
+            "--output",
+            "out",
+            "--id",
+            "wordnet-3.0",
+            "--title",
+            "Princeton WordNet 3.0",
+            "--license",
+            "WordNet License",
+            "--wire-codec",
+            "brotli",
+            "--level",
+            "11",
+            "--transform",
+            "word-table",
+        ])
+        .expect("parse dict-pack");
+        assert!(pack.json);
+        assert_eq!(
+            pack.command,
+            Command::DictPack {
+                input: PathBuf::from("wordnet-3.0"),
+                format: "wordnet".into(),
+                output: PathBuf::from("out"),
+                id: "wordnet-3.0".into(),
+                title: "Princeton WordNet 3.0".into(),
+                language: "en".into(),
+                license: "WordNet License".into(),
+                source_url: String::new(),
+                wire_codec: "brotli".into(),
+                level: Some(11),
+                transform: "word-table".into(),
+            }
+        );
+
+        let install = parse_args([
+            "ecclesia-cli",
+            "dict-install",
+            "--wire",
+            "wordnet-3.0.edp.br",
+            "--dest",
+            "wordnet-3.0.edp",
+            "--zstd-level",
+            "9",
+        ])
+        .expect("parse dict-install");
+        assert_eq!(
+            install.command,
+            Command::DictInstall {
+                wire: PathBuf::from("wordnet-3.0.edp.br"),
+                dest: PathBuf::from("wordnet-3.0.edp"),
+                block_size: None,
+                zstd_level: Some(9),
+                dict_mode: "auto".into(),
+            }
+        );
+
+        let lookup = parse_args([
+            "ecclesia-cli",
+            "dict-lookup",
+            "--pack",
+            "wordnet-3.0.edp",
+            "--word",
+            "epistemology",
+        ])
+        .expect("parse dict-lookup");
+        assert_eq!(
+            lookup.command,
+            Command::DictLookup {
+                pack: PathBuf::from("wordnet-3.0.edp"),
+                word: "epistemology".into(),
+            }
+        );
     }
 }

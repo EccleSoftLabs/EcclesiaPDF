@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use ecclesia_core::page_ops::PdfDocError;
 use ecclesia_core::tools::ToolError;
+use ecclesia_features::dictionary::EdpError;
 use ecclesia_features::djvu_convert::DjvuConvertError;
 use ecclesia_features::ocr::OcrError;
 use ecclesia_mupdf::MuError;
@@ -91,6 +92,17 @@ impl From<OcrError> for CliError {
     fn from(err: OcrError) -> Self {
         let exit = match err {
             OcrError::Io(_) => CliExit::Io,
+            _ => CliExit::Processing,
+        };
+        Self::new(exit, err.to_string())
+    }
+}
+
+impl From<EdpError> for CliError {
+    fn from(err: EdpError) -> Self {
+        let exit = match &err {
+            EdpError::Io(_) => CliExit::Io,
+            EdpError::IntegrityMismatch { .. } => CliExit::VerificationOrAuth,
             _ => CliExit::Processing,
         };
         Self::new(exit, err.to_string())

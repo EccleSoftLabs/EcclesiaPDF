@@ -74,6 +74,14 @@ use crate::shell::{
     LEFT_DRAWER_MIN_MAX_PCT, SIDEBAR_FAVORITES_LABEL, SIDEBAR_HEIGHT_PX, SIDEBAR_MAX_HEIGHT_PX,
     SIDEBAR_MAX_WIDTH_PCT, SIDEBAR_MIN_HEIGHT_PX,
 };
+use crate::study_ui::dict_settings::{
+    DEFAULT_DICTIONARY_FONT_SIZE, DEFAULT_DICTIONARY_LINE_SPACING, DICTIONARY_BOOKMARKS_DIR,
+    DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY, DICTIONARY_FONT_SIZE, DICTIONARY_LINE_SPACING,
+    DICTIONARY_SHOW_RELATIONS, DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle,
+    LINE_SPACING_PRESETS, MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, WordWiseDensity,
+    disabled_pack_ids, resolved_bookmarks_dir, resolved_bookmarks_file, resolved_download_dir,
+    show_relations_upfront, toggle_pack_enabled,
+};
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
     MAX_TAB_FONT_SIZE_PX, MAX_TAB_HEIGHT_PX, MAX_TAB_MIN_WIDTH_PX, MIN_TAB_FONT_SIZE_PX,
@@ -144,6 +152,8 @@ enum SettingsSection {
     Appearance,
     /// Document colours, paper grain, reading theme, reflow text size, ruler, focus, auto-scroll.
     Reading,
+    /// Dictionary & study layout style, typography, offline download directory, and saved-word backups.
+    Dictionary,
     /// Tab bar style, dimensions, cycling, split-pane closing, sync scroll/zoom, and workspaces.
     TabsAndPanes,
     /// Home page design style, layout, thumbnail size, sort order, and recent document limit.
@@ -163,9 +173,10 @@ enum SettingsSection {
 
 impl SettingsSection {
     /// Everyday user-facing sections shown in the top group of the sidebar.
-    const GENERAL: [Self; 8] = [
+    const GENERAL: [Self; 9] = [
         Self::Appearance,
         Self::Reading,
+        Self::Dictionary,
         Self::TabsAndPanes,
         Self::HomePage,
         Self::Annotations,
@@ -178,9 +189,10 @@ impl SettingsSection {
     const ADVANCED: [Self; 1] = [Self::Advanced];
 
     /// Every section in search traversal order.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Reading,
+        Self::Dictionary,
         Self::TabsAndPanes,
         Self::HomePage,
         Self::Annotations,
@@ -195,6 +207,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "settings.section.appearance",
             Self::Reading => "settings.section.reading",
+            Self::Dictionary => "settings.section.dictionary",
             Self::TabsAndPanes => "settings.section.tabs_and_panes",
             Self::HomePage => "settings.section.home",
             Self::Annotations => "settings.section.annotations",
@@ -210,6 +223,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "settings.summary.appearance",
             Self::Reading => "settings.summary.reading",
+            Self::Dictionary => "settings.summary.dictionary",
             Self::TabsAndPanes => "settings.summary.tabs_and_panes",
             Self::HomePage => "settings.summary.home",
             Self::Annotations => "settings.summary.annotations",
@@ -225,6 +239,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => ChromeIcon::RailSettings,
             Self::Reading => ChromeIcon::RailLibrary,
+            Self::Dictionary => ChromeIcon::RailBookmarks,
             Self::TabsAndPanes => ChromeIcon::SidebarLeft,
             Self::HomePage => ChromeIcon::RailPages,
             Self::Annotations => ChromeIcon::RailAnnotations,
@@ -361,6 +376,39 @@ impl SettingsSection {
                     "settings.remember_reading_position_hint",
                 ),
                 ("settings.auto_reload", "settings.auto_reload_hint"),
+            ],
+            Self::Dictionary => &[
+                ("settings.dict_style", "settings.dict_style_hint"),
+                (
+                    "settings.dict_show_relations",
+                    "settings.dict_show_relations_hint",
+                ),
+                ("settings.dict_word_wise", "settings.dict_word_wise_hint"),
+                (
+                    "settings.dict_font_family",
+                    "settings.dict_font_family_hint",
+                ),
+                ("settings.dict_font_size", "settings.dict_font_size_hint"),
+                (
+                    "settings.dict_line_spacing",
+                    "settings.dict_line_spacing_hint",
+                ),
+                (
+                    "settings.dict_download_dir",
+                    "settings.dict_download_dir_hint",
+                ),
+                (
+                    "settings.dict_installed_packs",
+                    "settings.dict_installed_packs_hint",
+                ),
+                (
+                    "settings.dict_bookmarks_dir",
+                    "settings.dict_bookmarks_dir_hint",
+                ),
+                (
+                    "settings.dict_bookmarks_transfer",
+                    "settings.dict_bookmarks_transfer_hint",
+                ),
             ],
             Self::TabsAndPanes => &[
                 ("settings.tab_style", "settings.tab_style_hint"),
@@ -538,6 +586,12 @@ impl SettingsSection {
                 "settings.group.reading_colors",
                 "settings.group.reflow_books",
                 "settings.group.reading_aids",
+            ],
+            Self::Dictionary => &[
+                "settings.dict.group_style",
+                "settings.dict.group_typography",
+                "settings.dict.group_storage",
+                "settings.dict.group_bookmarks",
             ],
             Self::TabsAndPanes => &[
                 "settings.section.tabs",
@@ -1197,6 +1251,7 @@ fn section_cards(
     match section {
         SettingsSection::Appearance => appearance_cards(live, theme_choice, query),
         SettingsSection::Reading => reading_cards(live, query),
+        SettingsSection::Dictionary => dictionary_cards(live, query),
         SettingsSection::TabsAndPanes => tabs_and_panes_cards(live, query),
         SettingsSection::HomePage => home_cards(live, query),
         SettingsSection::Annotations => annotations_cards(live, query),
@@ -3608,6 +3663,460 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
     );
 
     [tabs_card, panes_card].into_iter().flatten().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Section: Dictionary & Study
+// ---------------------------------------------------------------------------
+
+fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
+    use ecclesia_features::dictionary::{DictionaryBookmarkStore, scan_edp_directory};
+    use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+
+    let current_style = move || live.read(|s| DictionaryStyle::from_setting(s.text(DICTIONARY_STYLE)));
+    let choose_style = move |style: DictionaryStyle| {
+        live.change(|s| s.set_text(DICTIONARY_STYLE, style.to_setting()));
+    };
+
+    let current_ww = move || live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
+    let choose_ww = move |ww: WordWiseDensity| {
+        live.change(|s| s.set_text(DICTIONARY_WORD_WISE, ww.to_setting()));
+    };
+
+    let current_spacing = move || {
+        live.read(|s| {
+            s.number(DICTIONARY_LINE_SPACING)
+                .map(|n| n as f32)
+                .unwrap_or(DEFAULT_DICTIONARY_LINE_SPACING)
+        })
+    };
+    let choose_spacing = move |val: f32| {
+        live.change(|s| {
+            let is_default = (val - DEFAULT_DICTIONARY_LINE_SPACING).abs() < 0.01;
+            s.set_number(
+                DICTIONARY_LINE_SPACING,
+                (!is_default).then_some(f64::from(val)),
+            );
+        });
+    };
+
+    let pack_rev = signal(0_u64);
+    let backup_status = signal(String::new());
+
+    let pick_download_dir = move || {
+        let dialog = OpenDialog::folders().title(t!("settings.dict_download_dir"));
+        let answer = pick_paths(dialog);
+        spawn(async move {
+            if let Ok(Some(paths)) = answer.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let path_str = dir.to_string_lossy().into_owned();
+                live.change(|s| s.set_text(DICTIONARY_DOWNLOAD_DIR, Some(&path_str)));
+                pack_rev.update(|n| *n += 1);
+            }
+        });
+    };
+    let reset_download_dir = move || {
+        live.change(|s| s.set_text(DICTIONARY_DOWNLOAD_DIR, None));
+        pack_rev.update(|n| *n += 1);
+    };
+
+    let pick_bookmarks_dir = move || {
+        let dialog = OpenDialog::folders().title(t!("settings.dict_bookmarks_dir"));
+        let answer = pick_paths(dialog);
+        spawn(async move {
+            if let Ok(Some(paths)) = answer.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let old_file = live.read(resolved_bookmarks_file);
+                let path_str = dir.to_string_lossy().into_owned();
+                live.change(|s| s.set_text(DICTIONARY_BOOKMARKS_DIR, Some(&path_str)));
+                let new_file = live.read(resolved_bookmarks_file);
+                if old_file != new_file
+                    && old_file.is_file()
+                    && !new_file.exists()
+                    && let Ok(store) = DictionaryBookmarkStore::load_from_file(&old_file)
+                {
+                    let _ = store.save_to_file(&new_file);
+                }
+                pack_rev.update(|n| *n += 1);
+            }
+        });
+    };
+    let reset_bookmarks_dir = move || {
+        live.change(|s| s.set_text(DICTIONARY_BOOKMARKS_DIR, None));
+        pack_rev.update(|n| *n += 1);
+    };
+
+    let export_bookmarks = move || {
+        let dialog = SaveDialog::new()
+            .title(t!("settings.dict_export_backup"))
+            .filter(FileFilter::new("JSON", ["json"]));
+        let answer = pick_save_path(dialog);
+        spawn(async move {
+            if let Ok(Some(dest)) = answer.await {
+                let src = live.read(resolved_bookmarks_file);
+                match DictionaryBookmarkStore::load_from_file(&src)
+                    .and_then(|store| store.export_backup(&dest).map(|()| store.len()))
+                {
+                    Ok(count) => backup_status.set(format!(
+                        "Exported {count} saved words to {}",
+                        dest.display()
+                    )),
+                    Err(err) => backup_status.set(err.to_string()),
+                }
+            }
+        });
+    };
+
+    let import_bookmarks = move || {
+        let dialog = OpenDialog::files()
+            .title(t!("settings.dict_import_backup"))
+            .filter(FileFilter::new("JSON", ["json"]));
+        let answer = pick_paths(dialog);
+        spawn(async move {
+            if let Ok(Some(paths)) = answer.await
+                && let Some(src) = paths.into_iter().next()
+            {
+                let dest = live.read(resolved_bookmarks_file);
+                let res = DictionaryBookmarkStore::load_from_file(&dest).and_then(|mut store| {
+                    let report = store.import_merge_file(&src)?;
+                    store.save_to_file(&dest)?;
+                    Ok(report)
+                });
+                match res {
+                    Ok(rep) => {
+                        backup_status.set(format!(
+                            "Imported: +{} added, {} updated, {} unchanged",
+                            rep.added, rep.updated, rep.unchanged
+                        ));
+                        pack_rev.update(|n| *n += 1);
+                    }
+                    Err(err) => backup_status.set(err.to_string()),
+                }
+            }
+        });
+    };
+
+    let style_card = card_from_rows(
+        "settings.dict.group_style",
+        query,
+        vec![
+            RowItem::new(
+                "settings.dict_style",
+                "settings.dict_style_hint",
+                segmented()
+                    .child(segment(
+                        DictionaryStyle::EcclesiaHybrid.label_key(),
+                        move || current_style() == DictionaryStyle::EcclesiaHybrid,
+                        move || choose_style(DictionaryStyle::EcclesiaHybrid),
+                    ))
+                    .child(segment(
+                        DictionaryStyle::CodexMarginalia.label_key(),
+                        move || current_style() == DictionaryStyle::CodexMarginalia,
+                        move || choose_style(DictionaryStyle::CodexMarginalia),
+                    ))
+                    .child(segment(
+                        DictionaryStyle::LuminaLens.label_key(),
+                        move || current_style() == DictionaryStyle::LuminaLens,
+                        move || choose_style(DictionaryStyle::LuminaLens),
+                    ))
+                    .child(segment(
+                        DictionaryStyle::LexiconWorkbench.label_key(),
+                        move || current_style() == DictionaryStyle::LexiconWorkbench,
+                        move || choose_style(DictionaryStyle::LexiconWorkbench),
+                    )),
+            ),
+            RowItem::new(
+                "settings.dict_show_relations",
+                "settings.dict_show_relations_hint",
+                on_off(
+                    "settings.dict_show_relations",
+                    move || live.read(show_relations_upfront),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(DICTIONARY_SHOW_RELATIONS, (!on).then_some(false));
+                        });
+                    },
+                ),
+            ),
+            RowItem::new(
+                "settings.dict_word_wise",
+                "settings.dict_word_wise_hint",
+                segmented()
+                    .child(segment(
+                        "settings.dict_word_wise.off",
+                        move || current_ww() == WordWiseDensity::Off,
+                        move || choose_ww(WordWiseDensity::Off),
+                    ))
+                    .child(segment(
+                        "settings.dict_word_wise.rare_c2",
+                        move || current_ww() == WordWiseDensity::RareC2,
+                        move || choose_ww(WordWiseDensity::RareC2),
+                    ))
+                    .child(segment(
+                        "settings.dict_word_wise.academic_c1",
+                        move || current_ww() == WordWiseDensity::AcademicC1,
+                        move || choose_ww(WordWiseDensity::AcademicC1),
+                    ))
+                    .child(segment(
+                        "settings.dict_word_wise.all",
+                        move || current_ww() == WordWiseDensity::All,
+                        move || choose_ww(WordWiseDensity::All),
+                    )),
+            ),
+        ],
+    );
+
+    let spacing_seg = LINE_SPACING_PRESETS.into_iter().fold(segmented(), |bar, val| {
+        bar.child(segment_of(
+            move || format!("{val:.2}x"),
+            move || (current_spacing() - val).abs() < 0.03,
+            move || choose_spacing(val),
+        ))
+    });
+
+    let typography_card = card_from_rows(
+        "settings.dict.group_typography",
+        query,
+        vec![
+            RowItem::new(
+                "settings.dict_font_family",
+                "settings.dict_font_family_hint",
+                system_font_picker(
+                    live,
+                    DICTIONARY_FONT_FAMILY,
+                    "settings.dict_font_family",
+                    "settings.dict_font_default",
+                ),
+            ),
+            RowItem::new(
+                "settings.dict_font_size",
+                "settings.dict_font_size_hint",
+                number_field(
+                    live,
+                    "settings.dict_font_size",
+                    DICTIONARY_FONT_SIZE,
+                    f64::from(DEFAULT_DICTIONARY_FONT_SIZE),
+                    (
+                        f64::from(MIN_DICTIONARY_FONT_SIZE),
+                        f64::from(MAX_DICTIONARY_FONT_SIZE),
+                    ),
+                    1.0,
+                    "settings.unit.pixels",
+                ),
+            ),
+            RowItem::new(
+                "settings.dict_line_spacing",
+                "settings.dict_line_spacing_hint",
+                spacing_seg,
+            ),
+        ],
+    );
+
+    let download_dir_ctrl = view()
+        .gap_2()
+        .items_end()
+        .child(
+            text(move || {
+                let _ = pack_rev.get();
+                live.read(resolved_download_dir)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .text_size(px(11.5))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(crate::tabs::action_button(
+                    "settings.dict_choose_folder",
+                    crate::tabs::Tone::Plain,
+                    pick_download_dir,
+                ))
+                .child(crate::tabs::action_button(
+                    "settings.dict_reset_default",
+                    crate::tabs::Tone::Plain,
+                    reset_download_dir,
+                )),
+        );
+
+    let installed_packs_ctrl = dynamic(move || {
+        let _ = pack_rev.get();
+        let dir = live.read(resolved_download_dir);
+        let disabled = live.read(disabled_pack_ids);
+        let packs = scan_edp_directory(&dir);
+        if packs.is_empty() {
+            return view().max_w(px(340.0)).child(
+                text(move || t!("settings.dict_no_packs"))
+                    .text_size(px(11.5))
+                    .text_color(move || theme().muted_foreground),
+            );
+        }
+        packs.into_iter().fold(view().gap_1().w(px(340.0)), |col, info| {
+            let pid = info.id.clone();
+            let pid_check = info.id.clone();
+            let enabled_now = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&pid_check));
+            let label = format!(
+                "{} ({}, {} entries)",
+                info.title,
+                format_size(info.file_bytes),
+                info.entry_count
+            );
+            col.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        text(label)
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        button()
+                            .on_press(move || {
+                                live.change(|s| toggle_pack_enabled(s, &pid));
+                                pack_rev.update(|n| *n += 1);
+                            })
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || {
+                                if enabled_now {
+                                    theme().primary
+                                } else {
+                                    theme().secondary
+                                }
+                            })
+                            .child(
+                                text(if enabled_now { "On" } else { "Off" })
+                                    .text_size(px(11.0))
+                                    .text_color(move || {
+                                        if enabled_now {
+                                            theme().primary_foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+        })
+    });
+
+    let storage_card = card_from_rows(
+        "settings.dict.group_storage",
+        query,
+        vec![
+            RowItem::new(
+                "settings.dict_download_dir",
+                "settings.dict_download_dir_hint",
+                download_dir_ctrl,
+            ),
+            RowItem::new(
+                "settings.dict_installed_packs",
+                "settings.dict_installed_packs_hint",
+                installed_packs_ctrl,
+            ),
+        ],
+    );
+
+    let bookmarks_dir_ctrl = view()
+        .gap_2()
+        .items_end()
+        .child(
+            text(move || {
+                let _ = pack_rev.get();
+                let dir = live.read(resolved_bookmarks_dir);
+                let file = live.read(resolved_bookmarks_file);
+                let count = DictionaryBookmarkStore::load_from_file(&file)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                format!("{} ({count} saved)", dir.display())
+            })
+            .text_size(px(11.5))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(crate::tabs::action_button(
+                    "settings.dict_choose_folder",
+                    crate::tabs::Tone::Plain,
+                    pick_bookmarks_dir,
+                ))
+                .child(crate::tabs::action_button(
+                    "settings.dict_reset_default",
+                    crate::tabs::Tone::Plain,
+                    reset_bookmarks_dir,
+                )),
+        );
+
+    let transfer_ctrl = view()
+        .gap_2()
+        .items_end()
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(crate::tabs::action_button(
+                    "settings.dict_export_backup",
+                    crate::tabs::Tone::Plain,
+                    export_bookmarks,
+                ))
+                .child(crate::tabs::action_button(
+                    "settings.dict_import_backup",
+                    crate::tabs::Tone::Plain,
+                    import_bookmarks,
+                )),
+        )
+        .child(dynamic(move || {
+            let msg = backup_status.get();
+            if msg.is_empty() {
+                view()
+            } else {
+                view().child(
+                    text(msg)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().primary),
+                )
+            }
+        }));
+
+    let bookmarks_card = card_from_rows(
+        "settings.dict.group_bookmarks",
+        query,
+        vec![
+            RowItem::new(
+                "settings.dict_bookmarks_dir",
+                "settings.dict_bookmarks_dir_hint",
+                bookmarks_dir_ctrl,
+            ),
+            RowItem::new(
+                "settings.dict_bookmarks_transfer",
+                "settings.dict_bookmarks_transfer_hint",
+                transfer_ctrl,
+            ),
+        ],
+    );
+
+    [style_card, typography_card, storage_card, bookmarks_card]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

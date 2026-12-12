@@ -60,7 +60,10 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 ] }
 dispatch2 = "0.3.1"
 # Print spools on macOS and Linux (O.22): already in the tree through NSH.
+brotli = "9.1"
+brotli-decompressor = "6.3"
 flate2 = "1"
+zstd = "0.14"
 env_logger = "0.11"
 log = "0.4"
 # Theme and settings files (K.17, K.16). serde_json is NSH's already.

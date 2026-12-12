@@ -117,8 +117,10 @@ pub struct OfflineMeaning {
     pub dictionary: String,
     /// Stable identifier of the dictionary source.
     pub dictionary_id: String,
-    /// Normalized full part of speech (`"noun"`, `"verb"`, …).
+    /// Normalized full part of speech (`"noun"`, `"verb"`, ...).
     pub part_of_speech: String,
+    /// Concise etymology or word origin note when available.
+    pub etymology: String,
     /// Example usage sentence(s), newline-separated.
     pub example: String,
     /// Related synonyms, newline-separated.
@@ -137,6 +139,8 @@ pub struct OfflineMeaning {
     pub source_url: String,
     /// Licence attribution string.
     pub license: String,
+    /// Optional domain, register, or study deck tags.
+    pub tags: Vec<String>,
 }
 
 /// Maps an inflected word form to its base lemma (matching Enhanced's `DictInflection`).
@@ -832,6 +836,51 @@ impl DictionaryIndex {
         Ok(out)
     }
 
+    /// Performs an offline lookup combining the in-memory index and any installed seekable `.edp`
+    /// packs under `edp_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DictError::Malformed`] only when no meanings were found and an installed `.edp`
+    /// pack could not be read.
+    pub fn lookup_with_edp(
+        &mut self,
+        word: &str,
+        edp_dir: &Path,
+    ) -> Result<Vec<OfflineMeaning>, DictError> {
+        let mut out = self.lookup(word);
+        if out.len() >= MAX_LOOKUP_RESULTS {
+            return Ok(out);
+        }
+        let edp_hits = super::edp::lookup_edp_dir(edp_dir, word);
+        match edp_hits {
+            Ok(meanings) => {
+                for m in meanings {
+                    if out.len() >= MAX_LOOKUP_RESULTS {
+                        break;
+                    }
+                    let dup = out.iter().any(|existing| {
+                        existing.dictionary_id == m.dictionary_id
+                            && existing.headword == m.headword
+                            && existing.part_of_speech == m.part_of_speech
+                            && existing.definition == m.definition
+                    });
+                    if !dup {
+                        out.push(m);
+                    }
+                }
+                Ok(out)
+            }
+            Err(err) => {
+                if out.is_empty() {
+                    Err(err)
+                } else {
+                    Ok(out)
+                }
+            }
+        }
+    }
+
     /// Returns the starting index of `word` in the sorted inflection table (binary search).
     #[must_use]
     pub fn find_inflection_index(&mut self, word: &str) -> usize {
@@ -1228,12 +1277,19 @@ fn parse_kaikki_json_value(val: &Value, out: &mut Vec<OfflineMeaning>) {
             push_unique_ci(&mut ants, &a);
         }
 
+        let etymology = val
+            .get("etymology_text")
+            .and_then(Value::as_str)
+            .map(plain_definition)
+            .unwrap_or_default();
+
         out.push(OfflineMeaning {
             headword: headword.to_owned(),
             definition: cleaned,
             dictionary: "Wiktionary via Kaikki".to_owned(),
             dictionary_id: "wiktionary-en".to_owned(),
             part_of_speech: pos.clone(),
+            etymology,
             example,
             synonyms: syns.join("\n"),
             antonyms: ants.join("\n"),
@@ -1247,6 +1303,7 @@ fn parse_kaikki_json_value(val: &Value, out: &mut Vec<OfflineMeaning>) {
             ),
             license: "Wiktionary content: CC BY-SA; source attribution and licensing apply."
                 .to_owned(),
+            tags: Vec::new(),
         });
     }
 }

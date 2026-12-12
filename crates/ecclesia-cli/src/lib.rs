@@ -4,6 +4,7 @@
 
 pub mod args;
 pub mod commands;
+pub mod dict_pack;
 pub mod error;
 pub mod mcp;
 pub mod ocr_tools;

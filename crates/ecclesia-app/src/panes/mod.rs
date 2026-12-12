@@ -215,7 +215,7 @@ impl Pane {
             annotate,
             notebooks: NotebooksState::new(editing, annotate, live),
             present: PresentState::new(annotate),
-            study: StudyState::new(editing, annotate),
+            study: StudyState::new(editing, annotate, live),
             snapshot: SnapshotState::new(editing),
             attachments: AttachmentState::new(editing),
             autoreload,

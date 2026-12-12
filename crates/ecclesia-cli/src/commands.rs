@@ -6,6 +6,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Instant;
+
+use ecclesia_features::dictionary::{
+    DEFAULT_SEEK_BLOCK_BYTES, DEFAULT_SEEK_ZSTD_LEVEL, DictTrainingMode, EdpInstallOptions,
+    EdpPayloadTransform, EdpReader, EdpWireCodec, OfflineMeaning, install_wire_pack,
+    lookup_edp_dir,
+};
 
 use ecclesia_core::ebook_pdf::{
     EbookPdfOptions, convert_ebook_to_pdf_file, is_convertible_ebook_or_markup_ext,
@@ -25,6 +32,7 @@ use serde_json::{Value, json};
 
 use crate::args::{Command, ControlAction, HELP_TEXT, ParsedCli};
 use crate::build_full_tool_registry;
+use crate::dict_pack::{DictInputFormat, DictPackRequest, pack_dictionary};
 use crate::error::{CliError, CliExit};
 use crate::mcp;
 use crate::ocr_tools::{
@@ -115,6 +123,9 @@ pub fn execute<W: Write>(cli: &ParsedCli, stdout: &mut W) -> Result<(), CliError
         ),
         Command::Mcp { root } => mcp::serve_stdio(root.clone()),
         Command::Control { action } => cmd_control(action, cli.json, stdout),
+        Command::DictPack { .. } => cmd_dict_pack(&cli.command, cli.json, stdout),
+        Command::DictInstall { .. } => cmd_dict_install(&cli.command, cli.json, stdout),
+        Command::DictLookup { pack, word } => cmd_dict_lookup(pack, word, cli.json, stdout),
     }
 }
 
@@ -634,8 +645,7 @@ fn cmd_djvu_convert<W: Write>(
         Some(spec) => Some(parse_pages_1based_range(spec)?),
         None => None,
     };
-    let parsed_ocr_mode =
-        DjvuOcrMode::from_str(ocr).map_err(|e| CliError::usage(e.to_string()))?;
+    let parsed_ocr_mode = DjvuOcrMode::from_str(ocr).map_err(|e| CliError::usage(e.to_string()))?;
     let parsed_ocr_backend =
         parse_djvu_ocr_backend(ocr_engine, test_text.as_deref()).map_err(CliError::usage)?;
 
@@ -1259,4 +1269,259 @@ fn cmd_control<W: Write>(
             Ok(())
         }
     }
+}
+
+fn cmd_dict_pack<W: Write>(cmd: &Command, json_out: bool, stdout: &mut W) -> Result<(), CliError> {
+    let Command::DictPack {
+        input,
+        format,
+        output,
+        id,
+        title,
+        language,
+        license,
+        source_url,
+        wire_codec,
+        level,
+        transform,
+    } = cmd
+    else {
+        return Err(CliError::usage("expected dict-pack command"));
+    };
+
+    let parsed_format = DictInputFormat::from_str(format)?;
+    let codec = match wire_codec.as_str() {
+        "brotli" => EdpWireCodec::Brotli,
+        "zstd" => EdpWireCodec::Zstd,
+        "raw" => EdpWireCodec::Uncompressed,
+        other => {
+            return Err(CliError::usage(format!(
+                "invalid --wire-codec '{other}' (expected brotli, zstd, or raw)"
+            )));
+        }
+    };
+    let parsed_transform = match transform.as_str() {
+        "none" => EdpPayloadTransform::None,
+        "word-table" => EdpPayloadTransform::EnglishWordTable,
+        other => {
+            return Err(CliError::usage(format!(
+                "invalid --transform '{other}' (expected none or word-table)"
+            )));
+        }
+    };
+
+    let started = Instant::now();
+    let report = pack_dictionary(&DictPackRequest {
+        input: input.clone(),
+        format: parsed_format,
+        output: output.clone(),
+        id: id.clone(),
+        title: title.clone(),
+        language: language.clone(),
+        license: license.clone(),
+        source_url: source_url.clone(),
+        wire_codec: codec,
+        compression_level: *level,
+        transform: parsed_transform,
+    })?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    if json_out {
+        return write_json(
+            stdout,
+            &json!({
+                "id": id,
+                "title": title,
+                "language": language,
+                "license": license,
+                "source_url": source_url,
+                "format": report.format_name,
+                "wire_codec": report.wire_codec,
+                "wire_path": report.wire_path.to_string_lossy(),
+                "wire_bytes": report.stats.wire_bytes,
+                "uncompressed_bytes": report.stats.uncompressed_bytes,
+                "shard_count": report.stats.shard_count,
+                "entry_count": report.stats.entry_count,
+                "headword_count": report.stats.headword_count,
+                "sha256_uncompressed": report.stats.sha256_uncompressed,
+                "sha256_wire": report.stats.sha256_wire,
+                "elapsed_ms": elapsed_ms,
+            }),
+        );
+    }
+
+    writeln!(
+        stdout,
+        "Packed {} ({}) -> {} ({} entries, {} headwords, {} -> {} bytes, {} ms)",
+        id,
+        report.format_name,
+        report.wire_path.display(),
+        report.stats.entry_count,
+        report.stats.headword_count,
+        report.stats.uncompressed_bytes,
+        report.stats.wire_bytes,
+        elapsed_ms
+    )?;
+    Ok(())
+}
+
+fn cmd_dict_install<W: Write>(
+    cmd: &Command,
+    json_out: bool,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let Command::DictInstall {
+        wire,
+        dest,
+        block_size,
+        zstd_level,
+        dict_mode,
+    } = cmd
+    else {
+        return Err(CliError::usage("expected dict-install command"));
+    };
+
+    let options = EdpInstallOptions {
+        block_target_bytes: block_size.unwrap_or(DEFAULT_SEEK_BLOCK_BYTES),
+        zstd_level: zstd_level.unwrap_or(DEFAULT_SEEK_ZSTD_LEVEL),
+        dict_training: if dict_mode == "off" {
+            DictTrainingMode::Disabled
+        } else {
+            DictTrainingMode::default()
+        },
+    };
+
+    let started = Instant::now();
+    let stats = install_wire_pack(wire, dest, &options)?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    if json_out {
+        return write_json(
+            stdout,
+            &json!({
+                "wire": wire.to_string_lossy(),
+                "dest": dest.to_string_lossy(),
+                "wire_bytes": stats.wire_bytes,
+                "installed_bytes": stats.installed_bytes,
+                "entry_count": stats.entry_count,
+                "headword_count": stats.headword_count,
+                "block_count": stats.block_count,
+                "index_count": stats.index_count,
+                "dict_bytes": stats.dict_bytes,
+                "sha256_uncompressed": stats.sha256_uncompressed,
+                "elapsed_ms": elapsed_ms,
+            }),
+        );
+    }
+
+    writeln!(
+        stdout,
+        "Installed {} -> {} ({} entries, {} blocks, {} index keys, dict {} B, {} -> {} bytes, {} ms)",
+        wire.display(),
+        dest.display(),
+        stats.entry_count,
+        stats.block_count,
+        stats.index_count,
+        stats.dict_bytes,
+        stats.wire_bytes,
+        stats.installed_bytes,
+        elapsed_ms
+    )?;
+    Ok(())
+}
+
+fn cmd_dict_lookup<W: Write>(
+    pack: &Path,
+    word: &str,
+    json_out: bool,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let (meanings, open_us, lookup_us): (Vec<OfflineMeaning>, u128, u128) = if pack.is_dir() {
+        let t0 = Instant::now();
+        let hits = lookup_edp_dir(pack, word).map_err(|e| CliError::processing(e.to_string()))?;
+        (hits, 0, t0.elapsed().as_micros())
+    } else {
+        let t_open = Instant::now();
+        let mut reader = EdpReader::open(pack)?;
+        let open_us = t_open.elapsed().as_micros();
+        let t_lookup = Instant::now();
+        let hits = reader.lookup(word)?;
+        let lookup_us = t_lookup.elapsed().as_micros();
+        (hits, open_us, lookup_us)
+    };
+
+    if json_out {
+        let items: Vec<Value> = meanings
+            .iter()
+            .map(|m| {
+                json!({
+                    "headword": m.headword,
+                    "part_of_speech": m.part_of_speech,
+                    "definition": m.definition,
+                    "etymology": m.etymology,
+                    "example": m.example,
+                    "synonyms": m.synonyms,
+                    "antonyms": m.antonyms,
+                    "phonetic": m.phonetic,
+                    "phonetic_uk": m.phonetic_uk,
+                    "dictionary_id": m.dictionary_id,
+                    "dictionary": m.dictionary,
+                    "tags": m.tags,
+                    "license": m.license,
+                })
+            })
+            .collect();
+        return write_json(
+            stdout,
+            &json!({
+                "word": word,
+                "pack": pack.to_string_lossy(),
+                "hit_count": meanings.len(),
+                "open_us": open_us,
+                "lookup_us": lookup_us,
+                "meanings": items,
+            }),
+        );
+    }
+
+    writeln!(
+        stdout,
+        "Lookup {:?} in {}: {} hit(s) (open {} us, lookup {} us)",
+        word,
+        pack.display(),
+        meanings.len(),
+        open_us,
+        lookup_us
+    )?;
+    for (idx, m) in meanings.iter().enumerate() {
+        let pos = if m.part_of_speech.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", m.part_of_speech)
+        };
+        let ipa = if m.phonetic.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", m.phonetic)
+        };
+        writeln!(stdout, "  {}. {}{pos}{ipa}", idx + 1, m.headword)?;
+        if !m.definition.is_empty() {
+            writeln!(stdout, "     {}", m.definition)?;
+        }
+        if !m.etymology.is_empty() {
+            writeln!(stdout, "     Etymology: {}", m.etymology)?;
+        }
+        if !m.example.is_empty() {
+            let first_ex = m.example.lines().next().unwrap_or("");
+            writeln!(stdout, "     Example: {first_ex}")?;
+        }
+        if !m.synonyms.is_empty() {
+            let syns: Vec<&str> = m.synonyms.lines().take(8).collect();
+            writeln!(stdout, "     Synonyms: {}", syns.join(", "))?;
+        }
+        if !m.tags.is_empty() {
+            writeln!(stdout, "     Tags: {}", m.tags.join(", "))?;
+        }
+    }
+    Ok(())
 }

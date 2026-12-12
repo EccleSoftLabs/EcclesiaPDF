@@ -27,6 +27,7 @@ const SIDEBAR_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-righ
 const RAIL_PAGES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-pages.svg");
 const RAIL_OUTLINE_SVG: &[u8] = include_bytes!("../../assets/icons/rail-outline.svg");
 const RAIL_BOOKMARKS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-bookmarks.svg");
+const BOOKMARK_FILLED_SVG: &[u8] = include_bytes!("../../assets/icons/bookmark-filled.svg");
 const RAIL_FAVORITES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-favorites.svg");
 const RAIL_ANNOTATIONS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-annotations.svg");
 const SEARCH_SVG: &[u8] = include_bytes!("../../assets/icons/search.svg");
@@ -50,6 +51,8 @@ pub(crate) enum ChromeIcon {
     RailOutline,
     /// Left rail icon for PDF bookmarks (classic bookmark ribbon).
     RailBookmarks,
+    /// Solid filled bookmark ribbon used when a dictionary word is saved/bookmarked.
+    BookmarkFilled,
     /// Left rail icon for personal favorites / saved places (star).
     RailFavorites,
     /// Left rail icon for annotations.
@@ -72,7 +75,8 @@ pub(crate) enum ChromeIcon {
 
 impl ChromeIcon {
     fn uri(self) -> String {
-        static CACHE: [OnceLock<String>; 14] = [
+        static CACHE: [OnceLock<String>; 15] = [
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -103,6 +107,7 @@ impl ChromeIcon {
             Self::ThemeSun => (11, THEME_SUN_SVG),
             Self::ThemeMoon => (12, THEME_MOON_SVG),
             Self::RailFavorites => (13, RAIL_FAVORITES_SVG),
+            Self::BookmarkFilled => (14, BOOKMARK_FILLED_SVG),
         };
         CACHE[slot]
             .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", bytes))

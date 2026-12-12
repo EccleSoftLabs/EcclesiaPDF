@@ -11,6 +11,8 @@
 //! - S.12 Daily Study Goals, Pomodoro FocusTimer & Statistics dashboard
 //! - U.5 Read Aloud bar with Windows SAPI / cross-platform SpeechSynth
 
+pub(crate) mod dict_settings;
+pub(crate) mod dictionary_view;
 pub(crate) mod phase5;
 
 use std::path::PathBuf;
@@ -18,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::edit::Operation;
-use ecclesia_features::dictionary::{DictionaryIndex, OfflineMeaning, meaning_text};
+use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex};
 use ecclesia_features::read_aloud::{PlaybackState as ReadAloudPlayState, ReadAloudSession};
 use ecclesia_features::study::anki::{export_apkg, import_apkg};
 use ecclesia_features::study::cards::{
@@ -48,7 +50,7 @@ use crate::commands::CommandId;
 use crate::editing::{Editing, show_message};
 use crate::library;
 use crate::list_dialog::{card, list_dialog};
-use crate::settings::write_atomically;
+use crate::settings::{self, write_atomically};
 use crate::settings_window::{segment_of, segmented};
 use crate::tabs::{Tone, action_button};
 
@@ -135,6 +137,7 @@ fn now_secs() -> i64 {
 pub(crate) struct StudyState {
     editing: Editing,
     annotate: AnnotateState,
+    pub(crate) live: settings::Live,
     flashcard_open: Signal<bool>,
     occlusion_open: Signal<bool>,
     cloze_open: Signal<bool>,
@@ -151,6 +154,7 @@ pub(crate) struct StudyState {
     translate_open: Signal<bool>,
     exam_session: Stored<Option<ExamSession>>,
     dictionary: Stored<DictionaryIndex>,
+    dict_bookmarks: Stored<DictionaryBookmarkStore>,
     vocabulary: Stored<VocabularyLibrary>,
     vocab_loaded: Stored<bool>,
     focus_timer: Stored<FocusTimer>,
@@ -163,10 +167,11 @@ pub(crate) struct StudyState {
 
 impl StudyState {
     /// Creates Study & Reader productivity state.
-    pub(crate) fn new(editing: Editing, annotate: AnnotateState) -> Self {
+    pub(crate) fn new(editing: Editing, annotate: AnnotateState, live: settings::Live) -> Self {
         Self {
             editing,
             annotate,
+            live,
             flashcard_open: signal(false),
             occlusion_open: signal(false),
             cloze_open: signal(false),
@@ -183,6 +188,7 @@ impl StudyState {
             translate_open: signal(false),
             exam_session: stored(None),
             dictionary: stored(DictionaryIndex::new()),
+            dict_bookmarks: stored(DictionaryBookmarkStore::new()),
             vocabulary: stored(VocabularyLibrary::default()),
             vocab_loaded: stored(false),
             focus_timer: stored(FocusTimer::default()),
@@ -1000,162 +1006,9 @@ pub(crate) fn daily_review_dialog(
     list_dialog(t!("command.daily_review"), close, card(body))
 }
 
-/// Dialog: Offline Dictionary lookup (S.6).
+/// Dialog: Offline Dictionary & Study Studio with 4 switchable designs (S.6).
 pub(crate) fn dictionary_dialog(state: StudyState) -> impl IntoElement {
-    let close = move || state.dict_open.set(false);
-    let query = signal(String::new());
-    let results = signal(Vec::<OfflineMeaning>::new());
-
-    let lookup_word = move || {
-        let q = untracked(|| query.get());
-        let packs_dir = crate::packs::packs_root();
-        let found = state
-            .dictionary
-            .with(|idx| idx.lookup_with_kaikki(&q, &packs_dir))
-            .unwrap_or_default();
-        results.set(found);
-    };
-
-    let import_tsv = move || {
-        let dlg = OpenDialog::files()
-            .title(t!("study.dict.import"))
-            .filter(FileFilter::new(t!("study.dict.filter"), ["tsv", "txt"]));
-        let answer = pick_paths(dlg);
-        spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let Ok(raw) = std::fs::read(&path) else {
-                return;
-            };
-            let res = state
-                .dictionary
-                .with(|idx| idx.load_tsv(&raw, "local", "Local TSV"));
-            if let Err(err) = res {
-                show_message(t!("command.dictionary"), err.to_string());
-            } else {
-                lookup_word();
-            }
-        });
-    };
-
-    let body = view()
-        .w(px(500.0))
-        .p_4()
-        .gap_3()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    text(move || t!("command.dictionary"))
-                        .flex_1()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(action_button("study.dict.import", Tone::Plain, import_tsv)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .child(
-                    view().flex_1().child(
-                        field(input().value(move || query.get()))
-                            .on_change(move |s: &str| query.set(s.to_owned()))
-                            .on_submit(move |_: &str| lookup_word())
-                            .placeholder(t!("study.dict.placeholder"))
-                            .label(t!("command.dictionary"))
-                            .auto_focus(true),
-                    ),
-                )
-                .child(crate::shell::primary_button(
-                    "study.dict.lookup",
-                    lookup_word,
-                )),
-        )
-        .child(
-            crate::scroll_bar::popup_scroll(dynamic(move || {
-                let list = results.get();
-                if list.is_empty() {
-                    return view().child(
-                        text(move || t!("study.dict.empty"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    );
-                }
-                list.into_iter().fold(view().gap_2(), |col, meaning| {
-                    let hw = meaning.headword.clone();
-                    let def = meaning_text(std::slice::from_ref(&meaning));
-                    let def_save = def.clone();
-                    col.child(
-                        view()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .gap_1()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text(hw.clone())
-                                            .flex_1()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(move || theme().popover_foreground),
-                                    )
-                                    .child(action_button(
-                                        "study.dict.save_vocab",
-                                        Tone::Plain,
-                                        move || {
-                                            let _ = state.vocabulary.with(|v| {
-                                                v.add(
-                                                    NewVocabularyWord {
-                                                        word: &hw,
-                                                        definition: &def_save,
-                                                        dictionary_id: "offline",
-                                                        ..NewVocabularyWord::default()
-                                                    },
-                                                    now_secs(),
-                                                )
-                                            });
-                                            if let Some(store) = library::store() {
-                                                let snapshot = state.vocabulary.with(|v| v.clone());
-                                                let _ = store.write(move |tx| {
-                                                    snapshot.save_to_store(tx).map_err(|e| {
-                                                        ecclesia_store::Error::Io(
-                                                            std::io::Error::other(e.to_string()),
-                                                        )
-                                                    })
-                                                });
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                text(def)
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                })
-            }))
-            .max_h(px(280.0)),
-        )
-        .child(view().flex_row().justify_end().child(action_button(
-            "ink_tools.done",
-            Tone::Plain,
-            close,
-        )));
-    list_dialog(t!("command.dictionary"), close, card(body))
+    dictionary_view::dictionary_studio_dialog(state)
 }
 
 /// Dialog: Vocabulary Library & 6 practice activities (S.7).
@@ -1291,24 +1144,37 @@ pub(crate) fn vocabulary_dialog(state: StudyState) -> impl IntoElement {
             };
             let q = state.vocabulary.with(|v| v.make_question(&id, act));
             match q {
-                Ok(question) => view()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .gap_2()
-                    .child(
-                        text(question.prompt.clone())
-                            .text_size(px(14.0))
+                Ok(question) => {
+                    let typo = state
+                        .live
+                        .read(dict_settings::DictionaryTypography::from_settings);
+                    let prompt_el = {
+                        let base = text(question.prompt.clone())
+                            .text_size(px(typo.font_size))
+                            .line_height(px(typo.body_line_height()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().popover_foreground),
-                    )
-                    .child(
-                        field(input().value(move || answer_input.get()))
-                            .on_change(move |s: &str| answer_input.set(s.to_owned()))
-                            .placeholder(question.answer.clone())
-                            .label(t!("study.vocab.answer")),
-                    ),
+                            .text_color(move || theme().popover_foreground);
+                        match typo.font_family.as_deref() {
+                            Some(family) if !family.is_empty() => {
+                                base.font_family(SharedString::from(family.to_owned()))
+                            }
+                            _ => base,
+                        }
+                    };
+                    view()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .gap_2()
+                        .child(prompt_el)
+                        .child(
+                            field(input().value(move || answer_input.get()))
+                                .on_change(move |s: &str| answer_input.set(s.to_owned()))
+                                .placeholder(question.answer.clone())
+                                .label(t!("study.vocab.answer")),
+                        )
+                }
                 Err(err) => view().child(
                     text(err.to_string())
                         .text_size(px(12.0))
