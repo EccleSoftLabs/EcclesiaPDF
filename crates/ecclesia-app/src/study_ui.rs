@@ -4,7 +4,7 @@
 //! - S.3 Cloze Deletion editor & generator
 //! - S.4 + S.5 FSRS-5 Daily Review session & Home summary metrics
 //! - S.6 Offline Dictionary lookup & custom wordlist import
-//! - S.7 Vocabulary Library, 6 practice activities & Word of the Day
+//! - S.7 Vocabulary Library, 7 practice activities & Word of the Day
 //! - S.8 Study Export (Markdown, Text, Typst, HTML, DOCX, JSON, CSV)
 //! - S.10 Exam Mode (hide notes/categories/H.4 tape, countdown timer, reveal & restore)
 //! - S.11 Anki `.apkg` Import & Export
@@ -14,13 +14,14 @@
 pub(crate) mod dict_settings;
 pub(crate) mod dictionary_view;
 pub(crate) mod phase5;
+pub(crate) mod vocabulary_view;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::edit::Operation;
-use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex};
+use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex, word_key};
 use ecclesia_features::read_aloud::{PlaybackState as ReadAloudPlayState, ReadAloudSession};
 use ecclesia_features::study::anki::{export_apkg, import_apkg};
 use ecclesia_features::study::cards::{
@@ -30,13 +31,14 @@ use ecclesia_features::study::cards::{
 use ecclesia_features::study::exam::{ExamConfig, ExamSession, VisibilitySnapshot};
 use ecclesia_features::study::export::{StudyDocument, StudyFilter, StudyFormat, render_study};
 use ecclesia_features::study::review::{ReviewSession, rating_from_key};
-use ecclesia_features::study::srs::{CardState, FsrsScheduler, Rating};
+use ecclesia_features::study::srs::{CardState, FsrsScheduler, Rating, ReviewOutcome};
 use ecclesia_features::study::stats::{
     FocusPhase, FocusTimer, MotionPreference, compute_statistics,
 };
-use ecclesia_features::vocabulary::{
-    BUILTIN_DECKS, NewVocabularyWord, VocabActivity, VocabularyLibrary,
+use ecclesia_features::vocabulary::wmkeyboard::{
+    WmDeckSummary, scan_wmkeyboard_dir, wmkeyboard_dir_from,
 };
+use ecclesia_features::vocabulary::{BUILTIN_DECKS, VocabularyLibrary};
 use ecclesia_platform::speech::{SpeechError, SpeechEvent, SpeechSynth, VoiceInfo, system_synth};
 use ecclesia_store::study::{self, DeckRecord, StudyGoalsRecord};
 use ecclesia_text::PageText;
@@ -149,8 +151,10 @@ pub(crate) struct StudyState {
     dict_detached: Stored<Option<WindowRef>>,
     pub(crate) dict_pending_lookup: Signal<(u64, String)>,
     pub(crate) dict_overlay_rev: Signal<u64>,
+    pub(crate) vocab_rev: Signal<u64>,
     dict_bookmarks_loaded: Stored<bool>,
     vocab_open: Signal<bool>,
+    vocab_detached: Stored<Option<WindowRef>>,
     export_open: Signal<bool>,
     stats_open: Signal<bool>,
     exam_active: Signal<bool>,
@@ -164,6 +168,9 @@ pub(crate) struct StudyState {
     dict_bookmarks: Stored<DictionaryBookmarkStore>,
     vocabulary: Stored<VocabularyLibrary>,
     vocab_loaded: Stored<bool>,
+    vocab_tts: Stored<Option<Box<dyn SpeechSynth>>>,
+    wm_dir_cache: Stored<Option<Option<PathBuf>>>,
+    wm_summaries_cache: Stored<Option<Vec<WmDeckSummary>>>,
     focus_timer: Stored<FocusTimer>,
     read_aloud: Stored<Option<ReadAloudSession<DynSpeechSynth>>>,
     spoken_word: Signal<String>,
@@ -187,8 +194,10 @@ impl StudyState {
             dict_detached: stored(None),
             dict_pending_lookup: signal((0, String::new())),
             dict_overlay_rev: signal(0),
+            vocab_rev: signal(0),
             dict_bookmarks_loaded: stored(false),
             vocab_open: signal(false),
+            vocab_detached: stored(None),
             export_open: signal(false),
             stats_open: signal(false),
             exam_active: signal(false),
@@ -202,6 +211,9 @@ impl StudyState {
             dict_bookmarks: stored(DictionaryBookmarkStore::new()),
             vocabulary: stored(VocabularyLibrary::default()),
             vocab_loaded: stored(false),
+            vocab_tts: stored(None),
+            wm_dir_cache: stored(None),
+            wm_summaries_cache: stored(None),
             focus_timer: stored(FocusTimer::default()),
             read_aloud: stored(None),
             spoken_word: signal(String::new()),
@@ -211,12 +223,9 @@ impl StudyState {
         }
     }
 
-    fn ensure_vocabulary_loaded(self) {
-        if self.vocab_loaded.with(|loaded| {
-            let was = *loaded;
-            *loaded = true;
-            was
-        }) {
+    /// Lazily loads the persisted vocabulary library from SQLite once the store is available.
+    pub(crate) fn ensure_vocabulary_loaded(self) {
+        if self.vocab_loaded.with(|loaded| *loaded) {
             return;
         }
         if let Some(loaded) = library::store()
@@ -227,6 +236,7 @@ impl StudyState {
             .and_then(Result::ok)
         {
             self.vocabulary.with(|slot| *slot = loaded);
+            self.vocab_loaded.with(|flag| *flag = true);
         }
     }
 
@@ -300,7 +310,9 @@ impl StudyState {
     /// Reactive JSON payload driving live PDF page LingQ 1-5 word mastery highlights and Word Wise glosses.
     pub(crate) fn dictionary_overlay_prop(self) -> nsh_core::JsonValue {
         let _ = self.dict_overlay_rev.get();
+        let _ = self.vocab_rev.get();
         self.ensure_dict_bookmarks_loaded();
+        self.ensure_vocabulary_loaded();
         let highlights = self.live.read(dict_settings::pdf_highlights_enabled);
         let word_wise = self.live.read(|s| {
             dict_settings::WordWiseDensity::from_setting(s.text(dict_settings::DICTIONARY_WORD_WISE))
@@ -317,6 +329,17 @@ impl StudyState {
             for bm in store.list_recent() {
                 by_key.insert(bm.key.clone(), (bm.familiarity, bm.definition.clone()));
             }
+            self.vocabulary.with(|vocab| {
+                for w in vocab.words() {
+                    if let Some(key) = word_key(&w.word)
+                        && let Some((_, gloss)) = by_key.get_mut(&key)
+                        && gloss.is_empty()
+                        && !w.definition.is_empty()
+                    {
+                        *gloss = w.definition.clone();
+                    }
+                }
+            });
             by_key
                 .into_iter()
                 .map(|(key, (level, gloss))| {
@@ -468,9 +491,177 @@ impl StudyState {
         }
         self.dict_open.set(false);
     }
+    /// Opens or focuses the standalone resizable Vocabulary & Learning Studio window (S.7).
     pub(crate) fn open_vocabulary(self) {
         self.ensure_vocabulary_loaded();
-        self.vocab_open.set(true);
+        self.ensure_dict_bookmarks_loaded();
+        if let Some(existing) = self.vocab_detached.get() {
+            existing.focus();
+            return;
+        }
+        let live = self.live;
+        let win = nsh_core::element::desktop::window()
+            .id("vocabulary")
+            .kind(WindowKind::Normal)
+            .title(move || t!("command.vocabulary"))
+            .default_size(size(px(1080.0), px(720.0)))
+            .restore_bounds(true)
+            .on_open_change(move |event: &OpenChange| {
+                if event.open {
+                    crate::app_icon::apply_current_window_icon(live);
+                } else {
+                    let _ = self.vocab_detached.try_with(|slot| *slot = None);
+                }
+            })
+            .content(move || {
+                spawn(async move {
+                    next_frame().await;
+                    crate::app_icon::apply_current_window_icon(live);
+                });
+                let close = move || self.close_vocabulary();
+                let in_fields = KeyOptions {
+                    when: When::Always,
+                    ..KeyOptions::default()
+                };
+                on_key_with("escape", in_fields, move |_| close());
+                view()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .direction(move || live.read(crate::l10n::direction))
+                    .bg(move || theme().popover)
+                    .child(vocabulary_view::vocabulary_studio_content(
+                        self,
+                        close,
+                        vocabulary_view::VocabularyHost::StandaloneWindow,
+                    ))
+            });
+
+        match open_window(win) {
+            Some(window_ref) => {
+                let _ = self.vocab_detached.replace(Some(window_ref));
+                self.vocab_open.set(false);
+            }
+            None => {
+                self.vocab_open.set(true);
+            }
+        }
+    }
+
+    /// Closes the standalone Vocabulary Studio window or modal fallback.
+    pub(crate) fn close_vocabulary(self) {
+        if let Some(win) = self.vocab_detached.try_with(Option::take).flatten() {
+            win.close();
+        }
+        self.vocab_open.set(false);
+    }
+
+    /// Saves the current Vocabulary Studio library to SQLite `ecclesia_store` and notifies open views.
+    pub(crate) fn persist_vocabulary(self) {
+        if let Some(store) = library::store() {
+            let snapshot = self.vocabulary.with(|v| v.clone());
+            let _ = store.write(move |tx| {
+                snapshot.save_to_store(tx).map_err(|e| {
+                    ecclesia_store::Error::Io(std::io::Error::other(e.to_string()))
+                })
+            });
+        }
+        self.vocab_rev.update(|r| *r = r.wrapping_add(1));
+    }
+
+    /// Persists a single vocabulary review's FSRS-5 state and appends its entry to `study_review_log`.
+    pub(crate) fn record_vocab_review_in_store(self, outcome: &ReviewOutcome) {
+        if let Some(store) = library::store() {
+            let owned = outcome.clone();
+            let _ = store.write(move |tx| {
+                study::ensure_schema(tx)?;
+                VocabularyLibrary::record_review_in_store(tx, &owned).map_err(|e| {
+                    ecclesia_store::Error::Io(std::io::Error::other(e.to_string()))
+                })?;
+                Ok(())
+            });
+        }
+        self.vocab_rev.update(|r| *r = r.wrapping_add(1));
+    }
+
+    /// Speaks `word` aloud using a reusable system [`SpeechSynth`], preferring a UK or US English
+    /// voice when available while keeping the synthesizer alive for asynchronous playback.
+    pub(crate) fn speak_vocabulary_word(self, word: &str, prefer_uk: bool) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.vocab_tts.with(|slot| {
+            if slot.is_none() {
+                match system_synth() {
+                    Ok(synth) => *slot = Some(synth),
+                    Err(err) => {
+                        log::warn!("vocabulary tts unavailable: {err}");
+                        return;
+                    }
+                }
+            }
+            let Some(synth) = slot.as_deref_mut() else {
+                return;
+            };
+            let _ = synth.stop();
+            let chosen_id = synth
+                .voices()
+                .ok()
+                .and_then(|voices| select_accent_voice(&voices, prefer_uk).map(str::to_owned));
+            let _ = synth.set_voice(chosen_id.as_deref());
+            let _ = synth.speak(trimmed);
+        });
+    }
+
+    /// Returns the cached WMKeyboard pack directory and 11-deck summaries, scanning disk at most
+    /// once per session while respecting the configured dictionary download directory.
+    pub(crate) fn wmkeyboard_catalog(self) -> (Option<PathBuf>, Vec<WmDeckSummary>) {
+        let cached_dir = self.wm_dir_cache.with(|slot| slot.clone());
+        let cached_summaries = self.wm_summaries_cache.with(|slot| slot.clone());
+        if let (Some(dir), Some(summaries)) = (cached_dir, cached_summaries) {
+            return (dir, summaries);
+        }
+        let dict_dir = self.live.read(dict_settings::resolved_download_dir);
+        let detected_dir = wmkeyboard_dir_from(Some(&dict_dir));
+        let summaries = match detected_dir.as_deref() {
+            Some(dir) => scan_wmkeyboard_dir(dir),
+            None => BUILTIN_DECKS
+                .iter()
+                .map(|info| WmDeckSummary {
+                    id: info.id,
+                    name: info.name,
+                    description: info.description,
+                    word_count: 0,
+                    mnemonic_count: 0,
+                    trigger_count: 0,
+                    available: false,
+                })
+                .collect(),
+        };
+        self.wm_dir_cache
+            .with(|slot| *slot = Some(detected_dir.clone()));
+        self.wm_summaries_cache
+            .with(|slot| *slot = Some(summaries.clone()));
+        (detected_dir, summaries)
+    }
+
+    /// Synchronizes a Vocabulary Studio word's LingQ 1-5 mastery level to dictionary bookmarks and live PDF overlays.
+    pub(crate) fn sync_vocab_mastery_to_pdf(self, word: &str, familiarity: u8) {
+        if word.trim().is_empty() {
+            return;
+        }
+        self.ensure_dict_bookmarks_loaded();
+        let now = now_secs();
+        let path = self.live.read(dict_settings::resolved_bookmarks_file);
+        self.dict_bookmarks.with(|store| {
+            store.set_familiarity(word, familiarity, now);
+            let _ = store.save_to_file(&path);
+        });
+        self.dict_overlay_rev.update(|r| *r = r.wrapping_add(1));
     }
     pub(crate) fn open_export(self) {
         self.export_open.set(true);
@@ -722,6 +913,44 @@ impl StudyState {
             CommandId::ReadAloud => self.read_aloud_open.get(),
             _ => false,
         }
+    }
+}
+
+/// Selects the best matching UK or US English voice id from `voices`, or `None` if unavailable.
+fn select_accent_voice(voices: &[VoiceInfo], prefer_uk: bool) -> Option<&str> {
+    voices
+        .iter()
+        .find(|voice| voice_matches_accent(voice, prefer_uk))
+        .map(|voice| voice.id.as_str())
+}
+
+/// Checks whether a [`VoiceInfo`] matches British (`prefer_uk == true`) or American English.
+fn voice_matches_accent(voice: &VoiceInfo, prefer_uk: bool) -> bool {
+    let lang_low = voice.language.to_ascii_lowercase();
+    let name_low = voice.name.to_ascii_lowercase();
+    let has_token = |haystack: &str, wanted: &[&str]| {
+        haystack
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| wanted.contains(&tok))
+    };
+
+    if prefer_uk {
+        lang_low.contains("en-gb")
+            || lang_low.contains("en_gb")
+            || has_token(&lang_low, &["809", "0809", "gb", "uk"])
+            || name_low.contains("en-gb")
+            || name_low.contains("british")
+            || name_low.contains("united kingdom")
+            || name_low.contains("great britain")
+            || has_token(&name_low, &["gb", "uk"])
+    } else {
+        lang_low.contains("en-us")
+            || lang_low.contains("en_us")
+            || has_token(&lang_low, &["409", "0409", "us"])
+            || name_low.contains("en-us")
+            || name_low.contains("american")
+            || name_low.contains("united states")
+            || has_token(&name_low, &["us"])
     }
 }
 
@@ -1203,184 +1432,9 @@ pub(crate) fn dictionary_dialog(state: StudyState) -> impl IntoElement {
     dictionary_view::dictionary_studio_dialog(state)
 }
 
-/// Dialog: Vocabulary Library & 6 practice activities (S.7).
+/// Dialog: Vocabulary & Learning Studio with 7 practice activities and 11 WMKeyboard decks (S.7).
 pub(crate) fn vocabulary_dialog(state: StudyState) -> impl IntoElement {
-    let close = move || state.vocab_open.set(false);
-    let activity = signal(VocabActivity::Flashcards);
-    let deck_id = signal(String::from(BUILTIN_DECKS[0].id));
-    let answer_input = signal(String::new());
-    let rev = signal(0_u64);
-
-    let add_word = signal(String::new());
-    let add_def = signal(String::new());
-    let submit_word = move || {
-        let w = untracked(|| add_word.get());
-        let d = untracked(|| add_def.get());
-        let did = untracked(|| deck_id.get());
-        if state
-            .vocabulary
-            .with(|v| {
-                v.add(
-                    NewVocabularyWord {
-                        word: &w,
-                        definition: &d,
-                        deck_id: &did,
-                        ..NewVocabularyWord::default()
-                    },
-                    now_secs(),
-                )
-            })
-            .is_ok()
-        {
-            add_word.set(String::new());
-            add_def.set(String::new());
-            rev.update(|r| *r += 1);
-        }
-    };
-
-    let body = view()
-        .w(px(560.0))
-        .p_4()
-        .gap_3()
-        .child(
-            text(move || t!("command.vocabulary"))
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().popover_foreground),
-        )
-        .child(dynamic(move || {
-            let _ = rev.get();
-            let wotd = state
-                .vocabulary
-                .with(|v| v.word_of_day(now_secs()).cloned());
-            match wotd {
-                Some(w) => view()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .bg(move || theme().muted)
-                    .child(
-                        text(t!("study.vocab.wotd", word = w.word, def = w.definition))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().popover_foreground),
-                    ),
-                None => view(),
-            }
-        }))
-        .child(
-            segmented()
-                .child(segment_of(
-                    move || t!("study.vocab.act.flashcards"),
-                    move || activity.get() == VocabActivity::Flashcards,
-                    move || activity.set(VocabActivity::Flashcards),
-                ))
-                .child(segment_of(
-                    move || t!("study.vocab.act.meaning"),
-                    move || activity.get() == VocabActivity::MeaningChoice,
-                    move || activity.set(VocabActivity::MeaningChoice),
-                ))
-                .child(segment_of(
-                    move || t!("study.vocab.act.word"),
-                    move || activity.get() == VocabActivity::WordChoice,
-                    move || activity.set(VocabActivity::WordChoice),
-                ))
-                .child(segment_of(
-                    move || t!("study.vocab.act.spelling"),
-                    move || activity.get() == VocabActivity::Spelling,
-                    move || activity.set(VocabActivity::Spelling),
-                ))
-                .child(segment_of(
-                    move || t!("study.vocab.act.scramble"),
-                    move || activity.get() == VocabActivity::WordScramble,
-                    move || activity.set(VocabActivity::WordScramble),
-                ))
-                .child(segment_of(
-                    move || t!("study.vocab.act.match"),
-                    move || activity.get() == VocabActivity::MatchPairs,
-                    move || activity.set(VocabActivity::MatchPairs),
-                )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .child(
-                    view().w(px(140.0)).child(
-                        field(input().value(move || add_word.get()))
-                            .on_change(move |s: &str| add_word.set(s.to_owned()))
-                            .placeholder(t!("study.vocab.word_ph"))
-                            .label(t!("study.vocab.word_ph")),
-                    ),
-                )
-                .child(
-                    view().flex_1().child(
-                        field(input().value(move || add_def.get()))
-                            .on_change(move |s: &str| add_def.set(s.to_owned()))
-                            .placeholder(t!("study.vocab.def_ph"))
-                            .label(t!("study.vocab.def_ph")),
-                    ),
-                )
-                .child(action_button("study.vocab.add", Tone::Plain, submit_word)),
-        )
-        .child(dynamic(move || {
-            let _ = rev.get();
-            let act = activity.get();
-            let first_id = state
-                .vocabulary
-                .with(|v| v.words().first().map(|w| w.id.clone()));
-            let Some(id) = first_id else {
-                return view().child(
-                    text(move || t!("study.vocab.empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            };
-            let q = state.vocabulary.with(|v| v.make_question(&id, act));
-            match q {
-                Ok(question) => {
-                    let typo = state
-                        .live
-                        .read(dict_settings::DictionaryTypography::from_settings);
-                    let prompt_el = {
-                        let base = text(question.prompt.clone())
-                            .text_size(px(typo.font_size))
-                            .line_height(px(typo.body_line_height()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().popover_foreground);
-                        match typo.font_family.as_deref() {
-                            Some(family) if !family.is_empty() => {
-                                base.font_family(SharedString::from(family.to_owned()))
-                            }
-                            _ => base,
-                        }
-                    };
-                    view()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_2()
-                        .child(prompt_el)
-                        .child(
-                            field(input().value(move || answer_input.get()))
-                                .on_change(move |s: &str| answer_input.set(s.to_owned()))
-                                .placeholder(question.answer.clone())
-                                .label(t!("study.vocab.answer")),
-                        )
-                }
-                Err(err) => view().child(
-                    text(err.to_string())
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
-            }
-        }))
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .child(crate::shell::primary_button("ink_tools.done", close)),
-        );
-    list_dialog(t!("command.vocabulary"), close, card(body))
+    vocabulary_view::vocabulary_studio_dialog(state)
 }
 
 /// Dialog: Export Study Notes in 7 formats (S.8).
@@ -1794,5 +1848,29 @@ mod tests {
             Some("in situ".to_owned())
         );
         assert_eq!(StudyState::clean_dictionary_query("  ...  "), None);
+    }
+
+    #[test]
+    fn select_accent_voice_distinguishes_us_and_uk_without_false_positives() {
+        let voices = vec![
+            VoiceInfo {
+                id: "ru-ru".to_owned(),
+                name: "Microsoft Irina - Russian".to_owned(),
+                language: "419".to_owned(),
+            },
+            VoiceInfo {
+                id: "sapi-us".to_owned(),
+                name: "Microsoft David - English (United States)".to_owned(),
+                language: "409".to_owned(),
+            },
+            VoiceInfo {
+                id: "sapi-uk".to_owned(),
+                name: "Microsoft Hazel - English (Great Britain)".to_owned(),
+                language: "809".to_owned(),
+            },
+        ];
+        assert_eq!(select_accent_voice(&voices, false), Some("sapi-us"));
+        assert_eq!(select_accent_voice(&voices, true), Some("sapi-uk"));
+        assert_eq!(select_accent_voice(&voices[..1], false), None);
     }
 }

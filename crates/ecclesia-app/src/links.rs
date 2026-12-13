@@ -3,6 +3,7 @@
 //! the document; the model (`ecclesia_features::read::links`) decides what any other link may do.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ecclesia_features::read::links::{self, Ask, DEFAULT_PROTOCOLS, Follow};
 use nsh_base::{button, theme};
@@ -17,18 +18,61 @@ use crate::tabs::TabState;
 /// The settings key of the protocols that open without asking (SumatraPDF's `LinkProtocols`).
 pub(crate) const PROTOCOLS_KEY: &str = "link_protocols";
 
+/// Logical-DIP anchor geometry of the hovered hyperlink inside its page canvas viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HoverAnchor {
+    pub(crate) left: f32,
+    pub(crate) x: f32,
+    pub(crate) top_y: f32,
+    pub(crate) bottom_y: f32,
+    pub(crate) view_w: f32,
+    pub(crate) view_h: f32,
+}
+
+impl HoverAnchor {
+    /// Parses a finite, positively sized canvas viewport anchor from a `linkHover` event payload.
+    fn parse(data: &JsonValue) -> Option<Self> {
+        let num = |k: &str| {
+            data.get(k)
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        };
+        let x = num("x")?;
+        let view_w = num("viewW")?;
+        let view_h = num("viewH")?;
+        if view_w <= 0.0 || view_h <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            left: num("left").unwrap_or(x),
+            x,
+            top_y: num("topY")?,
+            bottom_y: num("bottomY")?,
+            view_w,
+            view_h,
+        })
+    }
+}
+
 /// The link under the mouse, as the canvas reported it.
 #[derive(Debug, Clone, PartialEq)]
 struct Hover {
     uri: String,
     /// The page it goes to in this document, if it does.
     page: Option<usize>,
+    /// Logical-DIP link bounds for anchoring the floating URL hover popup.
+    anchor: Option<HoverAnchor>,
 }
 
 /// What the canvas reported about links, and the question being asked.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LinkState {
     hover: Signal<Option<Hover>>,
+    /// True while the pointer is hovering inside the floating URL popup itself (hover bridge).
+    popup_hovered: Signal<bool>,
+    /// Monotonic token cancelling stale hide timers when re-entering a link or the popup.
+    hide_gen: Signal<u64>,
     /// A link waiting for the reader's answer (or a refusal waiting to be read): never [`Follow::Open`].
     asking: Signal<Option<Follow>>,
     /// The shown tab, whose folder relative file links start from.
@@ -39,6 +83,8 @@ impl LinkState {
     pub(crate) fn new(tabs: TabState) -> Self {
         Self {
             hover: signal(None),
+            popup_hovered: signal(false),
+            hide_gen: signal(0),
             asking: signal(None),
             tabs,
         }
@@ -47,6 +93,56 @@ impl LinkState {
     /// Whether the link dialog is showing.
     pub(crate) fn is_asking(self) -> bool {
         self.asking.with(Option::is_some)
+    }
+
+    /// Returns `(uri, anchor)` when an external hyperlink (non-page-jump) with valid anchor bounds
+    /// is currently hovered or bridged by the pointer inside the floating popup.
+    pub(crate) fn hovered_external_anchor(self) -> Option<(String, HoverAnchor)> {
+        self.hover.with(|h| {
+            let hover = h.as_ref()?;
+            if hover.page.is_some() || hover.uri.trim().is_empty() {
+                return None;
+            }
+            hover.anchor.map(|anchor| (hover.uri.clone(), anchor))
+        })
+    }
+
+    /// Tracks whether the pointer is inside the floating URL hover popup so users can move off the
+    /// link onto Copy / Open without the popup vanishing.
+    pub(crate) fn set_popup_hovered(self, inside: bool) {
+        self.popup_hovered.set(inside);
+        if inside {
+            self.hide_gen.update(|g| *g = g.wrapping_add(1));
+        } else {
+            self.schedule_hide(180);
+        }
+    }
+
+    /// Immediately hides any active link hover popup.
+    pub(crate) fn clear_hover(self) {
+        self.popup_hovered.set(false);
+        self.hide_gen.update(|g| *g = g.wrapping_add(1));
+        self.hover.set(None);
+    }
+
+    /// Public entry point to follow an external URL through the same protocol security flow.
+    pub(crate) fn follow_url(self, uri: &str) {
+        self.follow(uri);
+    }
+
+    fn schedule_hide(self, delay_ms: u64) {
+        let mut next_gen = 0_u64;
+        self.hide_gen.update(|g| {
+            *g = g.wrapping_add(1);
+            next_gen = *g;
+        });
+        drop(set_timeout(Duration::from_millis(delay_ms), move || {
+            let still_current = untracked(|| self.hide_gen.get() == next_gen);
+            let over_popup = untracked(|| self.popup_hovered.get());
+            if still_current && !over_popup {
+                self.hover.set(None);
+            }
+        }));
     }
 
     /// Takes the canvas's `linkHover` and `openLink` events.
@@ -58,8 +154,28 @@ impl LinkState {
                 let hover = uri().map(|uri| Hover {
                     uri: uri.to_owned(),
                     page: page.and_then(|page| usize::try_from(page).ok()),
+                    anchor: HoverAnchor::parse(&event.data),
                 });
-                self.hover.set(hover);
+                if let Some(next) = hover {
+                    let changed =
+                        untracked(|| self.hover.with(|current| current.as_ref() != Some(&next)));
+                    if changed {
+                        self.popup_hovered.set(false);
+                    }
+                    self.hide_gen.update(|g| *g = g.wrapping_add(1));
+                    self.hover.set(Some(next));
+                } else {
+                    let popup_enabled = crate::url_hover::UrlHoverStyle::from_setting(
+                        settings::shared().text(crate::url_hover::URL_HOVER_STYLE),
+                    ) != crate::url_hover::UrlHoverStyle::Off;
+                    let has_external_popup =
+                        popup_enabled && untracked(|| self.hovered_external_anchor().is_some());
+                    if has_external_popup {
+                        self.schedule_hide(260);
+                    } else {
+                        self.clear_hover();
+                    }
+                }
             }
             "openLink" => {
                 if let Some(uri) = uri() {
@@ -80,7 +196,7 @@ impl LinkState {
             Follow::Open(uri) => open(&uri, Ask::Protocol, None),
             other => {
                 // The mouse is on the dialog now, not the link.
-                self.hover.set(None);
+                self.clear_hover();
                 self.asking.set(Some(other));
             }
         }
@@ -177,6 +293,23 @@ fn percent_decode(text: &str) -> String {
 /// shortcut: the hint sits in the title bar until the status bar exists, and a link inside the document shows no
 /// preview of its page until thumbnails do (plan R.5).
 pub(crate) fn link_hint(state: LinkState, pages: PageState) -> impl IntoElement {
+    let show_in_bar = move || {
+        state.hover.with(|hover| match hover {
+            Some(Hover { page: Some(_), .. }) => true,
+            Some(Hover { anchor: None, .. }) => true,
+            Some(Hover {
+                page: None,
+                anchor: Some(_),
+                ..
+            }) => {
+                let style = crate::url_hover::UrlHoverStyle::from_setting(
+                    settings::shared().text(crate::url_hover::URL_HOVER_STYLE),
+                );
+                style == crate::url_hover::UrlHoverStyle::Off
+            }
+            None => false,
+        })
+    };
     let line = move || {
         state.hover.with(|hover| match hover {
             Some(Hover {
@@ -186,16 +319,13 @@ pub(crate) fn link_hint(state: LinkState, pages: PageState) -> impl IntoElement 
             None => String::new(),
         })
     };
-    when(
-        move || state.hover.with(Option::is_some),
-        move || {
-            text(line)
-                .max_w(px(320.0))
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
-        },
-    )
+    when(show_in_bar, move || {
+        text(line)
+            .max_w(px(320.0))
+            .truncate()
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+    })
 }
 
 /// The question before a link opens a file, a program or an unlisted protocol, or the notice that a script link
@@ -347,5 +477,26 @@ mod tests {
         assert_eq!(percent_decode("a%20b%C3%A9"), "a bé");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn hover_anchor_rejects_non_positive_viewport_dimensions() {
+        let valid = serde_json::json!({
+            "left": 12.0,
+            "x": 20.0,
+            "topY": 40.0,
+            "bottomY": 58.0,
+            "viewW": 800.0,
+            "viewH": 600.0,
+        });
+        assert!(HoverAnchor::parse(&valid).is_some());
+
+        for bad in [
+            serde_json::json!({ "x": 20.0, "topY": 40.0, "bottomY": 58.0, "viewW": 0.0, "viewH": 600.0 }),
+            serde_json::json!({ "x": 20.0, "topY": 40.0, "bottomY": 58.0, "viewW": 800.0, "viewH": 0.0 }),
+            serde_json::json!({ "x": 20.0, "topY": 40.0, "bottomY": 58.0, "viewW": -10.0, "viewH": 600.0 }),
+        ] {
+            assert_eq!(HoverAnchor::parse(&bad), None, "bad payload: {bad}");
+        }
     }
 }

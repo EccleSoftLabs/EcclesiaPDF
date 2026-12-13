@@ -1135,7 +1135,7 @@ fn action_rows(
                 )
                 .child(surface_btn(
                     t!("home.word_of_day"),
-                    Box::new(move || run(CommandId::Dictionary)),
+                    Box::new(move || run(CommandId::Vocabulary)),
                 )),
         )
         .child(
@@ -1152,6 +1152,10 @@ fn action_rows(
                 .child(surface_btn(
                     t!("home.dictionary"),
                     Box::new(move || run(CommandId::Dictionary)),
+                ))
+                .child(surface_btn(
+                    t!("home.vocabulary"),
+                    Box::new(move || run(CommandId::Vocabulary)),
                 ))
                 .child(
                     button()

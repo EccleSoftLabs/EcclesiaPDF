@@ -18,7 +18,6 @@ use ecclesia_features::dictionary::{
     lookup_edp_dir_filtered, scan_edp_directory,
 };
 use ecclesia_features::vocabulary::NewVocabularyWord;
-use ecclesia_platform::speech::system_synth;
 use nsh_base::{button, input, theme};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
@@ -31,7 +30,6 @@ use super::dict_settings::{
 };
 use crate::bookmarks::field;
 use crate::editing::show_message;
-use crate::library;
 use crate::list_dialog::{card, list_dialog};
 use crate::packs::format_size;
 use crate::settings_window::{segment_of, segmented};
@@ -90,8 +88,8 @@ fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, Ad
             adaptive(0x0369A1, 0xBAE6FD),
         ),
         (2, true) => (
-            adaptive(0xD97706, 0xD97706),
-            adaptive(0xB45309, 0xFBBF24),
+            adaptive(0xB45309, 0xB45309),
+            adaptive(0x92400E, 0xFBBF24),
             adaptive(0xFFFFFF, 0xFFFFFF),
         ),
         (2, false) => (
@@ -100,8 +98,8 @@ fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, Ad
             adaptive(0xB45309, 0xFDE68A),
         ),
         (3, true) => (
-            adaptive(0xCA8A04, 0xCA8A04),
-            adaptive(0xA16207, 0xFACC15),
+            adaptive(0xA16207, 0xA16207),
+            adaptive(0x854D0E, 0xFACC15),
             adaptive(0xFFFFFF, 0xFFFFFF),
         ),
         (3, false) => (
@@ -110,8 +108,8 @@ fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, Ad
             adaptive(0xA16207, 0xFEF08A),
         ),
         (4, true) => (
-            adaptive(0x059669, 0x059669),
-            adaptive(0x047857, 0x34D399),
+            adaptive(0x047857, 0x047857),
+            adaptive(0x065F46, 0x34D399),
             adaptive(0xFFFFFF, 0xFFFFFF),
         ),
         (4, false) => (
@@ -572,15 +570,6 @@ fn pill_button(
     )
 }
 
-fn speak_word(word: &str) {
-    if word.trim().is_empty() {
-        return;
-    }
-    if let Ok(mut synth) = system_synth() {
-        let _ = synth.speak(word.trim());
-    }
-}
-
 /// Modal fallback dialog wrapper for headless tests or platforms without multi-window hosting.
 pub(crate) fn dictionary_studio_dialog(state: StudyState) -> impl IntoElement {
     let close = move || state.close_dictionary();
@@ -727,6 +716,7 @@ pub(crate) fn dictionary_studio_content(
         if entry.headword.trim().is_empty() {
             return;
         }
+        state.ensure_vocabulary_loaded();
         let def = entry
             .meanings
             .first()
@@ -748,14 +738,7 @@ pub(crate) fn dictionary_studio_content(
                 now_secs(),
             )
         });
-        if let Some(store) = library::store() {
-            let snapshot = state.vocabulary.with(|v| v.clone());
-            let _ = store.write(move |tx| {
-                snapshot.save_to_store(tx).map_err(|e| {
-                    ecclesia_store::Error::Io(std::io::Error::other(e.to_string()))
-                })
-            });
-        }
+        state.persist_vocabulary();
         status_note.set(format!("Mined \"{}\" to Study Vocabulary.", entry.headword));
     };
 
@@ -1191,7 +1174,7 @@ pub(crate) fn dictionary_studio_content(
                             "Pronounce".to_owned(),
                             11.0,
                             PillTone::Outline,
-                            move || speak_word(&hw_speak),
+                            move || state.speak_vocabulary_word(&hw_speak, false),
                         )),
                 )
                 .child(
@@ -1475,13 +1458,13 @@ pub(crate) fn dictionary_studio_content(
                             t!("study.dict.pronounce_us"),
                             11.5,
                             PillTone::Outline,
-                            move || speak_word(&hw_us),
+                            move || state.speak_vocabulary_word(&hw_us, false),
                         ))
                         .child(pill_button(
                             t!("study.dict.pronounce_uk"),
                             11.5,
                             PillTone::Outline,
-                            move || speak_word(&hw_uk),
+                            move || state.speak_vocabulary_word(&hw_uk, true),
                         ))
                         .child(pill_button(
                             t!("study.dict.mine_study"),

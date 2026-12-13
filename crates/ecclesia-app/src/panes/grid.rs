@@ -629,6 +629,7 @@ pub(crate) fn pages_view(
     let Pane {
         canvas,
         focus,
+        link_state,
         tabs,
         bookmarks,
         annotate,
@@ -661,6 +662,9 @@ pub(crate) fn pages_view(
         ))
         .child(crate::annotate::selection_popup::selection_popup_overlay(
             annotate, canvas_ref, study, bookmarks,
+        ))
+        .child(crate::url_hover::url_hover_popup_overlay(
+            link_state, study.live,
         ))
         .child(crate::present_ui::present_overlays(present, canvas_ref));
     let pages = view()

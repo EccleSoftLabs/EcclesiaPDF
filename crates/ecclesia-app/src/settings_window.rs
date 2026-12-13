@@ -531,6 +531,15 @@ impl SettingsSection {
                     "settings.ref_preview_max_width",
                     "settings.ref_preview_max_width_hint",
                 ),
+                (
+                    "settings.url_hover_style",
+                    "settings.url_hover_style_hint",
+                ),
+                ("settings.url_color_https", "settings.url_hover_colors"),
+                ("settings.url_color_http", "settings.url_hover_colors"),
+                ("settings.url_color_host", "settings.url_hover_colors"),
+                ("settings.url_color_path", "settings.url_hover_colors"),
+                ("settings.url_color_query", "settings.url_hover_colors"),
             ],
             Self::Shortcuts => &[("settings.shortcuts", "settings.shortcuts_hint")],
             Self::Help => &[
@@ -4905,7 +4914,32 @@ fn print_and_links_cards(live: Live, query: Option<&str>) -> Vec<View> {
         ],
     );
 
-    [print_card, links_card].into_iter().flatten().collect()
+    let url_hover_matches = query.is_none_or(|q| {
+        matches_query(&t!("settings.section.url_hover"), q)
+            || matches_query(&t!("settings.url_hover_style"), q)
+            || matches_query(&t!("settings.url_hover_style_hint"), q)
+            || matches_query(&t!("settings.url_hover_colors"), q)
+            || matches_query(&t!("settings.url_color_https"), q)
+            || matches_query(&t!("settings.url_color_http"), q)
+            || matches_query(&t!("settings.url_color_host"), q)
+            || matches_query(&t!("settings.url_color_path"), q)
+            || matches_query(&t!("settings.url_color_query"), q)
+    });
+    let url_hover_card = url_hover_matches.then(|| {
+        settings_card(
+            "settings.section.url_hover",
+            vec![
+                view()
+                    .p_4()
+                    .child(crate::url_hover::url_hover_settings_section(live)),
+            ],
+        )
+    });
+
+    [print_card, links_card, url_hover_card]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// The protocol list as the setting keeps it: lower case, comma-separated, without blanks or repeats.

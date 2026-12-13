@@ -816,6 +816,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             CommandId::OpenPalette => palette_open.set(true),
             CommandId::OpenSettings => {}
             CommandId::ReplayGuide => onboarding.replay(),
+            CommandId::InteractiveWalkthrough => onboarding.open_walkthrough(),
             CommandId::Mode(mode) => {
                 let prev = untracked(|| modes.current());
                 if mode != prev {

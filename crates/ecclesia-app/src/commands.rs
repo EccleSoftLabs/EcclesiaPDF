@@ -215,6 +215,8 @@ pub(crate) enum CommandId {
     Print,
     /// Shows the first-run guide again (U.9).
     ReplayGuide,
+    /// Launches the 10-chapter interactive spotlight walkthrough over the app.
+    InteractiveWalkthrough,
     /// Switches to a mode and its toolbar (K.18).
     Mode(Mode),
     /// Switches to the next offered mode, or with `true` the previous one (K.18).
@@ -847,6 +849,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         // Enhanced's CmdHelpOpenManual (F1) and CmdToggleKeyboardHelp (?).
         keys: &["f1"],
         page_keys: &["shift+/"],
+    },
+    Command {
+        id: CommandId::InteractiveWalkthrough,
+        name: "help.walkthrough",
+        label: "command.interactive_walkthrough",
+        group: "command.group.general",
+        keys: &[],
+        page_keys: &[],
     },
     Command {
         id: CommandId::ChooseTheme,

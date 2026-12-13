@@ -900,14 +900,59 @@ impl<H: Host> PageCanvas<H> {
         Some((page, placement.to_page(x, y)))
     }
 
+    /// The link (and its 0-based page index) at client pixel (`x`, `y`), if there is one there
+    /// and its page's links are read: the last one MuPDF read, which is drawn on top.
+    fn link_with_page_at(&self, x: i32, y: i32) -> Option<(usize, &Link)> {
+        let (page, point) = self.page_point(x, y)?;
+        let link = self.links.get(page)?.iter().rev().find(|link| {
+            let r = &link.rect;
+            (r.x0..=r.x1).contains(&point.x) && (r.y0..=r.y1).contains(&point.y)
+        })?;
+        Some((page, link))
+    }
+
     /// The link at client pixel (`x`, `y`), if there is one there and its page's links are read: the last one MuPDF
     /// read, which is drawn on top.
     fn link_at(&self, x: i32, y: i32) -> Option<&Link> {
-        let (page, point) = self.page_point(x, y)?;
-        self.links.get(page)?.iter().rev().find(|link| {
-            let r = &link.rect;
-            (r.x0..=r.x1).contains(&point.x) && (r.y0..=r.y1).contains(&point.y)
-        })
+        self.link_with_page_at(x, y).map(|(_, link)| link)
+    }
+
+    /// Computes logical-DIP `(left, center_x, top_y, bottom_y, view_w, view_h)` anchor bounds
+    /// for `link` on `page_index` so the app can anchor a hover popup directly beside the link.
+    fn link_hover_anchor_dips(
+        &self,
+        page_index: usize,
+        link: &Link,
+    ) -> Option<(f32, f32, f32, f32, f32, f32)> {
+        let s = self.dpi_scale().max(f32::EPSILON);
+        let placement = Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page_index)?;
+        let r = &link.rect;
+        let corners = [
+            PagePoint { x: r.x0, y: r.y0 },
+            PagePoint { x: r.x1, y: r.y0 },
+            PagePoint { x: r.x1, y: r.y1 },
+            PagePoint { x: r.x0, y: r.y1 },
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for corner in corners {
+            let (lx, ly) = placement.to_layout(corner);
+            let (sx, sy) = self.viewport.to_screen_point(lx, ly);
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+        }
+        Some((
+            min_x / s,
+            ((min_x + max_x) * 0.5) / s,
+            min_y / s,
+            max_y / s,
+            self.viewport.width() / s,
+            self.viewport.height() / s,
+        ))
     }
 
     /// Where in the text client pixel (`x`, `y`) is, for a selection by `granularity`: a caret when selecting
@@ -1108,9 +1153,7 @@ impl<H: Host> PageCanvas<H> {
             // pointer.
             self.hover_moved(at, None);
             self.over_text = false;
-            if self.hovered.take().is_some() {
-                self.emit("linkHover", JsonValue::Null);
-            }
+            self.clear_link_hover();
             return;
         }
         if self.selecting {
@@ -1126,14 +1169,30 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         self.over_text = at.is_some_and(|(x, y)| self.is_over_text(x, y));
-        let link = at.and_then(|(x, y)| self.link_at(x, y)).cloned();
+        let hit = at.and_then(|(x, y)| {
+            self.link_with_page_at(x, y)
+                .map(|(page_idx, link)| (page_idx, link.clone()))
+        });
+        let link = hit.as_ref().map(|(_, link)| link.clone());
         self.hover_moved(at, link.as_ref());
         if link == self.hovered {
             return;
         }
-        let data = link.as_ref().map_or(JsonValue::Null, |link| {
+        let data = hit.as_ref().map_or(JsonValue::Null, |(page_idx, link)| {
             let page = link.target.map(|target| target.page);
-            serde_json::json!({ "uri": link.uri, "page": page })
+            let mut payload = serde_json::json!({ "uri": link.uri, "page": page });
+            if let (Some((left, x, top_y, bottom_y, view_w, view_h)), Some(obj)) = (
+                self.link_hover_anchor_dips(*page_idx, link),
+                payload.as_object_mut(),
+            ) {
+                obj.insert("left".to_owned(), serde_json::json!(left));
+                obj.insert("x".to_owned(), serde_json::json!(x));
+                obj.insert("topY".to_owned(), serde_json::json!(top_y));
+                obj.insert("bottomY".to_owned(), serde_json::json!(bottom_y));
+                obj.insert("viewW".to_owned(), serde_json::json!(view_w));
+                obj.insert("viewH".to_owned(), serde_json::json!(view_h));
+            }
+            payload
         });
         self.hovered = link;
         self.emit("linkHover", data);
@@ -1530,6 +1589,14 @@ impl<H: Host> PageCanvas<H> {
         self.reading.reset();
     }
 
+    /// Clears any tracked hovered link and emits `linkHover: null` so floating link popups never
+    /// linger at stale pre-scroll, pre-zoom, pre-resize, or pre-tab-switch coordinates.
+    fn clear_link_hover(&mut self) {
+        if self.hovered.take().is_some() {
+            self.emit("linkHover", JsonValue::Null);
+        }
+    }
+
     /// Forgets what was read from and drawn of the pages: tiles, lists, links, text, the selection and the ink on
     /// them. For a closed document, and a book whose pages were laid out again.
     fn forget_pages(&mut self) {
@@ -1550,7 +1617,7 @@ impl<H: Host> PageCanvas<H> {
         self.clear_block_selection();
         self.clear_external_popup();
         self.clear_margin();
-        self.hovered = None;
+        self.clear_link_hover();
         self.pressed = None;
         self.on_page = false;
         self.finder.forget(true);
@@ -1562,6 +1629,7 @@ impl<H: Host> PageCanvas<H> {
     /// The view is `width` × `height` pixels on a screen of `ppp` pixels per point.
     pub fn resize(&mut self, width: u32, height: u32, ppp: f32) {
         log::debug!("page canvas: {width} x {height} pixels at {ppp} pixels a point");
+        self.clear_link_hover();
         if ppp != self.viewport.pixels_per_point() {
             self.viewport.set_pixels_per_point(ppp, &self.layout);
         }
@@ -1583,6 +1651,7 @@ impl<H: Host> PageCanvas<H> {
     /// Scrolls by device pixels.
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
         self.pending_upgrade_view = None;
+        self.clear_link_hover();
         self.viewport.scroll_by(dx, dy, &self.layout);
         self.sync_margin();
         self.invalidate();
@@ -1591,6 +1660,7 @@ impl<H: Host> PageCanvas<H> {
     /// Scrolls by a mouse wheel's device pixels: in the horizontal layout the plain wheel moves along the strip.
     pub fn scroll_wheel(&mut self, dx: f32, dy: f32) {
         self.pending_upgrade_view = None;
+        self.clear_link_hover();
         if dx == 0.0 && self.layout.axis() == Axis::Horizontal {
             self.viewport.scroll_forward(dy, &self.layout);
             self.sync_margin();
@@ -1622,6 +1692,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Multiplies the zoom by `factor` about device pixel (`x`, `y`).
     pub fn zoom_about(&mut self, factor: f32, x: f32, y: f32) {
+        self.clear_link_hover();
         self.viewport.zoom_about(factor, x, y, &self.layout);
         self.report_view();
         self.sync_margin();
@@ -1630,6 +1701,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Zooms to the next step in (`ZoomChange::In`) or out.
     pub fn zoom_step(&mut self, change: ZoomChange) {
+        self.clear_link_hover();
         let zoom = self.viewport.zoom();
         let next = match change {
             ZoomChange::In => viewport::step_in(zoom),

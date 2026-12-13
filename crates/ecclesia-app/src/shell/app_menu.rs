@@ -506,6 +506,7 @@ pub(crate) fn app_menu_button(
         Some(CommandId::Workspace(WorkspaceAction::OpenWindow)),
     ];
     let help_items = vec![
+        Some(CommandId::InteractiveWalkthrough),
         Some(CommandId::ReplayGuide),
         Some(CommandId::CliMcpDocs),
         Some(CommandId::SetDefaultViewer),

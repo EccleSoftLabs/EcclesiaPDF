@@ -308,16 +308,24 @@ impl DictionaryBookmarkStore {
         }
     }
 
-    /// Returns the stored familiarity rating (`1..=5`), defaulting to `1` (New).
+    /// Returns the explicitly stored LingQ familiarity (`1..=5`) for `word`, if any, in O(1).
     #[must_use]
-    pub fn familiarity(&self, word: &str) -> u8 {
+    pub fn explicit_familiarity(&self, word: &str) -> Option<u8> {
         let key = norm_key(word);
+        if key.is_empty() {
+            return None;
+        }
         self.familiarity
             .get(&key)
             .copied()
             .or_else(|| self.bookmarks.get(&key).map(|b| b.familiarity))
-            .unwrap_or(MIN_FAMILIARITY)
-            .clamp(MIN_FAMILIARITY, MAX_FAMILIARITY)
+            .map(|level| level.clamp(MIN_FAMILIARITY, MAX_FAMILIARITY))
+    }
+
+    /// Returns the stored familiarity rating (`1..=5`), defaulting to `1` (New).
+    #[must_use]
+    pub fn familiarity(&self, word: &str) -> u8 {
+        self.explicit_familiarity(word).unwrap_or(MIN_FAMILIARITY)
     }
 
     /// Returns all stored familiarity entries as `(normalized_key, level)` pairs.
@@ -722,5 +730,32 @@ mod tests {
         let missing = temp_path("does_not_exist.json");
         let store = DictionaryBookmarkStore::load_from_file(&missing).expect("missing is ok");
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn explicit_familiarity_handles_unseen_unicode_and_bookmark_fallback() {
+        let mut store = DictionaryBookmarkStore::new();
+        assert_eq!(store.explicit_familiarity("unseen"), None);
+        assert_eq!(store.explicit_familiarity("..."), None);
+        assert_eq!(store.familiarity("unseen"), MIN_FAMILIARITY);
+
+        // Word stored in familiarity map is found across Unicode case and punctuation.
+        store.set_familiarity("café", 4, 100);
+        assert_eq!(store.explicit_familiarity("  (CAFÉ). "), Some(4));
+        assert_eq!(store.explicit_familiarity("café"), Some(4));
+
+        // Word present only in bookmarks falls back to bookmark familiarity and clamps into 1..=5.
+        let key = norm_key("naïve");
+        store.bookmarks.insert(
+            key.clone(),
+            DictionaryBookmark {
+                key,
+                headword: "naïve".to_owned(),
+                familiarity: 9,
+                ..DictionaryBookmark::default()
+            },
+        );
+        assert_eq!(store.explicit_familiarity("\"NAÏVE!\""), Some(MAX_FAMILIARITY));
+        assert_eq!(store.familiarity("naïve"), MAX_FAMILIARITY);
     }
 }

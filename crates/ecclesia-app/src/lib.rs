@@ -48,6 +48,8 @@ mod tabs;
 mod theme;
 mod thumbnails;
 mod toolbar_icons;
+mod url_hover;
+mod walkthrough;
 mod windows;
 mod workspaces;
 

@@ -39,6 +39,8 @@ fn offered() -> bool {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Onboarding {
     guide: Signal<Option<Guide>>,
+    walkthrough_step: Signal<Option<usize>>,
+    walkthrough_toast: Signal<bool>,
     tip: Signal<Option<Tip>>,
     live: Live,
 }
@@ -51,6 +53,8 @@ impl Onboarding {
         let opens = offered() && opens_at_start(seen, launch_files);
         Self {
             guide: signal(opens.then(Guide::default)),
+            walkthrough_step: signal(None),
+            walkthrough_toast: signal(false),
             tip: signal(None),
             live,
         }
@@ -60,26 +64,104 @@ impl Onboarding {
     pub(crate) fn quiet(live: Live) -> Self {
         Self {
             guide: signal(None),
+            walkthrough_step: signal(None),
+            walkthrough_toast: signal(false),
             tip: signal(None),
             live,
         }
     }
 
-    /// Opens the guide at its first step (the replay command); it closes any tip.
+    /// Opens the guide at its first step (the replay command); it closes any tip, walkthrough, and
+    /// completion toast.
     pub(crate) fn replay(self) {
         self.tip.set(None);
+        self.walkthrough_step.set(None);
+        self.walkthrough_toast.set(false);
         self.guide.set(Some(Guide::default()));
     }
 
-    /// Whether the guide is open.
-    pub(crate) fn is_open(self) -> bool {
-        self.guide.with(Option::is_some)
+    /// Opens the full 10-chapter Interactive Spotlight Walkthrough at Step 1.
+    pub(crate) fn open_walkthrough(self) {
+        self.tip.set(None);
+        self.guide.set(None);
+        self.walkthrough_toast.set(false);
+        self.walkthrough_step.set(Some(0));
     }
 
-    /// Closes the guide without counting it seen: files came, and they are what the reader wants now. It opens
-    /// again at a start without files.
+    /// Closes the interactive walkthrough, optionally displaying the completion toast.
+    pub(crate) fn close_walkthrough(self, finished: bool) {
+        self.walkthrough_step.set(None);
+        self.live.change(|s| s.set_flag(GUIDE_SEEN, Some(true)));
+        if finished {
+            self.walkthrough_toast.set(true);
+        }
+    }
+
+    /// Whether the full interactive spotlight walkthrough is open.
+    pub(crate) fn is_walkthrough_open(self) -> bool {
+        self.walkthrough_step.with(Option::is_some)
+    }
+
+    /// Active global step index inside the interactive walkthrough.
+    pub(crate) fn walkthrough_step_index(self) -> Option<usize> {
+        self.walkthrough_step.get()
+    }
+
+    /// Steps forward one step in the interactive walkthrough (or finishes on the last step).
+    pub(crate) fn step_walkthrough_next(self) {
+        let Some(cur) = untracked(|| self.walkthrough_step.get()) else {
+            return;
+        };
+        let last = crate::walkthrough::WALKTHROUGH_STEPS.len().saturating_sub(1);
+        if cur >= last {
+            self.close_walkthrough(true);
+        } else {
+            self.walkthrough_step.set(Some(cur + 1));
+        }
+    }
+
+    /// Steps backward one step in the interactive walkthrough.
+    pub(crate) fn step_walkthrough_prev(self) {
+        if let Some(cur) = untracked(|| self.walkthrough_step.get())
+            && cur > 0
+        {
+            self.walkthrough_step.set(Some(cur - 1));
+        }
+    }
+
+    /// Jumps directly to the first step of `chapter_idx` inside the interactive walkthrough.
+    pub(crate) fn jump_walkthrough_chapter(self, chapter_idx: usize) {
+        let idx = crate::walkthrough::chapter_first_step(chapter_idx);
+        self.walkthrough_step.set(Some(idx));
+    }
+
+    /// Jumps directly to global step `step_idx` inside the interactive walkthrough.
+    pub(crate) fn jump_walkthrough_step(self, step_idx: usize) {
+        let clamped = step_idx.min(crate::walkthrough::WALKTHROUGH_STEPS.len().saturating_sub(1));
+        self.walkthrough_step.set(Some(clamped));
+    }
+
+    /// Whether the end-of-walkthrough completion toast is visible.
+    pub(crate) fn is_walkthrough_toast_visible(self) -> bool {
+        self.walkthrough_toast.get()
+    }
+
+    /// Dismisses the end-of-walkthrough completion toast.
+    pub(crate) fn dismiss_walkthrough_toast(self) {
+        self.walkthrough_toast.set(false);
+    }
+
+    /// Whether the guide or interactive walkthrough is open.
+    pub(crate) fn is_open(self) -> bool {
+        self.guide.with(Option::is_some) || self.is_walkthrough_open()
+    }
+
+    /// Closes the guide, walkthrough, and completion toast without counting the guide seen: files
+    /// came, and they are what the reader wants now. It opens again at a start without files.
     pub(crate) fn make_way(self) {
         self.guide.set(None);
+        self.walkthrough_step.set(None);
+        self.walkthrough_toast.set(false);
     }
 
     /// Closes the guide, finished or skipped; it won't open by itself again.
@@ -138,22 +220,28 @@ fn words(step: Step) -> (String, String) {
     }
 }
 
-/// The guide, while it is open. `run` runs the first step's Open (after the guide closes, counted seen).
+/// The guide and interactive spotlight walkthrough overlays. `run` executes live commands triggered
+/// from either the quick-start card or the 10-chapter walkthrough.
 pub(crate) fn guide_dialog(
     state: Onboarding,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    when(
-        move || state.is_open(),
-        move || {
-            let skip = move || state.finish();
-            let at = move || state.guide.get().unwrap_or_default();
-            dynamic(move || {
-                let guide = at();
-                untracked(move || guide_card(state, guide, skip, run).into_element())
-            })
-        },
-    )
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(when(
+            move || state.guide.with(Option::is_some),
+            move || {
+                let skip = move || state.finish();
+                let at = move || state.guide.get().unwrap_or_default();
+                dynamic(move || {
+                    let guide = at();
+                    untracked(move || guide_card(state, guide, skip, run).into_element())
+                })
+            },
+        ))
+        .child(crate::walkthrough::walkthrough_overlay(state, run))
 }
 
 fn guide_card(
@@ -219,6 +307,13 @@ fn guide_card(
                 .text_size(px(13.0))
                 .line_height(px(20.0))
                 .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view().pt_1().flex_row().child(dialog_button(
+                t!("guide.interactive_walkthrough"),
+                Tone::Quiet,
+                move || state.open_walkthrough(),
+            )),
         )
         .child(actions);
     list_dialog(t!("guide.title"), skip, card(content).w(px(460.0)))
