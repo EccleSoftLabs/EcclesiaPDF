@@ -388,6 +388,75 @@ impl<J, B> TileCache<J, B> {
         }
     }
 
+    /// Marks only the rendered tiles of `page` whose page-local layout-point rectangles intersect
+    /// `rect` as stale so replacement tiles render while keeping untouched tiles fresh and keeping
+    /// previous bitmaps visible until the refreshed tiles arrive.
+    ///
+    /// Falls back to [`Self::mark_page_stale`] if `rect` is non-finite or empty.
+    pub fn mark_tiles_in_rect_stale(&mut self, page: usize, rect: Rect) {
+        if !rect.x0.is_finite()
+            || !rect.y0.is_finite()
+            || !rect.x1.is_finite()
+            || !rect.y1.is_finite()
+            || rect.x1 <= rect.x0
+            || rect.y1 <= rect.y0
+        {
+            self.mark_page_stale(page);
+            return;
+        }
+        let keys: Vec<TileKey> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|key| {
+                if key.page != page {
+                    return false;
+                }
+                let s = bucket_scale(key.bucket);
+                let tile_rect = Rect {
+                    x0: (key.col * TILE) as f32 / s,
+                    y0: (key.row * TILE) as f32 / s,
+                    x1: ((key.col + 1) * TILE) as f32 / s,
+                    y1: ((key.row + 1) * TILE) as f32 / s,
+                };
+                tile_rect.intersect(&rect).is_some()
+            })
+            .collect();
+        for key in keys {
+            let Some(slot) = self.slots.remove(&key) else {
+                continue;
+            };
+            match slot {
+                Slot::Pending(_) => {}
+                Slot::Ready {
+                    bitmap,
+                    bytes,
+                    used,
+                }
+                | Slot::Stale {
+                    bitmap,
+                    bytes,
+                    used,
+                }
+                | Slot::Refreshing {
+                    bitmap,
+                    bytes,
+                    used,
+                    ..
+                } => {
+                    self.slots.insert(
+                        key,
+                        Slot::Stale {
+                            bitmap,
+                            bytes,
+                            used,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Drops page `page`'s tiles completely.
     pub fn forget_page(&mut self, page: usize) {
         let mut freed = 0;
@@ -544,5 +613,53 @@ mod tests {
         assert!(cache.poll(|job| (*job == "refresh").then_some(Some(("v2", 120)))));
         assert_eq!(cache.ready(&tile), Some(&"v2"));
         assert_eq!(cache.bytes(), 120);
+    }
+
+    #[test]
+    fn mark_tiles_in_rect_stale_only_invalidates_intersecting_tiles() {
+        let mut cache: TileCache<&'static str, &'static str> = TileCache::new(4096);
+        let b = bucket(1.0);
+        let t00 = TileKey {
+            page: 0,
+            bucket: b,
+            col: 0,
+            row: 0,
+        };
+        let t10 = TileKey {
+            page: 0,
+            bucket: b,
+            col: 1,
+            row: 0,
+        };
+        let t01 = TileKey {
+            page: 0,
+            bucket: b,
+            col: 0,
+            row: 1,
+        };
+        let t11 = TileKey {
+            page: 0,
+            bucket: b,
+            col: 1,
+            row: 1,
+        };
+        for tile in [t00, t10, t01, t11] {
+            cache.request(tile, "init");
+        }
+        cache.begin_frame();
+        assert!(cache.poll(|_| Some(Some(("v1", 64)))));
+        assert!(cache.is_fresh(&t00));
+        assert!(cache.is_fresh(&t10));
+        assert!(cache.is_fresh(&t01));
+        assert!(cache.is_fresh(&t11));
+
+        // Dirty rect lies strictly inside tile (0, 0) at scale 1.0 (0..256 x 0..256).
+        cache.mark_tiles_in_rect_stale(0, Rect::new(20.0, 30.0, 40.0, 50.0));
+        assert!(!cache.is_fresh(&t00));
+        assert!(!cache.contains(&t00));
+        assert_eq!(cache.ready(&t00), Some(&"v1"));
+        assert!(cache.is_fresh(&t10));
+        assert!(cache.is_fresh(&t01));
+        assert!(cache.is_fresh(&t11));
     }
 }

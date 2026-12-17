@@ -1516,11 +1516,11 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
         }
     };
 
-    // Read page annotations from MuPDF ONLY when visible pages enter/leave view or an edit
-    // occurs, never during scrolling (eliminating UI-thread MuPDF mutex stalls on scroll).
+    // Read page annotations from MuPDF ONLY when visible pages enter/leave view or a non-ink edit
+    // occurs, never during scrolling or pure ink drawing (eliminating UI-thread MuPDF mutex stalls).
     let cached_annotations = computed(move || {
         let pages = annotate.shown_pages_snapshot();
-        let _rev = annotate.edit_revision();
+        let _rev = annotate.editing.non_ink_revision();
         pages
             .into_iter()
             .map(|page| (page, untracked(|| annotate.page(page))))
@@ -1563,7 +1563,10 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
     let live_layout = computed(move || {
         let maps = annotate.page_maps_snapshot();
         if maps.is_empty() {
-            return (Vec::<(Target, MarginIconGeom)>::new(), Vec::<PageScreenRect>::new());
+            return (
+                Vec::<(Target, MarginIconGeom)>::new(),
+                Vec::<PageScreenRect>::new(),
+            );
         }
         let icon_size = annotate.margin_icon_size();
         let max_zoom = annotate.comment_max_zoom_scale();
@@ -1672,9 +1675,8 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
                 .on_responder_grant(move |ev: &ResponderEvent| {
                     let cur = untracked(geom);
                     let page_rect = untracked(|| {
-                        live_layout.with(|(_, rects)| {
-                            rects.iter().find(|r| r.page == slot_page).copied()
-                        })
+                        live_layout
+                            .with(|(_, rects)| rects.iter().find(|r| r.page == slot_page).copied())
                     })
                     .unwrap_or(PageScreenRect {
                         page: slot_page,
@@ -2561,13 +2563,21 @@ mod tests {
             make("top1", 40.0, 54.0, None),
             make("top2", 44.0, 58.0, None),
             make("top3", 48.0, 62.0, None),
-            make("custom", 100.0, 114.0, Some(PagePoint { x: 250.0, y: 60.0 })),
+            make(
+                "custom",
+                100.0,
+                114.0,
+                Some(PagePoint { x: 250.0, y: 60.0 }),
+            ),
         ];
 
         for scale in [1.0_f32, 1.25, 1.5, 2.0] {
             let base_y = 30.0_f32;
-            let base_map =
-                ToScreen::through((80.0, base_y), (80.0 + scale, base_y), (80.0, base_y + scale));
+            let base_map = ToScreen::through(
+                (80.0, base_y),
+                (80.0 + scale, base_y),
+                (80.0, base_y + scale),
+            );
             let base_slots = compute_margin_icon_slots(
                 &[(0, base_map, 600.0, 800.0)],
                 &[(0, annots.clone())],

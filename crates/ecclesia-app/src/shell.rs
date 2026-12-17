@@ -724,6 +724,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 .get()
                 .is_some_and(panel_uses_arrow_keys)
     };
+    let any_pen_popover_open = move || {
+        panes
+            .slots()
+            .into_iter()
+            .any(|pane| pane.annotate.is_pen_popover_open())
+    };
     let zoom_editing = signal(false);
     // Move keyboard focus onto the active pane's document surface whenever a document tab is
     // shown (switching tabs, leaving Home, or closing a dialog/popover), deferred one tick so it
@@ -731,17 +737,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     effect(move || {
         let pane = panes.slots()[panes.active_cell()];
         let showing_md = pane_showing_markdown(pane);
-        let md_read = showing_md && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read;
-        let shown = pane.tabs.shown_path().is_some()
-            && !pane.home_open.get()
-            && (!showing_md || md_read);
+        let md_read =
+            showing_md && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read;
+        let shown =
+            pane.tabs.shown_path().is_some() && !pane.home_open.get() && (!showing_md || md_read);
         let blocked = dialog_open()
             || reading_theme_open.get()
             || pane.find.is_open()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
             || pane.annotate.popup_comment_editing()
-            || pane.annotate.is_margin_noting();
+            || pane.annotate.is_margin_noting()
+            || any_pen_popover_open();
         if shown && !blocked && !untracked(sidebar_focused) {
             let focus = if md_read {
                 pane.markdown.focus_ref()
@@ -762,6 +769,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(|| forms_sign_ui.is_inline_editing())
                     && !untracked(|| pane.annotate.popup_comment_editing())
                     && !untracked(|| pane.annotate.is_margin_noting())
+                    && !untracked(any_pen_popover_open)
                 {
                     focus.focus();
                 }
@@ -779,6 +787,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             || forms_sign_ui.is_inline_editing()
             || pane.annotate.popup_comment_editing()
             || pane.annotate.is_margin_noting()
+            || any_pen_popover_open()
         {
             return commands::PageKeyState::Inactive;
         }
@@ -1482,6 +1491,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(|| pane.find.is_open())
+                    && !untracked(any_pen_popover_open)
                 {
                     sidebars.left_drawer_focused.set(false);
                     sidebars.right_sidebar_focused.set(false);
@@ -1500,6 +1510,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             && !untracked(|| reading_theme_open.get())
                             && !untracked(sidebar_focused)
                             && !untracked(|| pane.find.is_open())
+                            && !untracked(any_pen_popover_open)
                         {
                             focus.focus();
                         }
@@ -1666,134 +1677,162 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 .child(when(
                     move || toolbar_visible.get(),
                     move || {
-                modes::mode_bar(
-                    modes,
-                    move || {
-                        let pane = panes.active();
-                        !pane.home_open.get() && (pane.tabs.has_shown() || pane.pages.count() > 0)
-                    },
-                    move || full_screen.is_on(),
-                    (sidebars.left_rail_visible, sidebars.right_open),
-                    modes::ZoomControl {
-                        percent: move || panes.slots()[panes.active_cell()].pages.zoom_percent(),
-                        set_percent: move |pct| {
-                            let pane = panes.active();
-                            pane.pages.set_zoom_percent_preview(pct);
-                            pane.canvas
-                                .command("setZoom", serde_json::json!({ "percent": pct }));
-                            pane.focus.focus();
-                        },
-                        editing: zoom_editing,
-                    },
-                    move |id| {
-                        let pane = panes.slots()[panes.active_cell()];
-                        pane.annotate.is_on(id)
-                            || (id == CommandId::MarginNotes && pane.annotate.margin_shown())
-                            || matches!(
-                                id,
-                                CommandId::Canvas(name)
-                                    if sticky_markup_key(name).is_some()
-                                        && sticky_markup.get() == sticky_markup_key(name)
-                            )
-                            || (id == CommandId::Canvas("toggleRuler") && reading_ruler_on.get())
-                            || (id == CommandId::Canvas("toggleAutoScroll") && auto_scroll_on.get())
-                            || (id == CommandId::Canvas("toggleContinuous") && continuous_on.get())
-                            || (id == CommandId::Canvas("toggleFocus") && focus_on.get())
-                            || (id == CommandId::ChooseReadingTheme && reading_theme_open.get())
-                            || (id == CommandId::AnnotationList
-                                && sidebars.left_rail_visible.get()
-                                && sidebars.left_expanded.get() == Some(Panel::Annotations))
-                            || (id == CommandId::Find(FindAction::Open) && pane.find.is_open())
-                            || pane.present.is_on(id)
-                            || pane.study.is_on(id)
-                            || (id == CommandId::ReflowMode && pane.reading_extra.is_reflow_open())
-                            || (id == CommandId::BionicReading && pane.reading_extra.is_bionic_on())
-                            || (id == CommandId::PageOrganizer && pro_pdf_ui.is_organizer_open())
-                            || (id == CommandId::AllTools && all_tools_ui.is_open())
-                            || (id == CommandId::CadView && pro_pdf_ui.is_cad_active(live))
-                            || (id == CommandId::MeasureTool && pro_pdf_ui.is_measure_active())
-                            || (id == CommandId::ScreencastRecord
-                                && pro_pdf_ui.is_screencast_active())
-                            || (id == CommandId::Snapshot && pane.snapshot.is_on())
-                            || (id == CommandId::Markdown(MarkdownCommand::ModeRead)
-                                && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Read)
-                            || (id == CommandId::Markdown(MarkdownCommand::ModeSplit)
-                                && pane.markdown.mode()
-                                    == crate::markdown_view::MarkdownMode::Split)
-                            || (id == CommandId::Markdown(MarkdownCommand::ModeEdit)
-                                && pane.markdown.mode() == crate::markdown_view::MarkdownMode::Edit)
-                    },
-                    run,
-                    move || {
-                        let next_appearance = if untracked(dark) {
-                            Appearance::Light
-                        } else {
-                            Appearance::Dark
-                        };
-                        let next = theme_choice.get_untracked().with_appearance(next_appearance);
-                        theme_choice.set(next);
-                        themes::apply(next);
-                        live.change(|s| next.store(s));
-                        let pane = panes.active();
-                        if untracked(|| {
-                            pane.tabs.has_shown()
-                                && !pane.home_open.get()
-                                && !pane_showing_markdown(pane)
-                        }) && !untracked(dialog_open)
-                            && !untracked(|| reading_theme_open.get())
-                            && !untracked(sidebar_focused)
-                            && !untracked(|| pane.find.is_open())
-                        {
-                            let focus = pane.focus;
-                            drop(set_timeout(std::time::Duration::ZERO, move || {
-                                if !untracked(|| pane_showing_markdown(pane))
-                                    && !untracked(dialog_open)
+                        modes::mode_bar(
+                            modes,
+                            move || {
+                                let pane = panes.active();
+                                !pane.home_open.get()
+                                    && (pane.tabs.has_shown() || pane.pages.count() > 0)
+                            },
+                            move || full_screen.is_on(),
+                            (sidebars.left_rail_visible, sidebars.right_open),
+                            modes::ZoomControl {
+                                percent: move || {
+                                    panes.slots()[panes.active_cell()].pages.zoom_percent()
+                                },
+                                set_percent: move |pct| {
+                                    let pane = panes.active();
+                                    pane.pages.set_zoom_percent_preview(pct);
+                                    pane.canvas
+                                        .command("setZoom", serde_json::json!({ "percent": pct }));
+                                    pane.focus.focus();
+                                },
+                                editing: zoom_editing,
+                            },
+                            move |id| {
+                                let pane = panes.slots()[panes.active_cell()];
+                                pane.annotate.is_on(id)
+                                    || (id == CommandId::MarginNotes
+                                        && pane.annotate.margin_shown())
+                                    || matches!(
+                                        id,
+                                        CommandId::Canvas(name)
+                                            if sticky_markup_key(name).is_some()
+                                                && sticky_markup.get() == sticky_markup_key(name)
+                                    )
+                                    || (id == CommandId::Canvas("toggleRuler")
+                                        && reading_ruler_on.get())
+                                    || (id == CommandId::Canvas("toggleAutoScroll")
+                                        && auto_scroll_on.get())
+                                    || (id == CommandId::Canvas("toggleContinuous")
+                                        && continuous_on.get())
+                                    || (id == CommandId::Canvas("toggleFocus") && focus_on.get())
+                                    || (id == CommandId::ChooseReadingTheme
+                                        && reading_theme_open.get())
+                                    || (id == CommandId::AnnotationList
+                                        && sidebars.left_rail_visible.get()
+                                        && sidebars.left_expanded.get() == Some(Panel::Annotations))
+                                    || (id == CommandId::Find(FindAction::Open)
+                                        && pane.find.is_open())
+                                    || pane.present.is_on(id)
+                                    || pane.study.is_on(id)
+                                    || (id == CommandId::ReflowMode
+                                        && pane.reading_extra.is_reflow_open())
+                                    || (id == CommandId::BionicReading
+                                        && pane.reading_extra.is_bionic_on())
+                                    || (id == CommandId::PageOrganizer
+                                        && pro_pdf_ui.is_organizer_open())
+                                    || (id == CommandId::AllTools && all_tools_ui.is_open())
+                                    || (id == CommandId::CadView && pro_pdf_ui.is_cad_active(live))
+                                    || (id == CommandId::MeasureTool
+                                        && pro_pdf_ui.is_measure_active())
+                                    || (id == CommandId::ScreencastRecord
+                                        && pro_pdf_ui.is_screencast_active())
+                                    || (id == CommandId::Snapshot && pane.snapshot.is_on())
+                                    || (id == CommandId::Markdown(MarkdownCommand::ModeRead)
+                                        && pane.markdown.mode()
+                                            == crate::markdown_view::MarkdownMode::Read)
+                                    || (id == CommandId::Markdown(MarkdownCommand::ModeSplit)
+                                        && pane.markdown.mode()
+                                            == crate::markdown_view::MarkdownMode::Split)
+                                    || (id == CommandId::Markdown(MarkdownCommand::ModeEdit)
+                                        && pane.markdown.mode()
+                                            == crate::markdown_view::MarkdownMode::Edit)
+                            },
+                            run,
+                            move || {
+                                let next_appearance = if untracked(dark) {
+                                    Appearance::Light
+                                } else {
+                                    Appearance::Dark
+                                };
+                                let next = theme_choice
+                                    .get_untracked()
+                                    .with_appearance(next_appearance);
+                                theme_choice.set(next);
+                                themes::apply(next);
+                                live.change(|s| next.store(s));
+                                let pane = panes.active();
+                                if untracked(|| {
+                                    pane.tabs.has_shown()
+                                        && !pane.home_open.get()
+                                        && !pane_showing_markdown(pane)
+                                }) && !untracked(dialog_open)
                                     && !untracked(|| reading_theme_open.get())
                                     && !untracked(sidebar_focused)
                                     && !untracked(|| pane.find.is_open())
+                                    && !untracked(any_pen_popover_open)
                                 {
-                                    focus.focus();
+                                    let focus = pane.focus;
+                                    drop(set_timeout(std::time::Duration::ZERO, move || {
+                                        if !untracked(|| pane_showing_markdown(pane))
+                                            && !untracked(dialog_open)
+                                            && !untracked(|| reading_theme_open.get())
+                                            && !untracked(sidebar_focused)
+                                            && !untracked(|| pane.find.is_open())
+                                            && !untracked(any_pen_popover_open)
+                                        {
+                                            focus.focus();
+                                        }
+                                    }));
                                 }
-                            }));
-                        }
-                    },
-                    // H.7: the favourite pens lead the Write mode's toolbar.
-                    move || {
-                        crate::annotate::favorites::favorites_bar(
-                            panes.slots()[panes.active_cell()].annotate,
+                            },
+                            // H.7: the favourite pens lead the Write mode's toolbar.
+                            move || {
+                                of_active(panes, move |pane| {
+                                    crate::annotate::favorites::favorites_bar(
+                                        pane.annotate,
+                                        dispatch,
+                                    )
+                                })
+                            },
+                            move || markdown_bar_status(modes, panes, shared.reading),
                         )
-                        .into_element()
                     },
-                    move || markdown_bar_status(modes, panes, shared.reading),
-                )
-            },
-        ))
-        .child(workspace_body(
-            sidebars,
-            live,
-            dialog_open,
-            panes,
-            shared,
-            run,
-        ))
-        .child(when(
-            move || all_tools_ui.is_open(),
-            move || {
-                all_tools_ui::all_tools_workspace(all_tools_ui, panes, workspaces, live, run)
-            },
-        ))
-        .child(when(
-            move || pro_pdf_ui.is_organizer_open(),
-            move || {
-                page_organizer_ui::organizer_workspace(
-                    pro_pdf_ui.organizer_ui(),
-                    move || pro_pdf_ui.close(),
-                    panes,
-                    workspaces,
+                ))
+                .child(workspace_body(
+                    sidebars,
                     live,
-                )
-            },
-        )))
+                    dialog_open,
+                    panes,
+                    shared,
+                    run,
+                ))
+                .child(when(
+                    move || all_tools_ui.is_open(),
+                    move || {
+                        all_tools_ui::all_tools_workspace(
+                            all_tools_ui,
+                            panes,
+                            workspaces,
+                            live,
+                            run,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || pro_pdf_ui.is_organizer_open(),
+                    move || {
+                        page_organizer_ui::organizer_workspace(
+                            pro_pdf_ui.organizer_ui(),
+                            move || pro_pdf_ui.close(),
+                            panes,
+                            workspaces,
+                            live,
+                        )
+                    },
+                )),
+        )
         // O.22: a print job's progress, below the pages (they are a window over the app's).
         .child(print_strip(printing))
         // U.9: a tip, once, below the pages.

@@ -579,7 +579,15 @@ where
     view()
         .w_full()
         .min_w(px(0.0))
-        .h(move || px((modes.icon_size() + 20.0).max(40.0)))
+        .h(move || {
+            let icon_px = modes.icon_size();
+            let height = if modes.current() == Mode::Write {
+                (icon_px + 24.0).max(48.0)
+            } else {
+                (icon_px + 20.0).max(40.0)
+            };
+            px(height)
+        })
         .flex_shrink_0()
         .flex_row()
         .items_center()

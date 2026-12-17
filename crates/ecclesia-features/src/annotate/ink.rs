@@ -3,6 +3,7 @@
 //! its saved appearance follows the pen.
 
 use ecclesia_core::annot::{Annotation, Shape, Style};
+use ecclesia_ink::pens::InkEffect;
 use ecclesia_mupdf::PagePoint;
 use serde_json::Value;
 
@@ -24,11 +25,13 @@ pub struct Inked {
     pub opacity: f32,
     /// Whether it darkens what is under it rather than covering it: a highlighter's ink (H.3).
     pub multiply: bool,
+    /// Multi-stop ink effect applied to this stroke, or [`InkEffect::Solid`] for standard ink.
+    pub effect: InkEffect,
 }
 
 impl Inked {
     /// The stroke in `value`, the event's data: `{page, points: [[x, y, width]], color: [r, g, b], opacity,
-    /// blend}`, `blend` `"multiply"` for a highlighter's.
+    /// blend, effect}`, `blend` `"multiply"` for a highlighter's and optional `effect` naming an [`InkEffect`].
     /// `None` when the page or colour is missing, a point doesn't parse, or there are no points.
     #[must_use]
     pub fn parse(value: &Value) -> Option<Self> {
@@ -45,12 +48,18 @@ impl Inked {
         if points.is_empty() {
             return None;
         }
+        let effect = value
+            .get("effect")
+            .and_then(Value::as_str)
+            .and_then(InkEffect::parse)
+            .unwrap_or_default();
         Some(Self {
             page,
             points,
             color: color(value.get("color")?)?,
             opacity: opacity(value),
             multiply: value.get("blend").and_then(Value::as_str) == Some("multiply"),
+            effect,
         })
     }
 
@@ -72,6 +81,10 @@ impl Inked {
         );
         annotation.multiply = self.multiply;
         annotation.widths = vec![self.points.iter().map(|(_, width)| *width).collect()];
+        annotation.ink_effect = self
+            .effect
+            .is_effect()
+            .then(|| self.effect.name().to_owned());
         annotation
     }
 }
@@ -118,5 +131,34 @@ mod tests {
             Inked::parse(&json!({"page": 0, "points": [[1, 2, 1]]})),
             None
         );
+    }
+
+    #[test]
+    fn effect_ink_parses_and_roundtrips_through_annotation() {
+        let solid_data = json!({
+            "page": 0,
+            "points": [[0.0, 0.0, 2.0], [20.0, 10.0, 2.0]],
+            "color": [0.1, 0.2, 0.8],
+        });
+        let solid = Inked::parse(&solid_data).expect("solid parses");
+        assert_eq!(solid.effect, InkEffect::Solid);
+        assert_eq!(solid.annotation("Ada").ink_effect, None);
+
+        let galaxy_data = json!({
+            "page": 1,
+            "points": [[10.0, 20.0, 1.6], [40.0, 50.0, 1.6]],
+            "color": [0.39, 0.4, 0.95],
+            "effect": "galaxy",
+        });
+        let galaxy = Inked::parse(&galaxy_data).expect("effect parses");
+        assert_eq!(galaxy.effect, InkEffect::CosmicNebula);
+        let annotation = galaxy.annotation("Ada");
+        assert_eq!(annotation.ink_effect.as_deref(), Some("cosmic_nebula"));
+
+        let from_data = Annotation::from_data(1, &annotation.to_data()).expect("from data");
+        assert_eq!(from_data.ink_effect.as_deref(), Some("cosmic_nebula"));
+        let from_json = Annotation::from_json(&annotation.to_json()).expect("from json");
+        assert_eq!(from_json.ink_effect.as_deref(), Some("cosmic_nebula"));
+        assert_eq!(from_json, annotation);
     }
 }

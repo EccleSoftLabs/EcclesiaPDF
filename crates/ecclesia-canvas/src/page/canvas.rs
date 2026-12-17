@@ -1,12 +1,13 @@
 //! One canvas's state on its view's thread: its document, layout, viewport and tiles, and drawing a frame
 //! (plan §7.2, §7.4), on any platform through its [`Host`].
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::layout::{Axis, Direction, Layout, PageSize};
 use crate::page::gestures::Verdict;
@@ -34,9 +35,9 @@ use ecclesia_mupdf::{
 use ecclesia_text::{Granularity, PageText, Selection, TextPos};
 use nsh_core::JsonValue;
 
-use super::host::{Host, InkPixel, Quad as ScreenQuad, Wake, Wash};
+use super::host::{Host, InkPixel, Quad as ScreenQuad, Wake, Wash, WetInkSpan};
 use crate::page::clicks::{ClickLimits, Clicks};
-use crate::page::dict_overlay::{DictOverlayConfig, DictOverlayFrame};
+use crate::page::dict_overlay::{DictOverlayCacheKey, DictOverlayConfig, DictOverlayFrame};
 use crate::page::near::Near;
 use crate::page::placement::Placement;
 use crate::page::saved::SavedView;
@@ -89,6 +90,9 @@ const STILL_PX: f32 = 3.0;
 /// How closely a finished stroke's curve is followed, in page points (plan §8.2, step 4); the pen says how much it is
 /// steadied.
 const SMOOTH_TOLERANCE: f32 = 0.1;
+/// Quiet period after the last ink stroke before display lists and affected tiles are re-baked,
+/// avoiding MuPDF mutex contention during rapid consecutive handwriting strokes.
+const INK_BAKE_DEBOUNCE: Duration = Duration::from_millis(350);
 /// Set to a folder to record every finished stroke there as a pen session file (plan §16): sessions recorded on a
 /// real device become the replay tests' fixtures.
 const RECORD_INK: &str = "ECCLESIAPDF_RECORD_INK";
@@ -308,6 +312,12 @@ pub struct PageCanvas<H: Host> {
     reading: reading::Reading,
     /// Live dictionary word mastery highlights & Word Wise ruby glosses on visible pages.
     dict_overlay: DictOverlayConfig,
+    /// Generation bumped whenever `dict_overlay` changes.
+    dict_overlay_gen: u64,
+    /// Generation bumped whenever page text extraction completes or resets.
+    text_gen: u64,
+    /// Memoized dictionary overlay frame so inking frames never rescan visible text.
+    dict_overlay_cache: Option<(DictOverlayCacheKey, DictOverlayFrame)>,
     /// A reflowable book's or Markdown document's text size, in points (R.28).
     font_size: f32,
     /// Text size in points last applied to the currently open reflowable or Markdown document.
@@ -345,6 +355,28 @@ pub struct PageCanvas<H: Host> {
     selected: select::Selected,
     /// Write mode (mouse left-drag routes into pen ink capture on desktop).
     write_mode: bool,
+    /// Snap shape vertices and preview grid to 12 pt intervals (`snapToGrid` prop).
+    snap_to_grid: bool,
+    /// Recognize held freehand ink strokes as geometric shapes (`autoShapes` prop, default true).
+    auto_shapes: bool,
+    /// Tracks whether `"press"` was already emitted for the current active writing session.
+    press_active: Cell<bool>,
+    /// Monotonic identifier assigned to each ink stroke for GPU geometry/wet-ink caching.
+    next_stroke_id: u64,
+    /// Reference epoch used for lock-free debounce deadlines shared with the ink-bake timer thread.
+    started_epoch: Instant,
+    /// Accumulated page-local layout-point dirty rectangles of committed ink strokes awaiting tile bake.
+    ink_bake_dirty: HashMap<usize, crate::Rect>,
+    /// Pages whose display-list/tile re-bake has been deferred until the ink debounce timer expires.
+    deferred_ink_pages: HashSet<usize>,
+    /// Number of ink commits emitted by this canvas whose `document.edits()` bump is still expected.
+    pending_ink_commits: usize,
+    /// Deadline at which deferred ink tile bakes should flush; `None` when idle.
+    ink_bake_deadline: Option<Instant>,
+    /// Target deadline in milliseconds since `started_epoch` (`0` = cancelled/idle).
+    ink_bake_deadline_ms: Arc<AtomicU64>,
+    /// True while a single lightweight timer thread is waiting to wake the canvas at `ink_bake_deadline_ms`.
+    ink_bake_timer_armed: Arc<AtomicBool>,
     /// Whether a mouse-driven ink or eraser stroke is currently in progress.
     mouse_ink_active: bool,
     /// Placement mode active (sticky note, text box, typewriter, callout, stamp): clicks place directly on page.
@@ -361,6 +393,7 @@ pub struct PageCanvas<H: Host> {
 
 /// A stroke on a page, in that page's points: it stays on the page through any layout, zoom or rotation.
 struct PageStroke {
+    stroke_id: u64,
     page: usize,
     stroke: Stroke,
     with: Pen,
@@ -371,6 +404,7 @@ struct PageStroke {
 
 /// A stroke being drawn, the pointer drawing it, and how long its samples took to reach the screen.
 struct PenStroke {
+    stroke_id: u64,
     id: u32,
     page: usize,
     stroke: Stroke,
@@ -381,6 +415,8 @@ struct PenStroke {
     started: std::time::Instant,
     /// The newest samples in the view's pixels, for prediction.
     recent: Vec<Sample>,
+    /// Predicted tip drawn on the previous frame (device pixels), so partial invalidation erases it cleanly.
+    last_ahead: Option<(f32, f32)>,
     /// When the pen last moved (a little more than a hand's tremor): held still long enough before it lifts, the
     /// stroke becomes the shape it was meant to be (H.10).
     last_moved: std::time::Instant,
@@ -463,6 +499,9 @@ impl<H: Host> PageCanvas<H> {
             page_colors: None,
             reading: reading::Reading::default(),
             dict_overlay: DictOverlayConfig::default(),
+            dict_overlay_gen: 0,
+            text_gen: 0,
+            dict_overlay_cache: None,
             font_size: formats::DEFAULT_FONT_SIZE,
             applied_font_size: formats::DEFAULT_FONT_SIZE,
             reflow_style: ReflowStyle::default(),
@@ -481,6 +520,17 @@ impl<H: Host> PageCanvas<H> {
             drawing: draw::Drawing::default(),
             selected: select::Selected::default(),
             write_mode: false,
+            snap_to_grid: false,
+            auto_shapes: true,
+            press_active: Cell::new(false),
+            next_stroke_id: 0,
+            started_epoch: Instant::now(),
+            ink_bake_dirty: HashMap::new(),
+            deferred_ink_pages: HashSet::new(),
+            pending_ink_commits: 0,
+            ink_bake_deadline: None,
+            ink_bake_deadline_ms: Arc::new(AtomicU64::new(0)),
+            ink_bake_timer_armed: Arc::new(AtomicBool::new(false)),
             mouse_ink_active: false,
             placing: false,
             sticky_markup: None,
@@ -647,13 +697,23 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// Tells the app the reader pressed on the pages (`press`), so the keyboard goes to them: a window of its own,
-    /// the canvas never takes the app's keyboard focus.
+    /// the canvas never takes the app's keyboard focus. While actively writing or erasing on an already-focused canvas,
+    /// avoids emitting redundant `press` JSON on every consecutive stroke touch-down.
     pub fn pressed(&self) {
+        if (self.write_mode || self.erasing_chosen()) && self.press_active.get() {
+            return;
+        }
+        self.press_active.set(true);
         self.emit("press", JsonValue::Null);
     }
 
     /// A pen touched the canvas (`penContact`), wherever it landed.
+    /// Skipped while a drawing tool (shapes or coordinate graphs) or the laser pointer is active
+    /// so a hardware stylus does not auto-switch out of those tools.
     pub fn pen_contact(&self) {
+        if self.present.tool == Some(present::PresentTool::Laser) || self.is_drawing_tool() {
+            return;
+        }
         self.emit("penContact", JsonValue::Null);
     }
 
@@ -686,8 +746,7 @@ impl<H: Host> PageCanvas<H> {
             .map(|page| [page.x1 - page.x0, page.y1 - page.y0]);
         let uniform = first_size.is_some_and(|[w0, h0]| {
             pages.iter().all(|page| {
-                ((page.x1 - page.x0) - w0).abs() <= 0.01
-                    && ((page.y1 - page.y0) - h0).abs() <= 0.01
+                ((page.x1 - page.x0) - w0).abs() <= 0.01 && ((page.y1 - page.y0) - h0).abs() <= 0.01
             })
         });
         let (sizes_json, default_size_json) = if count == 0 {
@@ -925,7 +984,8 @@ impl<H: Host> PageCanvas<H> {
         link: &Link,
     ) -> Option<(f32, f32, f32, f32, f32, f32)> {
         let s = self.dpi_scale().max(f32::EPSILON);
-        let placement = Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page_index)?;
+        let placement =
+            Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page_index)?;
         let r = &link.rect;
         let corners = [
             PagePoint { x: r.x0, y: r.y0 },
@@ -980,8 +1040,28 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_write_mode(&mut self, enabled: bool) {
         if self.write_mode != enabled {
             self.write_mode = enabled;
+            if enabled {
+                self.over_text = false;
+                self.clear_link_hover();
+                self.hover_moved(None, None);
+            } else {
+                self.press_active.set(false);
+            }
             self.invalidate();
         }
+    }
+
+    /// Enables or disables 12 pt alignment grid snapping (`snapToGrid` prop).
+    pub(crate) fn set_snap_to_grid(&mut self, enabled: bool) {
+        if self.snap_to_grid != enabled {
+            self.snap_to_grid = enabled;
+            self.invalidate();
+        }
+    }
+
+    /// Enables or disables freehand hold-to-shape recognition (`autoShapes` prop).
+    pub(crate) fn set_auto_shapes(&mut self, enabled: bool) {
+        self.auto_shapes = enabled;
     }
 
     /// Enables or disables click-to-place mode (`placing` prop) so clicks bypass link/text hit-testing.
@@ -1013,8 +1093,164 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// Whether an active ink or eraser stroke is in progress (enables the low-latency paint fast path).
-    fn is_active_inking(&self) -> bool {
+    #[must_use]
+    pub(super) fn is_active_inking(&self) -> bool {
         self.pen.is_some() || self.is_eraser_passing()
+    }
+
+    /// True while rapid ink commits are awaiting their debounced background display-list/tile re-bake.
+    #[must_use]
+    pub(super) fn ink_bake_pending(&self) -> bool {
+        self.ink_bake_deadline.is_some()
+    }
+
+    /// True when the debounced ink-bake deadline has elapsed and the user is not mid-stroke.
+    fn is_ink_bake_due(&self) -> bool {
+        !self.is_active_inking()
+            && self
+                .ink_bake_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Cancels any pending debounced ink bake state and clears host wet-ink buffers.
+    fn cancel_ink_bake(&mut self) {
+        self.ink_bake_deadline = None;
+        self.ink_bake_deadline_ms.store(0, Ordering::SeqCst);
+        self.ink_bake_dirty.clear();
+        self.deferred_ink_pages.clear();
+        self.pending_ink_commits = 0;
+        self.host.wet_ink_clear();
+    }
+
+    /// Computes the ceiling millisecond offset of `deadline` from `started_epoch` (at least `1`)
+    /// so the background timer thread never wakes strictly before `deadline`.
+    fn ink_bake_target_ms(&self, deadline: Instant) -> u64 {
+        let dur = deadline.saturating_duration_since(self.started_epoch);
+        let target_ms = dur.as_nanos().div_ceil(1_000_000);
+        u64::try_from(target_ms).unwrap_or(u64::MAX).max(1)
+    }
+
+    /// Arms (or updates) the single lightweight debounce thread to wake at or after `deadline`.
+    /// Returns `false` if spawning the timer thread fails.
+    fn arm_ink_bake_timer(&self, deadline: Instant) -> bool {
+        let target_ms = self.ink_bake_target_ms(deadline);
+        self.ink_bake_deadline_ms.store(target_ms, Ordering::SeqCst);
+        if self
+            .ink_bake_timer_armed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return true;
+        }
+        let epoch = self.started_epoch;
+        let deadline_ms = Arc::clone(&self.ink_bake_deadline_ms);
+        let armed = Arc::clone(&self.ink_bake_timer_armed);
+        let waker = Arc::clone(&self.waker);
+        if std::thread::Builder::new()
+            .name("ink-bake-debounce".into())
+            .spawn(move || {
+                loop {
+                    let target = deadline_ms.load(Ordering::SeqCst);
+                    if target == 0 {
+                        armed.store(false, Ordering::SeqCst);
+                        if deadline_ms.load(Ordering::SeqCst) != 0
+                            && armed
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        return;
+                    }
+                    let now_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if now_ms >= target {
+                        armed.store(false, Ordering::SeqCst);
+                        let latest = deadline_ms.load(Ordering::SeqCst);
+                        if latest != 0 && latest <= now_ms {
+                            waker.wake();
+                        } else if latest > now_ms
+                            && armed
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(target - now_ms));
+                }
+            })
+            .is_err()
+        {
+            self.ink_bake_timer_armed.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    /// Schedules (or pushes forward) the debounced background ink tile bake by [`INK_BAKE_DEBOUNCE`].
+    fn schedule_ink_bake(&mut self) {
+        let now = Instant::now();
+        let deadline = now + INK_BAKE_DEBOUNCE;
+        self.ink_bake_deadline = Some(deadline);
+        if !self.arm_ink_bake_timer(deadline) {
+            // Fall back to immediate flush on next paint if thread spawn fails.
+            self.ink_bake_deadline = Some(now);
+            self.waker.wake();
+            self.invalidate();
+        }
+    }
+
+    /// Ensures any already-pending debounced ink bake will fire once active inking ends.
+    fn ensure_ink_bake_armed(&mut self) {
+        if self.is_active_inking() {
+            return;
+        }
+        let Some(deadline) = self.ink_bake_deadline else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            self.waker.wake();
+            self.invalidate();
+        } else if !self.ink_bake_timer_armed.load(Ordering::Acquire)
+            && !self.arm_ink_bake_timer(deadline)
+        {
+            self.ink_bake_deadline = Some(Instant::now());
+            self.waker.wake();
+            self.invalidate();
+        }
+    }
+
+    /// Computes the page-local layout-point bounding box of `points` on `page`, padded by stroke
+    /// width plus anti-aliasing margin, for bounding-box tile invalidation.
+    fn stroke_page_local_rect(&self, page: usize, points: &[InkPoint]) -> Option<crate::Rect> {
+        let placement = Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page)?;
+        let page_rect = self.layout.page(page)?;
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        let mut max_width = 0.0_f32;
+        for p in points {
+            let (lx, ly) = placement.to_layout(PagePoint { x: p.x, y: p.y });
+            let px = lx - page_rect.x0;
+            let py = ly - page_rect.y0;
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+            max_width = max_width.max(p.width);
+        }
+        if !x0.is_finite() || !y0.is_finite() {
+            return None;
+        }
+        let pad = max_width * 0.5 + 4.0;
+        Some(crate::Rect {
+            x0: (x0 - pad).max(0.0),
+            y0: (y0 - pad).max(0.0),
+            x1: (x1 + pad).min(page_rect.width()),
+            y1: (y1 + pad).min(page_rect.height()),
+        })
     }
 
     /// Clears any active text selection and notifies the host when it changed.
@@ -1115,6 +1351,7 @@ impl<H: Host> PageCanvas<H> {
     /// for a link out of the document; `null` for no link).
     pub fn mouse_moved(&mut self, at: Option<(i32, i32)>) {
         if at.is_none() {
+            self.press_active.set(false);
             self.minimap_hover(None);
             self.hscroll_hover(None);
         }
@@ -1166,6 +1403,11 @@ impl<H: Host> PageCanvas<H> {
                 self.selection = Some(Selection { focus, ..selection });
                 self.invalidate();
             }
+            return;
+        }
+        if self.write_mode || self.erasing_chosen() || self.is_drawing_tool() {
+            self.over_text = false;
+            self.clear_link_hover();
             return;
         }
         self.over_text = at.is_some_and(|(x, y)| self.is_over_text(x, y));
@@ -1380,6 +1622,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Something else took the mouse while a selection was being dragged: the selection stays as it is.
     pub fn capture_lost(&mut self) {
+        self.press_active.set(false);
         self.present_cancel();
         if self.mouse_ink_active {
             self.mouse_ink_active = false;
@@ -1580,6 +1823,8 @@ impl<H: Host> PageCanvas<H> {
         self.finder.forget(false);
         self.pen = None;
         self.mouse_ink_active = false;
+        self.press_active.set(false);
+        self.cancel_ink_bake();
         self.measure_cancel();
         self.present_cancel();
         self.trail.clear();
@@ -1603,10 +1848,14 @@ impl<H: Host> PageCanvas<H> {
         self.lists.clear();
         self.tiles.clear();
         self.ink.clear();
+        self.host.retain_cached_strokes(&[]);
+        self.cancel_ink_bake();
         self.links.clear();
         self.notes.clear();
         self.host.content_changed();
         self.texts.clear();
+        self.text_gen = self.text_gen.wrapping_add(1);
+        self.dict_overlay_cache = None;
         self.selection = None;
         self.selecting = false;
         self.over_text = false;
@@ -1954,17 +2203,22 @@ impl<H: Host> PageCanvas<H> {
         });
     }
 
-    /// The pen touched down. Returns whether the canvas takes it: only over a document's page. With the eraser end,
-    /// or an eraser chosen, it erases (H.5).
+    /// The pen touched down. Returns whether the canvas takes it: only over an editable document's
+    /// page when freehand ink or erasing is active. With the eraser end, or an eraser chosen, it
+    /// erases (H.5).
     pub fn pen_down(&mut self, sample: &PenSample) -> bool {
-        if self.document.is_none() {
+        if !self.can_mark() {
             return false;
         }
         if sample.eraser || self.erasing_chosen() {
             return self.erase_down(sample);
         }
-        // The lasso (H.6) is drawn the way the mouse draws it.
-        if self.lasso_on() {
+        // The lasso (H.6), drawing tools (shapes and coordinate graphs), and the laser pointer
+        // route through the standard pointer path instead of capturing freehand ink.
+        if self.lasso_on()
+            || self.is_drawing_tool()
+            || self.present.tool == Some(present::PresentTool::Laser)
+        {
             return false;
         }
         // Ink belongs to a page: a stroke starts only on one, or in the zoom pad, which writes on its page (H.12).
@@ -1973,7 +2227,10 @@ impl<H: Host> PageCanvas<H> {
         let Some(page) = in_pad.or_else(|| self.layout.page_at(x, y)) else {
             return false;
         };
+        self.next_stroke_id = self.next_stroke_id.wrapping_add(1).max(1);
+        let stroke_id = self.next_stroke_id;
         self.pen = Some(PenStroke {
+            stroke_id,
             id: sample.id,
             page,
             stroke: Stroke::new(),
@@ -1981,6 +2238,7 @@ impl<H: Host> PageCanvas<H> {
             latency: Latency::default(),
             started: std::time::Instant::now(),
             recent: Vec::with_capacity(RECENT_SAMPLES + 1),
+            last_ahead: None,
             last_moved: std::time::Instant::now(),
             in_pad: in_pad.is_some(),
         });
@@ -2015,6 +2273,8 @@ impl<H: Host> PageCanvas<H> {
             return;
         };
         let scale = self.viewport.scale();
+        let prev_len = pen.stroke.len();
+        let prev_ahead = pen.last_ahead;
         let trailed = pen.with.blend == Blend::Normal;
         let mut on_screen = Vec::with_capacity(if trailed { samples.len() } else { 0 });
         let mut newest = None;
@@ -2064,12 +2324,59 @@ impl<H: Host> PageCanvas<H> {
         let Some(input) = newest else {
             return;
         };
+        let new_ahead = predict(&pen.recent, PREDICT_MS, PREDICT_MAX_PX);
+        pen.last_ahead = new_ahead;
+        let dirty_rect = if pen.in_pad {
+            None
+        } else {
+            let pts = pen.stroke.points();
+            let start = if pen.with.effect.is_effect() {
+                0
+            } else {
+                prev_len.saturating_sub(2).min(pts.len())
+            };
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut max_width = pen.with.curve.max * scale;
+            for p in &pts[start..] {
+                let (lx, ly) = placement.to_layout(PagePoint { x: p.x, y: p.y });
+                let (sx, sy) = self.viewport.to_screen_point(lx, ly);
+                min_x = min_x.min(sx);
+                min_y = min_y.min(sy);
+                max_x = max_x.max(sx);
+                max_y = max_y.max(sy);
+                max_width = max_width.max(p.width * scale);
+            }
+            for tip in [prev_ahead, new_ahead].into_iter().flatten() {
+                min_x = min_x.min(tip.0);
+                min_y = min_y.min(tip.1);
+                max_x = max_x.max(tip.0);
+                max_y = max_y.max(tip.1);
+            }
+            if min_x.is_finite() && min_y.is_finite() {
+                let pad = max_width + 12.0;
+                Some(crate::Rect {
+                    x0: min_x - pad,
+                    y0: min_y - pad,
+                    x1: max_x + pad,
+                    y1: max_y + pad,
+                })
+            } else {
+                None
+            }
+        };
         if let Some(token) = trailed.then(|| self.host.trail_add(&on_screen)).flatten() {
             self.trail.push(token);
         }
         let ready = self.host.frame_ready();
         if !ready {
-            self.invalidate();
+            if let Some(dirty) = dirty_rect {
+                self.host.invalidate_rect(dirty);
+            } else {
+                self.invalidate();
+            }
             return;
         }
         self.paint();
@@ -2084,11 +2391,14 @@ impl<H: Host> PageCanvas<H> {
     /// The pen lifted (or the system took the pointer away): the stroke is finished.
     pub fn pen_up(&mut self) {
         if self.erase_up() {
+            self.ensure_ink_bake_armed();
             return;
         }
         let Some(pen) = self.pen.take() else {
+            self.ensure_ink_bake_armed();
             return;
         };
+        self.host.wet_ink_clear();
         let Latency {
             frames,
             total,
@@ -2103,34 +2413,50 @@ impl<H: Host> PageCanvas<H> {
         }
         if !pen.stroke.is_empty() {
             let held = pen.last_moved.elapsed().as_secs_f64() * 1000.0 >= shapes::HOLD_MS;
-            let finished = finished_points(&pen, held);
+            let finished = finished_points(&pen, held, self.auto_shapes);
             // Along a guide, the stroke is drawn true on it (H.11).
             let finished = self.guided(pen.page, &finished).unwrap_or(finished);
             // From the zoom pad, it comes down to the page's scale and the box steps on (H.12).
             let finished = if pen.in_pad {
-                self.pad_done(finished, pen.with.color)
+                self.pad_done(finished, pen.with)
             } else {
                 finished
             };
+            if let Some(rect) = self.stroke_page_local_rect(pen.page, &finished) {
+                self.ink_bake_dirty
+                    .entry(pen.page)
+                    .and_modify(|existing| {
+                        existing.x0 = existing.x0.min(rect.x0);
+                        existing.y0 = existing.y0.min(rect.y0);
+                        existing.x1 = existing.x1.max(rect.x1);
+                        existing.y1 = existing.y1.max(rect.y1);
+                    })
+                    .or_insert(rect);
+            }
             self.commit_ink(&pen, &finished);
+            self.pending_ink_commits = self.pending_ink_commits.saturating_add(1);
+            self.schedule_ink_bake();
             // Shown until the annotation it becomes is drawn with its page.
             let mut shown = Stroke::new();
             for point in finished {
                 shown.push(point);
             }
             self.ink.push(PageStroke {
+                stroke_id: pen.stroke_id,
                 page: pen.page,
                 stroke: shown,
                 with: pen.with,
                 committed: false,
             });
+        } else {
+            self.ensure_ink_bake_armed();
         }
         self.invalidate();
     }
 
-    /// Sends the app the finished stroke (`ink`: `{page, points: [[x, y, width]], color, opacity}`, its points
-    /// smoothed as its pen does, in page points), to commit as one step of undo (plan §8.2, step 6), and records it
-    /// when asked to.
+    /// Sends the app the finished stroke (`ink`: `{page, points: [[x, y, width]], color, opacity, blend, effect?}`,
+    /// its points smoothed as its pen does, in page points), to commit as one step of undo (plan §8.2, step 6),
+    /// and records it when asked to.
     fn commit_ink(&self, pen: &PenStroke, finished: &[InkPoint]) {
         let PenStroke {
             page, stroke, with, ..
@@ -2140,19 +2466,22 @@ impl<H: Host> PageCanvas<H> {
             .map(|point| [point.x, point.y, point.width])
             .collect();
         let channel = |shift: u32| f32::from(((with.color >> shift) & 0xff) as u8) / 255.0;
-        self.emit(
-            "ink",
-            serde_json::json!({
-                "page": page,
-                "points": points,
-                "color": [channel(16), channel(8), channel(0)],
-                "opacity": with.opacity,
-                "blend": match with.blend {
-                    Blend::Normal => "normal",
-                    Blend::Multiply => "multiply",
-                },
-            }),
-        );
+        let mut payload = serde_json::json!({
+            "page": page,
+            "points": points,
+            "color": [channel(16), channel(8), channel(0)],
+            "opacity": with.opacity,
+            "blend": match with.blend {
+                Blend::Normal => "normal",
+                Blend::Multiply => "multiply",
+            },
+        });
+        if with.effect.is_effect()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("effect".to_owned(), serde_json::json!(with.effect.name()));
+        }
+        self.emit("ink", payload);
         if let Some(dir) = std::env::var_os(RECORD_INK) {
             record_ink(std::path::PathBuf::from(dir), stroke.samples().to_vec());
         }
@@ -2219,6 +2548,8 @@ impl<H: Host> PageCanvas<H> {
         read |= self.notes.take_done();
         if self.texts.take_done() {
             read = true;
+            self.text_gen = self.text_gen.wrapping_add(1);
+            self.dict_overlay_cache = None;
             changed |= self.selection.is_some();
             changed |= self.text_arrived();
             if self.copy_pending {
@@ -2227,6 +2558,16 @@ impl<H: Host> PageCanvas<H> {
             if let Some(tool) = self.markbar.pending {
                 self.use_tool(tool);
             }
+        }
+        if self.is_ink_bake_due() {
+            changed = true;
+        } else if let Some(deadline) = self.ink_bake_deadline
+            && !self.is_active_inking()
+            && !self.ink_bake_timer_armed.load(Ordering::Acquire)
+            && !self.arm_ink_bake_timer(deadline)
+        {
+            self.ink_bake_deadline = Some(Instant::now());
+            changed = true;
         }
         if read {
             self.host.content_changed();
@@ -2657,6 +2998,8 @@ impl<H: Host> PageCanvas<H> {
         let next = DictOverlayConfig::from_json(value);
         if self.dict_overlay != next {
             self.dict_overlay = next;
+            self.dict_overlay_gen = self.dict_overlay_gen.wrapping_add(1);
+            self.dict_overlay_cache = None;
             self.invalidate();
         }
     }
@@ -2666,28 +3009,45 @@ impl<H: Host> PageCanvas<H> {
     fn draw(&mut self, needed: &[TileKey]) -> Result<(), H::Error> {
         let aids = self.aids();
         let found = self.found_on_screen();
-        let dict_overlays = DictOverlayFrame::collect(
-            &self.dict_overlay,
-            &self.layout,
-            &self.bounds,
-            self.view.rotation,
-            &self.viewport,
-            |page| self.texts.get(page),
-        );
+        if self.dict_overlay.is_active() {
+            let key = DictOverlayCacheKey::new(
+                &self.viewport,
+                &self.layout,
+                self.view.rotation,
+                self.dict_overlay_gen,
+                self.text_gen,
+            );
+            if self
+                .dict_overlay_cache
+                .as_ref()
+                .is_none_or(|(cached_key, _)| *cached_key != key)
+            {
+                let collected = DictOverlayFrame::collect(
+                    &self.dict_overlay,
+                    &self.layout,
+                    &self.bounds,
+                    self.view.rotation,
+                    &self.viewport,
+                    |page| self.texts.get(page),
+                );
+                self.dict_overlay_cache = Some((key, collected));
+            }
+        } else {
+            self.dict_overlay_cache = None;
+        }
         let (paper, wash) = (self.paper(), self.wash());
         let swath = self.eraser_swath();
         let guide = self.guide_shapes();
         let pad = self.pad_shapes();
         let selected = self.selection_quads();
-        let host = &mut self.host;
-        host.clear(self.background);
+        self.host.clear(self.background);
         let screen = crate::Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         let visible = self.viewport.visible();
         let mut first_complete = None;
         let mut first_failed = false;
         for (index, page) in self.layout.pages_in(&visible) {
             let on_screen = self.viewport.to_screen(&page);
-            host.fill(&on_screen, paper)?;
+            self.host.fill(&on_screen, paper)?;
             let page_tiles = needed.iter().filter(|k| k.page == index);
             let complete = page_tiles.clone().all(|k| self.tiles.ready(k).is_some());
             if first_complete.is_none() {
@@ -2706,7 +3066,7 @@ impl<H: Host> PageCanvas<H> {
                         continue;
                     }
                     if let Some(image) = self.tiles.ready(&key) {
-                        host.image(image, &dest);
+                        self.host.image(image, &dest);
                     }
                 }
             }
@@ -2715,12 +3075,12 @@ impl<H: Host> PageCanvas<H> {
                     continue;
                 };
                 if let Some(image) = self.tiles.ready(key) {
-                    host.image(image, &dest);
+                    self.host.image(image, &dest);
                 }
             }
             // The paper's grain over the page, one picture stretched with it, never in its tiles (R.23).
             if let Some(grain) = self.grain.as_ref().filter(|_| self.paper_texture > 0.0) {
-                host.faint_image(grain, &on_screen, self.paper_texture);
+                self.host.faint_image(grain, &on_screen, self.paper_texture);
             }
         }
         if first_complete == Some(true)
@@ -2732,17 +3092,19 @@ impl<H: Host> PageCanvas<H> {
                 start.elapsed().as_secs_f64() * 1000.0
             );
             // Trigger one follow-up paint so deferred marks, margin icons, and trailing page boxes start immediately.
-            host.invalidate();
+            self.host.invalidate();
         } else if first_failed && self.opened_at.take().is_some() {
             // Do not wedge deferred work if the first visible page fails to record.
-            host.invalidate();
+            self.host.invalidate();
         }
         if !selected.is_empty() {
-            host.highlight(&selected, SELECTION, wash)?;
+            self.host.highlight(&selected, SELECTION, wash)?;
         }
-        dict_overlays.draw(host, wash)?;
-        found.draw(host, wash)?;
-        aids.draw_under(host)?;
+        if let Some((_, ref dict_overlays)) = self.dict_overlay_cache {
+            dict_overlays.draw(&mut self.host, wash)?;
+        }
+        found.draw(&mut self.host, wash)?;
+        aids.draw_under(&mut self.host)?;
         // Drop committed overlay strokes only once all visible tiles for their page are fresh,
         // so ink never vanishes or blinks while MuPDF re-renders the updated PDF tiles.
         if !self.ink.is_empty() {
@@ -2759,59 +3121,200 @@ impl<H: Host> PageCanvas<H> {
                     || (visible_pages.contains(&ink.page) && stale_pages.contains(&ink.page))
             });
         }
+        let live_ids: Vec<u64> = self.ink.iter().map(|ink| ink.stroke_id).collect();
+        self.host.retain_cached_strokes(&live_ids);
+
         let scale = self.viewport.scale();
-        // The pen's stroke runs on to where the pen is about to be; the next frame replaces that with what it did.
-        let ahead = self
-            .pen
-            .as_ref()
-            .and_then(|pen| predict(&pen.recent, PREDICT_MS, PREDICT_MAX_PX));
-        let strokes = self
-            .ink
-            .iter()
-            .map(|ink| (ink.page, &ink.stroke, ink.with, None))
-            .chain(
-                self.pen
-                    .as_ref()
-                    .map(|pen| (pen.page, &pen.stroke, pen.with, ahead)),
-            );
-        for (page, stroke, with, ahead) in strokes {
+        // Draw committed pending strokes using cached GPU stroke geometry whenever available.
+        for ink in &self.ink {
             let Some(placement) =
-                Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page)
+                Placement::of_page(&self.layout, &self.bounds, self.view.rotation, ink.page)
             else {
                 continue;
             };
-            let mut points: Vec<InkPixel> = stroke
-                .points()
-                .iter()
-                .map(|p| {
-                    let (x, y) = placement.to_layout(PagePoint { x: p.x, y: p.y });
-                    let (x, y) = self.viewport.to_screen_point(x, y);
-                    (x, y, p.width * scale)
-                })
-                .collect();
-            if let (Some((x, y)), Some(&(_, _, width))) = (ahead, points.last()) {
-                points.push((x, y, width));
-            }
-            match with.blend {
+            match ink.with.blend {
                 Blend::Normal => {
-                    host.smooth_polyline_alpha(&points, with.color, with.opacity)?;
+                    let view_key =
+                        stroke_view_key(&self.viewport, &self.layout, self.view.rotation, ink.page);
+                    if self.host.has_cached_stroke(ink.stroke_id, view_key) {
+                        self.host.draw_cached_stroke(
+                            ink.stroke_id,
+                            view_key,
+                            &[],
+                            ink.with.color,
+                            ink.with.opacity,
+                            ink.with.effect,
+                        )?;
+                    } else {
+                        let points: Vec<InkPixel> = ink
+                            .stroke
+                            .points()
+                            .iter()
+                            .map(|p| {
+                                let (x, y) = placement.to_layout(PagePoint { x: p.x, y: p.y });
+                                let (x, y) = self.viewport.to_screen_point(x, y);
+                                (x, y, p.width * scale)
+                            })
+                            .collect();
+                        self.host.draw_cached_stroke(
+                            ink.stroke_id,
+                            view_key,
+                            &points,
+                            ink.with.color,
+                            ink.with.opacity,
+                            ink.with.effect,
+                        )?;
+                    }
                 }
                 // Darkest wins, as a highlight does: text under the stroke stays readable while it is drawn.
-                Blend::Multiply => host.highlight(&segment_quads(&points), with.color, wash)?,
+                Blend::Multiply => {
+                    let points: Vec<InkPixel> = ink
+                        .stroke
+                        .points()
+                        .iter()
+                        .map(|p| {
+                            let (x, y) = placement.to_layout(PagePoint { x: p.x, y: p.y });
+                            let (x, y) = self.viewport.to_screen_point(x, y);
+                            (x, y, p.width * scale)
+                        })
+                        .collect();
+                    self.host
+                        .highlight(&segment_quads(&points), ink.with.color, wash)?;
+                }
+            }
+        }
+
+        // Draw the active live stroke in O(1) via the incremental offscreen wet-ink layer when
+        // supported, plus the single predicted tip segment on top.
+        if let Some(pen) = &self.pen
+            && let Some(placement) =
+                Placement::of_page(&self.layout, &self.bounds, self.view.rotation, pen.page)
+        {
+            let ahead = predict(&pen.recent, PREDICT_MS, PREDICT_MAX_PX);
+            let raw = pen.stroke.points();
+            let to_pixel = |p: &InkPoint| {
+                let (x, y) = placement.to_layout(PagePoint { x: p.x, y: p.y });
+                let (x, y) = self.viewport.to_screen_point(x, y);
+                (x, y, p.width * scale)
+            };
+            match pen.with.blend {
+                Blend::Normal if pen.with.effect.is_effect() => {
+                    let mut points: Vec<InkPixel> = raw.iter().map(to_pixel).collect();
+                    if let (Some((x, y)), Some(&(_, _, width))) = (ahead, points.last()) {
+                        points.push((x, y, width));
+                    }
+                    self.host.smooth_polyline_effect(
+                        &points,
+                        pen.with.color,
+                        pen.with.opacity,
+                        pen.with.effect,
+                    )?;
+                }
+                Blend::Normal => {
+                    let view_key =
+                        stroke_view_key(&self.viewport, &self.layout, self.view.rotation, pen.page);
+                    if let Some(mut baked) =
+                        self.host
+                            .wet_ink_prepare(pen.stroke_id, view_key, pen.with.color)?
+                    {
+                        let n = raw.len();
+                        if n == 1 {
+                            let p0 = to_pixel(&raw[0]);
+                            let mut tail = vec![p0];
+                            if let Some((ax, ay)) = ahead {
+                                tail.push((ax, ay, p0.2));
+                            }
+                            self.host.smooth_polyline_alpha(
+                                &tail,
+                                pen.with.color,
+                                pen.with.opacity,
+                            )?;
+                        } else if n >= 2 {
+                            if baked > n {
+                                self.host.wet_ink_clear();
+                                baked = self
+                                    .host
+                                    .wet_ink_prepare(pen.stroke_id, view_key, pen.with.color)?
+                                    .unwrap_or(0);
+                            }
+                            let start = baked.saturating_sub(2);
+                            let slice: Vec<InkPixel> = raw[start..n].iter().map(to_pixel).collect();
+                            let mut spans = Vec::new();
+                            if baked < 2 {
+                                let p0 = slice[0];
+                                let p1 = slice[1];
+                                spans.push(WetInkSpan {
+                                    start: p0,
+                                    ctrl: None,
+                                    end: ink_midpoint(p0, p1),
+                                });
+                                for k in 1..(n - 1) {
+                                    spans.push(WetInkSpan {
+                                        start: ink_midpoint(slice[k - 1], slice[k]),
+                                        ctrl: Some((slice[k].0, slice[k].1)),
+                                        end: ink_midpoint(slice[k], slice[k + 1]),
+                                    });
+                                }
+                            } else if n > baked {
+                                for k in (baked - 1)..(n - 1) {
+                                    let i = k - start;
+                                    spans.push(WetInkSpan {
+                                        start: ink_midpoint(slice[i - 1], slice[i]),
+                                        ctrl: Some((slice[i].0, slice[i].1)),
+                                        end: ink_midpoint(slice[i], slice[i + 1]),
+                                    });
+                                }
+                            }
+                            if !spans.is_empty() {
+                                self.host.wet_ink_append(&spans, pen.with.color, n)?;
+                            }
+                            self.host.wet_ink_composite(pen.with.opacity)?;
+                            let p_prev = slice[slice.len() - 2];
+                            let p_last = slice[slice.len() - 1];
+                            let mut tail = vec![ink_midpoint(p_prev, p_last), p_last];
+                            if let Some((ax, ay)) = ahead {
+                                tail.push((ax, ay, p_last.2));
+                            }
+                            self.host.smooth_polyline_alpha(
+                                &tail,
+                                pen.with.color,
+                                pen.with.opacity,
+                            )?;
+                        }
+                    } else {
+                        let mut points: Vec<InkPixel> = raw.iter().map(to_pixel).collect();
+                        if let (Some((x, y)), Some(&(_, _, width))) = (ahead, points.last()) {
+                            points.push((x, y, width));
+                        }
+                        self.host.smooth_polyline_alpha(
+                            &points,
+                            pen.with.color,
+                            pen.with.opacity,
+                        )?;
+                    }
+                }
+                Blend::Multiply => {
+                    let mut points: Vec<InkPixel> = raw.iter().map(to_pixel).collect();
+                    if let (Some((x, y)), Some(&(_, _, width))) = (ahead, points.last()) {
+                        points.push((x, y, width));
+                    }
+                    self.host
+                        .highlight(&segment_quads(&points), pen.with.color, wash)?;
+                }
             }
         }
         if let Some((quads, color)) = &swath {
-            host.highlight(quads, *color, wash)?;
+            self.host.highlight(quads, *color, wash)?;
         }
-        Self::draw_guide(host, guide)?;
-        Self::draw_pad(host, pad)?;
-        aids.draw_over(host)?;
+        Self::draw_guide(&mut self.host, guide)?;
+        Self::draw_pad(&mut self.host, pad)?;
+        aids.draw_over(&mut self.host)?;
         // This frame shows every point the trail has. While the pen draws, the trail keeps the newest batch, so its
         // next points join on to it; once the stroke is done, the trail empties.
         let keep = usize::from(self.pen.is_some());
         if self.trail.len() > keep {
             let last = self.trail.len() - 1 - keep;
-            host.trail_remove(self.trail[last]);
+            self.host.trail_remove(self.trail[last]);
             self.trail.drain(..=last);
         }
         Ok(())
@@ -2846,42 +3349,114 @@ impl<H: Host> PageCanvas<H> {
     /// Draws again the pages an edit, an undo or a redo changed (A.1): their display lists are
     /// rebuilt and their existing tiles are marked stale so previous pixels stay visible on screen
     /// until the updated tiles arrive (zero blank-page blink).
+    ///
+    /// Rapid ink commits are debounced by [`INK_BAKE_DEBOUNCE`] and invalidated strictly within
+    /// each stroke's bounding box (`mark_tiles_in_rect_stale`), avoiding MuPDF mutex collisions
+    /// between consecutive handwriting strokes while non-ink edits (undo/redo/erase/highlight/shape)
+    /// flush immediately.
     fn notice_edits(&mut self) {
         let Some(document) = self.document.clone() else {
             return;
         };
         let edits = document.edits();
-        if edits == self.edits {
-            return;
-        }
-        self.edits = edits;
-        let stale: Vec<usize> = self
-            .lists
-            .iter()
-            .filter(|(page, list)| match list {
-                List::Building(_, revision) | List::Ready(_, _, revision) => {
-                    *revision != document.revision(**page)
+        let mut immediate_non_ink = false;
+        if edits != self.edits {
+            let delta = edits.saturating_sub(self.edits);
+            self.edits = edits;
+            let stale: Vec<usize> = self
+                .lists
+                .iter()
+                .filter(|(page, list)| match list {
+                    List::Building(_, revision) | List::Ready(_, _, revision) => {
+                        *revision != document.revision(**page)
+                    }
+                    List::Failed => true,
+                })
+                .map(|(page, _)| *page)
+                .collect();
+            let is_pending_ink_only = self.ink_bake_deadline.is_some()
+                && delta > 0
+                && delta <= self.pending_ink_commits as u64
+                && stale
+                    .iter()
+                    .all(|page| self.ink_bake_dirty.contains_key(page));
+            if is_pending_ink_only {
+                self.pending_ink_commits = self.pending_ink_commits.saturating_sub(delta as usize);
+                self.deferred_ink_pages.extend(stale);
+            } else {
+                immediate_non_ink = true;
+                self.pending_ink_commits = 0;
+                self.ink_bake_deadline = None;
+                self.ink_bake_deadline_ms.store(0, Ordering::SeqCst);
+                self.ink_bake_dirty.clear();
+                let mut pages: HashSet<usize> = std::mem::take(&mut self.deferred_ink_pages);
+                pages.extend(stale);
+                for ink in &mut self.ink {
+                    if pages.contains(&ink.page) {
+                        ink.committed = true;
+                    }
                 }
-                List::Failed => true,
-            })
-            .map(|(page, _)| *page)
-            .collect();
-        // Keep committed overlay strokes visible until the page's replacement tiles are fresh
-        // (zero flicker on pen-up); drop any strokes on pages whose display list wasn't cached.
-        for ink in &mut self.ink {
-            if stale.contains(&ink.page) {
-                ink.committed = true;
+                for page in pages {
+                    self.lists.remove(&page);
+                    self.tiles.mark_page_stale(page);
+                }
+                self.refresh_popover_after_edit(&document);
             }
         }
-        for page in stale {
-            self.lists.remove(&page);
-            self.tiles.mark_page_stale(page);
+        if !immediate_non_ink && self.is_ink_bake_due() {
+            self.ink_bake_deadline = None;
+            self.ink_bake_deadline_ms.store(0, Ordering::SeqCst);
+            let mut pages: HashSet<usize> = std::mem::take(&mut self.deferred_ink_pages);
+            // Also catch any page whose revision changed after its display list was built.
+            for (&page, list) in &self.lists {
+                let outdated = match list {
+                    List::Building(_, revision) | List::Ready(_, _, revision) => {
+                        *revision != document.revision(page)
+                    }
+                    List::Failed => true,
+                };
+                if outdated {
+                    pages.insert(page);
+                }
+            }
+            if !pages.is_empty() {
+                for ink in &mut self.ink {
+                    if pages.contains(&ink.page) {
+                        ink.committed = true;
+                    }
+                }
+                for page in pages {
+                    self.lists.remove(&page);
+                    if let Some(dirty) = self.ink_bake_dirty.remove(&page) {
+                        self.tiles.mark_tiles_in_rect_stale(page, dirty);
+                    } else {
+                        self.tiles.mark_page_stale(page);
+                    }
+                }
+                self.refresh_popover_after_edit(&document);
+            }
+            self.ink_bake_dirty.clear();
+            self.pending_ink_commits = 0;
         }
-        self.refresh_popover_after_edit(&document);
     }
 
     /// The document was edited (the app's `edits` prop): the pages it changed are drawn again.
     pub fn edited(&mut self) {
+        if self.is_active_inking() {
+            return;
+        }
+        if self.ink_bake_deadline.is_some()
+            && !self.is_ink_bake_due()
+            && let Some(document) = &self.document
+        {
+            let delta = document.edits().saturating_sub(self.edits);
+            if delta > 0 && delta <= self.pending_ink_commits as u64 {
+                // Absorb our own ink commit without triggering a redundant full repaint; the
+                // debounced ink-bake timer will refresh only the affected tiles once writing pauses.
+                self.notice_edits();
+                return;
+            }
+        }
         self.invalidate();
     }
 
@@ -3360,11 +3935,12 @@ fn record_ink(dir: std::path::PathBuf, samples: Vec<Sample>) {
     });
 }
 
-/// The points `pen`'s stroke is saved with: smoothed as its pen does, or, when the pen was `held` still at its end
-/// and the stroke is a shape drawn by hand, that shape drawn true at the stroke's mean width (H.10).
-fn finished_points(pen: &PenStroke, held: bool) -> Vec<InkPoint> {
+/// The points `pen`'s stroke is saved with: smoothed as its pen does, or, when `auto_shapes` is
+/// enabled, the pen was `held` still at its end, and the stroke is a shape drawn by hand, that
+/// shape drawn true at the stroke's mean width (H.10).
+fn finished_points(pen: &PenStroke, held: bool, auto_shapes: bool) -> Vec<InkPoint> {
     let smoothed = pen.with.finish(&pen.stroke, SMOOTH_TOLERANCE);
-    if !held {
+    if !held || !auto_shapes {
         return smoothed;
     }
     let outline: Vec<ecclesia_ink::erase::Point> = smoothed
@@ -3385,6 +3961,50 @@ fn finished_points(pen: &PenStroke, held: bool) -> Vec<InkPoint> {
             width,
         })
         .collect()
+}
+
+/// Midpoint between two screen-space ink samples `(x, y, width)`.
+fn ink_midpoint(a: InkPixel, b: InkPixel) -> InkPixel {
+    ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, (a.2 + b.2) * 0.5)
+}
+
+/// Computes a deterministic non-zero cache key representing the screen projection of `page`.
+fn stroke_view_key(
+    viewport: &Viewport,
+    layout: &Layout,
+    rotation: ecclesia_core::transform::Rotation,
+    page: usize,
+) -> u64 {
+    let vis = viewport.visible();
+    let page_rect = layout.page(page).unwrap_or_default();
+    let rot: u64 = match rotation {
+        ecclesia_core::transform::Rotation::Upright => 0,
+        ecclesia_core::transform::Rotation::Clockwise => 1,
+        ecclesia_core::transform::Rotation::UpsideDown => 2,
+        ecclesia_core::transform::Rotation::Anticlockwise => 3,
+    };
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for word in [
+        page as u64,
+        u64::from(vis.x0.to_bits()),
+        u64::from(vis.y0.to_bits()),
+        u64::from(viewport.scale().to_bits()),
+        rot,
+        u64::from(viewport.width().to_bits()),
+        u64::from(viewport.height().to_bits()),
+        u64::from(page_rect.x0.to_bits()),
+        u64::from(page_rect.y0.to_bits()),
+    ] {
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | 1
+}
+
+impl<H: Host> Drop for PageCanvas<H> {
+    fn drop(&mut self) {
+        self.ink_bake_deadline_ms.store(0, Ordering::SeqCst);
+    }
 }
 
 /// A stroke through `points` as quads, one per segment, each as wide as its first point (a lone point is a square): a
@@ -3424,7 +4044,7 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use super::{PageCanvas, ZoomChange, segment_quads, union_quad_bounds};
+    use super::{PageCanvas, PenSample, ZoomChange, segment_quads, union_quad_bounds};
     use crate::Rect;
     use crate::layout::{Layout, PageSize, Spec};
     use crate::page::clicks::ClickLimits;
@@ -4284,12 +4904,191 @@ mod tests {
     }
 
     #[test]
+    fn ink_bake_debounce_rounds_deadline_up_and_recovers_after_early_wake_or_erase() {
+        use std::sync::atomic::Ordering;
+
+        let (mut canvas, wake_rx) = synthetic_canvas(800.0, 1000.0);
+
+        // Sub-millisecond deadline offset rounds up so the timer thread never wakes before deadline.
+        let epoch = canvas.started_epoch;
+        assert_eq!(canvas.ink_bake_target_ms(epoch), 1);
+        assert_eq!(
+            canvas.ink_bake_target_ms(epoch + Duration::from_nanos(1_234_000_000)),
+            1_234
+        );
+        assert_eq!(
+            canvas.ink_bake_target_ms(epoch + Duration::from_nanos(1_234_000_001)),
+            1_235
+        );
+
+        // An un-armed future deadline in `jobs_done` re-arms the debounce thread, and when that
+        // thread wakes the canvas, `is_ink_bake_due()` is immediately true.
+        let deadline = Instant::now() + Duration::from_millis(60);
+        canvas.ink_bake_deadline = Some(deadline);
+        canvas.ink_bake_timer_armed.store(false, Ordering::SeqCst);
+        canvas.jobs_done();
+        assert!(
+            wake_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "jobs_done must re-arm an un-armed future ink-bake deadline and wake canvas"
+        );
+        assert!(
+            canvas.is_ink_bake_due(),
+            "woken ink bake must already satisfy Instant::now() >= deadline"
+        );
+
+        // If a pending deadline expires while active erasing or an empty stroke is in progress,
+        // `jobs_done` must not spin-arm a timer thread, and pen-up must wake the pending bake.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let doc = Arc::new(Document::open(&path).expect("corpus pdf opens"));
+        canvas.document = Some(doc);
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let eraser_sample = PenSample {
+            id: 9,
+            x: page0.x0 + 50.0,
+            y: page0.y0 + 50.0,
+            pressure: Some(0.5),
+            tilt: None,
+            time: Some(1.0),
+            contact: true,
+            eraser: true,
+            input: 0,
+        };
+        assert!(canvas.pen_down(&eraser_sample));
+        assert!(canvas.is_active_inking());
+        canvas.ink_bake_deadline = Some(canvas.started_epoch);
+        canvas.ink_bake_timer_armed.store(false, Ordering::SeqCst);
+        while wake_rx.try_recv().is_ok() {}
+        canvas.jobs_done();
+        assert!(
+            !canvas.ink_bake_timer_armed.load(Ordering::Acquire),
+            "jobs_done must not re-arm while actively erasing"
+        );
+        assert!(!canvas.is_ink_bake_due());
+
+        canvas.pen_up();
+        assert!(!canvas.is_active_inking());
+        assert!(canvas.is_ink_bake_due());
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "ending an eraser pass must wake an already-due ink bake"
+        );
+
+        // Ending an empty pen stroke with an already-due bake also wakes the canvas.
+        let empty_pen = PenSample {
+            id: 10,
+            x: page0.x0 + 60.0,
+            y: page0.y0 + 60.0,
+            pressure: Some(0.5),
+            tilt: None,
+            time: Some(2.0),
+            contact: false,
+            eraser: false,
+            input: 0,
+        };
+        assert!(canvas.pen_down(&empty_pen));
+        assert!(canvas.is_active_inking());
+        canvas.jobs_done();
+        while wake_rx.try_recv().is_ok() {}
+        canvas.pen_up();
+        assert!(!canvas.is_active_inking());
+        assert!(canvas.is_ink_bake_due());
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "ending an empty pen stroke must wake an already-due ink bake"
+        );
+    }
+
+    #[test]
+    fn pen_down_and_pen_contact_respect_editable_docs_shapes_and_laser() {
+        use ecclesia_features::annotate::shapes::Kind;
+
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let sample = PenSample {
+            id: 7,
+            x: page0.x0 + 60.0,
+            y: page0.y0 + 60.0,
+            pressure: Some(0.5),
+            tilt: None,
+            time: Some(1.0),
+            contact: true,
+            eraser: false,
+            input: 0,
+        };
+
+        // Non-editable document (EPUB) must reject pen strokes so none are orphaned in `self.ink`.
+        let epub_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/formats.epub");
+        let epub = Arc::new(Document::open(&epub_path).expect("corpus epub opens"));
+        assert!(!epub.is_editable());
+        canvas.document = Some(epub);
+        assert!(!canvas.can_mark());
+        assert!(!canvas.pen_down(&sample));
+        assert!(!canvas.is_active_inking());
+        assert!(canvas.ink.is_empty());
+
+        // Editable PDF accepts normal pen strokes and emits `penContact`.
+        let pdf_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let pdf = Arc::new(Document::open(&pdf_path).expect("corpus pdf opens"));
+        canvas.document = Some(pdf);
+        let _ = canvas.host().take_events();
+        canvas.pen_contact();
+        assert!(
+            canvas
+                .host()
+                .take_events()
+                .iter()
+                .any(|(name, _)| name == "penContact"),
+            "normal stylus contact must emit penContact"
+        );
+        assert!(canvas.pen_down(&sample));
+        assert!(canvas.is_active_inking());
+        canvas.pen_up();
+        canvas.cancel_ink_bake();
+        let _ = canvas.host().take_events();
+
+        // Drawing tools (shapes / coordinate graphs) must not be hijacked by stylus ink or `penContact`.
+        canvas.set_drawing(Some(Kind::Rectangle));
+        canvas.pen_contact();
+        assert!(
+            !canvas
+                .host()
+                .take_events()
+                .iter()
+                .any(|(name, _)| name == "penContact"),
+            "active drawing tool must suppress penContact auto-switch"
+        );
+        assert!(!canvas.pen_down(&sample));
+        assert!(!canvas.is_active_inking());
+
+        // Write-mode laser pointer must not be hijacked by stylus ink or `penContact`.
+        canvas.set_drawing(None);
+        canvas.set_present_tool(Some("laser"));
+        canvas.pen_contact();
+        assert!(
+            !canvas
+                .host()
+                .take_events()
+                .iter()
+                .any(|(name, _)| name == "penContact"),
+            "active laser tool must suppress penContact auto-switch"
+        );
+        assert!(!canvas.pen_down(&sample));
+        assert!(!canvas.is_active_inking());
+    }
+
+    #[test]
     #[ignore = "local stress test: set ECCLESIA_STRESS_DOC_PATH to a huge PDF/EPUB/CBZ/HTML/FB2"]
     fn stress_open_and_render_large_document() {
-        use std::path::PathBuf;
+        use super::open_document;
         use ecclesia_core::formats::{self, ReflowStyle};
         use ecclesia_core::shared::pool;
-        use super::open_document;
+        use std::path::PathBuf;
 
         let Some(raw_path) = std::env::var_os("ECCLESIA_STRESS_DOC_PATH") else {
             return;

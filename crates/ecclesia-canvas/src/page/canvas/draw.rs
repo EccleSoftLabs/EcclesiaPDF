@@ -12,7 +12,7 @@ use ecclesia_mupdf::{LineEnd, PagePoint};
 
 use super::PageCanvas;
 use crate::page::clicks::ClickLimits;
-use crate::page::host::{Host, InkPixel};
+use crate::page::host::{Host, InkPixel, Quad as ScreenQuad, Wash};
 use crate::page::placement::Placement;
 
 /// The drawing tool on, and the shape being dragged out or clicked.
@@ -46,6 +46,15 @@ const HEAD_ANGLE: f32 = 0.5;
 /// A click this close to a polygon's first corner, in pixels, closes it.
 const CLOSE_PIXELS: f32 = 8.0;
 
+/// Grid spacing in PDF page points when `snapToGrid` is enabled.
+const GRID_STEP_PT: f32 = 12.0;
+
+/// Subtle alignment grid dot colour shown over visible pages when `snapToGrid` is active.
+const GRID_DOT_RGB: u32 = 0x64748b;
+
+/// Upper bound on alignment grid dots emitted in a single frame.
+const MAX_GRID_DOTS: usize = 4096;
+
 impl<H: Host> PageCanvas<H> {
     /// The drawing tool the app has on (the `drawing` prop); `None` for none. A shape being drawn is dropped.
     pub(crate) fn set_drawing(&mut self, tool: Option<Kind>) {
@@ -63,6 +72,15 @@ impl<H: Host> PageCanvas<H> {
         self.drawing.tool.is_some() && self.can_mark()
     }
 
+    /// Snaps `point` to the 12 pt alignment grid when `snapToGrid` is enabled.
+    fn maybe_snap(&self, point: PagePoint) -> PagePoint {
+        if self.snap_to_grid {
+            shapes::snap_point(point, GRID_STEP_PT)
+        } else {
+            point
+        }
+    }
+
     /// The left button went down at client pixel (`x`, `y`), at message time `time`: with a drawing tool on, over a
     /// page, a dragged shape starts there, or a clicked shape gets a corner there (a double-click, or a click on a
     /// polygon's first corner, finishes it). Returns whether the press was the tool's, when the window should
@@ -75,6 +93,7 @@ impl<H: Host> PageCanvas<H> {
             let Some((page, from)) = self.page_point(x, y) else {
                 return false;
             };
+            let from = self.maybe_snap(from);
             self.drawing.drag = Some(Drag {
                 page,
                 from,
@@ -85,6 +104,7 @@ impl<H: Host> PageCanvas<H> {
         let clicks = self.clicks.press(time, x, y, limits);
         let Some(trace) = self.drawing.trace.take() else {
             if let Some((page, at)) = self.page_point(x, y) {
+                let at = self.maybe_snap(at);
                 self.drawing.trace = Some(Trace {
                     page,
                     points: vec![at],
@@ -206,7 +226,7 @@ impl<H: Host> PageCanvas<H> {
     /// Where the drag ends with the mouse at client pixel (`x`, `y`), in its page's points: while Shift is down, a
     /// line snapped and a box made square.
     fn drag_end(&self, drag: Drag, x: i32, y: i32) -> Option<PagePoint> {
-        let to = self.point_on(drag.page, x, y)?;
+        let to = self.maybe_snap(self.point_on(drag.page, x, y)?);
         Some(match self.drawing.tool {
             Some(kind) if self.host.shift_down() => shapes::constrain(kind, drag.from, to),
             _ => to,
@@ -216,71 +236,162 @@ impl<H: Host> PageCanvas<H> {
     /// Where a clicked shape's next corner goes with the mouse at client pixel (`x`, `y`): its side from the last
     /// corner snapped while Shift is down.
     fn trace_point(&self, trace: &Trace, x: i32, y: i32) -> Option<PagePoint> {
-        let at = self.point_on(trace.page, x, y)?;
+        let at = self.maybe_snap(self.point_on(trace.page, x, y)?);
         Some(match trace.points.last() {
             Some(&last) if self.host.shift_down() => shapes::snap(last, at),
             _ => at,
         })
     }
 
-    /// Draws the shape being drawn: a dragged one's outline and an arrow's head, or a clicked one's sides so far
-    /// and the next to the mouse.
+    /// Renders subtle translucent alignment grid dots on visible pages while a drawing tool is
+    /// armed and `snapToGrid` is enabled.
+    fn draw_snap_grid(&mut self) -> Result<(), H::Error> {
+        if !self.snap_to_grid || !self.is_drawing_tool() {
+            return Ok(());
+        }
+        let scale = self.viewport.scale();
+        if !scale.is_finite() || scale <= 0.0 {
+            return Ok(());
+        }
+        let mut step = GRID_STEP_PT;
+        while step * scale < 8.0 {
+            step *= 2.0;
+        }
+        let visible = self.viewport.visible();
+        let half = (0.9 * self.dpi_scale()).clamp(0.75, 1.5);
+        let mut quads: Vec<ScreenQuad> = Vec::new();
+        for (page, page_rect) in self.layout.pages_in(&visible) {
+            let Some(part) = page_rect.intersect(&visible) else {
+                continue;
+            };
+            let (Some(placement), Some(bounds)) = (
+                Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page),
+                self.bounds.get(page),
+            ) else {
+                continue;
+            };
+            let corners = [
+                placement.to_page(part.x0, part.y0),
+                placement.to_page(part.x1, part.y0),
+                placement.to_page(part.x1, part.y1),
+                placement.to_page(part.x0, part.y1),
+            ];
+            let min_x = corners
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::INFINITY, f32::min)
+                .max(bounds.x0);
+            let max_x = corners
+                .iter()
+                .map(|p| p.x)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(bounds.x1);
+            let min_y = corners
+                .iter()
+                .map(|p| p.y)
+                .fold(f32::INFINITY, f32::min)
+                .max(bounds.y0);
+            let max_y = corners
+                .iter()
+                .map(|p| p.y)
+                .fold(f32::NEG_INFINITY, f32::max)
+                .min(bounds.y1);
+            if max_x < min_x || max_y < min_y {
+                continue;
+            }
+            let x_start = (min_x / step).ceil() * step;
+            let y_start = (min_y / step).ceil() * step;
+            let mut y = y_start;
+            while y <= max_y && quads.len() < MAX_GRID_DOTS {
+                let mut x = x_start;
+                while x <= max_x && quads.len() < MAX_GRID_DOTS {
+                    let (lx, ly) = placement.to_layout(PagePoint { x, y });
+                    let (sx, sy) = self.viewport.to_screen_point(lx, ly);
+                    quads.push([
+                        (sx - half, sy - half),
+                        (sx + half, sy - half),
+                        (sx + half, sy + half),
+                        (sx - half, sy + half),
+                    ]);
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        if !quads.is_empty() {
+            self.host
+                .highlight(&quads, GRID_DOT_RGB, Wash::Translucent)?;
+        }
+        Ok(())
+    }
+
+    /// Draws the shape being drawn: a dragged one's strokes and arrowheads (oriented along the
+    /// actual first/last polyline segment tangent), or a clicked one's sides so far and the next
+    /// to the mouse, plus the alignment grid when `snapToGrid` is active.
     pub(super) fn draw_shape_preview(&mut self) -> Result<(), H::Error> {
+        self.draw_snap_grid()?;
         let Some(kind) = self.drawing.tool else {
             return Ok(());
         };
-        let (page, points, closing) = match (&self.drawing.trace, self.drawing.drag) {
+        let mut strokes: Vec<Vec<InkPixel>> = Vec::new();
+        match (&self.drawing.trace, self.drawing.drag) {
             (Some(trace), _) => {
+                let Some(placement) =
+                    Placement::of_page(&self.layout, &self.bounds, self.view.rotation, trace.page)
+                else {
+                    return Ok(());
+                };
+                let width = shapes::WIDTH * self.viewport.scale();
+                let screen = |point: &PagePoint| {
+                    let (x, y) = placement.to_layout(*point);
+                    let (x, y) = self.viewport.to_screen_point(x, y);
+                    (x, y, width)
+                };
                 let mut points = trace.points.clone();
                 points.extend(trace.next);
-                let closing = (kind.is_closed() && points.len() > 2)
-                    .then(|| vec![*points.last().expect("more than two"), trace.points[0]]);
-                (trace.page, points, closing)
+                strokes.push(points.iter().map(&screen).collect());
+                // The side that closes a polygon, thinner: it is drawn for the reader, not yet put down.
+                if kind.is_closed()
+                    && points.len() > 2
+                    && let (Some(&last), Some(&first)) = (points.last(), trace.points.first())
+                {
+                    let (lx, ly, _) = screen(&last);
+                    let (fx, fy, _) = screen(&first);
+                    strokes.push(vec![(lx, ly, width / 2.0), (fx, fy, width / 2.0)]);
+                }
             }
-            (None, Some(drag)) => (drag.page, shapes::outline(kind, drag.from, drag.to), None),
-            (None, None) => return Ok(()),
-        };
-        let Some(placement) =
-            Placement::of_page(&self.layout, &self.bounds, self.view.rotation, page)
-        else {
-            return Ok(());
-        };
-        let width = shapes::WIDTH * self.viewport.scale();
-        let screen = |point: &PagePoint| {
-            let (x, y) = placement.to_layout(*point);
-            let (x, y) = self.viewport.to_screen_point(x, y);
-            (x, y, width)
-        };
-        let mut strokes: Vec<Vec<InkPixel>> = vec![points.iter().map(screen).collect()];
-        // The side that closes a polygon, thinner: it is drawn for the reader, not yet put down.
-        if let Some(closing) = closing {
-            strokes.push(
-                closing
-                    .iter()
-                    .map(|point| {
-                        let (x, y, _) = screen(point);
-                        (x, y, width / 2.0)
-                    })
-                    .collect(),
-            );
-        }
-        if let (Some(drag), LineEnd::OpenArrow) = (self.drawing.drag, kind.ends()[1]) {
-            let (from, to) = (screen(&drag.from), screen(&drag.to));
-            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-            let length = dx.hypot(dy);
-            if length > 0.0 {
-                let back = dy.atan2(dx) + std::f32::consts::PI;
-                let side = |turn: f32| {
-                    let angle = back + turn;
-                    let reach = (HEAD_LENGTH * width).min(length);
-                    (
-                        to.0 + reach * angle.cos(),
-                        to.1 + reach * angle.sin(),
-                        width,
-                    )
+            (None, Some(drag)) => {
+                let Some(placement) =
+                    Placement::of_page(&self.layout, &self.bounds, self.view.rotation, drag.page)
+                else {
+                    return Ok(());
                 };
-                strokes.push(vec![side(HEAD_ANGLE), to, side(-HEAD_ANGLE)]);
+                let width = shapes::WIDTH * self.viewport.scale();
+                let screen = |point: &PagePoint| {
+                    let (x, y) = placement.to_layout(*point);
+                    let (x, y) = self.viewport.to_screen_point(x, y);
+                    (x, y, width)
+                };
+                for (pts, ends) in shapes::preview_strokes(kind, drag.from, drag.to) {
+                    let screen_pts: Vec<InkPixel> = pts.iter().map(&screen).collect();
+                    if screen_pts.len() >= 2 {
+                        if ends[0] == LineEnd::OpenArrow {
+                            push_arrowhead(&mut strokes, screen_pts[1], screen_pts[0], width);
+                        }
+                        if ends[1] == LineEnd::OpenArrow {
+                            let n = screen_pts.len();
+                            push_arrowhead(
+                                &mut strokes,
+                                screen_pts[n - 2],
+                                screen_pts[n - 1],
+                                width,
+                            );
+                        }
+                    }
+                    strokes.push(screen_pts);
+                }
             }
+            (None, None) => return Ok(()),
         }
         let color = self.markbar_style(ColorTool::Shape).color;
         for stroke in &strokes {
@@ -288,4 +399,24 @@ impl<H: Host> PageCanvas<H> {
         }
         Ok(())
     }
+}
+
+/// Appends an open arrowhead at `tip` oriented along the segment `from -> tip`.
+fn push_arrowhead(strokes: &mut Vec<Vec<InkPixel>>, from: InkPixel, tip: InkPixel, width: f32) {
+    let (dx, dy) = (tip.0 - from.0, tip.1 - from.1);
+    let length = dx.hypot(dy);
+    if length <= 0.0 {
+        return;
+    }
+    let back = dy.atan2(dx) + std::f32::consts::PI;
+    let reach = (HEAD_LENGTH * width).min(length);
+    let side = |turn: f32| {
+        let angle = back + turn;
+        (
+            tip.0 + reach * angle.cos(),
+            tip.1 + reach * angle.sin(),
+            width,
+        )
+    };
+    strokes.push(vec![side(HEAD_ANGLE), tip, side(-HEAD_ANGLE)]);
 }

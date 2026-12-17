@@ -7,6 +7,8 @@ use std::fmt;
 use ecclesia_mupdf::Pixmap;
 use nsh_core::JsonValue;
 
+pub use ecclesia_ink::pens::InkEffect;
+
 use crate::Rect;
 
 /// A quadrilateral on screen: its corners in pixels, in order around it.
@@ -14,6 +16,17 @@ pub type Quad = [(f32, f32); 4];
 
 /// A point of a stroke on screen: `(x, y, width)`, all in pixels.
 pub type InkPixel = (f32, f32, f32);
+
+/// One incremental stroke span appended to a host's offscreen wet-ink layer during active drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WetInkSpan {
+    /// Starting point `(x, y, width)` in canvas device pixels.
+    pub start: InkPixel,
+    /// Optional quadratic Bezier control point `(cx, cy)` in canvas device pixels.
+    pub ctrl: Option<(f32, f32)>,
+    /// Ending point `(x, y, width)` in canvas device pixels.
+    pub end: InkPixel,
+}
 
 /// How a highlight or the reading ruler's band lies over the pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +100,12 @@ pub trait Host {
 
     /// Asks for a frame: the host calls [`super::PageCanvas::paint`] soon, on its thread.
     fn invalidate(&self);
+
+    /// Asks to repaint only `rect` (in canvas device pixels) on the next frame.
+    /// Hosts that do not support partial dirty-rect repainting fall back to [`Host::invalidate`].
+    fn invalidate_rect(&self, _rect: Rect) {
+        self.invalidate();
+    }
 
     /// Tells the app something happened (the component's events: `pages`, `page`, `view`, `copy` and the rest).
     fn emit(&self, name: &str, data: JsonValue);
@@ -358,6 +377,101 @@ pub trait Host {
     ) -> Result<(), Self::Error> {
         self.polyline_alpha(points, rgb, alpha)
     }
+
+    /// Draws a smooth freehand ink stroke through `points` styled with gradient/metallic `effect`
+    /// (falling back to `rgb`) at `alpha` opacity (`0.0..=1.0`).
+    /// Hosts that do not implement GPU effect brushes fall back to [`Host::smooth_polyline_alpha`].
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn smooth_polyline_effect(
+        &mut self,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+        _effect: InkEffect,
+    ) -> Result<(), Self::Error> {
+        self.smooth_polyline_alpha(points, rgb, alpha)
+    }
+
+    /// Prepares the host's incremental offscreen wet-ink layer for active stroke `stroke_id` under
+    /// viewport/layout state `view_key` and solid color `rgb`.
+    ///
+    /// Returns `Ok(Some(baked_points))` when incremental wet-ink caching is supported (`0` if the
+    /// layer was newly allocated or reset due to a new stroke, resize, or view change), or
+    /// `Ok(None)` on hosts that render the full active stroke every frame.
+    ///
+    /// # Errors
+    ///
+    /// Offscreen target creation or clearing failed.
+    fn wet_ink_prepare(
+        &mut self,
+        _stroke_id: u64,
+        _view_key: u64,
+        _rgb: u32,
+    ) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Appends newly finalized `spans` onto the offscreen wet-ink layer at full opacity and records
+    /// `baked_points` as the number of source stroke points now baked into the layer.
+    ///
+    /// # Errors
+    ///
+    /// Offscreen drawing failed.
+    fn wet_ink_append(
+        &mut self,
+        _spans: &[WetInkSpan],
+        _rgb: u32,
+        _baked_points: usize,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Composites the offscreen wet-ink layer onto the active frame at `alpha` opacity (`0.0..=1.0`).
+    ///
+    /// # Errors
+    ///
+    /// Compositing failed.
+    fn wet_ink_composite(&mut self, _alpha: f32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Resets the offscreen wet-ink layer after a stroke finishes, cancels, or the document changes.
+    fn wet_ink_clear(&mut self) {}
+
+    /// Returns `true` if the host already holds cached GPU geometry for committed pending stroke
+    /// `stroke_id` at `view_key`, allowing the canvas to skip rebuilding screen-space point lists.
+    #[must_use]
+    fn has_cached_stroke(&self, _stroke_id: u64, _view_key: u64) -> bool {
+        false
+    }
+
+    /// Draws committed pending stroke `stroke_id` at `view_key`, reusing cached GPU geometry when
+    /// available or building and caching it from `points` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn draw_cached_stroke(
+        &mut self,
+        _stroke_id: u64,
+        _view_key: u64,
+        points: &[InkPixel],
+        rgb: u32,
+        alpha: f32,
+        effect: InkEffect,
+    ) -> Result<(), Self::Error> {
+        if effect.is_effect() {
+            self.smooth_polyline_effect(points, rgb, alpha, effect)
+        } else {
+            self.smooth_polyline_alpha(points, rgb, alpha)
+        }
+    }
+
+    /// Drops any cached committed stroke geometries whose identifiers are not in `live_ids`.
+    fn retain_cached_strokes(&mut self, _live_ids: &[u64]) {}
 
     /// Pushes a circular clip mask centered at `(cx, cy)` with `radius` pixels.
     /// Returns `true` when the clip was pushed (caller must pair with [`Host::pop_clip`]).

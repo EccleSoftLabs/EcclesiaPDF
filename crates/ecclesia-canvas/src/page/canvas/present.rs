@@ -841,8 +841,17 @@ impl<H: Host> PageCanvas<H> {
                         })
                         .collect();
                     match with.blend {
+                        Blend::Normal if with.effect.is_effect() => {
+                            self.host.smooth_polyline_effect(
+                                &points,
+                                with.color,
+                                with.opacity,
+                                with.effect,
+                            )?;
+                        }
                         Blend::Normal => {
-                            self.host.smooth_polyline_alpha(&points, with.color, 1.0)?
+                            self.host
+                                .smooth_polyline_alpha(&points, with.color, with.opacity)?;
                         }
                         Blend::Multiply => {
                             self.host

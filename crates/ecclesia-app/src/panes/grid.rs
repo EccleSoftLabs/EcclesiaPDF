@@ -794,6 +794,7 @@ fn apply_mode_and_present_canvas_props(
             let measuring = tools.is_some_and(|t| t.pro_pdf.is_measure_active());
             let active = in_write
                 && annotate.is_pen_armed()
+                && !annotate.is_write_laser()
                 && !annotate.is_on(CommandId::Lasso)
                 && !annotate.is_on(CommandId::Tape)
                 && !annotate.is_on(CommandId::BlockSelect)
@@ -809,10 +810,16 @@ fn apply_mode_and_present_canvas_props(
                 .map_or(JsonValue::Null, JsonValue::from)
         })
         .prop("presentTool", move || {
-            present
-                .canvas_tool_prop()
-                .map_or(JsonValue::Null, JsonValue::from)
+            if annotate.is_write_laser() {
+                JsonValue::from("laser")
+            } else {
+                present
+                    .canvas_tool_prop()
+                    .map_or(JsonValue::Null, JsonValue::from)
+            }
         })
+        .prop("snapToGrid", move || annotate.snap_to_grid_prop())
+        .prop("autoShapes", move || annotate.auto_shapes_prop())
         .prop("presentBlank", move || {
             present
                 .canvas_blank_prop()

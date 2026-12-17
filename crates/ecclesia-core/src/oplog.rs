@@ -1,6 +1,6 @@
 //! The operation log (K.14, K.15): every operation applied to a PDF, every undo, redo and save, one JSON line each,
-//! flushed to disk before the edit counts. A run that ends before its edits are saved leaves them here, and the next
-//! run replays them (recovery).
+//! queued to a background writer thread that coalesces disk syncs off the UI thread and flushes durably on save and
+//! close. A run that ends before its edits are saved leaves them here, and the next run replays them (recovery).
 //!
 //! The log starts with the file it applies to (its [`Fingerprint`]) and is written against it: the first record
 //! after that creates the file. Saves are incremental, so the file as the log started is still the start of the saved
@@ -8,13 +8,17 @@
 //! the whole file starts a new log.
 //!
 //! A record half written when the process died is cut off when the log is read, with everything after it: a record
-//! counts once its line ends. Each line is written in one call and synced before the next edit is accepted.
+//! counts once its line ends. Writes are ordered on a dedicated writer thread that coalesces `sync_data()` calls after
+//! bursts settle and waits synchronously on [`Log::flush`] and drop.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ecclesia_mupdf::UndoState;
 use serde_json::{Map, Value, json};
@@ -23,6 +27,12 @@ use crate::edit::{Operation, Pages};
 
 /// The log's format; a log of another format is not read.
 const SCHEMA: u64 = 1;
+
+/// Quiet window after a write burst before the background writer calls `sync_data()`.
+const SYNC_COALESCE_DELAY: Duration = Duration::from_millis(300);
+
+/// Upper bound on how long unsynced writes wait during continuous bursts before forcing `sync_data()`.
+const MAX_SYNC_DELAY: Duration = Duration::from_secs(2);
 
 /// One version of a file: its size, modified time and a hash of its ends ([`crate::document::FileId`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -237,16 +247,226 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<Read>> {
     Ok(Some(read))
 }
 
+/// Messages sent to a [`Log`]'s background writer thread.
+enum LogMsg {
+    /// Append one complete newline-terminated JSON record.
+    Write(Vec<u8>),
+    /// Flush and sync all preceding writes, replying with the outcome.
+    Flush(mpsc::Sender<io::Result<()>>),
+    /// Stop the worker thread, optionally syncing pending writes first.
+    Shutdown { sync: bool },
+}
+
+/// Background writer owning the open log file handle and coalescing `sync_data()` off the UI thread.
+#[derive(Debug)]
+struct Writer {
+    tx: Option<mpsc::Sender<LogMsg>>,
+    handle: Option<thread::JoinHandle<()>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn spawn(file: File, len: u64) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_failed = Arc::clone(&failed);
+        let handle = thread::Builder::new()
+            .name("ecclesia-oplog".to_owned())
+            .spawn(move || run_writer(file, len, rx, worker_failed))?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            failed,
+        })
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn send_write(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the operation log writer is closed"))?;
+        tx.send(LogMsg::Write(bytes))
+            .map_err(|_| io::Error::other("the operation log writer stopped"))
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(LogMsg::Flush(reply_tx))
+            .map_err(|_| io::Error::other("the operation log writer stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| io::Error::other("the operation log writer stopped"))?
+    }
+
+    fn shutdown(&mut self, sync: bool) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LogMsg::Shutdown { sync });
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.shutdown(true);
+    }
+}
+
+/// Worker loop that writes queued JSON lines immediately and coalesces `sync_data()` calls.
+fn run_writer(mut file: File, mut len: u64, rx: mpsc::Receiver<LogMsg>, failed: Arc<AtomicBool>) {
+    let mut broken = false;
+    let mut pending_err: Option<io::Error> = None;
+    let mut dirty_since: Option<Instant> = Some(Instant::now());
+    let mut sync_at: Option<Instant> = dirty_since.map(|now| now + SYNC_COALESCE_DELAY);
+
+    let sync_now = |file: &File,
+                    dirty_since: &mut Option<Instant>,
+                    sync_at: &mut Option<Instant>,
+                    pending_err: &mut Option<io::Error>,
+                    failed: &AtomicBool| {
+        if dirty_since.is_none() {
+            return;
+        }
+        *dirty_since = None;
+        *sync_at = None;
+        if let Err(err) = file.sync_data() {
+            log::warn!("oplog: background sync failed: {err}");
+            if pending_err.is_none() {
+                *pending_err = Some(err);
+            }
+            failed.store(true, Ordering::Release);
+        }
+    };
+
+    loop {
+        let next = match sync_at {
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if !broken {
+                        sync_now(
+                            &file,
+                            &mut dirty_since,
+                            &mut sync_at,
+                            &mut pending_err,
+                            &failed,
+                        );
+                    } else {
+                        dirty_since = None;
+                        sync_at = None;
+                    }
+                    continue;
+                }
+                rx.recv_timeout(remaining)
+            }
+        };
+
+        match next {
+            Ok(LogMsg::Write(bytes)) => {
+                if broken {
+                    continue;
+                }
+                match file.write_all(&bytes) {
+                    Ok(()) => {
+                        len += bytes.len() as u64;
+                        let now = Instant::now();
+                        let first = *dirty_since.get_or_insert(now);
+                        sync_at = Some((now + SYNC_COALESCE_DELAY).min(first + MAX_SYNC_DELAY));
+                    }
+                    Err(err) => {
+                        // Cut the partial write so earlier whole records can still be read.
+                        let cut = file
+                            .set_len(len)
+                            .and_then(|()| file.seek(SeekFrom::Start(len)));
+                        if cut.is_err() {
+                            broken = true;
+                        }
+                        if pending_err.is_none() {
+                            pending_err = Some(err);
+                        }
+                        failed.store(true, Ordering::Release);
+                    }
+                }
+            }
+            Ok(LogMsg::Flush(reply)) => {
+                if !broken {
+                    sync_now(
+                        &file,
+                        &mut dirty_since,
+                        &mut sync_at,
+                        &mut pending_err,
+                        &failed,
+                    );
+                }
+                let result = if let Some(err) = pending_err.take() {
+                    Err(err)
+                } else if broken {
+                    Err(io::Error::other("the operation log can't be written"))
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Ok(LogMsg::Shutdown { sync }) => {
+                if sync && !broken {
+                    sync_now(
+                        &file,
+                        &mut dirty_since,
+                        &mut sync_at,
+                        &mut pending_err,
+                        &failed,
+                    );
+                }
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !broken {
+                    sync_now(
+                        &file,
+                        &mut dirty_since,
+                        &mut sync_at,
+                        &mut pending_err,
+                        &failed,
+                    );
+                } else {
+                    dirty_since = None;
+                    sync_at = None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !broken {
+                    sync_now(
+                        &file,
+                        &mut dirty_since,
+                        &mut sync_at,
+                        &mut pending_err,
+                        &failed,
+                    );
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// The log being written for an open document.
 #[derive(Debug)]
 pub(crate) struct Log {
     path: PathBuf,
     base: Fingerprint,
-    /// Open once the log has a record past its start; `None` before (nothing written yet).
-    file: Option<File>,
-    /// The bytes of whole records in the file.
-    len: u64,
-    /// A failed write couldn't be cut off: the log takes nothing more, so no edit is kept that it can't recover.
+    /// Started lazily once the log has a record past its start; `None` before (nothing written yet).
+    writer: Option<Writer>,
+    /// A failed write couldn't be recovered: the log takes nothing more, so no edit is kept that it can't recover.
     broken: bool,
     history: History,
 }
@@ -257,8 +477,7 @@ impl Log {
         Self {
             path,
             base,
-            file: None,
-            len: 0,
+            writer: None,
             broken: false,
             history: History::default(),
         }
@@ -268,16 +487,16 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// The file can't be opened or cut to its whole records.
+    /// The file can't be opened or cut to its whole records, or the writer thread can't start.
     pub(crate) fn resume(path: PathBuf, read: &Read) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         file.set_len(read.len)?;
         file.seek(SeekFrom::End(0))?;
+        let writer = Writer::spawn(file, read.len)?;
         Ok(Self {
             path,
             base: read.base,
-            file: Some(file),
-            len: read.len,
+            writer: Some(writer),
             broken: false,
             history: read.history.clone(),
         })
@@ -288,11 +507,23 @@ impl Log {
         &self.history
     }
 
+    /// Waits until all queued records have been written and synced to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error encountered while writing or syncing the operation log.
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        match self.writer.as_ref() {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+
     /// Records `operation`, applied.
     ///
     /// # Errors
     ///
-    /// The record couldn't be written: the operation isn't kept.
+    /// The record couldn't be queued: the operation isn't kept.
     pub(crate) fn operation(&mut self, operation: &Operation) -> io::Result<()> {
         let id = self.history.next;
         let mut record = Map::new();
@@ -313,7 +544,7 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// The record couldn't be written.
+    /// The record couldn't be queued.
     pub(crate) fn undo(&mut self) -> io::Result<()> {
         self.write(&json!({"kind": "undo", "time": now()}))?;
         self.history.play(&Record::Undo);
@@ -324,7 +555,7 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// The record couldn't be written.
+    /// The record couldn't be queued.
     pub(crate) fn redo(&mut self) -> io::Result<()> {
         self.write(&json!({"kind": "redo", "time": now()}))?;
         self.history.play(&Record::Redo);
@@ -335,7 +566,7 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// The record couldn't be written.
+    /// The record couldn't be queued.
     pub(crate) fn saved(&mut self, file: Fingerprint) -> io::Result<()> {
         let saved = Record::Saved { file };
         self.write(&json!({"kind": "saved", "time": now(), "file": file.to_json()}))?;
@@ -352,21 +583,21 @@ impl Log {
 
     /// Deletes the file if this log wrote it; a log found from an earlier run is left for recovery.
     pub(crate) fn remove(&mut self) {
-        if self.file.take().is_some()
-            && let Err(err) = fs::remove_file(&self.path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            log::warn!("oplog: can't remove {}: {err}", self.path.display());
+        if let Some(mut writer) = self.writer.take() {
+            // Close the worker's file handle before unlinking (required on Windows) without
+            // spending time syncing a log that is being deleted.
+            writer.shutdown(false);
+            drop(writer);
+            if let Err(err) = fs::remove_file(&self.path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!("oplog: can't remove {}: {err}", self.path.display());
+            }
         }
     }
 
-    fn write(&mut self, record: &Value) -> io::Result<()> {
-        if self.broken {
-            return Err(io::Error::other("the operation log can't be written"));
-        }
-        let mut line = record.to_string();
-        line.push('\n');
-        if self.file.is_none() {
+    fn ensure_writer(&mut self) -> io::Result<&Writer> {
+        if self.writer.is_none() {
             let mut start =
                 json!({"kind": "start", "schema": SCHEMA, "file": self.base.to_json()}).to_string();
             start.push('\n');
@@ -375,27 +606,36 @@ impl Log {
             }
             let mut file = File::create(&self.path)?;
             file.write_all(start.as_bytes())?;
-            self.len = start.len() as u64;
-            self.file = Some(file);
+            let start_len = start.len() as u64;
+            self.writer = Some(Writer::spawn(file, start_len)?);
         }
-        let file = self.file.as_mut().expect("created above");
-        let written = file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.sync_data());
-        match written {
-            Ok(()) => {
-                self.len += line.len() as u64;
-                Ok(())
-            }
-            Err(err) => {
-                // Cut the part written, so the records after it can still be read.
-                let cut = file
-                    .set_len(self.len)
-                    .and_then(|()| file.seek(SeekFrom::Start(self.len)));
-                self.broken = cut.is_err();
-                Err(err)
-            }
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the operation log writer is not initialized"))
+    }
+
+    fn write(&mut self, record: &Value) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("the operation log can't be written"));
         }
+        let mut line = record.to_string();
+        line.push('\n');
+        let res = {
+            let writer = self.ensure_writer()?;
+            if writer.has_failed() {
+                Err(writer
+                    .flush()
+                    .err()
+                    .unwrap_or_else(|| io::Error::other("the operation log can't be written")))
+            } else {
+                writer.send_write(line.into_bytes())
+            }
+        };
+        if let Err(err) = res {
+            self.broken = true;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -473,6 +713,7 @@ mod tests {
                 Step::Undo | Step::Redo => {}
             }
         }
+        log.flush().expect("flush");
         log
     }
 
@@ -483,6 +724,7 @@ mod tests {
         let mut log = Log::new(path.clone(), BASE);
         assert!(!path.exists());
         log.operation(&rename("One")).expect("write");
+        log.flush().expect("flush");
         let read = read(&path).expect("read").expect("a log");
         assert_eq!(read.base, BASE);
         assert!(read.history.unsaved());
@@ -493,8 +735,8 @@ mod tests {
     #[test]
     fn a_log_from_an_earlier_run_is_kept_for_recovery() {
         let path = temp("earlier.oplog");
-        let mut first = take(&path, &[Step::Operation, Step::Operation, Step::Undo]);
-        drop(first.file.take());
+        let first = take(&path, &[Step::Operation, Step::Operation, Step::Undo]);
+        drop(first);
         let read = read(&path).expect("read").expect("a log");
         assert_eq!(
             read.history.state(),
@@ -511,6 +753,7 @@ mod tests {
 
         let mut resumed = Log::resume(path.clone(), &read).expect("resume");
         resumed.redo().expect("write");
+        resumed.flush().expect("flush");
         let again = super::read(&path).expect("read").expect("a log");
         assert_eq!(
             again.history.state(),
@@ -522,6 +765,48 @@ mod tests {
         resumed.remove();
     }
 
+    #[test]
+    fn non_blocking_writes_become_durable_after_flush_and_on_drop() {
+        let path = temp("async-flush.oplog");
+        let _ = fs::remove_file(&path);
+        {
+            let mut log = Log::new(path.clone(), BASE);
+            for i in 0..20 {
+                log.operation(&rename(&format!("Stroke {i}")))
+                    .expect("queue operation");
+            }
+            log.undo().expect("queue undo");
+            log.redo().expect("queue redo");
+            log.flush().expect("flush burst");
+
+            let flushed = read(&path).expect("read").expect("a log");
+            assert_eq!(flushed.history, *log.history());
+            assert_eq!(
+                flushed.history.state(),
+                UndoState {
+                    position: 20,
+                    steps: 20
+                }
+            );
+
+            // Queue additional operations without an explicit flush: Drop must drain and sync them.
+            for i in 20..25 {
+                log.operation(&rename(&format!("Tail {i}")))
+                    .expect("queue tail operation");
+            }
+        }
+        let after_drop = read(&path).expect("read").expect("a log");
+        assert_eq!(
+            after_drop.history.state(),
+            UndoState {
+                position: 25,
+                steps: 25
+            }
+        );
+        assert!(after_drop.history.unsaved());
+        let _ = fs::remove_file(&path);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -531,13 +816,15 @@ mod tests {
         fn a_log_cut_anywhere_keeps_every_whole_record(steps in prop::collection::vec(step(), 1..40)) {
             let path = temp(&format!("cut-{}.oplog", steps.len()));
             let log = take(&path, &steps);
+            let expected_history = log.history().clone();
+            drop(log);
             let Ok(bytes) = fs::read(&path) else {
                 // Only undos and redos with nothing to act on: nothing was written.
-                prop_assert_eq!(log.history().state().steps, 0);
+                prop_assert_eq!(expected_history.state().steps, 0);
                 return Ok(());
             };
             let whole = read(&path).expect("read").expect("a log").history;
-            prop_assert_eq!(&whole, log.history());
+            prop_assert_eq!(&whole, &expected_history);
 
             let cut_path = temp(&format!("cut-{}-part.oplog", steps.len()));
             let ends: Vec<usize> = bytes

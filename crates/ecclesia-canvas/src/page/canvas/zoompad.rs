@@ -4,6 +4,7 @@
 //! `zoompad`.
 
 use ecclesia_ink::erase::Point;
+use ecclesia_ink::pens::{InkEffect, Pen};
 use ecclesia_ink::stroke::InkPoint;
 use ecclesia_ink::zoompad::{MAGNIFY, ZoomPad};
 use ecclesia_mupdf::PagePoint;
@@ -23,19 +24,19 @@ const PAD_EDGE: u32 = 0x9aa9bb;
 /// The page's writing area, as shares of the page: margins left, right and at the foot.
 const MARGINS: (f32, f32, f32) = (0.1, 0.9, 0.92);
 
-/// The pad: its box on a page, and the strokes written in it (page points, with their colours) to show magnified.
+/// The pad: its box on a page, and the strokes written in it (page points, with their styling) to show magnified.
 #[derive(Debug)]
 pub(super) struct Pad {
     zoom: ZoomPad,
     page: usize,
-    ink: Vec<(Vec<InkPoint>, u32)>,
+    ink: Vec<(Vec<InkPoint>, u32, f32, InkEffect)>,
 }
 
 /// What a frame draws for the pad: its area, the box's outline on the page, and the strokes, in screen pixels.
 pub(super) struct PadShapes {
     area: Rect,
     outline: Vec<InkPixel>,
-    strokes: Vec<(Vec<InkPixel>, u32)>,
+    strokes: Vec<(Vec<InkPixel>, u32, f32, InkEffect)>,
 }
 
 impl<H: Host> PageCanvas<H> {
@@ -110,7 +111,8 @@ impl<H: Host> PageCanvas<H> {
 
     /// A stroke written in the pad is finished: its widths come down to the page's scale, it is kept to show, and
     /// the box steps on when the writing neared the pad's right edge. Returns the points to save.
-    pub(super) fn pad_done(&mut self, points: Vec<InkPoint>, color: u32) -> Vec<InkPoint> {
+    #[must_use]
+    pub(super) fn pad_done(&mut self, points: Vec<InkPoint>, with: Pen) -> Vec<InkPoint> {
         let area = self.pad_area();
         let Some(pad) = &mut self.pad else {
             return points;
@@ -125,11 +127,12 @@ impl<H: Host> PageCanvas<H> {
         let (left, _, right, _) = pad.zoom.target();
         let right_most = points.iter().map(|p| p.x).fold(f32::MIN, f32::max);
         let across = (right_most - left) / (right - left).max(f32::EPSILON) * area.width();
-        pad.ink.push((points.clone(), color));
+        pad.ink
+            .push((points.clone(), with.color, with.opacity, with.effect));
         if pad.zoom.stroke_done(across, area.width()) {
             // Keep what still shows in the box; the rest is on the page.
             let (x0, y0, x1, y1) = pad.zoom.target();
-            pad.ink.retain(|(stroke, _)| {
+            pad.ink.retain(|(stroke, _, _, _)| {
                 stroke
                     .iter()
                     .any(|p| p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1)
@@ -169,7 +172,14 @@ impl<H: Host> PageCanvas<H> {
         let strokes = pad
             .ink
             .iter()
-            .map(|(stroke, color)| (stroke.iter().map(in_pad).collect(), *color))
+            .map(|(stroke, color, opacity, effect)| {
+                (
+                    stroke.iter().map(in_pad).collect(),
+                    *color,
+                    *opacity,
+                    *effect,
+                )
+            })
             .collect();
         Some(PadShapes {
             area,
@@ -199,8 +209,12 @@ impl<H: Host> PageCanvas<H> {
         // A writing line two thirds down, as on lined paper.
         let base = a.y0 + a.height() * 0.7;
         host.polyline(&[(a.x0, base, 1.0), (a.x1, base, 1.0)], 0xd7dde5)?;
-        for (stroke, color) in &shapes.strokes {
-            host.smooth_polyline_alpha(stroke, *color, 1.0)?;
+        for (stroke, color, opacity, effect) in &shapes.strokes {
+            if effect.is_effect() {
+                host.smooth_polyline_effect(stroke, *color, *opacity, *effect)?;
+            } else {
+                host.smooth_polyline_alpha(stroke, *color, *opacity)?;
+            }
         }
         Ok(())
     }

@@ -1191,10 +1191,10 @@ fn parse_gcide_letter_bytes(raw: &[u8], out: &mut Vec<EdpEntry>) {
         };
 
         let etymology = extract_tag_inner(block, "ety")
-            .map(plain_definition)
+            .map(clean_gcide_prose)
             .unwrap_or_default();
         let example = extract_tag_inner(block, "q")
-            .map(plain_definition)
+            .map(clean_gcide_prose)
             .unwrap_or_default();
         let mut synonyms = Vec::new();
         if let Some(syn_raw) = extract_tag_inner(block, "syn") {
@@ -1218,7 +1218,7 @@ fn parse_gcide_letter_bytes(raw: &[u8], out: &mut Vec<EdpEntry>) {
             let Some(dend) = dafter.find("</def>") else {
                 break;
             };
-            let def_text = plain_definition(&dafter[..dend]);
+            let def_text = clean_gcide_prose(&dafter[..dend]);
             def_scan = &dafter[dend + 6..];
             if def_text.is_empty() {
                 continue;
@@ -1248,6 +1248,13 @@ fn extract_tag_inner<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     let start = block.find(&open)? + open.len();
     let end = block[start..].find(&close)?;
     Some(&block[start..start + end])
+}
+
+fn clean_gcide_prose(raw: &str) -> String {
+    plain_definition(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn clean_gcide_headword(raw: &str) -> String {

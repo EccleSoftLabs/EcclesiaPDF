@@ -17,6 +17,162 @@ pub const HIGHLIGHTER: u32 = 0xffd84d;
 /// How much wider than its size a highlighter draws: about a line of text at the default size.
 const HIGHLIGHTER_SPAN: f32 = 4.0;
 
+/// Multi-stop gradient and metallic ink finishes applied across a pen's stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InkEffect {
+    /// Standard single-colour solid ink.
+    #[default]
+    Solid,
+    /// Deep indigo, cobalt, violet and teal galaxy gradient with subtle starlight sparkles.
+    CosmicNebula,
+    /// Full-spectrum prismatic aurora gradient.
+    PrismaticAurora,
+    /// Glowing crimson, orange and molten gold gradient.
+    MoltenLava,
+    /// Deep abyssal navy to luminous cyan ocean gradient.
+    DeepOcean,
+    /// Satin metallic gold gradient with subtle specular sparkles.
+    BrushedGold,
+    /// Warm rose-gold metallic gradient with subtle specular sparkles.
+    SatinRoseGold,
+}
+
+impl InkEffect {
+    /// Every ink finish, solid first followed by every special effect.
+    pub const ALL: [Self; 7] = [
+        Self::Solid,
+        Self::CosmicNebula,
+        Self::PrismaticAurora,
+        Self::MoltenLava,
+        Self::DeepOcean,
+        Self::BrushedGold,
+        Self::SatinRoseGold,
+    ];
+
+    /// The six multi-stop special effects, in picker order.
+    pub const EFFECTS: [Self; 6] = [
+        Self::CosmicNebula,
+        Self::PrismaticAurora,
+        Self::MoltenLava,
+        Self::DeepOcean,
+        Self::BrushedGold,
+        Self::SatinRoseGold,
+    ];
+
+    /// Canonical serialized name of this ink finish.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::CosmicNebula => "cosmic_nebula",
+            Self::PrismaticAurora => "prismatic_aurora",
+            Self::MoltenLava => "molten_lava",
+            Self::DeepOcean => "deep_ocean",
+            Self::BrushedGold => "brushed_gold",
+            Self::SatinRoseGold => "satin_rose_gold",
+        }
+    }
+
+    /// Parses an ink finish from its canonical name or common alias (case-insensitive, trimmed).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "solid" => Some(Self::Solid),
+            "cosmic_nebula" | "galaxy" => Some(Self::CosmicNebula),
+            "prismatic_aurora" | "rainbow" => Some(Self::PrismaticAurora),
+            "molten_lava" | "lava" => Some(Self::MoltenLava),
+            "deep_ocean" | "ocean" => Some(Self::DeepOcean),
+            "brushed_gold" | "gold" => Some(Self::BrushedGold),
+            "satin_rose_gold" | "rose_gold" | "rosegold" => Some(Self::SatinRoseGold),
+            _ => None,
+        }
+    }
+
+    /// Whether this finish is a multi-stop special effect rather than solid ink.
+    #[must_use]
+    pub const fn is_effect(self) -> bool {
+        !matches!(self, Self::Solid)
+    }
+
+    /// Representative `0xRRGGBB` fallback colour for UI swatches and PDF viewers without effects.
+    #[must_use]
+    pub const fn primary_color(self) -> u32 {
+        match self {
+            Self::Solid => INK,
+            Self::CosmicNebula => 0x6366f1,
+            Self::PrismaticAurora => 0xec4899,
+            Self::MoltenLava => 0xf97316,
+            Self::DeepOcean => 0x0284c7,
+            Self::BrushedGold => 0xd97706,
+            Self::SatinRoseGold => 0xe11d48,
+        }
+    }
+
+    /// Ordered `(position, 0xRRGGBB)` gradient stops in `0.0..=1.0`, or empty for [`Self::Solid`].
+    #[must_use]
+    pub const fn gradient_stops(self) -> &'static [(f32, u32)] {
+        match self {
+            Self::Solid => &[],
+            Self::CosmicNebula => &[
+                (0.0, 0x0f0b3b),
+                (0.28, 0x312e81),
+                (0.52, 0x0284c7),
+                (0.76, 0x9333ea),
+                (1.0, 0x0d9488),
+            ],
+            Self::PrismaticAurora => &[
+                (0.0, 0xf43f5e),
+                (0.25, 0xf59e0b),
+                (0.50, 0x10b981),
+                (0.75, 0x3b82f6),
+                (1.0, 0x8b5cf6),
+            ],
+            Self::MoltenLava => &[
+                (0.0, 0x7f1d1d),
+                (0.35, 0xdc2626),
+                (0.68, 0xf97316),
+                (1.0, 0xfde047),
+            ],
+            Self::DeepOcean => &[
+                (0.0, 0x082f49),
+                (0.38, 0x0284c7),
+                (0.72, 0x06b6d4),
+                (1.0, 0x67e8f9),
+            ],
+            Self::BrushedGold => &[
+                (0.0, 0x78350f),
+                (0.30, 0xd97706),
+                (0.52, 0xfef08a),
+                (0.76, 0xeab308),
+                (1.0, 0x713f12),
+            ],
+            Self::SatinRoseGold => &[
+                (0.0, 0x881337),
+                (0.30, 0xe11d48),
+                (0.54, 0xfecdd3),
+                (0.78, 0xfb7185),
+                (1.0, 0x9f1239),
+            ],
+        }
+    }
+
+    /// Whether this finish renders subtle starlight or metallic sparkles along the stroke.
+    #[must_use]
+    pub const fn has_sparkles(self) -> bool {
+        matches!(
+            self,
+            Self::CosmicNebula | Self::BrushedGold | Self::SatinRoseGold
+        )
+    }
+}
+
+impl fmt::Display for InkEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The kinds of pen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PenKind {
@@ -86,6 +242,7 @@ impl PenKind {
             blend: Blend::Normal,
             opacity: 1.0,
             color: INK,
+            effect: InkEffect::Solid,
             nib: None,
         };
         match self {
@@ -218,6 +375,8 @@ pub struct Pen {
     /// Its colour, `0xRRGGBB`.
     // shortcut: each pen's own colour until H.7's favourites let the reader pick one.
     pub color: u32,
+    /// Multi-stop ink finish applied to strokes drawn with this pen.
+    pub effect: InkEffect,
     /// A flat nib's angle, for calligraphy.
     pub nib: Option<Nib>,
 }
@@ -339,5 +498,83 @@ mod tests {
             brush.curve.width(Some(0.1), None, 0.0) * 10.0
                 < brush.curve.width(Some(1.0), None, 0.0)
         );
+    }
+
+    #[test]
+    fn ink_effect_parses_canonical_names_and_aliases_case_insensitively() {
+        for effect in InkEffect::ALL {
+            assert_eq!(
+                InkEffect::parse(&effect.to_string()),
+                Some(effect),
+                "display round-trip for {effect:?}"
+            );
+            assert_eq!(
+                InkEffect::parse(&format!("  {}  ", effect.name().to_ascii_uppercase())),
+                Some(effect),
+                "trimmed uppercase parse for {effect:?}"
+            );
+        }
+        assert_eq!(InkEffect::parse("galaxy"), Some(InkEffect::CosmicNebula));
+        assert_eq!(
+            InkEffect::parse(" Rainbow "),
+            Some(InkEffect::PrismaticAurora)
+        );
+        assert_eq!(InkEffect::parse("LAVA"), Some(InkEffect::MoltenLava));
+        assert_eq!(InkEffect::parse("ocean"), Some(InkEffect::DeepOcean));
+        assert_eq!(InkEffect::parse("gold"), Some(InkEffect::BrushedGold));
+        assert_eq!(
+            InkEffect::parse("rose_gold"),
+            Some(InkEffect::SatinRoseGold)
+        );
+        assert_eq!(InkEffect::parse("RoseGold"), Some(InkEffect::SatinRoseGold));
+        assert_eq!(InkEffect::parse("neon"), None);
+        assert_eq!(InkEffect::parse(""), None);
+    }
+
+    #[test]
+    fn ink_effect_stops_are_monotonic_and_metadata_matches() {
+        assert!(!InkEffect::Solid.is_effect());
+        assert!(InkEffect::Solid.gradient_stops().is_empty());
+        assert_eq!(InkEffect::Solid.primary_color(), INK);
+        assert!(!InkEffect::Solid.has_sparkles());
+
+        let effects_from_all: Vec<InkEffect> = InkEffect::ALL
+            .into_iter()
+            .filter(|e| e.is_effect())
+            .collect();
+        assert_eq!(effects_from_all.as_slice(), &InkEffect::EFFECTS);
+
+        for effect in InkEffect::EFFECTS {
+            assert!(effect.is_effect());
+            assert!(effect.primary_color() <= 0xff_ffff);
+            let stops = effect.gradient_stops();
+            assert!(stops.len() >= 2, "{effect:?} must have at least two stops");
+            assert_eq!(stops.first().map(|s| s.0), Some(0.0));
+            assert_eq!(stops.last().map(|s| s.0), Some(1.0));
+            for pair in stops.windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0,
+                    "{effect:?} stops must strictly increase: {stops:?}"
+                );
+            }
+            for &(_, rgb) in stops {
+                assert!(rgb <= 0xff_ffff, "{effect:?} stop colour out of RGB range");
+            }
+        }
+
+        assert!(InkEffect::CosmicNebula.has_sparkles());
+        assert!(InkEffect::BrushedGold.has_sparkles());
+        assert!(InkEffect::SatinRoseGold.has_sparkles());
+        assert!(!InkEffect::PrismaticAurora.has_sparkles());
+        assert!(!InkEffect::MoltenLava.has_sparkles());
+        assert!(!InkEffect::DeepOcean.has_sparkles());
+    }
+
+    #[test]
+    fn default_pen_uses_solid_ink_effect() {
+        assert_eq!(Pen::default().effect, InkEffect::Solid);
+        for kind in PenKind::ALL {
+            assert_eq!(kind.pen(DEFAULT_SIZE).effect, InkEffect::Solid);
+        }
     }
 }

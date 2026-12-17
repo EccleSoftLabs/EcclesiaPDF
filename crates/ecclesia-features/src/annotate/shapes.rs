@@ -22,10 +22,30 @@ pub enum Kind {
     Line,
     /// A line with an open arrowhead at its end.
     Arrow,
+    /// A line with open arrowheads at both ends.
+    DoubleArrow,
+    /// A right-angled elbow connector with plain ends.
+    ElbowLine,
+    /// A right-angled elbow connector with an open arrowhead at its end.
+    ElbowArrow,
+    /// A right-angled elbow connector with open arrowheads at both ends.
+    ElbowDoubleArrow,
     /// A rectangle (`/Square`).
     Rectangle,
     /// An ellipse (`/Circle`).
     Ellipse,
+    /// A horizontally skewed parallelogram dragged out like a box (a `/Polygon`).
+    Parallelogram,
+    /// An upright isosceles triangle dragged out like a box (a `/Polygon`).
+    Triangle,
+    /// A diamond (rhombus) dragged out like a box (a `/Polygon`).
+    Diamond,
+    /// A first-quadrant 2D coordinate graph with axes and tick marks.
+    Graph2DQuad1,
+    /// A four-quadrant 2D coordinate graph with double-headed axes and symmetric ticks.
+    Graph2DQuad4,
+    /// A 3D coordinate triad with X, Y and Z axes meeting at an isometric origin.
+    Graph3D,
     /// A regular polygon of this many sides, dragged out like a box (a `/Polygon`).
     Regular(u8),
     /// A star of this many points, dragged out like a box (a `/Polygon`).
@@ -40,11 +60,21 @@ pub enum Kind {
 
 impl Kind {
     /// The kinds named by a word alone.
-    const NAMED: [Self; 7] = [
+    const NAMED: [Self; 17] = [
         Self::Line,
         Self::Arrow,
+        Self::DoubleArrow,
+        Self::ElbowLine,
+        Self::ElbowArrow,
+        Self::ElbowDoubleArrow,
         Self::Rectangle,
         Self::Ellipse,
+        Self::Parallelogram,
+        Self::Triangle,
+        Self::Diamond,
+        Self::Graph2DQuad1,
+        Self::Graph2DQuad4,
+        Self::Graph3D,
         Self::Polygon,
         Self::PolyLine,
         Self::Cloud,
@@ -54,8 +84,18 @@ impl Kind {
         match self {
             Self::Line => "line",
             Self::Arrow => "arrow",
+            Self::DoubleArrow => "double_arrow",
+            Self::ElbowLine => "elbow_line",
+            Self::ElbowArrow => "elbow_arrow",
+            Self::ElbowDoubleArrow => "elbow_double_arrow",
             Self::Rectangle => "rectangle",
             Self::Ellipse => "ellipse",
+            Self::Parallelogram => "parallelogram",
+            Self::Triangle => "triangle",
+            Self::Diamond => "diamond",
+            Self::Graph2DQuad1 => "graph_2d_quad1",
+            Self::Graph2DQuad4 => "graph_2d_quad4",
+            Self::Graph3D => "graph_3d",
             Self::Regular(_) => "regular",
             Self::Star(_) => "star",
             Self::Polygon => "polygon",
@@ -79,13 +119,13 @@ impl Kind {
         Self::NAMED.into_iter().find(|kind| kind.word() == name)
     }
 
-    /// How a new one starts and ends; only an arrow has a head.
+    /// How a new one starts and ends.
     #[must_use]
     pub fn ends(self) -> [LineEnd; 2] {
-        if self == Self::Arrow {
-            [LineEnd::None, LineEnd::OpenArrow]
-        } else {
-            [LineEnd::None; 2]
+        match self {
+            Self::Arrow | Self::ElbowArrow => [LineEnd::None, LineEnd::OpenArrow],
+            Self::DoubleArrow | Self::ElbowDoubleArrow => [LineEnd::OpenArrow, LineEnd::OpenArrow],
+            _ => [LineEnd::None; 2],
         }
     }
 
@@ -94,7 +134,16 @@ impl Kind {
     pub fn is_box(self) -> bool {
         matches!(
             self,
-            Self::Rectangle | Self::Ellipse | Self::Regular(_) | Self::Star(_)
+            Self::Rectangle
+                | Self::Ellipse
+                | Self::Regular(_)
+                | Self::Star(_)
+                | Self::Parallelogram
+                | Self::Triangle
+                | Self::Diamond
+                | Self::Graph2DQuad1
+                | Self::Graph2DQuad4
+                | Self::Graph3D
         )
     }
 
@@ -107,13 +156,40 @@ impl Kind {
     /// Whether it encloses an area, so can be filled and given a cloudy border.
     #[must_use]
     pub fn is_closed(self) -> bool {
-        !self.has_ends()
+        !self.has_ends() && !self.is_graph()
     }
 
     /// Whether it has two ends, each of which can take an ending.
     #[must_use]
     pub fn has_ends(self) -> bool {
-        matches!(self, Self::Line | Self::Arrow | Self::PolyLine)
+        matches!(
+            self,
+            Self::Line
+                | Self::Arrow
+                | Self::DoubleArrow
+                | Self::ElbowLine
+                | Self::ElbowArrow
+                | Self::ElbowDoubleArrow
+                | Self::PolyLine
+        )
+    }
+
+    /// Whether it is a multi-axis coordinate graph.
+    #[must_use]
+    pub fn is_graph(self) -> bool {
+        matches!(
+            self,
+            Self::Graph2DQuad1 | Self::Graph2DQuad4 | Self::Graph3D
+        )
+    }
+
+    /// Whether it is a right-angled elbow connector.
+    #[must_use]
+    pub fn is_elbow(self) -> bool {
+        matches!(
+            self,
+            Self::ElbowLine | Self::ElbowArrow | Self::ElbowDoubleArrow
+        )
     }
 }
 
@@ -291,6 +367,19 @@ pub fn big_enough(kind: Kind, from: PagePoint, to: PagePoint) -> bool {
     }
 }
 
+/// Snaps `point` to the nearest grid intersection spaced by `step` points. Returns `point`
+/// unchanged when `step` is not positive and finite.
+#[must_use]
+pub fn snap_point(point: PagePoint, step: f32) -> PagePoint {
+    if !step.is_finite() || step <= 0.0 {
+        return point;
+    }
+    PagePoint {
+        x: (point.x / step).round() * step,
+        y: (point.y / step).round() * step,
+    }
+}
+
 /// The box with corners `a` and `b`.
 #[must_use]
 pub fn rect_between(a: PagePoint, b: PagePoint) -> PageRect {
@@ -302,8 +391,62 @@ pub fn rect_between(a: PagePoint, b: PagePoint) -> PageRect {
     }
 }
 
-/// The outline of a `kind` dragged from `from` to `to`, in page points, for the preview: a line's two points, or a
-/// box's, ellipse's, polygon's or star's points, closed. A clicked kind's is the line between the two.
+/// The four corners of a 20%-skewed parallelogram inside `rect`.
+fn parallelogram_vertices(rect: PageRect) -> Vec<PagePoint> {
+    let skew = (rect.x1 - rect.x0) * 0.2;
+    vec![
+        PagePoint {
+            x: rect.x0 + skew,
+            y: rect.y0,
+        },
+        PagePoint {
+            x: rect.x1,
+            y: rect.y0,
+        },
+        PagePoint {
+            x: rect.x1 - skew,
+            y: rect.y1,
+        },
+        PagePoint {
+            x: rect.x0,
+            y: rect.y1,
+        },
+    ]
+}
+
+/// The three corners of an upright isosceles triangle inside `rect`.
+fn triangle_vertices(rect: PageRect) -> Vec<PagePoint> {
+    vec![
+        PagePoint {
+            x: (rect.x0 + rect.x1) / 2.0,
+            y: rect.y0,
+        },
+        PagePoint {
+            x: rect.x1,
+            y: rect.y1,
+        },
+        PagePoint {
+            x: rect.x0,
+            y: rect.y1,
+        },
+    ]
+}
+
+/// The four corners of a diamond (rhombus) inscribed in `rect`.
+fn diamond_vertices(rect: PageRect) -> Vec<PagePoint> {
+    let cx = (rect.x0 + rect.x1) / 2.0;
+    let cy = (rect.y0 + rect.y1) / 2.0;
+    vec![
+        PagePoint { x: cx, y: rect.y0 },
+        PagePoint { x: rect.x1, y: cy },
+        PagePoint { x: cx, y: rect.y1 },
+        PagePoint { x: rect.x0, y: cy },
+    ]
+}
+
+/// The outline of a `kind` dragged from `from` to `to`, in page points, for the preview: a line's two points, an
+/// elbow's three points, or a closed shape's ring. Multi-axis graphs return their primary axis points as a fallback;
+/// prefer [`preview_strokes`] when rendering full previews.
 #[must_use]
 pub fn outline(kind: Kind, from: PagePoint, to: PagePoint) -> Vec<PagePoint> {
     let rect = rect_between(from, to);
@@ -313,9 +456,34 @@ pub fn outline(kind: Kind, from: PagePoint, to: PagePoint) -> Vec<PagePoint> {
         points
     };
     match kind {
-        Kind::Line | Kind::Arrow | Kind::Polygon | Kind::PolyLine | Kind::Cloud => vec![from, to],
+        Kind::Line
+        | Kind::Arrow
+        | Kind::DoubleArrow
+        | Kind::Polygon
+        | Kind::PolyLine
+        | Kind::Cloud => vec![from, to],
+        Kind::ElbowLine | Kind::ElbowArrow | Kind::ElbowDoubleArrow => {
+            vec![from, point(to.x, from.y), to]
+        }
         Kind::Regular(sides) => closed(polygons::regular(rect, sides)),
         Kind::Star(points) => closed(polygons::star(rect, points)),
+        Kind::Parallelogram => closed(parallelogram_vertices(rect)),
+        Kind::Triangle => closed(triangle_vertices(rect)),
+        Kind::Diamond => closed(diamond_vertices(rect)),
+        Kind::Graph2DQuad1 => vec![
+            point(rect.x0, rect.y0),
+            point(rect.x0, rect.y1),
+            point(rect.x1, rect.y1),
+        ],
+        Kind::Graph2DQuad4 => {
+            let cx = (rect.x0 + rect.x1) / 2.0;
+            vec![point(cx, rect.y1), point(cx, rect.y0)]
+        }
+        Kind::Graph3D => {
+            let ox = rect.x0 + (rect.x1 - rect.x0) * 0.36;
+            let oy = rect.y0 + (rect.y1 - rect.y0) * 0.62;
+            vec![point(ox, rect.y0), point(ox, oy), point(rect.x1, oy)]
+        }
         Kind::Rectangle => vec![
             point(rect.x0, rect.y0),
             point(rect.x1, rect.y0),
@@ -336,8 +504,82 @@ pub fn outline(kind: Kind, from: PagePoint, to: PagePoint) -> Vec<PagePoint> {
     }
 }
 
+/// All preview strokes and per-stroke line endings for `kind` dragged from `from` to `to`, in page
+/// points. Multi-axis coordinate graphs emit one entry per axis and tick mark; every other kind
+/// emits a single entry matching [`outline`] and [`Kind::ends`].
+#[must_use]
+pub fn preview_strokes(
+    kind: Kind,
+    from: PagePoint,
+    to: PagePoint,
+) -> Vec<(Vec<PagePoint>, [LineEnd; 2])> {
+    let rect = rect_between(from, to);
+    let w = rect.x1 - rect.x0;
+    let h = rect.y1 - rect.y0;
+    let tick = w.min(h) * 0.035;
+    let point = |x, y| PagePoint { x, y };
+    let plain = [LineEnd::None; 2];
+    let arrow = [LineEnd::None, LineEnd::OpenArrow];
+    let both = [LineEnd::OpenArrow, LineEnd::OpenArrow];
+    match kind {
+        Kind::Graph2DQuad1 => {
+            let mut strokes = Vec::with_capacity(8);
+            strokes.push((
+                vec![point(rect.x0, rect.y1), point(rect.x0, rect.y0)],
+                arrow,
+            ));
+            strokes.push((
+                vec![point(rect.x0, rect.y1), point(rect.x1, rect.y1)],
+                arrow,
+            ));
+            for step in [0.25_f32, 0.50, 0.75] {
+                let y = rect.y1 - h * step;
+                strokes.push((
+                    vec![point(rect.x0 - tick, y), point(rect.x0 + tick, y)],
+                    plain,
+                ));
+            }
+            for step in [0.25_f32, 0.50, 0.75] {
+                let x = rect.x0 + w * step;
+                strokes.push((
+                    vec![point(x, rect.y1 - tick), point(x, rect.y1 + tick)],
+                    plain,
+                ));
+            }
+            strokes
+        }
+        Kind::Graph2DQuad4 => {
+            let cx = (rect.x0 + rect.x1) / 2.0;
+            let cy = (rect.y0 + rect.y1) / 2.0;
+            let mut strokes = Vec::with_capacity(10);
+            strokes.push((vec![point(cx, rect.y1), point(cx, rect.y0)], both));
+            strokes.push((vec![point(rect.x0, cy), point(rect.x1, cy)], both));
+            for off in [-0.34_f32, -0.17, 0.17, 0.34] {
+                let y = cy + h * off;
+                strokes.push((vec![point(cx - tick, y), point(cx + tick, y)], plain));
+            }
+            for off in [-0.34_f32, -0.17, 0.17, 0.34] {
+                let x = cx + w * off;
+                strokes.push((vec![point(x, cy - tick), point(x, cy + tick)], plain));
+            }
+            strokes
+        }
+        Kind::Graph3D => {
+            let ox = rect.x0 + w * 0.36;
+            let oy = rect.y0 + h * 0.62;
+            vec![
+                (vec![point(ox, oy), point(ox, rect.y0)], arrow),
+                (vec![point(ox, oy), point(rect.x1, oy)], arrow),
+                (vec![point(ox, oy), point(rect.x0, rect.y1)], arrow),
+            ]
+        }
+        _ => vec![(outline(kind, from, to), kind.ends())],
+    }
+}
+
 /// A new `kind` on page `page` dragged from `from` to `to`, `WIDTH` wide in `style`'s colour and opacity; `None` when
-/// a line is shorter than [`MIN_LENGTH`] or a box narrower or lower, and for a kind that is clicked, not dragged.
+/// a line is shorter than [`MIN_LENGTH`] or a box narrower or lower, and for kinds that are clicked or emit multiple
+/// annotations (use [`draw_all`] for coordinate graphs).
 #[must_use]
 pub fn draw(
     page: usize,
@@ -352,14 +594,63 @@ pub fn draw(
     }
     let rect = rect_between(from, to);
     let shape = match kind {
-        Kind::Line | Kind::Arrow => Shape::Line(from, to),
+        Kind::Line | Kind::Arrow | Kind::DoubleArrow => Shape::Line(from, to),
+        Kind::ElbowLine | Kind::ElbowArrow | Kind::ElbowDoubleArrow => Shape::Path(
+            Path::PolyLine,
+            vec![from, PagePoint { x: to.x, y: from.y }, to],
+        ),
         Kind::Rectangle => Shape::Boxed(Boxed::Square, rect),
         Kind::Ellipse => Shape::Boxed(Boxed::Circle, rect),
+        Kind::Parallelogram => Shape::Path(Path::Polygon, parallelogram_vertices(rect)),
+        Kind::Triangle => Shape::Path(Path::Polygon, triangle_vertices(rect)),
+        Kind::Diamond => Shape::Path(Path::Polygon, diamond_vertices(rect)),
         Kind::Regular(sides) => Shape::Path(Path::Polygon, polygons::regular(rect, sides)),
         Kind::Star(points) => Shape::Path(Path::Polygon, polygons::star(rect, points)),
-        Kind::Polygon | Kind::PolyLine | Kind::Cloud => return None,
+        Kind::Graph2DQuad1
+        | Kind::Graph2DQuad4
+        | Kind::Graph3D
+        | Kind::Polygon
+        | Kind::PolyLine
+        | Kind::Cloud => return None,
     };
     Some(made(page, shape, kind, style, author))
+}
+
+/// Creates all annotations produced by dragging `kind` from `from` to `to` on `page`.
+/// Coordinate graphs emit one `Shape::Line` annotation per axis and tick stroke with its exact
+/// endings; every other dragged kind returns the single annotation from [`draw`].
+#[must_use]
+pub fn draw_all(
+    page: usize,
+    from: PagePoint,
+    to: PagePoint,
+    kind: Kind,
+    style: Style,
+    author: &str,
+) -> Vec<Annotation> {
+    if !kind.is_graph() {
+        return draw(page, from, to, kind, style, author)
+            .into_iter()
+            .collect();
+    }
+    if !big_enough(kind, from, to) {
+        return Vec::new();
+    }
+    let line_style = Style {
+        width: WIDTH,
+        ..style
+    };
+    preview_strokes(kind, from, to)
+        .into_iter()
+        .filter_map(|(pts, ends)| match pts[..] {
+            [a, b] => {
+                let mut annot = Annotation::new(page, Shape::Line(a, b), line_style, author);
+                annot.ends = ends;
+                Some(annot)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether the clicked `points` make a `kind`: a polyline needs two points, a polygon or a cloud three, after a
@@ -603,7 +894,8 @@ impl Drawn {
         })
     }
 
-    /// The annotation it makes, by `author`; `None` when it has too few points or is too small.
+    /// The annotation it makes, by `author`; `None` when it has too few points, is too small, or
+    /// is a multi-annotation coordinate graph (use [`Drawn::annotations`] instead).
     #[must_use]
     pub fn annotation(&self, author: &str) -> Option<Annotation> {
         let style = Style {
@@ -618,6 +910,24 @@ impl Drawn {
             [from, to] => draw(self.page, from, to, self.kind, style, author),
             _ => None,
         }
+    }
+
+    /// All annotations produced by this drawn shape, by `author`. Coordinate graphs emit one line
+    /// annotation per axis and tick stroke; every other kind yields at most one annotation.
+    #[must_use]
+    pub fn annotations(&self, author: &str) -> Vec<Annotation> {
+        if self.kind.is_graph() {
+            let style = Style {
+                color: Some(self.color),
+                opacity: self.opacity,
+                ..Style::default()
+            };
+            return match self.points[..] {
+                [from, to] => draw_all(self.page, from, to, self.kind, style, author),
+                _ => Vec::new(),
+            };
+        }
+        self.annotation(author).into_iter().collect()
     }
 }
 
@@ -965,5 +1275,272 @@ mod tests {
                 rect_between(at(10.0, 20.0), at(110.0, 80.0))
             ))
         );
+    }
+
+    #[test]
+    fn all_ten_new_shape_kinds_round_trip_and_classify_correctly() {
+        let cases = [
+            (
+                Kind::DoubleArrow,
+                "double_arrow",
+                false,
+                true,
+                false,
+                false,
+                [LineEnd::OpenArrow, LineEnd::OpenArrow],
+            ),
+            (
+                Kind::ElbowLine,
+                "elbow_line",
+                false,
+                true,
+                false,
+                true,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::ElbowArrow,
+                "elbow_arrow",
+                false,
+                true,
+                false,
+                true,
+                [LineEnd::None, LineEnd::OpenArrow],
+            ),
+            (
+                Kind::ElbowDoubleArrow,
+                "elbow_double_arrow",
+                false,
+                true,
+                false,
+                true,
+                [LineEnd::OpenArrow, LineEnd::OpenArrow],
+            ),
+            (
+                Kind::Parallelogram,
+                "parallelogram",
+                true,
+                false,
+                false,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::Triangle,
+                "triangle",
+                true,
+                false,
+                false,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::Diamond,
+                "diamond",
+                true,
+                false,
+                false,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::Graph2DQuad1,
+                "graph_2d_quad1",
+                true,
+                false,
+                true,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::Graph2DQuad4,
+                "graph_2d_quad4",
+                true,
+                false,
+                true,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+            (
+                Kind::Graph3D,
+                "graph_3d",
+                true,
+                false,
+                true,
+                false,
+                [LineEnd::None, LineEnd::None],
+            ),
+        ];
+        for (kind, name, is_box, has_ends, is_graph, is_elbow, ends) in cases {
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(Kind::parse(name), Some(kind));
+            assert_eq!(kind.is_box(), is_box, "{kind:?} is_box");
+            assert_eq!(kind.has_ends(), has_ends, "{kind:?} has_ends");
+            assert_eq!(kind.is_graph(), is_graph, "{kind:?} is_graph");
+            assert_eq!(kind.is_elbow(), is_elbow, "{kind:?} is_elbow");
+            assert_eq!(kind.ends(), ends, "{kind:?} ends");
+            assert_eq!(
+                kind.is_closed(),
+                !has_ends && !is_graph,
+                "{kind:?} is_closed"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_point_rounds_to_grid_and_ignores_invalid_steps() {
+        assert!(close(snap_point(at(17.4, 23.8), 10.0), at(20.0, 20.0)));
+        assert!(close(snap_point(at(-14.0, 26.0), 12.0), at(-12.0, 24.0)));
+        assert!(close(snap_point(at(13.2, 47.9), 0.0), at(13.2, 47.9)));
+        assert!(close(snap_point(at(13.2, 47.9), -5.0), at(13.2, 47.9)));
+        assert!(close(snap_point(at(13.2, 47.9), f32::NAN), at(13.2, 47.9)));
+    }
+
+    #[test]
+    fn new_connector_and_polygon_shapes_build_expected_outlines_and_annotations() {
+        let from = at(100.0, 100.0);
+        let to = at(200.0, 160.0);
+
+        let dbl =
+            draw(0, from, to, Kind::DoubleArrow, Style::default(), "me").expect("double arrow");
+        assert_eq!(dbl.shape, Shape::Line(from, to));
+        assert_eq!(dbl.ends, [LineEnd::OpenArrow, LineEnd::OpenArrow]);
+        assert_eq!(outline(Kind::DoubleArrow, from, to), vec![from, to]);
+
+        for elbow in [Kind::ElbowLine, Kind::ElbowArrow, Kind::ElbowDoubleArrow] {
+            let expected_pts = vec![from, at(200.0, 100.0), to];
+            assert_eq!(outline(elbow, from, to), expected_pts);
+            let annot = draw(0, from, to, elbow, Style::default(), "me").expect("elbow");
+            assert_eq!(annot.shape, Shape::Path(Path::PolyLine, expected_pts));
+            assert_eq!(annot.ends, elbow.ends());
+        }
+
+        let para_ring = outline(Kind::Parallelogram, from, to);
+        assert_eq!(para_ring.len(), 5);
+        assert_eq!(para_ring.first(), para_ring.last());
+        assert!(close(para_ring[0], at(120.0, 100.0)));
+        assert!(close(para_ring[2], at(180.0, 160.0)));
+        let para = draw(0, from, to, Kind::Parallelogram, Style::default(), "me").expect("para");
+        assert_eq!(
+            para.shape,
+            Shape::Path(Path::Polygon, para_ring[..4].to_vec())
+        );
+
+        let tri_ring = outline(Kind::Triangle, from, to);
+        assert_eq!(tri_ring.len(), 4);
+        assert_eq!(tri_ring.first(), tri_ring.last());
+        assert!(close(tri_ring[0], at(150.0, 100.0)));
+        let tri = draw(0, from, to, Kind::Triangle, Style::default(), "me").expect("triangle");
+        assert_eq!(
+            tri.shape,
+            Shape::Path(Path::Polygon, tri_ring[..3].to_vec())
+        );
+
+        let dia_ring = outline(Kind::Diamond, from, to);
+        assert_eq!(dia_ring.len(), 5);
+        assert_eq!(dia_ring.first(), dia_ring.last());
+        assert!(close(dia_ring[0], at(150.0, 100.0)));
+        assert!(close(dia_ring[1], at(200.0, 130.0)));
+        let dia = draw(0, from, to, Kind::Diamond, Style::default(), "me").expect("diamond");
+        assert_eq!(
+            dia.shape,
+            Shape::Path(Path::Polygon, dia_ring[..4].to_vec())
+        );
+    }
+
+    #[test]
+    fn coordinate_graphs_emit_axes_and_ticks_in_preview_strokes_and_drawn_annotations() {
+        let from = at(100.0, 100.0);
+        let to = at(300.0, 200.0);
+
+        let q1_strokes = preview_strokes(Kind::Graph2DQuad1, from, to);
+        assert_eq!(q1_strokes.len(), 8);
+        assert_eq!(
+            q1_strokes[0],
+            (
+                vec![at(100.0, 200.0), at(100.0, 100.0)],
+                [LineEnd::None, LineEnd::OpenArrow]
+            )
+        );
+        assert_eq!(
+            q1_strokes[1],
+            (
+                vec![at(100.0, 200.0), at(300.0, 200.0)],
+                [LineEnd::None, LineEnd::OpenArrow]
+            )
+        );
+        assert!(
+            q1_strokes[2..]
+                .iter()
+                .all(|(_, ends)| *ends == [LineEnd::None; 2])
+        );
+
+        let q4_strokes = preview_strokes(Kind::Graph2DQuad4, from, to);
+        assert_eq!(q4_strokes.len(), 10);
+        assert_eq!(
+            q4_strokes[0],
+            (
+                vec![at(200.0, 200.0), at(200.0, 100.0)],
+                [LineEnd::OpenArrow, LineEnd::OpenArrow]
+            )
+        );
+        assert_eq!(
+            q4_strokes[1],
+            (
+                vec![at(100.0, 150.0), at(300.0, 150.0)],
+                [LineEnd::OpenArrow, LineEnd::OpenArrow]
+            )
+        );
+
+        let g3d_strokes = preview_strokes(Kind::Graph3D, from, to);
+        assert_eq!(g3d_strokes.len(), 3);
+        let origin = at(172.0, 162.0);
+        assert!(close(g3d_strokes[0].0[0], origin));
+        assert!(close(g3d_strokes[0].0[1], at(172.0, 100.0)));
+        assert!(close(g3d_strokes[1].0[1], at(300.0, 162.0)));
+        assert!(close(g3d_strokes[2].0[1], at(100.0, 200.0)));
+        assert!(
+            g3d_strokes
+                .iter()
+                .all(|(_, ends)| *ends == [LineEnd::None, LineEnd::OpenArrow])
+        );
+
+        assert!(
+            draw_all(
+                0,
+                from,
+                at(101.0, 101.0),
+                Kind::Graph2DQuad1,
+                Style::default(),
+                "me"
+            )
+            .is_empty()
+        );
+
+        let drawn = Drawn::parse(&serde_json::json!({
+            "page": 3,
+            "kind": "graph_3d",
+            "points": [[100.0, 100.0], [300.0, 200.0]],
+            "color": [0.1, 0.2, 0.3],
+            "opacity": 0.9,
+        }))
+        .expect("graph parses");
+        let annots = drawn.annotations("Ada");
+        assert_eq!(annots.len(), 3);
+        assert!(annots.iter().all(|a| {
+            a.page == 3
+                && matches!(a.shape, Shape::Line(..))
+                && a.ends == [LineEnd::None, LineEnd::OpenArrow]
+                && a.style.color == Some([0.1, 0.2, 0.3])
+        }));
+
+        let single = Drawn::parse(&serde_json::json!({
+            "page": 0,
+            "kind": "diamond",
+            "points": [[10.0, 20.0], [110.0, 80.0]],
+            "color": [0.0, 0.5, 0.0],
+        }))
+        .expect("diamond parses");
+        assert_eq!(single.annotations("Ada").len(), 1);
     }
 }

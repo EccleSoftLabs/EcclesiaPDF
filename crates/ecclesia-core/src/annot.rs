@@ -11,6 +11,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ecclesia_ink::pens::InkEffect;
 use ecclesia_ink::stroke::InkPoint;
 pub use ecclesia_mupdf::{Align, LineEnd};
 use ecclesia_mupdf::{AnnotData, AnnotKind, Document, Intent, PagePoint, PageRect, Quad};
@@ -441,6 +442,9 @@ pub struct Annotation {
     /// Optional user-dragged display position for this annotation's margin/callout icon in PDF
     /// page coordinates (`None` = automatic nearest left/right page margin placement).
     pub icon_pos: Option<PagePoint>,
+    /// Optional multi-stop ink effect name (for example `"cosmic_nebula"` or `"brushed_gold"`).
+    /// Kept in the private key so PDF viewers still render the embedded gradient appearance stream.
+    pub ink_effect: Option<String>,
 }
 
 impl Annotation {
@@ -477,6 +481,7 @@ impl Annotation {
             tape: false,
             block_highlight: None,
             icon_pos: None,
+            ink_effect: None,
         }
     }
 
@@ -563,6 +568,10 @@ impl Annotation {
             data.icon.clone()
         };
         let icon_pos = private.and_then(|object| point_from_json(object.get("icon_pos")?));
+        let ink_effect = private
+            .and_then(|object| object.get("ink_effect")?.as_str())
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("solid"))
+            .map(str::to_owned);
         let text = if data.kind == AnnotKind::FreeText {
             TextStyle {
                 font: Font::of(&data.font),
@@ -610,6 +619,7 @@ impl Annotation {
             tape,
             block_highlight,
             icon_pos,
+            ink_effect,
         })
     }
 
@@ -627,6 +637,25 @@ impl Annotation {
             Shape::Callout(r, _) => rect = *r,
         }
         let text = self.is_text_box().then_some(self.text);
+        let parsed_effect = if matches!(self.shape, Shape::Ink(_)) {
+            self.ink_effect
+                .as_deref()
+                .and_then(InkEffect::parse)
+                .filter(|effect| effect.is_effect())
+        } else {
+            None
+        };
+        let ink_effect_stops = parsed_effect
+            .map(|effect| {
+                effect
+                    .gradient_stops()
+                    .iter()
+                    .map(|&(t, hex)| (t, rgb_from_hex(hex)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ink_effect_sparkles = parsed_effect.is_some_and(InkEffect::has_sparkles);
+        let force_outline = parsed_effect.is_some();
         AnnotData {
             kind: self.shape.kind(),
             id: self.id.clone(),
@@ -670,7 +699,9 @@ impl Annotation {
             created: self.created,
             modified: self.modified,
             widths: flat_widths(&strokes, &self.widths, self.style.width),
-            outline: ink_outline(&strokes, &self.widths, self.style.width),
+            outline: ink_outline(&strokes, &self.widths, self.style.width, force_outline),
+            ink_effect_stops,
+            ink_effect_sparkles,
             quads,
             strokes,
             points,
@@ -706,6 +737,13 @@ impl Annotation {
             && pos.y.is_finite()
         {
             object.insert("icon_pos".into(), json!([pos.x, pos.y]));
+        }
+        if let Some(effect) = self
+            .ink_effect
+            .as_deref()
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("solid"))
+        {
+            object.insert("ink_effect".into(), json!(effect));
         }
         if object.is_empty() {
             String::new()
@@ -777,6 +815,14 @@ impl Annotation {
             && let Some(object) = value.as_object_mut()
         {
             object.insert("icon_pos".into(), json!([pos.x, pos.y]));
+        }
+        if let Some(effect) = self
+            .ink_effect
+            .as_deref()
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("solid"))
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("ink_effect".into(), json!(effect));
         }
         value
     }
@@ -911,6 +957,9 @@ impl Annotation {
                 .and_then(BlockHighlightShape::from_name),
             // Earlier logs had no custom icon placement.
             icon_pos: object.get("icon_pos").and_then(point_from_json),
+            // Earlier logs had no effect-ink metadata.
+            ink_effect: text("ink_effect")
+                .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("solid")),
         })
     }
 }
@@ -971,10 +1020,15 @@ fn flat_widths(strokes: &[Vec<PagePoint>], widths: &[Vec<f32>], even: f32) -> Ve
         .collect()
 }
 
-/// The outlines an ink drawing's appearance fills (H.9), when a stroke changes width along it; none leaves the
-/// reader's constant-width line.
-fn ink_outline(strokes: &[Vec<PagePoint>], widths: &[Vec<f32>], even: f32) -> Vec<Vec<PagePoint>> {
-    if !varies(strokes, widths, even) {
+/// The outlines an ink drawing's appearance fills (H.9), when a stroke changes width along it or carries an ink
+/// effect; none leaves the reader's constant-width line.
+fn ink_outline(
+    strokes: &[Vec<PagePoint>],
+    widths: &[Vec<f32>],
+    even: f32,
+    force_outline: bool,
+) -> Vec<Vec<PagePoint>> {
+    if !force_outline && !varies(strokes, widths, even) {
         return Vec::new();
     }
     ink_points(strokes, widths, even)
@@ -986,6 +1040,15 @@ fn ink_outline(strokes: &[Vec<PagePoint>], widths: &[Vec<f32>], even: f32) -> Ve
                 .collect()
         })
         .collect()
+}
+
+/// Converts a `0xRRGGBB` colour into normalized `[r, g, b]` components in `0.0..=1.0`.
+fn rgb_from_hex(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+    ]
 }
 
 /// The annotations the model keeps on page `page` of `document`, in the page's order, the replies in comment threads
@@ -1323,6 +1386,77 @@ mod block_highlight_tests {
         assert!((max_x - 200.0).abs() < 1e-4);
         assert!((min_y - 60.0).abs() < 1e-4);
         assert!((max_y - 140.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ink_effect_roundtrips_and_forces_outline_for_constant_width_strokes() {
+        let stroke = vec![
+            PagePoint { x: 10.0, y: 20.0 },
+            PagePoint { x: 60.0, y: 40.0 },
+            PagePoint { x: 110.0, y: 70.0 },
+        ];
+        let mut solid = Annotation::new(
+            0,
+            Shape::Ink(vec![stroke.clone()]),
+            Style {
+                color: Some([0.2, 0.3, 0.8]),
+                opacity: 1.0,
+                width: 2.0,
+            },
+            "Ada",
+        );
+        solid.widths = vec![vec![2.0, 2.0, 2.0]];
+        let solid_data = solid.to_data();
+        assert!(
+            solid_data.outline.is_empty(),
+            "even solid stroke uses MuPDF line"
+        );
+        assert!(solid_data.ink_effect_stops.is_empty());
+        assert!(!solid_data.ink_effect_sparkles);
+        assert_eq!(solid_data.app_data, "");
+
+        let mut effect = solid.clone();
+        effect.ink_effect = Some("cosmic_nebula".to_owned());
+        let effect_data = effect.to_data();
+        assert_eq!(
+            effect_data.outline.len(),
+            1,
+            "even-width effect stroke forces outline generation"
+        );
+        assert!(!effect_data.outline[0].is_empty());
+        assert_eq!(
+            effect_data.ink_effect_stops.len(),
+            InkEffect::CosmicNebula.gradient_stops().len()
+        );
+        assert!(effect_data.ink_effect_sparkles);
+
+        let from_data = Annotation::from_data(0, &effect_data).expect("modelled");
+        assert_eq!(from_data.ink_effect.as_deref(), Some("cosmic_nebula"));
+
+        let encoded = effect.to_json();
+        let from_json = Annotation::from_json(&encoded).expect("json roundtrip");
+        assert_eq!(from_json.ink_effect.as_deref(), Some("cosmic_nebula"));
+        assert_eq!(from_json, effect);
+
+        let mut legacy = encoded;
+        legacy
+            .as_object_mut()
+            .expect("json object")
+            .remove("ink_effect");
+        let decoded_legacy = Annotation::from_json(&legacy).expect("legacy json");
+        assert_eq!(decoded_legacy.ink_effect, None);
+
+        let mut explicit_solid = solid;
+        explicit_solid.ink_effect = Some("solid".to_owned());
+        assert_eq!(explicit_solid.to_data().app_data, "");
+        assert!(
+            explicit_solid
+                .to_json()
+                .as_object()
+                .expect("json object")
+                .get("ink_effect")
+                .is_none()
+        );
     }
 }
 

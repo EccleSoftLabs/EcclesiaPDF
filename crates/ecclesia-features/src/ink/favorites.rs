@@ -5,14 +5,37 @@
 
 use std::fmt;
 
-use ecclesia_ink::pens::{DEFAULT_SIZE, HIGHLIGHTER, INK, Pen, PenKind};
+use ecclesia_ink::pens::{DEFAULT_SIZE, InkEffect, Pen, PenKind};
 use serde_json::{Value, json};
 
 /// The most pens the bar holds: a toolbar's width of them.
-pub const MAX: usize = 12;
+pub const MAX: usize = 16;
 
-/// The widths a pen may have, in points.
-pub const SIZES: (f32, f32) = (0.25, 24.0);
+/// The default widths a pen may have, in points.
+pub const SIZES: (f32, f32) = (0.25, 36.0);
+
+/// Hard outer limits for configurable global pen-width bounds, in points.
+pub const ABSOLUTE_SIZE_BOUNDS: (f32, f32) = (0.1, 120.0);
+
+/// Sanitizes a `(min, max)` pen-width pair into [`ABSOLUTE_SIZE_BOUNDS`], falling back to [`SIZES`]
+/// when either endpoint is non-finite and ordering the pair so `min <= max`.
+#[must_use]
+pub fn sanitize_size_bounds(min: f32, max: f32) -> (f32, f32) {
+    let lo = if min.is_finite() { min } else { SIZES.0 }
+        .clamp(ABSOLUTE_SIZE_BOUNDS.0, ABSOLUTE_SIZE_BOUNDS.1);
+    let hi = if max.is_finite() { max } else { SIZES.1 }
+        .clamp(ABSOLUTE_SIZE_BOUNDS.0, ABSOLUTE_SIZE_BOUNDS.1);
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+/// Clamps `size` into sanitized `bounds`, substituting [`DEFAULT_SIZE`] (clamped) when `size` is
+/// not finite.
+#[must_use]
+pub fn clamp_size(size: f32, bounds: (f32, f32)) -> f32 {
+    let (lo, hi) = sanitize_size_bounds(bounds.0, bounds.1);
+    let candidate = if size.is_finite() { size } else { DEFAULT_SIZE };
+    candidate.clamp(lo, hi)
+}
 
 /// The version an exported bar says it is, so a later format can still read this one.
 const FORMAT: u64 = 1;
@@ -72,10 +95,12 @@ pub struct Favorite {
     pub size: f32,
     /// How it answers pressure.
     pub response: Response,
+    /// Multi-stop ink finish applied when drawing with this pen.
+    pub effect: InkEffect,
 }
 
 impl Favorite {
-    /// A pen of `kind` as it comes: the kind's own colour, the default width and response.
+    /// A pen of `kind` as it comes: the kind's own colour, the default width, normal response and solid ink.
     #[must_use]
     pub fn of(kind: PenKind) -> Self {
         Self {
@@ -83,6 +108,7 @@ impl Favorite {
             color: kind.pen(DEFAULT_SIZE).color,
             size: DEFAULT_SIZE,
             response: Response::Normal,
+            effect: InkEffect::Solid,
         }
     }
 
@@ -92,20 +118,28 @@ impl Favorite {
         let mut pen = self.kind.pen(self.size);
         pen.color = self.color;
         pen.curve.exponent *= self.response.exponent();
+        pen.effect = self.effect;
         pen
     }
 
     fn to_json(self) -> Value {
-        json!({
+        let mut value = json!({
             "kind": self.kind.to_string(),
             "color": format!("#{:06x}", self.color),
             "size": self.size,
             "response": self.response.name(),
-        })
+        });
+        if self.effect.is_effect()
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("effect".into(), json!(self.effect.name()));
+        }
+        value
     }
 
-    /// The pen `value` describes; `None` without a known kind. A colour, width or response that is missing or wrong
-    /// comes as the kind has it.
+    /// The pen `value` describes; `None` without a known kind. A colour, width, response or effect that is missing or
+    /// wrong comes as the kind has it. Widths are clamped to [`ABSOLUTE_SIZE_BOUNDS`] so custom user nib bounds survive
+    /// reload.
     fn from_json(value: &Value) -> Option<Self> {
         let kind = PenKind::parse(value.get("kind")?.as_str()?)?;
         let base = Self::of(kind);
@@ -119,17 +153,25 @@ impl Favorite {
         let size = value
             .get("size")
             .and_then(Value::as_f64)
-            .map_or(base.size, |size| (size as f32).clamp(SIZES.0, SIZES.1));
+            .map_or(base.size, |size| {
+                clamp_size(size as f32, ABSOLUTE_SIZE_BOUNDS)
+            });
         let response = value
             .get("response")
             .and_then(Value::as_str)
             .and_then(Response::parse)
+            .unwrap_or_default();
+        let effect = value
+            .get("effect")
+            .and_then(Value::as_str)
+            .and_then(InkEffect::parse)
             .unwrap_or_default();
         Some(Self {
             kind,
             color,
             size,
             response,
+            effect,
         })
     }
 }
@@ -142,23 +184,46 @@ pub struct Favorites {
 }
 
 impl Default for Favorites {
-    /// A fountain pen in blue ink, a black ballpoint, a pencil and a highlighter.
+    /// A seven-pen curated Atelier studio rack: Royal 18K Fountain, Sapphire Ballpoint, Crimson Ballpoint,
+    /// Cosmic Nebula Effect Ballpoint, Yellow Highlighter, Emerald Brush and Cedar Pencil.
     fn default() -> Self {
         Self {
             pens: vec![
                 Favorite {
-                    color: INK,
+                    color: 0x1e40af,
+                    size: 2.4,
                     ..Favorite::of(PenKind::Fountain)
                 },
                 Favorite {
-                    color: 0x1f1f1f,
-                    size: 1.6,
+                    color: 0x2563eb,
+                    size: 1.2,
                     ..Favorite::of(PenKind::Ballpoint)
                 },
-                Favorite::of(PenKind::Pencil),
                 Favorite {
-                    color: HIGHLIGHTER,
+                    color: 0xdc2626,
+                    size: 1.2,
+                    ..Favorite::of(PenKind::Ballpoint)
+                },
+                Favorite {
+                    color: 0x6366f1,
+                    size: 1.6,
+                    effect: InkEffect::CosmicNebula,
+                    ..Favorite::of(PenKind::Ballpoint)
+                },
+                Favorite {
+                    color: 0xfacc15,
+                    size: 2.4,
                     ..Favorite::of(PenKind::Highlighter)
+                },
+                Favorite {
+                    color: 0x059669,
+                    size: 3.2,
+                    ..Favorite::of(PenKind::Brush)
+                },
+                Favorite {
+                    color: 0x334155,
+                    size: 1.6,
+                    ..Favorite::of(PenKind::Pencil)
                 },
             ],
             chosen: 0,
@@ -232,21 +297,43 @@ impl Favorites {
 
     /// Saves `pen` at the end of the bar and takes it in hand; `None` when the bar is full.
     pub fn add(&mut self, pen: Favorite) -> Option<usize> {
+        self.add_with_bounds(pen, SIZES)
+    }
+
+    /// Saves `pen` at the end of the bar with its width clamped into `bounds`, and takes it in hand;
+    /// `None` when the bar is full.
+    pub fn add_with_bounds(&mut self, pen: Favorite, bounds: (f32, f32)) -> Option<usize> {
         if self.pens.len() >= MAX {
             return None;
         }
-        self.pens.push(pen);
+        self.pens.push(Favorite {
+            size: clamp_size(pen.size, bounds),
+            ..pen
+        });
         self.chosen = self.pens.len() - 1;
         Some(self.chosen)
     }
 
     /// Changes pen `index` to `pen`; nothing when there is none.
     pub fn set(&mut self, index: usize, pen: Favorite) {
+        self.set_with_bounds(index, pen, SIZES);
+    }
+
+    /// Changes pen `index` to `pen`, clamping its width into `bounds`; nothing when there is none.
+    pub fn set_with_bounds(&mut self, index: usize, pen: Favorite, bounds: (f32, f32)) {
         if let Some(slot) = self.pens.get_mut(index) {
             *slot = Favorite {
-                size: pen.size.clamp(SIZES.0, SIZES.1),
+                size: clamp_size(pen.size, bounds),
                 ..pen
             };
+        }
+    }
+
+    /// Clamps every saved pen's width into `bounds`.
+    pub fn clamp_all_sizes(&mut self, bounds: (f32, f32)) {
+        let bounds = sanitize_size_bounds(bounds.0, bounds.1);
+        for pen in &mut self.pens {
+            pen.size = clamp_size(pen.size, bounds);
         }
     }
 
@@ -281,7 +368,7 @@ impl Favorites {
         };
     }
 
-    /// The bar as settings keep it: `{chosen, pens: [{kind, color, size, response}]}`.
+    /// The bar as settings keep it: `{chosen, pens: [{kind, color, size, response, effect?}]}`.
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
@@ -369,8 +456,9 @@ mod tests {
             color: 0xaa3300,
             size: 6.5,
             response: Response::Firm,
+            effect: InkEffect::BrushedGold,
         });
-        bar.move_to(4, 1);
+        bar.move_to(bar.chosen(), 1);
         // As settings.toml keeps it: through TOML and back.
         let toml = toml::Value::try_from(bar.to_json()).expect("as TOML");
         let back: Value = serde_json::to_value(toml).expect("as JSON");
@@ -446,11 +534,97 @@ mod tests {
         assert!(firm.pen().curve.exponent > normal.curve.exponent);
         let wrong = Favorite::from_json(&json!({"kind": "pencil", "size": 900, "color": "red"}))
             .expect("a known kind");
-        assert_eq!(wrong.size, SIZES.1, "clamped");
+        assert_eq!(
+            wrong.size, ABSOLUTE_SIZE_BOUNDS.1,
+            "clamped to absolute max"
+        );
         assert_eq!(
             wrong.color,
             Favorite::of(PenKind::Pencil).color,
             "the kind's own"
+        );
+    }
+
+    #[test]
+    fn favorite_effect_round_trips_through_json_and_pen() {
+        let solid = Favorite::of(PenKind::Fountain);
+        let solid_json = solid.to_json();
+        assert!(
+            solid_json.get("effect").is_none(),
+            "solid ink omits effect key"
+        );
+        assert_eq!(Favorite::from_json(&solid_json), Some(solid));
+        assert_eq!(solid.pen().effect, InkEffect::Solid);
+
+        let gold = Favorite {
+            effect: InkEffect::BrushedGold,
+            color: InkEffect::BrushedGold.primary_color(),
+            size: 48.0,
+            ..Favorite::of(PenKind::Calligraphy)
+        };
+        let gold_json = gold.to_json();
+        assert_eq!(gold_json.get("effect"), Some(&json!("brushed_gold")));
+        let loaded = Favorite::from_json(&gold_json).expect("effect favorite parses");
+        assert_eq!(loaded, gold);
+        assert_eq!(loaded.pen().effect, InkEffect::BrushedGold);
+
+        let aliased = Favorite::from_json(&json!({
+            "kind": "ballpoint",
+            "color": "#6366f1",
+            "size": 0.15,
+            "effect": "rose_gold",
+        }))
+        .expect("alias parses");
+        assert_eq!(aliased.effect, InkEffect::SatinRoseGold);
+        assert!((aliased.size - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_size_bounds_and_clamp_size_handle_edge_cases() {
+        assert_eq!(sanitize_size_bounds(0.0, 500.0), ABSOLUTE_SIZE_BOUNDS);
+        assert_eq!(sanitize_size_bounds(f32::NAN, f32::INFINITY), SIZES);
+        assert_eq!(sanitize_size_bounds(24.0, 4.0), (4.0, 24.0));
+        assert_eq!(clamp_size(80.0, (0.5, 64.0)), 64.0);
+        assert_eq!(clamp_size(0.05, (0.2, 64.0)), 0.2);
+        assert_eq!(clamp_size(f32::NAN, (1.0, 10.0)), DEFAULT_SIZE);
+    }
+
+    #[test]
+    fn set_add_and_clamp_all_with_custom_bounds() {
+        let mut bar = Favorites::default();
+        assert_eq!(bar.pens().len(), 7);
+        assert_eq!(bar.chosen(), 0);
+        assert_eq!(bar.in_hand().kind, PenKind::Fountain);
+        assert_eq!(bar.in_hand().color, 0x1e40af);
+        assert_eq!(bar.pens()[3].effect, InkEffect::CosmicNebula);
+
+        let wide_bounds = (0.15, 80.0);
+        bar.set_with_bounds(
+            0,
+            Favorite {
+                size: 64.0,
+                ..bar.in_hand()
+            },
+            wide_bounds,
+        );
+        assert_eq!(bar.pens()[0].size, 64.0);
+
+        let added = bar
+            .add_with_bounds(
+                Favorite {
+                    size: 100.0,
+                    ..Favorite::of(PenKind::Marker)
+                },
+                wide_bounds,
+            )
+            .expect("room in 16-slot rack");
+        assert_eq!(bar.pens()[added].size, 80.0);
+
+        bar.clamp_all_sizes((1.0, 10.0));
+        assert!(
+            bar.pens()
+                .iter()
+                .all(|pen| (1.0..=10.0).contains(&pen.size))
         );
     }
 }

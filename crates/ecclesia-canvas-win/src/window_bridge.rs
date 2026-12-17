@@ -153,10 +153,7 @@ impl Drop for WindowBridge {
 }
 
 impl NativeComponent for WindowBridge {
-    fn draw(&self, _dc: &ID2D1DeviceContext, _size: (f32, f32)) {
-        associate_bridge_hwnd(self.id);
-        ensure_window_hooks();
-    }
+    fn draw(&self, _dc: &ID2D1DeviceContext, _size: (f32, f32)) {}
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         if name == "pageKeysActive" {

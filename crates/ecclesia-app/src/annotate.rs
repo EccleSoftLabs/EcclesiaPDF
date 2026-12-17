@@ -22,6 +22,7 @@ mod layers;
 mod list;
 pub(crate) mod margin;
 mod note;
+pub(crate) mod pen_icons;
 pub(crate) mod phase5;
 mod select;
 pub(crate) mod selection_popup;
@@ -178,6 +179,10 @@ pub(crate) struct AnnotateState {
     editing_pen: Signal<Option<usize>>,
     /// Whether the pen in hand is armed for writing (can be toggled off on a second click).
     pen_armed: Signal<bool>,
+    /// Whether the Write-mode optical laser pointer is active.
+    write_laser: Signal<bool>,
+    /// Whether the inline Atelier pen customization popover is currently open.
+    pen_popover_open: Signal<bool>,
     /// The eraser the pen uses instead of drawing (H.5); `None`: no eraser is active.
     eraser: Signal<Option<Eraser>>,
     /// The lasso is on (H.6): a drag on the pages draws a loop.
@@ -258,6 +263,8 @@ impl AnnotateState {
             stamps: signal(Vec::new()),
             editing_pen: signal(None),
             pen_armed: signal(true),
+            write_laser: signal(false),
+            pen_popover_open: signal(false),
             eraser: signal(None),
             lasso: signal(false),
             block_select: signal(false),
@@ -758,22 +765,162 @@ impl AnnotateState {
         self.eyedropper_active.set(false);
         self.block_select.set(false);
         self.pen_armed.set(false);
+        self.write_laser.set(false);
     }
 
     /// Arms the pen currently in hand, clearing any conflicting pointer tools.
     pub(crate) fn arm_pen(self) {
         self.clear_pointer_tools();
+        self.write_laser.set(false);
         self.pen_armed.set(true);
     }
 
     /// Whether a pen is currently armed and no conflicting pointer tool is active.
     pub(crate) fn is_pen_armed(self) -> bool {
         self.pen_armed.get()
+            && !self.write_laser.get()
             && self.eraser.get().is_none()
             && !self.lasso.get()
             && self.placing.get().is_none()
             && !self.eyedropper_active.get()
             && !self.block_select.get()
+    }
+
+    /// Whether the Write-mode optical laser pointer is currently active (tracked).
+    #[must_use]
+    pub(crate) fn is_write_laser(self) -> bool {
+        self.write_laser.get()
+    }
+
+    /// Toggles the Write-mode optical laser pointer on or off, disarming conflicting tools when enabled.
+    pub(crate) fn toggle_write_laser(self) {
+        if untracked(|| self.write_laser.get()) {
+            self.write_laser.set(false);
+        } else {
+            self.clear_pointer_tools();
+            self.write_laser.set(true);
+        }
+    }
+
+    /// Updates whether the inline Atelier pen customization popover is open.
+    pub(crate) fn set_pen_popover_open(self, open: bool) {
+        self.pen_popover_open.set(open);
+    }
+
+    /// Whether the inline Atelier pen customization popover is currently open (tracked).
+    #[must_use]
+    pub(crate) fn is_pen_popover_open(self) -> bool {
+        self.pen_popover_open.get()
+    }
+
+    /// Disarms all active drawing and pointer tools so dragging pans and selects normally.
+    pub(crate) fn disarm_for_pan(self) {
+        self.clear_pointer_tools();
+    }
+
+    /// Whether no Write-mode pointer tool is active, leaving the canvas in panning-hand mode (tracked).
+    #[must_use]
+    pub(crate) fn is_panning_hand(self) -> bool {
+        !self.is_pen_armed()
+            && !self.write_laser.get()
+            && self.eraser.get().is_none()
+            && !self.lasso.get()
+            && self.placing.get().is_none()
+            && !self.eyedropper_active.get()
+            && !self.block_select.get()
+    }
+
+    /// Whether Lock Drawing Mode keeps the active shape tool armed across consecutive drags (tracked).
+    #[must_use]
+    pub(crate) fn lock_drawing_mode(self) -> bool {
+        self.live
+            .read(|s| s.flag(favorites::LOCK_DRAWING_MODE).unwrap_or(false))
+    }
+
+    /// Toggles Lock Drawing Mode in persistent settings.
+    pub(crate) fn toggle_lock_drawing_mode(self) {
+        self.live.change(|s| {
+            let next = !s.flag(favorites::LOCK_DRAWING_MODE).unwrap_or(false);
+            s.set_flag(favorites::LOCK_DRAWING_MODE, next.then_some(true));
+        });
+    }
+
+    /// Whether Snap To Grid aligns dragged shapes and graphs to the page grid (tracked).
+    #[must_use]
+    pub(crate) fn snap_to_grid(self) -> bool {
+        self.live
+            .read(|s| s.flag(favorites::SNAP_TO_GRID).unwrap_or(false))
+    }
+
+    /// Toggles Snap To Grid in persistent settings.
+    pub(crate) fn toggle_snap_to_grid(self) {
+        self.live.change(|s| {
+            let next = !s.flag(favorites::SNAP_TO_GRID).unwrap_or(false);
+            s.set_flag(favorites::SNAP_TO_GRID, next.then_some(true));
+        });
+    }
+
+    /// Whether Automatic Shapes (Ink to Shape) recognition is enabled while drawing (tracked).
+    #[must_use]
+    pub(crate) fn auto_shapes(self) -> bool {
+        self.live
+            .read(|s| s.flag(favorites::AUTO_SHAPES).unwrap_or(true))
+    }
+
+    /// Toggles Automatic Shapes (Ink to Shape) recognition in persistent settings.
+    pub(crate) fn toggle_auto_shapes(self) {
+        self.live.change(|s| {
+            let next = !s.flag(favorites::AUTO_SHAPES).unwrap_or(true);
+            s.set_flag(favorites::AUTO_SHAPES, (!next).then_some(false));
+        });
+    }
+
+    /// The canvas's `snapToGrid` prop (tracked).
+    #[must_use]
+    pub(crate) fn snap_to_grid_prop(self) -> JsonValue {
+        JsonValue::from(self.snap_to_grid())
+    }
+
+    /// The canvas's `autoShapes` prop (tracked).
+    #[must_use]
+    pub(crate) fn auto_shapes_prop(self) -> JsonValue {
+        JsonValue::from(self.auto_shapes())
+    }
+
+    /// Arms or toggles off shape placement for `kind`, clearing conflicting pointer tools.
+    pub(crate) fn place_shape(self, kind: shapes::Kind) {
+        self.place(Placing::Shape(kind));
+    }
+
+    /// Currently armed shape kind, or `None` when no shape placement tool is active (tracked).
+    #[must_use]
+    pub(crate) fn active_shape(self) -> Option<shapes::Kind> {
+        match self.placing.get() {
+            Some(Placing::Shape(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Whether any ink eraser mode is currently active (tracked).
+    #[must_use]
+    pub(crate) fn is_eraser_on(self) -> bool {
+        self.eraser.get().is_some()
+    }
+
+    /// Toggles the default stroke eraser on, or turns off whichever eraser is currently active.
+    pub(crate) fn toggle_default_eraser(self) {
+        if untracked(|| self.eraser.get()).is_some() {
+            self.eraser.set(None);
+            self.pen_armed.set(false);
+        } else {
+            self.choose_eraser(Eraser::Stroke);
+        }
+    }
+
+    /// Whether the straightedge ruler drawing guide is currently active on the page (tracked).
+    #[must_use]
+    pub(crate) fn is_ruler_on(self) -> bool {
+        self.guide_on(guides::GuideKind::Ruler)
     }
 
     /// Toggles rectangular block selection mode on or off, disabling incompatible pointer tools when enabled.
@@ -811,6 +958,7 @@ impl AnnotateState {
             || self.hw_search_open.get()
             || self.hw_convert_open.get()
             || self.ocr_open.get()
+            || self.editing_pen.with(Option::is_some)
     }
 
     /// Whether the Report Export dialog is open (A.26).
@@ -874,7 +1022,11 @@ impl AnnotateState {
         }
         self.clear_pointer_tools();
         self.close_note();
-        self.reveals.update(|count| *count += 1);
+        let suppress_reveal =
+            matches!(what, Placing::Shape(_)) && untracked(|| self.lock_drawing_mode());
+        if !suppress_reveal {
+            self.reveals.update(|count| *count += 1);
+        }
         if matches!(what, Placing::Stamp) {
             self.load_stamps();
         }
@@ -1082,21 +1234,28 @@ impl AnnotateState {
         shapes::Kind::Star(sides(self.live, STAR_POINTS))
     }
 
-    /// The canvas drew a shape (`pageDraw`): it becomes an annotation, one step of undo, and the tool goes off, its
-    /// inspector open on the new shape.
+    /// The canvas drew a shape (`pageDraw`): commits all resulting annotations in one undoable
+    /// operation, disarms the shape tool unless Lock Drawing Mode is active, and opens the
+    /// inspector when Lock Drawing Mode is off.
     fn drawn(self, data: &JsonValue) {
         let taping = untracked(|| self.placing.get()) == Some(Placing::Tape);
-        self.placing.set(None);
+        let locked = untracked(|| self.lock_drawing_mode());
+        if taping || !locked {
+            self.placing.set(None);
+        }
         let Some(drawn) = Drawn::parse(data) else {
             log::warn!("pageDraw: a shape that doesn't parse: {data}");
             return;
         };
-        let Some(made) = drawn.annotation(&author()) else {
+        let made_list = drawn.annotations(&author());
+        if made_list.is_empty() {
             return;
-        };
+        }
         // Tape (H.4): the rectangle dragged out becomes a strip over what it hides, with no note to open.
         if taping {
-            if let ecclesia_core::annot::Shape::Boxed(_, rect) = made.shape {
+            if let Some(made) = made_list.into_iter().next()
+                && let ecclesia_core::annot::Shape::Boxed(_, rect) = made.shape
+            {
                 let changes = self.place_changes(vec![Change::CreateAnnotation(tape::tape(
                     made.page,
                     rect,
@@ -1107,13 +1266,20 @@ impl AnnotateState {
             }
             return;
         }
-        let target = Target {
+        let target = made_list.first().map(|made| Target {
             page: made.page,
             id: made.id.clone(),
-        };
-        let name = shape_name(&made);
-        let changes = self.place_changes(vec![Change::CreateAnnotation(made)]);
-        if self.editing.apply(&Operation::new(name, changes)) {
+        });
+        let name = shape_kind_name(drawn.kind);
+        let raw_changes: Vec<Change> = made_list
+            .into_iter()
+            .map(Change::CreateAnnotation)
+            .collect();
+        let changes = self.place_changes(raw_changes);
+        if self.editing.apply(&Operation::new(name, changes))
+            && !locked
+            && let Some(target) = target
+        {
             self.open_note(&target);
         }
     }
@@ -1769,18 +1935,23 @@ fn form(
         )
 }
 
-/// A shape's name, for its heading and its undo step: a line with an arrowhead is an arrow.
-fn shape_name(annotation: &Annotation) -> String {
-    shape_kind_name(shapes::kind_of(annotation).unwrap_or(shapes::Kind::Line))
-}
-
 /// The name of a kind of shape.
 fn shape_kind_name(kind: shapes::Kind) -> String {
     t!(match kind {
         shapes::Kind::Line => "line.name",
         shapes::Kind::Arrow => "arrow.name",
+        shapes::Kind::DoubleArrow => "shape.double_arrow",
+        shapes::Kind::ElbowLine => "shape.elbow_line",
+        shapes::Kind::ElbowArrow => "shape.elbow_arrow",
+        shapes::Kind::ElbowDoubleArrow => "shape.elbow_double_arrow",
         shapes::Kind::Rectangle => "rectangle.name",
         shapes::Kind::Ellipse => "ellipse.name",
+        shapes::Kind::Parallelogram => "shape.parallelogram",
+        shapes::Kind::Triangle => "shape.triangle",
+        shapes::Kind::Diamond => "shape.diamond",
+        shapes::Kind::Graph2DQuad1 => "shape.graph_2d_quad1",
+        shapes::Kind::Graph2DQuad4 => "shape.graph_2d_quad4",
+        shapes::Kind::Graph3D => "shape.graph_3d",
         shapes::Kind::Regular(_) | shapes::Kind::Star(_) | shapes::Kind::Polygon => "polygon.name",
         shapes::Kind::PolyLine => "polyline.name",
         shapes::Kind::Cloud => "cloud.name",

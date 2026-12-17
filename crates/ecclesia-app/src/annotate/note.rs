@@ -148,12 +148,27 @@ fn placing(what: Placing) -> View {
         Placing::Shape(shapes::Kind::Line) => {
             ("line.placing", "line.placing_hint", CommandId::Line)
         }
-        Placing::Shape(shapes::Kind::Arrow) => {
+        Placing::Shape(shapes::Kind::Arrow | shapes::Kind::DoubleArrow) => {
             ("line.placing", "line.placing_hint", CommandId::Arrow)
         }
-        Placing::Shape(shapes::Kind::Rectangle) => (
+        Placing::Shape(
+            shapes::Kind::ElbowLine | shapes::Kind::ElbowArrow | shapes::Kind::ElbowDoubleArrow,
+        ) => ("line.placing", "shape.elbow_placing_hint", CommandId::Line),
+        Placing::Shape(
+            shapes::Kind::Rectangle
+            | shapes::Kind::Parallelogram
+            | shapes::Kind::Triangle
+            | shapes::Kind::Diamond,
+        ) => (
             "line.placing",
             "rectangle.placing_hint",
+            CommandId::Rectangle,
+        ),
+        Placing::Shape(
+            shapes::Kind::Graph2DQuad1 | shapes::Kind::Graph2DQuad4 | shapes::Kind::Graph3D,
+        ) => (
+            "line.placing",
+            "shape.graph_placing_hint",
             CommandId::Rectangle,
         ),
         Placing::Shape(shapes::Kind::Ellipse) => {

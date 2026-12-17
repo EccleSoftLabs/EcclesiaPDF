@@ -7,6 +7,7 @@
 #include "mupdf/helpers/mu-threads.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1829,20 +1830,147 @@ static void ex_ink_widths(fz_context *ctx, pdf_annot *annot, const ex_annot_writ
 		pdf_array_push_real(ctx, widths, w->widths[i]);
 }
 
+/* Thread-local effect-ink gradient stops and sparkle flag set right before writing an ink annotation. */
+typedef struct ex_tls_ink_effect {
+	int stop_count;
+	int sparkles;
+	float pos[EX_MAX_INK_EFFECT_STOPS];
+	float rgb[EX_MAX_INK_EFFECT_STOPS * 3];
+} ex_tls_ink_effect;
+
+static EX_THREAD_LOCAL ex_tls_ink_effect g_tls_ink_effect;
+
+void ex_set_ink_effect_for_write(const float *stop_positions, const float *stop_rgb,
+	int stop_count, int sparkles)
+{
+	int i, n;
+	if (!stop_positions || !stop_rgb || stop_count < 2)
+	{
+		g_tls_ink_effect.stop_count = 0;
+		g_tls_ink_effect.sparkles = 0;
+		return;
+	}
+	n = stop_count > EX_MAX_INK_EFFECT_STOPS ? EX_MAX_INK_EFFECT_STOPS : stop_count;
+	for (i = 0; i < n; i++)
+	{
+		float t = stop_positions[i];
+		float r = stop_rgb[i * 3 + 0];
+		float g = stop_rgb[i * 3 + 1];
+		float b = stop_rgb[i * 3 + 2];
+		g_tls_ink_effect.pos[i] = fz_clamp(t, 0.0f, 1.0f);
+		g_tls_ink_effect.rgb[i * 3 + 0] = fz_clamp(r, 0.0f, 1.0f);
+		g_tls_ink_effect.rgb[i * 3 + 1] = fz_clamp(g, 0.0f, 1.0f);
+		g_tls_ink_effect.rgb[i * 3 + 2] = fz_clamp(b, 0.0f, 1.0f);
+	}
+	g_tls_ink_effect.stop_count = n;
+	g_tls_ink_effect.sparkles = sparkles ? 1 : 0;
+}
+
+static void ex_sample_effect_rgb(const ex_tls_ink_effect *fx, float t, float out[3])
+{
+	int n = fx->stop_count;
+	int j;
+	if (n <= 0)
+	{
+		out[0] = 0.0f;
+		out[1] = 0.0f;
+		out[2] = 0.0f;
+		return;
+	}
+	t = fz_clamp(t, 0.0f, 1.0f);
+	if (t <= fx->pos[0] || n == 1)
+	{
+		out[0] = fx->rgb[0];
+		out[1] = fx->rgb[1];
+		out[2] = fx->rgb[2];
+		return;
+	}
+	if (t >= fx->pos[n - 1])
+	{
+		out[0] = fx->rgb[(n - 1) * 3 + 0];
+		out[1] = fx->rgb[(n - 1) * 3 + 1];
+		out[2] = fx->rgb[(n - 1) * 3 + 2];
+		return;
+	}
+	for (j = 0; j < n - 1; j++)
+	{
+		if (t <= fx->pos[j + 1])
+		{
+			float span = fx->pos[j + 1] - fx->pos[j];
+			float f = span > 1e-6f ? (t - fx->pos[j]) / span : 0.0f;
+			int c;
+			for (c = 0; c < 3; c++)
+			{
+				float a = fx->rgb[j * 3 + c];
+				float b = fx->rgb[(j + 1) * 3 + c];
+				out[c] = a + (b - a) * f;
+			}
+			return;
+		}
+	}
+	out[0] = fx->rgb[(n - 1) * 3 + 0];
+	out[1] = fx->rgb[(n - 1) * 3 + 1];
+	out[2] = fx->rgb[(n - 1) * 3 + 2];
+}
+
+static unsigned int ex_sparkle_hash(unsigned int v)
+{
+	v ^= v >> 16;
+	v *= 0x7feb352du;
+	v ^= v >> 15;
+	v *= 0x846ca68bu;
+	v ^= v >> 16;
+	return v;
+}
+
+static void ex_paint_sparkle_star(fz_context *ctx, fz_device *dev, fz_colorspace *rgb_cs,
+	float cx, float cy, float r, float alpha)
+{
+	static const float star_color[3] = { 1.0f, 0.99f, 0.94f };
+	float inner = r * 0.34f;
+	fz_path *star = NULL;
+	fz_var(star);
+	if (r <= 0.05f || alpha <= 0.01f)
+		return;
+	fz_try(ctx)
+	{
+		star = fz_new_path(ctx);
+		fz_moveto(ctx, star, cx, cy - r);
+		fz_lineto(ctx, star, cx + inner, cy - inner);
+		fz_lineto(ctx, star, cx + r, cy);
+		fz_lineto(ctx, star, cx + inner, cy + inner);
+		fz_lineto(ctx, star, cx, cy + r);
+		fz_lineto(ctx, star, cx - inner, cy + inner);
+		fz_lineto(ctx, star, cx - r, cy);
+		fz_lineto(ctx, star, cx - inner, cy - inner);
+		fz_closepath(ctx, star);
+		fz_fill_path(ctx, dev, star, 0, fz_identity, rgb_cs, star_color, alpha, fz_default_color_params);
+	}
+	fz_always(ctx)
+		fz_drop_path(ctx, star);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
 /* `annot`'s appearance: `w`'s outlines filled in its colour and opacity, multiplied for a highlighter (H.3), in place
- * of MuPDF's constant-width line (H.9). The outlines come in page space; the appearance is drawn in the page's
- * unrotated PDF space, y down as a display list is, and /Rect becomes their bounds, so every reader places it as
- * MuPDF draws it. */
+ * of MuPDF's constant-width line (H.9). When thread-local effect-ink stops are set (at least two stops), clips to the
+ * union of all outline paths and fills smooth interpolated diagonal gradient bands plus optional deterministic
+ * starlight sparkles. The outlines come in page space; the appearance is drawn in the page's unrotated PDF space,
+ * y down as a display list is, and /Rect becomes their bounds, so every reader places it as MuPDF draws it. */
 static void ex_ink_appearance(fz_context *ctx, pdf_annot *annot, const ex_annot_write *w)
 {
 	const ex_annot_props *p = &w->props;
+	const ex_tls_ink_effect fx = g_tls_ink_effect;
+	int has_effect = fx.stop_count >= 2;
 	fz_display_list *list = NULL;
 	fz_device *dev = NULL;
 	fz_path *path = NULL;
+	fz_path *band = NULL;
 	fz_var(list);
 	fz_var(dev);
 	fz_var(path);
-	if (p->color_n <= 0)
+	fz_var(band);
+	if (p->color_n <= 0 && !has_effect)
 		return;
 	fz_try(ctx)
 	{
@@ -1875,18 +2003,127 @@ static void ex_ink_appearance(fz_context *ctx, pdf_annot *annot, const ex_annot_
 		area = fz_make_rect(bounds.x0, -bounds.y1, bounds.x1, -bounds.y0);
 		list = fz_new_display_list(ctx, area);
 		dev = fz_new_list_device(ctx, list);
-		if (p->multiply)
-			fz_begin_group(ctx, dev, area, NULL, 0, 0, FZ_BLEND_MULTIPLY, 1);
-		/* Nonzero winding: where a stroke crosses itself it stays filled. */
-		fz_fill_path(ctx, dev, path, 0, fz_identity, cs, p->color, p->opacity, fz_default_color_params);
-		if (p->multiply)
-			fz_end_group(ctx, dev);
+		if (!has_effect)
+		{
+			if (p->multiply)
+				fz_begin_group(ctx, dev, area, NULL, 0, 0, FZ_BLEND_MULTIPLY, 1);
+			/* Nonzero winding: where a stroke crosses itself it stays filled. */
+			fz_fill_path(ctx, dev, path, 0, fz_identity, cs, p->color, p->opacity, fz_default_color_params);
+			if (p->multiply)
+				fz_end_group(ctx, dev);
+		}
+		else
+		{
+			const int band_count = 32;
+			fz_colorspace *rgb_cs = fz_device_rgb(ctx);
+			float bw = area.x1 - area.x0;
+			float bh = area.y1 - area.y0;
+			float dx = bw > 1e-4f ? bw : 1.0f;
+			float dy = bh > 1e-4f ? bh : 1.0f;
+			float diag = sqrtf(dx * dx + dy * dy);
+			float ux = dx / diag;
+			float uy = dy / diag;
+			float px = -uy;
+			float py = ux;
+			float pad = 1.0f + diag * 0.02f;
+			float v_span = (dx * dy) / diag + pad;
+			float overlap = (diag / (float)band_count) * 0.18f + 0.05f;
+			int use_group = p->multiply || p->opacity < 0.999f;
+			int b;
+			if (use_group)
+				fz_begin_group(ctx, dev, area, NULL, 1, 0,
+					p->multiply ? FZ_BLEND_MULTIPLY : FZ_BLEND_NORMAL, p->opacity);
+			/* Nonzero winding clip over the union of all outline rings (emits `q ... W n`). */
+			fz_clip_path(ctx, dev, path, 0, fz_identity, area);
+			for (b = 0; b < band_count; b++)
+			{
+				float t0 = (float)b / (float)band_count;
+				float t1 = (float)(b + 1) / (float)band_count;
+				float t_mid = 0.5f * (t0 + t1);
+				float s0 = (b == 0) ? -pad : (t0 * diag);
+				float s1 = (b == band_count - 1) ? (diag + pad) : (t1 * diag + overlap);
+				float x0 = area.x0 + ux * s0 - px * v_span;
+				float y0 = area.y0 + uy * s0 - py * v_span;
+				float x1 = area.x0 + ux * s1 - px * v_span;
+				float y1 = area.y0 + uy * s1 - py * v_span;
+				float x2 = area.x0 + ux * s1 + px * v_span;
+				float y2 = area.y0 + uy * s1 + py * v_span;
+				float x3 = area.x0 + ux * s0 + px * v_span;
+				float y3 = area.y0 + uy * s0 + py * v_span;
+				float col[3];
+				ex_sample_effect_rgb(&fx, t_mid, col);
+				band = fz_new_path(ctx);
+				fz_moveto(ctx, band, x0, y0);
+				fz_lineto(ctx, band, x1, y1);
+				fz_lineto(ctx, band, x2, y2);
+				fz_lineto(ctx, band, x3, y3);
+				fz_closepath(ctx, band);
+				fz_fill_path(ctx, dev, band, 0, fz_identity, rgb_cs, col, 1.0f, fz_default_color_params);
+				fz_drop_path(ctx, band);
+				band = NULL;
+			}
+			if (fx.sparkles != 0)
+			{
+				int sparkles_drawn = 0;
+				const int max_sparkles = 48;
+				float base_w = p->border > 0.25f ? p->border : 1.5f;
+				float spacing = fz_max(10.0f, base_w * 4.5f);
+				int pt_at = 0;
+				if (p->stroke_count > 0 && w->stroke_lengths && w->points)
+				{
+					for (i = 0; i < p->stroke_count && sparkles_drawn < max_sparkles; i++)
+					{
+						int len = w->stroke_lengths[i];
+						float accum = spacing * 0.5f;
+						fz_point prev = { 0.0f, 0.0f };
+						for (k = 0; k < len && sparkles_drawn < max_sparkles; k++)
+						{
+							fz_point q = fz_transform_point(w->points[pt_at + k], to_pdf);
+							fz_point cur = fz_make_point(q.x, -q.y);
+							if (k > 0)
+							{
+								float seg_dx = cur.x - prev.x;
+								float seg_dy = cur.y - prev.y;
+								accum += sqrtf(seg_dx * seg_dx + seg_dy * seg_dy);
+							}
+							prev = cur;
+							if (accum >= spacing)
+							{
+								unsigned int seed = ((unsigned int)(int)(cur.x * 16.0f) * 73856093u)
+									^ ((unsigned int)(int)(cur.y * 16.0f) * 19349663u)
+									^ ((unsigned int)(sparkles_drawn + 1) * 83492791u + 17u);
+								unsigned int h = ex_sparkle_hash(seed);
+								float jx = (((float)(h & 255u) / 255.0f) - 0.5f) * base_w * 0.45f;
+								float jy = (((float)((h >> 8) & 255u) / 255.0f) - 0.5f) * base_w * 0.45f;
+								float r_scale = 0.72f + 0.52f * ((float)((h >> 16) & 255u) / 255.0f);
+								float r = fz_clamp(base_w * 0.26f, 0.35f, 1.35f) * r_scale;
+								float a = 0.55f + 0.30f * ((float)((h >> 24) & 255u) / 255.0f);
+								ex_paint_sparkle_star(ctx, dev, rgb_cs, cur.x + jx, cur.y + jy, r, a);
+								sparkles_drawn++;
+								accum = 0.0f;
+							}
+						}
+						pt_at += len;
+					}
+				}
+				if (sparkles_drawn == 0)
+				{
+					float r = fz_clamp(fz_min(bw, bh) * 0.16f, 0.35f, 1.1f);
+					ex_paint_sparkle_star(ctx, dev, rgb_cs,
+						0.5f * (area.x0 + area.x1), 0.5f * (area.y0 + area.y1), r, 0.75f);
+				}
+			}
+			fz_pop_clip(ctx, dev);
+			if (use_group)
+				fz_end_group(ctx, dev);
+		}
 		fz_close_device(ctx, dev);
 		pdf_dict_put_rect(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(Rect), bounds);
 		pdf_set_annot_appearance_from_display_list(ctx, annot, "N", NULL, fz_identity, list);
 	}
 	fz_always(ctx)
 	{
+		fz_drop_path(ctx, band);
 		fz_drop_device(ctx, dev);
 		fz_drop_display_list(ctx, list);
 		fz_drop_path(ctx, path);

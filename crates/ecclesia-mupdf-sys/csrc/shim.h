@@ -387,6 +387,16 @@ typedef struct ex_annot_write {
 	int outline_count;
 } ex_annot_write;
 
+/* Maximum gradient stops accepted by ex_set_ink_effect_for_write. */
+#define EX_MAX_INK_EFFECT_STOPS 16
+
+/* Sets the thread-local effect-ink gradient stops and sparkle flag consumed by ex_ink_appearance
+ * during the immediately following ex_annot_create / ex_annot_update on this thread.
+ * `stop_positions` holds `stop_count` values in 0..=1 and `stop_rgb` holds `stop_count * 3`
+ * interleaved RGB floats in 0..=1. Pass `stop_count < 2` or NULL pointers to clear. */
+void ex_set_ink_effect_for_write(const float *stop_positions, const float *stop_rgb,
+	int stop_count, int sparkles);
+
 /* Annotation edits (K.14), inside an operation, on page `page` (zero-based) of a PDF. ex_annot_create adds one;
  * ex_annot_update writes every property of the one whose /NM is `id`; ex_annot_delete removes it and the replies in
  * its comment thread (A.21), so undoing the operation brings them all back. The appearance is

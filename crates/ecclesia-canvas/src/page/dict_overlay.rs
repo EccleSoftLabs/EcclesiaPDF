@@ -181,6 +181,46 @@ struct RubyPill {
     font_size: f32,
 }
 
+/// Cache key identifying the exact viewport, document text, and overlay config state that
+/// produced a memoized [`DictOverlayFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DictOverlayCacheKey {
+    vis_x0: u32,
+    vis_y0: u32,
+    vis_x1: u32,
+    vis_y1: u32,
+    scale: u32,
+    rotation: Rotation,
+    page_count: usize,
+    config_gen: u64,
+    text_gen: u64,
+}
+
+impl DictOverlayCacheKey {
+    /// Builds a cache key for the current viewport, layout, rotation, and generation stamps.
+    #[must_use]
+    pub(crate) fn new(
+        viewport: &Viewport,
+        layout: &Layout,
+        rotation: Rotation,
+        config_gen: u64,
+        text_gen: u64,
+    ) -> Self {
+        let vis = viewport.visible();
+        Self {
+            vis_x0: vis.x0.to_bits(),
+            vis_y0: vis.y0.to_bits(),
+            vis_x1: vis.x1.to_bits(),
+            vis_y1: vis.y1.to_bits(),
+            scale: viewport.scale().to_bits(),
+            rotation,
+            page_count: layout.len(),
+            config_gen,
+            text_gen,
+        }
+    }
+}
+
 /// Per-frame collected quads and ruby pills for visible PDF pages.
 #[derive(Debug, Default)]
 pub(crate) struct DictOverlayFrame {
@@ -345,11 +385,7 @@ impl DictOverlayFrame {
 }
 
 fn truncate_gloss(raw: &str) -> String {
-    let first_clause = raw
-        .split([';', '.', '\n'])
-        .next()
-        .unwrap_or(raw)
-        .trim();
+    let first_clause = raw.split([';', '.', '\n']).next().unwrap_or(raw).trim();
     let mut out = String::new();
     for ch in first_clause.chars() {
         if out.chars().count() >= MAX_RUBY_CHARS {

@@ -2306,6 +2306,7 @@ fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::i
         tilt: (0.0, 0.0),
         eraser: false,
         barrel: false,
+        time,
         merged: Vec::new(),
     };
     if pen {

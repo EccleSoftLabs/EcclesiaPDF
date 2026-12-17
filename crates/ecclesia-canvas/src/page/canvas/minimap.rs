@@ -47,6 +47,21 @@ const ARROW_SCROLL_FRACTION: f32 = 0.15;
 /// Least scroll step per press on a scrollbar arrow button, in pixels at 96 dpi.
 const MIN_ARROW_SCROLL: f32 = 80.0;
 
+/// Cache key identifying all inputs that affect memoized mini-map mark placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MiniMapCacheKey {
+    marks_gen: u64,
+    search_hash: u64,
+    first_band_start: u32,
+    last_band_end: u32,
+    band_count: usize,
+    axis_dir: u8,
+    rotation: u8,
+    track_y0: u32,
+    track_h: u32,
+    px: u32,
+}
+
 /// The canvas's mini-map state.
 #[derive(Default)]
 pub(super) struct MiniMap {
@@ -60,6 +75,10 @@ pub(super) struct MiniMap {
     edits: Option<u64>,
     /// The bookmarks: page, place on it in page points, colour.
     bookmarks: Vec<(usize, PagePoint, u32)>,
+    /// Generation bumped whenever annotations or bookmarks change.
+    marks_gen: u64,
+    /// Memoized placed strip marks and whether any mark exists for the last key.
+    placed_cache: Option<(MiniMapCacheKey, Vec<minimap::Placed>, bool)>,
     /// While the strip is held: how far below the thumb's middle the pointer is, in pixels.
     held: Option<f32>,
     /// Whether the pointer is currently hovering the scrollbar strip (expands from slim resting pill
@@ -75,6 +94,8 @@ impl MiniMap {
         self.revisions.clear();
         self.loading = None;
         self.edits = None;
+        self.marks_gen = self.marks_gen.wrapping_add(1);
+        self.placed_cache = None;
         self.held = None;
         self.hovered = false;
     }
@@ -99,13 +120,21 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_bookmarks(&mut self, bookmarks: Vec<(usize, PagePoint, u32)>) {
         if self.minimap.bookmarks != bookmarks {
             self.minimap.bookmarks = bookmarks;
+            self.minimap.marks_gen = self.minimap.marks_gen.wrapping_add(1);
+            self.minimap.placed_cache = None;
             self.invalidate();
         }
     }
 
     /// Brings the annotation marks up to date: reads the whole document's on a worker the first time, and after an
     /// edit reads again the pages whose revision moved. Called before a frame is drawn.
+    ///
+    /// Never acquires a synchronous UI-thread MuPDF lock while actively inking or while rapid-writing
+    /// ink tile bakes are debounced; uses `try_lock` so an occupied render worker never blocks paint.
     pub(super) fn update_marks(&mut self) {
+        if self.is_active_inking() || self.ink_bake_pending() {
+            return;
+        }
         let Some(document) = self.document.clone() else {
             return;
         };
@@ -133,11 +162,11 @@ impl<H: Host> PageCanvas<H> {
         if self.minimap.edits == Some(edits) {
             return;
         }
-        self.minimap.edits = Some(edits);
         let changed: Vec<usize> = (0..pages)
             .filter(|&page| document.revision(page) != self.minimap.revisions[page])
             .collect();
         if changed.is_empty() {
+            self.minimap.edits = Some(edits);
             return;
         }
         let mupdf = match document.mupdf() {
@@ -147,7 +176,10 @@ impl<H: Host> PageCanvas<H> {
                 return;
             }
         };
-        let mupdf = mupdf.lock().expect("document lock poisoned");
+        let Ok(mupdf) = mupdf.try_lock() else {
+            return;
+        };
+        self.minimap.edits = Some(edits);
         for page in changed {
             self.minimap.revisions[page] = document.revision(page);
             self.minimap.marks[page] = annot::page_marks(&mupdf, page).unwrap_or_else(|err| {
@@ -155,6 +187,8 @@ impl<H: Host> PageCanvas<H> {
                 Vec::new()
             });
         }
+        self.minimap.marks_gen = self.minimap.marks_gen.wrapping_add(1);
+        self.minimap.placed_cache = None;
     }
 
     /// The whole document's marks were read, if they were.
@@ -177,6 +211,8 @@ impl<H: Host> PageCanvas<H> {
                 self.minimap.marks = vec![Vec::new(); self.layout.len()];
             }
         }
+        self.minimap.marks_gen = self.minimap.marks_gen.wrapping_add(1);
+        self.minimap.placed_cache = None;
         true
     }
 
@@ -326,16 +362,36 @@ impl<H: Host> PageCanvas<H> {
         else {
             return Ok(());
         };
-        let marks = self.marks();
+        let px = self.dpi_scale();
+        let cache_key = self.minimap_cache_key(&track, px);
+        if self
+            .minimap
+            .placed_cache
+            .as_ref()
+            .is_none_or(|(key, _, _)| *key != cache_key)
+        {
+            let marks = self.marks();
+            let has_marks = !marks.is_empty();
+            let placed = scale.place(&marks);
+            self.minimap.placed_cache = Some((cache_key, placed, has_marks));
+        }
         let (from, to) = self.shown();
-        if marks.is_empty() && scale.shows_all(from, to) {
+        let has_marks = self
+            .minimap
+            .placed_cache
+            .as_ref()
+            .is_some_and(|(_, _, has)| *has);
+        if !has_marks && scale.shows_all(from, to) {
             return Ok(());
         }
         let expanded = self.minimap.hovered || self.minimap.held.is_some();
         let palette = Palette::for_background(self.background);
-        let px = self.dpi_scale();
-        let placed = scale.place(&marks);
         let (y0, y1) = scale.thumb(from, to);
+        let placed: &[minimap::Placed] = self
+            .minimap
+            .placed_cache
+            .as_ref()
+            .map_or(&[], |(_, placed, _)| placed.as_slice());
         let host = &mut self.host;
 
         if expanded {
@@ -401,6 +457,57 @@ impl<H: Host> PageCanvas<H> {
             }
         }
         Ok(())
+    }
+
+    /// Computes the cache key for memoized mini-map marks.
+    fn minimap_cache_key(&self, track: &Rect, px: f32) -> MiniMapCacheKey {
+        let bands = self.layout.bands();
+        let first_band_start = bands.first().map_or(0, |b| b.start.to_bits());
+        let last_band_end = bands.last().map_or(0, |b| b.end.to_bits());
+        let axis_dir = match (self.layout.axis(), self.layout.spec().direction) {
+            (Axis::Vertical, Direction::LeftToRight) => 0,
+            (Axis::Vertical, Direction::RightToLeft) => 1,
+            (Axis::Horizontal, Direction::LeftToRight) => 2,
+            (Axis::Horizontal, Direction::RightToLeft) => 3,
+        };
+        let rotation = match self.view.rotation {
+            ecclesia_core::transform::Rotation::Upright => 0,
+            ecclesia_core::transform::Rotation::Clockwise => 1,
+            ecclesia_core::transform::Rotation::UpsideDown => 2,
+            ecclesia_core::transform::Rotation::Anticlockwise => 3,
+        };
+        let hits = self.hit_boxes();
+        let search_hash = if hits.is_empty() {
+            0
+        } else {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for (page, rect, mine) in hits {
+                for word in [
+                    page as u64,
+                    u64::from(rect.x0.to_bits()),
+                    u64::from(rect.y0.to_bits()),
+                    u64::from(rect.x1.to_bits()),
+                    u64::from(rect.y1.to_bits()),
+                    u64::from(mine),
+                ] {
+                    h ^= word;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            h
+        };
+        MiniMapCacheKey {
+            marks_gen: self.minimap.marks_gen,
+            search_hash,
+            first_band_start,
+            last_band_end,
+            band_count: bands.len(),
+            axis_dir,
+            rotation,
+            track_y0: track.y0.to_bits(),
+            track_h: track.height().to_bits(),
+            px: px.to_bits(),
+        }
     }
 
     /// The left button went down at client pixel (`x`, `y`): on an arrow button it scrolls one step along the layout;

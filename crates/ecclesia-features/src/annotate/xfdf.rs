@@ -807,6 +807,8 @@ fn finish(done: Pending, spaces: &[PageSpace]) -> Option<Annotation> {
         quads: Vec::new(),
         strokes: Vec::new(),
         points: Vec::new(),
+        ink_effect_stops: Vec::new(),
+        ink_effect_sparkles: false,
     };
     match kind {
         AnnotKind::Highlight

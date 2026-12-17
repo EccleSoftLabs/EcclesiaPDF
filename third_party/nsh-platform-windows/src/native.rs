@@ -268,8 +268,25 @@ pub enum PointerKind {
     Leave,
 }
 
-/// A pointer event for a component ([`NativeComponent::pointer`]).
+/// One coalesced hardware stylus history sample in component-local DIPs.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerHistorySample {
+    /// X position in component-local DIPs.
+    pub x: f32,
+    /// Y position in component-local DIPs.
+    pub y: f32,
+    /// Normalized stylus tip pressure (`0.0..=1.0`), when reported.
+    pub pressure: Option<f32>,
+    /// X-axis stylus tilt in degrees.
+    pub tilt_x: f32,
+    /// Y-axis stylus tilt in degrees.
+    pub tilt_y: f32,
+    /// Monotonic hardware sample timestamp in milliseconds.
+    pub time_ms: f64,
+}
+
+/// A pointer event for a component ([`NativeComponent::pointer`]).
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Pointer {
     /// What happened.
@@ -286,25 +303,94 @@ pub struct Pointer {
     pub ctrl: bool,
     /// Alt held.
     pub alt: bool,
+    /// Stable pointer identifier (`1` for mouse, contact id + 2 for pen/touch).
+    pub pointer_id: u32,
+    /// True when the event came from a hardware stylus (`PT_PEN`).
+    pub is_pen: bool,
+    /// True when the event came from a touch contact (`PT_TOUCH`).
+    pub is_touch: bool,
+    /// Normalized pen/touch pressure in `0.0..=1.0`, when reported by hardware.
+    pub pressure: Option<f32>,
+    /// Pen tilt in degrees `(tilt_x, tilt_y)`, when reported by a stylus.
+    pub tilt: Option<(f32, f32)>,
+    /// True when the stylus eraser end (or inverted pen) is active.
+    pub eraser: bool,
+    /// True when the stylus barrel button is held.
+    pub barrel: bool,
+    /// Hardware event timestamp in milliseconds on the surface clock, when available.
+    pub time_ms: Option<f64>,
+    /// Coalesced intermediate stylus samples delivered with this event, oldest first,
+    /// in component-local DIPs.
+    pub history: Vec<PointerHistorySample>,
 }
 
 impl Pointer {
-    fn new(event: &crate::view::ItemPointer) -> Self {
+    fn new(event: &crate::view::ItemPointer, view: &crate::view::WeakView) -> Self {
         use crate::input::PointerKind as K;
+        let kind = match event.kind {
+            K::Down => PointerKind::Down,
+            K::Move => PointerKind::Move,
+            K::Up => PointerKind::Up,
+            K::Cancel => PointerKind::Cancel,
+            K::Leave => PointerKind::Leave,
+        };
+        let sample = (event.pen || event.touch)
+            .then(|| crate::input::pen_sample(event.pointer))
+            .flatten();
+        let (pressure, tilt, eraser, barrel, time_ms, history) = if let Some(sample) = sample {
+            let history = if matches!(kind, PointerKind::Cancel | PointerKind::Leave)
+                || sample.merged.is_empty()
+            {
+                Vec::new()
+            } else {
+                let to_root = view.upgrade().and_then(|v| v.to_root());
+                sample
+                    .merged
+                    .iter()
+                    .map(|m| {
+                        let (lx, ly) = to_root
+                            .as_ref()
+                            .and_then(|mat| mat.unproject(m.x, m.y))
+                            .unwrap_or((m.x, m.y));
+                        PointerHistorySample {
+                            x: lx,
+                            y: ly,
+                            pressure: m.pressure,
+                            tilt_x: m.tilt.0,
+                            tilt_y: m.tilt.1,
+                            time_ms: m.time * 1000.0,
+                        }
+                    })
+                    .collect()
+            };
+            (
+                sample.pressure,
+                sample.pen.then_some(sample.tilt),
+                sample.eraser,
+                sample.barrel,
+                Some(sample.time * 1000.0),
+                history,
+            )
+        } else {
+            (None, None, false, false, None, Vec::new())
+        };
         Pointer {
-            kind: match event.kind {
-                K::Down => PointerKind::Down,
-                K::Move => PointerKind::Move,
-                K::Up => PointerKind::Up,
-                K::Cancel => PointerKind::Cancel,
-                K::Leave => PointerKind::Leave,
-            },
+            kind,
             x: event.x,
             y: event.y,
             clicks: event.clicks,
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
             alt: event.modifiers.alt,
+            pointer_id: event.pointer,
+            is_pen: event.pen,
+            is_touch: event.touch,
+            pressure,
+            tilt,
+            eraser,
+            barrel,
+            time_ms,
+            history,
         }
     }
 }
@@ -378,15 +464,97 @@ impl ComponentContext {
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
     }
 
-    /// What the component draws changed: the window draws again (from any
-    /// thread).
+    /// What the component draws changed: only this component's hosted view
+    /// is invalidated (synchronously when called on the UI thread outside a
+    /// paint pass, or posted to the UI thread otherwise).
     pub fn redraw(&self) {
         let key = self.surface;
+        let id = self.id;
+        if self.ui.is_current() && try_invalidate_component(key, id, None) {
+            return;
+        }
         self.ui.invoke(move || {
-            if let Some(surface) = Surface::by_key(key) {
-                surface.invalidate();
-            }
+            invalidate_component(key, id, None);
         });
+    }
+
+    /// A sub-rectangle of what the component draws changed (`rect`, in the
+    /// component's point coordinates): only that region of this component's
+    /// view is invalidated (synchronously on the UI thread when safe, or
+    /// posted to the UI thread otherwise).
+    pub fn redraw_rect(&self, rect: Bounds<Points>) {
+        if !rect.origin.x.0.is_finite()
+            || !rect.origin.y.0.is_finite()
+            || !rect.size.width.0.is_finite()
+            || !rect.size.height.0.is_finite()
+            || rect.size.width.0 <= 0.0
+            || rect.size.height.0 <= 0.0
+        {
+            return;
+        }
+        let key = self.surface;
+        let id = self.id;
+        if self.ui.is_current() && try_invalidate_component(key, id, Some(rect)) {
+            return;
+        }
+        self.ui.invoke(move || {
+            invalidate_component(key, id, Some(rect));
+        });
+    }
+}
+
+/// True when `view` and all of its ancestors can have their `ViewState`
+/// borrowed without colliding with an active mutable borrow.
+fn view_tree_borrowable(view: &NshView) -> bool {
+    let mut current = Some(view.clone());
+    while let Some(node) = current {
+        if node.try_state().is_none() {
+            return false;
+        }
+        current = node.parent_view();
+    }
+    true
+}
+
+/// Attempts synchronous view/rect invalidation on the UI thread. Returns
+/// `false` if a paint pass or `ViewState` borrow is active and the caller
+/// must defer to `UiThread::invoke`.
+fn try_invalidate_component(key: u64, id: NodeId, rect: Option<Bounds<Points>>) -> bool {
+    let Some(surface) = Surface::by_key(key) else {
+        return true;
+    };
+    if surface.is_painting() || crate::app_window::any_painting(&surface) {
+        return false;
+    }
+    let Some(view) = surface.view(id) else {
+        return true;
+    };
+    if !view_tree_borrowable(&view) {
+        return false;
+    }
+    match rect {
+        Some(bounds) => view.changed_rect(bounds),
+        None => view.changed(),
+    }
+    true
+}
+
+/// Invalidates only the hosted component view (or `rect` within it) when
+/// running on the UI thread.
+fn invalidate_component(key: u64, id: NodeId, rect: Option<Bounds<Points>>) {
+    let Some(surface) = Surface::by_key(key) else {
+        return;
+    };
+    let Some(view) = surface.view(id) else {
+        return;
+    };
+    if !view_tree_borrowable(&view) {
+        surface.invalidate();
+        return;
+    }
+    match rect {
+        Some(bounds) => view.changed_rect(bounds),
+        None => view.changed(),
     }
 }
 
@@ -1001,9 +1169,13 @@ impl Hosted for ComponentItem {
             return false;
         };
         drop(slot);
-        let took = component.pointer(&Pointer::new(event));
+        let took = component.pointer(&Pointer::new(event, &self.view));
         *self.component.borrow_mut() = Some(component);
         took
+    }
+
+    fn clips_to_bounds(&self) -> bool {
+        self.window.get().is_none() && !self.composes.get()
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
@@ -1620,7 +1792,7 @@ mod tests {
         }
 
         fn pointer(&mut self, event: &Pointer) -> bool {
-            self.0.borrow_mut().push(*event);
+            self.0.borrow_mut().push(event.clone());
             event.kind != PointerKind::Down || event.x < 15.0
         }
 

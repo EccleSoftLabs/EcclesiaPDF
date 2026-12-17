@@ -44,3 +44,21 @@ unsafe extern "C" {
         err: *mut ex_error,
     ) -> ::core::ffi::c_int;
 }
+
+unsafe extern "C" {
+    /// Sets the thread-local effect-ink gradient stops and sparkle flag consumed by
+    /// `ex_ink_appearance` during the immediately following `ex_annot_create` or `ex_annot_update`
+    /// on the current thread.
+    ///
+    /// # Safety
+    ///
+    /// When `stop_count >= 2`, `stop_positions` must be valid for `stop_count` `f32` reads and
+    /// `stop_rgb` must be valid for `stop_count * 3` `f32` reads. Passing null pointers with
+    /// `stop_count == 0` clears the thread-local effect state.
+    pub fn ex_set_ink_effect_for_write(
+        stop_positions: *const f32,
+        stop_rgb: *const f32,
+        stop_count: ::core::ffi::c_int,
+        sparkles: ::core::ffi::c_int,
+    );
+}

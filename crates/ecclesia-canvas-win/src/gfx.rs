@@ -5,27 +5,33 @@
 use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 
-use ecclesia_canvas::page::host::{TextAlign, TriangleDirection, WASH_OPACITY, Wash};
+use ecclesia_canvas::page::host::{
+    InkEffect, TextAlign, TriangleDirection, WASH_OPACITY, Wash, WetInkSpan,
+};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
-    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+    D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext,
+    ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle1,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Error, HSTRING, Interface, Result};
@@ -136,14 +142,20 @@ unsafe fn set_wash(dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, wash: 
     }
 }
 
-/// Fills `dest` with `rgb`.
-pub(crate) fn fill(dc: &ID2D1DeviceContext, dest: &D2D_RECT_F, rgb: u32) -> Result<()> {
-    // SAFETY: called inside NSH's active Direct2D draw pass; brush and `dest` live for the calls.
+/// Fills `dest` with `rgb`, reusing `brush`.
+pub(crate) fn fill(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    dest: &D2D_RECT_F,
+    rgb: u32,
+) {
+    let c = color(rgb);
+    // SAFETY: called inside NSH's active Direct2D draw pass; `brush` belongs to `dc` and `dest` lives for the call.
     unsafe {
-        let brush = dc.CreateSolidColorBrush(&color(rgb), None)?;
-        dc.FillRectangle(dest, &brush);
+        brush.SetColor(&c);
+        brush.SetOpacity(1.0);
+        dc.FillRectangle(dest, brush);
     }
-    Ok(())
 }
 
 /// Draws `bitmap` stretched into `dest` at `opacity`.
@@ -166,10 +178,11 @@ pub(crate) fn draw_bitmap(
     }
 }
 
-/// Fills `quads` (corners in pixels, in order around each) with `rgb` as a highlighter wash.
+/// Fills `quads` (corners in pixels, in order around each) with `rgb` as a highlighter wash, reusing `brush`.
 pub(crate) fn highlight(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     quads: &[[(f32, f32); 4]],
     rgb: u32,
     wash: Wash,
@@ -178,6 +191,7 @@ pub(crate) fn highlight(
         return Ok(());
     }
     let at = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    let c = color(rgb);
     // SAFETY: called inside NSH's active Direct2D draw pass; geometry, sink, and brush live for the calls.
     unsafe {
         let geometry = factory.CreatePathGeometry()?;
@@ -188,39 +202,45 @@ pub(crate) fn highlight(
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         }
         sink.Close()?;
-        let brush = dc.CreateSolidColorBrush(&color(rgb), None)?;
+        brush.SetColor(&c);
+        brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        set_wash(dc, &brush, wash);
-        dc.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
+        set_wash(dc, brush, wash);
+        dc.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
+        brush.SetOpacity(1.0);
         dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
     Ok(())
 }
 
-/// Fills `dest` with corners rounded by `radius` pixels, laid as `wash` says (the reading ruler's band).
+/// Fills `dest` with corners rounded by `radius` pixels, laid as `wash` says (the reading ruler's band),
+/// reusing `brush`.
 pub(crate) fn band(
     dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
     dest: &D2D_RECT_F,
     radius: f32,
     rgb: u32,
     wash: Wash,
-) -> Result<()> {
+) {
     let rounded = D2D1_ROUNDED_RECT {
         rect: *dest,
         radiusX: radius,
         radiusY: radius,
     };
+    let c = color(rgb);
     // SAFETY: called inside NSH's active Direct2D draw pass; brush and `rounded` live for the calls.
     unsafe {
-        let brush = dc.CreateSolidColorBrush(&color(rgb), None)?;
+        brush.SetColor(&c);
+        brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        set_wash(dc, &brush, wash);
-        dc.FillRoundedRectangle(&rounded, &brush);
+        set_wash(dc, brush, wash);
+        dc.FillRoundedRectangle(&rounded, brush);
+        brush.SetOpacity(1.0);
         dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
-    Ok(())
 }
 
 /// Computes the three triangle vertices inside `dest` pointing in `direction`.
@@ -254,10 +274,12 @@ pub(crate) fn rounded_triangle_vertices(
     }
 }
 
-/// Fills an antialiased triangle with softly rounded corners inside `dest`, pointing in `direction`.
+/// Fills an antialiased triangle with softly rounded corners inside `dest`, pointing in `direction`,
+/// reusing `brush`.
 pub(crate) fn rounded_triangle(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     dest: &D2D_RECT_F,
     direction: TriangleDirection,
     corner_radius: f32,
@@ -298,6 +320,7 @@ pub(crate) fn rounded_triangle(
         (offset_toward(curr, prev), curr, offset_toward(curr, next))
     });
     let at = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    let c = color(rgb);
     // SAFETY: called inside NSH's active Direct2D draw pass; geometry, sink, and brush live for the calls.
     unsafe {
         let geometry = factory.CreatePathGeometry()?;
@@ -314,9 +337,10 @@ pub(crate) fn rounded_triangle(
         }
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
-        let brush = dc.CreateSolidColorBrush(&color(rgb), None)?;
+        brush.SetColor(&c);
+        brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc.FillGeometry(&geometry, &brush, None::<&ID2D1Brush>);
+        dc.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
     Ok(())
@@ -338,40 +362,16 @@ fn dwrite_factory() -> Result<IDWriteFactory> {
     })
 }
 
-/// Draws single-line antialiased text inside `dest` at `font_size` device pixels in `(rgb, alpha)`.
-pub(crate) fn draw_text(
-    dc: &ID2D1DeviceContext,
-    dest: &D2D_RECT_F,
-    text: &str,
-    font_size: f32,
-    rgb: u32,
-    alpha: f32,
-    align: TextAlign,
-) -> Result<()> {
-    let width = dest.right - dest.left;
-    let height = dest.bottom - dest.top;
-    if text.is_empty()
-        || !(width > 0.0
-            && height > 0.0
-            && font_size > 0.0
-            && width.is_finite()
-            && height.is_finite()
-            && font_size.is_finite())
-    {
-        return Ok(());
-    }
+/// Creates a reusable DirectWrite text format configured for single-line overlay text at
+/// `font_size` pixels with horizontal `align`.
+pub(crate) fn create_text_format(font_size: f32, align: TextAlign) -> Result<IDWriteTextFormat> {
     let factory = dwrite_factory()?;
-    let units: Vec<u16> = text.encode_utf16().collect();
     let alignment = match align {
         TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
         TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
         TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
     };
-    let ink = D2D1_COLOR_F {
-        a: alpha.clamp(0.0, 1.0),
-        ..color(rgb)
-    };
-    // SAFETY: called inside NSH's active Direct2D draw pass; format, brush, and UTF-16 slice live for the call.
+    // SAFETY: DirectWrite COM factory call with valid constant parameters.
     unsafe {
         let format = factory.CreateTextFormat(
             &HSTRING::from("Segoe UI"),
@@ -385,48 +385,71 @@ pub(crate) fn draw_text(
         format.SetTextAlignment(alignment)?;
         format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        let brush = dc.CreateSolidColorBrush(&ink, None)?;
+        Ok(format)
+    }
+}
+
+/// Draws single-line antialiased text inside `dest` using a cached `format` and reusable `brush`.
+pub(crate) fn draw_text(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    format: &IDWriteTextFormat,
+    dest: &D2D_RECT_F,
+    text: &str,
+    rgb: u32,
+    alpha: f32,
+) {
+    let width = dest.right - dest.left;
+    let height = dest.bottom - dest.top;
+    if text.is_empty() || !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite())
+    {
+        return;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let ink = D2D1_COLOR_F {
+        a: alpha.clamp(0.0, 1.0),
+        ..color(rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; format, brush, and UTF-16 slice live for the call.
+    unsafe {
+        brush.SetColor(&ink);
+        brush.SetOpacity(1.0);
         dc.DrawText(
             &units,
-            &format,
+            format,
             dest,
-            &brush,
+            brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     }
-    Ok(())
 }
 
-/// Lays `rgb` at `alpha` (0 to 1) over all of `screen` except `hole` (corners rounded by `radius`).
+/// Lays `rgb` at `alpha` (0 to 1) over all of `screen` except `hole`, reusing `brush`.
 pub(crate) fn dim_outside(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
     screen: &D2D_RECT_F,
-    hole: &D2D_RECT_F,
-    radius: f32,
+    hole: &D2D1_ROUNDED_RECT,
     rgb: u32,
     alpha: f32,
 ) -> Result<()> {
-    let rounded = D2D1_ROUNDED_RECT {
-        rect: *hole,
-        radiusX: radius,
-        radiusY: radius,
+    let shade = D2D1_COLOR_F {
+        a: alpha.clamp(0.0, 1.0),
+        ..color(rgb)
     };
     // SAFETY: called inside NSH's active Direct2D draw pass; geometries, group, and brush live for the calls.
     unsafe {
         let outer: ID2D1Geometry = factory.CreateRectangleGeometry(screen)?.cast()?;
-        let inner: ID2D1Geometry = factory.CreateRoundedRectangleGeometry(&rounded)?.cast()?;
+        let inner: ID2D1Geometry = factory.CreateRoundedRectangleGeometry(hole)?.cast()?;
         // Alternate filling leaves the inner rounded hole clear inside the outer screen rect.
         let group =
             factory.CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(outer), Some(inner)])?;
-        let shade = D2D1_COLOR_F {
-            a: alpha.clamp(0.0, 1.0),
-            ..color(rgb)
-        };
-        let brush = dc.CreateSolidColorBrush(&shade, None)?;
+        brush.SetColor(&shade);
+        brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc.FillGeometry(&group, &brush, None::<&ID2D1Brush>);
+        dc.FillGeometry(&group, brush, None::<&ID2D1Brush>);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
     Ok(())
@@ -537,12 +560,472 @@ pub(crate) fn polyline_alpha(
     Ok(())
 }
 
-/// Draws a smooth freehand ink stroke through `points` (`x, y, width` in pixels) in `rgb` at
-/// `alpha` opacity (`0.0..=1.0`), using midpoint quadratic Bézier curves with round caps and joins.
+/// Pre-built GPU geometry for a smooth stroke so committed strokes never re-tessellate per frame
+/// and variable-width translucent strokes (such as Pencil) have zero double-darkened overlap.
+#[derive(Debug)]
+pub(crate) struct CachedStroke {
+    kind: StrokeGeomKind,
+    bounds: (f32, f32, f32, f32),
+    sparkles: Vec<(f32, f32, f32)>,
+}
+
+#[derive(Debug)]
+enum StrokeGeomKind {
+    Dot {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+    },
+    Stroked {
+        geometry: ID2D1PathGeometry,
+        width: f32,
+    },
+    FilledRibbon {
+        geometry: ID2D1PathGeometry,
+    },
+}
+
+/// Builds a reusable GPU [`CachedStroke`] from screen-space `(x, y, width)` samples.
 ///
-/// Uniform-width strokes render in a single GPU `ID2D1PathGeometry` call (zero polygonal corners
-/// and zero alpha double-darkening at vertices). Variable-width strokes (pressure/calligraphy/speed)
-/// subdivide each midpoint quadratic Bézier smoothly with interpolated widths.
+/// Uniform-width strokes become a single midpoint quadratic Bezier `ID2D1PathGeometry` stroked
+/// with `round`; variable-width strokes become a single closed ribbon `ID2D1PathGeometry` with
+/// semicircular endcaps and `D2D1_FILL_MODE_WINDING`.
+pub(crate) fn build_cached_stroke(
+    factory: &ID2D1Factory1,
+    points: &[(f32, f32, f32)],
+    effect: InkEffect,
+) -> Result<Option<CachedStroke>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y, w) in points {
+        let half = (w * 0.5).max(0.25);
+        min_x = min_x.min(x - half);
+        min_y = min_y.min(y - half);
+        max_x = max_x.max(x + half);
+        max_y = max_y.max(y + half);
+    }
+    let bounds = (min_x, min_y, max_x, max_y);
+    let with_sparkles = effect.has_sparkles();
+    let sparkles = if with_sparkles {
+        collect_sparkles(points)
+    } else {
+        Vec::new()
+    };
+
+    if points.len() == 1 {
+        let (cx, cy, w) = points[0];
+        return Ok(Some(CachedStroke {
+            kind: StrokeGeomKind::Dot {
+                cx,
+                cy,
+                radius: (w * 0.5).max(0.5),
+            },
+            bounds,
+            sparkles,
+        }));
+    }
+
+    let first_w = points[0].2;
+    let uniform_width = points.iter().all(|p| (p.2 - first_w).abs() <= 0.25);
+    if uniform_width {
+        // SAFETY: creating a Direct2D path geometry on the live factory.
+        let geometry = unsafe {
+            let geometry = factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(at(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            if points.len() == 2 {
+                sink.AddLine(at(points[1].0, points[1].1));
+            } else {
+                let first_mid = (
+                    (points[0].0 + points[1].0) * 0.5,
+                    (points[0].1 + points[1].1) * 0.5,
+                );
+                sink.AddLine(at(first_mid.0, first_mid.1));
+                for i in 1..points.len() - 1 {
+                    let ctrl = points[i];
+                    let next = points[i + 1];
+                    let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
+                    let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: at(ctrl.0, ctrl.1),
+                        point2: at(mid.0, mid.1),
+                    };
+                    sink.AddQuadraticBezier(&seg);
+                }
+                let last = points[points.len() - 1];
+                sink.AddLine(at(last.0, last.1));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            geometry
+        };
+        return Ok(Some(CachedStroke {
+            kind: StrokeGeomKind::Stroked {
+                geometry: geometry.into(),
+                width: first_w.max(0.5),
+            },
+            bounds,
+            sparkles,
+        }));
+    }
+
+    // Variable-width stroke: sample midpoint quadratic Beziers and build a single filled ribbon
+    // outline with semicircular endcaps so translucent strokes have zero cap-overlap darkening.
+    let mut raw_samples: Vec<(f32, f32, f32)> = Vec::with_capacity(points.len() * 3);
+    let push_sample = |out: &mut Vec<(f32, f32, f32)>, x: f32, y: f32, w: f32| {
+        let half = (w * 0.5).max(0.25);
+        if let Some(last) = out.last_mut()
+            && (x - last.0).hypot(y - last.1) < 0.15
+        {
+            last.2 = last.2.max(half);
+            return;
+        }
+        out.push((x, y, half));
+    };
+
+    push_sample(&mut raw_samples, points[0].0, points[0].1, points[0].2);
+    if points.len() == 2 {
+        push_sample(&mut raw_samples, points[1].0, points[1].1, points[1].2);
+    } else {
+        let mut prev = (
+            (points[0].0 + points[1].0) * 0.5,
+            (points[0].1 + points[1].1) * 0.5,
+        );
+        let mut prev_w = (points[0].2 + points[1].2) * 0.5;
+        push_sample(&mut raw_samples, prev.0, prev.1, prev_w);
+        for i in 1..points.len() - 1 {
+            let ctrl = (points[i].0, points[i].1);
+            let next = points[i + 1];
+            let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
+            let mid_w = (points[i].2 + next.2) * 0.5;
+            let chord = (mid.0 - prev.0).hypot(mid.1 - prev.1);
+            let steps: usize = if chord > 8.0 {
+                4
+            } else if chord > 2.5 {
+                2
+            } else {
+                1
+            };
+            for step in 1..=steps {
+                let t = step as f32 / steps as f32;
+                let pos = quad_bezier(prev, ctrl, mid, t);
+                let w = prev_w + (mid_w - prev_w) * t;
+                push_sample(&mut raw_samples, pos.0, pos.1, w);
+            }
+            prev = mid;
+            prev_w = mid_w;
+        }
+        let last = points[points.len() - 1];
+        push_sample(&mut raw_samples, last.0, last.1, last.2);
+    }
+
+    if raw_samples.len() < 2 {
+        let (cx, cy, radius) = raw_samples[0];
+        return Ok(Some(CachedStroke {
+            kind: StrokeGeomKind::Dot {
+                cx,
+                cy,
+                radius: radius.max(0.5),
+            },
+            bounds,
+            sparkles,
+        }));
+    }
+
+    let n = raw_samples.len();
+    let mut left: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut right: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut tangents: Vec<(f32, f32)> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let (tx, ty) = if i == 0 {
+            unit_dir(raw_samples[0], raw_samples[1])
+        } else if i + 1 == n {
+            unit_dir(raw_samples[n - 2], raw_samples[n - 1])
+        } else {
+            let d0 = unit_dir(raw_samples[i - 1], raw_samples[i]);
+            let d1 = unit_dir(raw_samples[i], raw_samples[i + 1]);
+            let sx = d0.0 + d1.0;
+            let sy = d0.1 + d1.1;
+            let len = sx.hypot(sy);
+            if len > 1e-4 { (sx / len, sy / len) } else { d1 }
+        };
+        tangents.push((tx, ty));
+        let (px, py, r) = raw_samples[i];
+        let (lx, ly) = (-ty, tx);
+        left.push((px + lx * r, py + ly * r));
+        right.push((px - lx * r, py - ly * r));
+    }
+
+    const CAP_STEPS: usize = 6;
+    // SAFETY: building a closed ribbon `ID2D1PathGeometry` on the live Direct2D factory.
+    let geometry = unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+        sink.BeginFigure(at(left[0].0, left[0].1), D2D1_FIGURE_BEGIN_FILLED);
+        for &(lx, ly) in &left[1..] {
+            sink.AddLine(at(lx, ly));
+        }
+        // Semicircular endcap around the last sample.
+        let (ex, ey, er) = raw_samples[n - 1];
+        let (efx, efy) = tangents[n - 1];
+        let (elx, ely) = (-efy, efx);
+        for s in 1..CAP_STEPS {
+            let theta = std::f32::consts::PI * (s as f32 / CAP_STEPS as f32);
+            let (sin_t, cos_t) = theta.sin_cos();
+            let cx = ex + er * (cos_t * elx + sin_t * efx);
+            let cy = ey + er * (cos_t * ely + sin_t * efy);
+            sink.AddLine(at(cx, cy));
+        }
+        for &(rx, ry) in right.iter().rev() {
+            sink.AddLine(at(rx, ry));
+        }
+        // Semicircular start cap around the first sample.
+        let (sx, sy, sr) = raw_samples[0];
+        let (sfx, sfy) = tangents[0];
+        let (srx, sry) = (sfy, -sfx);
+        for s in 1..CAP_STEPS {
+            let theta = std::f32::consts::PI * (s as f32 / CAP_STEPS as f32);
+            let (sin_t, cos_t) = theta.sin_cos();
+            let cx = sx + sr * (cos_t * srx - sin_t * sfx);
+            let cy = sy + sr * (cos_t * sry - sin_t * sfy);
+            sink.AddLine(at(cx, cy));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        geometry
+    };
+    Ok(Some(CachedStroke {
+        kind: StrokeGeomKind::FilledRibbon {
+            geometry: geometry.into(),
+        },
+        bounds,
+        sparkles,
+    }))
+}
+
+/// Unit direction vector from sample `a` to sample `b`, defaulting to `(1.0, 0.0)`.
+#[inline]
+fn unit_dir(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len > 1e-4 {
+        (dx / len, dy / len)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+/// Samples subtle deterministic starlight sparkle dots `(x, y, radius)` along `points`.
+fn collect_sparkles(points: &[(f32, f32, f32)]) -> Vec<(f32, f32, f32)> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let mut sparkles = Vec::new();
+    let mut accum = 0.0_f32;
+    let mut next_spacing = 20.0_f32;
+    for i in 1..points.len() {
+        let a = points[i - 1];
+        let b = points[i];
+        let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+        accum += seg_len;
+        if accum < next_spacing {
+            continue;
+        }
+        accum = 0.0;
+        let width = ((a.2 + b.2) * 0.5).max(1.5);
+        let hash = (i as u32)
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(((b.0 * 3.0) as i32 as u32).wrapping_mul(0x85eb_ca6b))
+            .wrapping_add(((b.1 * 3.0) as i32 as u32).wrapping_mul(0xc2b2_ae35));
+        let frac_offset = ((hash & 0xff) as f32 / 255.0 - 0.5) * 0.56;
+        let (dx, dy) = unit_dir(a, b);
+        let (nx, ny) = (-dy, dx);
+        let sx = b.0 + nx * width * frac_offset;
+        let sy = b.1 + ny * width * frac_offset;
+        let radius = (width * 0.17).clamp(0.85, 2.5);
+        sparkles.push((sx, sy, radius));
+        next_spacing = (width * 2.8).max(22.0) + ((hash >> 8) & 0x0f) as f32;
+        if sparkles.len() >= 96 {
+            break;
+        }
+    }
+    sparkles
+}
+
+/// Renders a pre-built [`CachedStroke`] using either a solid color brush or a GPU linear gradient
+/// effect brush (with subtle starlight sparkles when `effect.has_sparkles()`).
+pub(crate) fn draw_cached_stroke(
+    dc: &ID2D1DeviceContext,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    cached: &CachedStroke,
+    rgb: u32,
+    alpha: f32,
+    effect: InkEffect,
+) -> Result<()> {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return Ok(());
+    }
+    if effect.is_effect() {
+        let gradient = create_effect_brush(dc, cached.bounds, alpha, effect)?;
+        let grad_brush: ID2D1Brush = gradient.cast()?;
+        // SAFETY: called inside NSH's active Direct2D draw pass with live GPU resources.
+        unsafe {
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            draw_stroke_kind(dc, round, &cached.kind, &grad_brush);
+            if effect.has_sparkles() && !cached.sparkles.is_empty() {
+                let glint_rgb = match effect {
+                    InkEffect::BrushedGold => 0xfffef2,
+                    InkEffect::SatinRoseGold => 0xfff5f8,
+                    _ => 0xf4f0ff,
+                };
+                let halo = D2D1_COLOR_F {
+                    a: (alpha * 0.32).clamp(0.0, 1.0),
+                    ..color(glint_rgb)
+                };
+                let core = D2D1_COLOR_F {
+                    a: (alpha * 0.88).clamp(0.0, 1.0),
+                    ..color(glint_rgb)
+                };
+                brush.SetOpacity(1.0);
+                for &(sx, sy, sr) in &cached.sparkles {
+                    brush.SetColor(&halo);
+                    let outer = D2D1_ELLIPSE {
+                        point: Vector2 { X: sx, Y: sy },
+                        radiusX: sr * 1.9,
+                        radiusY: sr * 1.9,
+                    };
+                    dc.FillEllipse(&outer, brush);
+                    brush.SetColor(&core);
+                    let inner = D2D1_ELLIPSE {
+                        point: Vector2 { X: sx, Y: sy },
+                        radiusX: sr,
+                        radiusY: sr,
+                    };
+                    dc.FillEllipse(&inner, brush);
+                }
+            }
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    } else {
+        let rgba = D2D1_COLOR_F {
+            a: alpha,
+            ..color(rgb)
+        };
+        let solid_brush: ID2D1Brush = brush.cast()?;
+        // SAFETY: called inside NSH's active Direct2D draw pass with live GPU resources.
+        unsafe {
+            brush.SetColor(&rgba);
+            brush.SetOpacity(1.0);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            draw_stroke_kind(dc, round, &cached.kind, &solid_brush);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    }
+    Ok(())
+}
+
+/// Issues a single GPU draw call for `kind` using `brush`.
+///
+/// # Safety
+///
+/// Must be called inside an active Direct2D draw pass on `dc` with a brush owned by `dc`.
+unsafe fn draw_stroke_kind(
+    dc: &ID2D1DeviceContext,
+    round: &ID2D1StrokeStyle1,
+    kind: &StrokeGeomKind,
+    brush: &ID2D1Brush,
+) {
+    // SAFETY: caller guarantees `dc` is inside an active draw pass and owns `brush`.
+    unsafe {
+        match kind {
+            StrokeGeomKind::Dot { cx, cy, radius } => {
+                let ellipse = D2D1_ELLIPSE {
+                    point: Vector2 { X: *cx, Y: *cy },
+                    radiusX: *radius,
+                    radiusY: *radius,
+                };
+                dc.FillEllipse(&ellipse, brush);
+            }
+            StrokeGeomKind::Stroked { geometry, width } => {
+                dc.DrawGeometry(geometry, brush, *width, round);
+            }
+            StrokeGeomKind::FilledRibbon { geometry } => {
+                dc.FillGeometry(geometry, brush, None::<&ID2D1Brush>);
+            }
+        }
+    }
+}
+
+/// Builds a GPU linear gradient brush spanning the stroke bounding box diagonal `(min_x, min_y)`
+/// to `(max_x, max_y)` using `effect`'s color stops and `alpha` opacity.
+fn create_effect_brush(
+    dc: &ID2D1DeviceContext,
+    bounds: (f32, f32, f32, f32),
+    alpha: f32,
+    effect: InkEffect,
+) -> Result<ID2D1LinearGradientBrush> {
+    let raw_stops = effect.gradient_stops();
+    let stops: Vec<D2D1_GRADIENT_STOP> = if raw_stops.len() >= 2 {
+        raw_stops
+            .iter()
+            .map(|&(pos, rgb)| D2D1_GRADIENT_STOP {
+                position: pos.clamp(0.0, 1.0),
+                color: color(rgb),
+            })
+            .collect()
+    } else {
+        let base = color(effect.primary_color());
+        vec![
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: base,
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: base,
+            },
+        ]
+    };
+    let (min_x, min_y, mut max_x, mut max_y) = bounds;
+    if (max_x - min_x).hypot(max_y - min_y) < 1.0 {
+        max_x = min_x + 24.0;
+        max_y = min_y + 24.0;
+    }
+    let linear_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { X: min_x, Y: min_y },
+        endPoint: Vector2 { X: max_x, Y: max_y },
+    };
+    let brush_props = D2D1_BRUSH_PROPERTIES {
+        opacity: alpha.clamp(0.0, 1.0),
+        transform: Matrix3x2::identity(),
+    };
+    // SAFETY: creating Direct2D gradient stop collection and linear gradient brush on live `dc`.
+    unsafe {
+        let collection = dc.CreateGradientStopCollection(
+            &stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        )?;
+        dc.CreateLinearGradientBrush(&linear_props, Some(&brush_props), &collection)
+    }
+}
+
+/// Draws a smooth freehand ink stroke through `points` (`x, y, width` in pixels) in `rgb` at
+/// `alpha` opacity (`0.0..=1.0`), using midpoint quadratic Bezier curves for uniform strokes and
+/// a single filled ribbon polygon for variable-width strokes (zero cap-overlap darkening).
 pub(crate) fn smooth_polyline_alpha(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
@@ -556,127 +1039,173 @@ pub(crate) fn smooth_polyline_alpha(
     if points.is_empty() || alpha <= 0.0 {
         return Ok(());
     }
-    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
-    let rgba = D2D1_COLOR_F {
-        a: alpha,
-        ..color(rgb)
-    };
-    // SAFETY: called inside NSH's active Direct2D draw pass; brush, factory, and stroke style live for the calls.
+    // Fast path for 1-2 uniform points (such as the live predicted tip tail segment).
+    if points.len() <= 2 {
+        let uniform = points.len() == 1 || (points[0].2 - points[1].2).abs() <= 0.25;
+        if uniform {
+            return polyline_alpha(dc, factory, round, brush, points, rgb, alpha);
+        }
+    }
+    if let Some(cached) = build_cached_stroke(factory, points, InkEffect::Solid)? {
+        draw_cached_stroke(dc, round, brush, &cached, rgb, alpha, InkEffect::Solid)?;
+    }
+    Ok(())
+}
+
+/// Color, opacity, and Atelier effect finish for a GPU ink stroke.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StrokePaint {
+    pub(crate) rgb: u32,
+    pub(crate) alpha: f32,
+    pub(crate) effect: InkEffect,
+}
+
+/// Draws a smooth freehand ink stroke styled with GPU gradient/metallic `paint.effect` (and
+/// starlight sparkles when `paint.effect.has_sparkles()`) at `paint.alpha` opacity (`0.0..=1.0`).
+pub(crate) fn smooth_polyline_effect(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    points: &[(f32, f32, f32)],
+    paint: StrokePaint,
+) -> Result<()> {
+    if !paint.effect.is_effect() {
+        return smooth_polyline_alpha(dc, factory, round, brush, points, paint.rgb, paint.alpha);
+    }
+    let alpha = paint.alpha.clamp(0.0, 1.0);
+    if points.is_empty() || alpha <= 0.0 {
+        return Ok(());
+    }
+    if let Some(cached) = build_cached_stroke(factory, points, paint.effect)? {
+        draw_cached_stroke(dc, round, brush, &cached, paint.rgb, alpha, paint.effect)?;
+    }
+    Ok(())
+}
+
+/// Creates a dedicated offscreen [`ID2D1DeviceContext`] and reusable solid brush on the same
+/// `ID2D1Device` as `dc`, allowing incremental wet-ink rendering while NSH's main `dc` is inside
+/// `BeginDraw..EndDraw`.
+pub(crate) fn create_wet_ink_dc(
+    dc: &ID2D1DeviceContext,
+) -> Result<(ID2D1DeviceContext, ID2D1SolidColorBrush)> {
+    // SAFETY: creating a secondary Direct2D device context on the same live device.
     unsafe {
-        brush.SetColor(&rgba);
-        brush.SetOpacity(1.0);
-        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        match points {
-            [] => {}
-            [only] => {
-                let r = (only.2 * 0.5).max(0.5);
-                let ellipse = D2D1_ELLIPSE {
-                    point: at(only.0, only.1),
-                    radiusX: r,
-                    radiusY: r,
+        let device = dc.GetDevice()?;
+        let wet_dc = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        wet_dc.SetDpi(96.0, 96.0);
+        let wet_brush = wet_dc.CreateSolidColorBrush(&color(0), None)?;
+        Ok((wet_dc, wet_brush))
+    }
+}
+
+/// Allocates a transparent premultiplied-BGRA offscreen target bitmap for incremental wet ink.
+pub(crate) fn create_wet_ink_bitmap(
+    wet_dc: &ID2D1DeviceContext,
+    width: u32,
+    height: u32,
+) -> Result<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+    // SAFETY: allocating a GPU-only Direct2D target bitmap of `width x height` pixels.
+    unsafe { wet_dc.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props) }
+}
+
+/// Clears `bitmap` to fully transparent `(0, 0, 0, 0)` on `wet_dc` and unbinds it as target.
+pub(crate) fn clear_wet_ink_bitmap(
+    wet_dc: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+) -> Result<()> {
+    let transparent = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    // SAFETY: offscreen `wet_dc` is exclusively owned by `WinHost` and unbound immediately after `EndDraw`.
+    unsafe {
+        wet_dc.SetTarget(bitmap);
+        wet_dc.BeginDraw();
+        wet_dc.Clear(Some(&transparent));
+        let res = wet_dc.EndDraw(None, None);
+        wet_dc.SetTarget(None);
+        res
+    }
+}
+
+/// Appends only the newly finalized `spans` onto `bitmap` at full opacity (`alpha = 1.0`) in O(1)
+/// per pointer move; final stroke translucency is applied once when compositing `bitmap`.
+pub(crate) fn append_wet_ink_spans(
+    wet_dc: &ID2D1DeviceContext,
+    wet_brush: &ID2D1SolidColorBrush,
+    round: &ID2D1StrokeStyle1,
+    bitmap: &ID2D1Bitmap1,
+    spans: &[WetInkSpan],
+    rgb: u32,
+) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let opaque = color(rgb);
+    // SAFETY: offscreen `wet_dc` is exclusively owned by `WinHost`; `SetTarget(None)` always runs before returning.
+    unsafe {
+        wet_dc.SetTarget(bitmap);
+        wet_dc.BeginDraw();
+        wet_dc.SetTransform(&Matrix3x2::identity());
+        wet_dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        wet_dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        wet_brush.SetColor(&opaque);
+        wet_brush.SetOpacity(1.0);
+        for span in spans {
+            let (s, e) = (span.start, span.end);
+            if let Some(ctrl) = span.ctrl {
+                let chord = (e.0 - s.0).hypot(e.1 - s.1);
+                let steps: usize = if chord > 6.0 {
+                    4
+                } else if chord > 2.0 {
+                    2
+                } else {
+                    1
                 };
-                dc.FillEllipse(&ellipse, brush);
-            }
-            [a, b] => {
-                dc.DrawLine(
-                    at(a.0, a.1),
-                    at(b.0, b.1),
-                    brush,
-                    ((a.2 + b.2) * 0.5).max(0.5),
+                let mut seg_start = (s.0, s.1);
+                let mut seg_w0 = s.2;
+                for step in 1..=steps {
+                    let t = step as f32 / steps as f32;
+                    let seg_end = quad_bezier((s.0, s.1), ctrl, (e.0, e.1), t);
+                    let seg_w1 = s.2 + (e.2 - s.2) * t;
+                    wet_dc.DrawLine(
+                        at(seg_start.0, seg_start.1),
+                        at(seg_end.0, seg_end.1),
+                        wet_brush,
+                        ((seg_w0 + seg_w1) * 0.5).max(0.5),
+                        round,
+                    );
+                    seg_start = seg_end;
+                    seg_w0 = seg_w1;
+                }
+            } else {
+                wet_dc.DrawLine(
+                    at(s.0, s.1),
+                    at(e.0, e.1),
+                    wet_brush,
+                    ((s.2 + e.2) * 0.5).max(0.5),
                     round,
                 );
             }
-            _ => {
-                let first_w = points[0].2;
-                let uniform_width = points.iter().all(|p| (p.2 - first_w).abs() <= 0.25);
-                if uniform_width {
-                    let geometry = factory.CreatePathGeometry()?;
-                    let sink = geometry.Open()?;
-                    sink.BeginFigure(at(points[0].0, points[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
-                    let first_mid = (
-                        (points[0].0 + points[1].0) * 0.5,
-                        (points[0].1 + points[1].1) * 0.5,
-                    );
-                    sink.AddLine(at(first_mid.0, first_mid.1));
-                    for i in 1..points.len() - 1 {
-                        let ctrl = points[i];
-                        let next = points[i + 1];
-                        let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
-                        let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
-                            point1: at(ctrl.0, ctrl.1),
-                            point2: at(mid.0, mid.1),
-                        };
-                        sink.AddQuadraticBezier(&seg);
-                    }
-                    let last = points[points.len() - 1];
-                    sink.AddLine(at(last.0, last.1));
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    dc.DrawGeometry(&geometry, brush, first_w.max(0.5), round);
-                } else {
-                    // Variable-width stroke: smooth midpoint quadratic Bézier spans with interpolated widths.
-                    let mut prev = (points[0].0, points[0].1);
-                    let mut prev_w = points[0].2;
-                    let first_mid = (
-                        (points[0].0 + points[1].0) * 0.5,
-                        (points[0].1 + points[1].1) * 0.5,
-                    );
-                    let first_mid_w = (points[0].2 + points[1].2) * 0.5;
-                    dc.DrawLine(
-                        at(prev.0, prev.1),
-                        at(first_mid.0, first_mid.1),
-                        brush,
-                        ((prev_w + first_mid_w) * 0.5).max(0.5),
-                        round,
-                    );
-                    prev = first_mid;
-                    prev_w = first_mid_w;
-                    for i in 1..points.len() - 1 {
-                        let ctrl = (points[i].0, points[i].1);
-                        let next = points[i + 1];
-                        let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
-                        let mid_w = (points[i].2 + next.2) * 0.5;
-                        let chord = (mid.0 - prev.0).hypot(mid.1 - prev.1);
-                        let steps: usize = if chord > 6.0 {
-                            4
-                        } else if chord > 2.0 {
-                            2
-                        } else {
-                            1
-                        };
-                        let mut seg_start = prev;
-                        let mut seg_w0 = prev_w;
-                        for step in 1..=steps {
-                            let t = step as f32 / steps as f32;
-                            let seg_end = quad_bezier(prev, ctrl, mid, t);
-                            let seg_w1 = prev_w + (mid_w - prev_w) * t;
-                            dc.DrawLine(
-                                at(seg_start.0, seg_start.1),
-                                at(seg_end.0, seg_end.1),
-                                brush,
-                                ((seg_w0 + seg_w1) * 0.5).max(0.5),
-                                round,
-                            );
-                            seg_start = seg_end;
-                            seg_w0 = seg_w1;
-                        }
-                        prev = mid;
-                        prev_w = mid_w;
-                    }
-                    let last = points[points.len() - 1];
-                    dc.DrawLine(
-                        at(prev.0, prev.1),
-                        at(last.0, last.1),
-                        brush,
-                        ((prev_w + last.2) * 0.5).max(0.5),
-                        round,
-                    );
-                }
-            }
         }
-        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        let res = wet_dc.EndDraw(None, None);
+        wet_dc.SetTarget(None);
+        res
     }
-    Ok(())
 }
 
 /// Pushes an antialiased circular geometric clip layer centered at `(cx, cy)` with `radius` pixels.
@@ -915,7 +1444,10 @@ mod tests {
                     right: canvas_w as f32,
                     bottom: canvas_h as f32,
                 };
-                fill(&dc, &full, canvas_bg).expect("fill canvas background");
+                let brush = dc
+                    .CreateSolidColorBrush(&color(0), None)
+                    .expect("test brush");
+                fill(&dc, &brush, &full, canvas_bg);
                 let tile = bitmap(&dc, pw, ph, &bgra).expect("upload bitmap inside draw");
                 let dest = D2D_RECT_F {
                     left: 20.0,
@@ -1070,6 +1602,11 @@ mod tests {
             bottom: h,
         };
 
+        // SAFETY: creating reusable solid color brush for the test device context.
+        let brush = unsafe {
+            dc.CreateSolidColorBrush(&color(0), None)
+                .expect("test brush")
+        };
         for direction in [
             TriangleDirection::Up,
             TriangleDirection::Down,
@@ -1081,9 +1618,9 @@ mod tests {
                 dc.BeginDraw();
                 let clear = color(bg_rgb);
                 dc.Clear(Some(&clear));
-                rounded_triangle(&dc, &factory, &empty, direction, 2.0, tri_rgb)
+                rounded_triangle(&dc, &factory, &brush, &empty, direction, 2.0, tri_rgb)
                     .expect("empty rounded_triangle");
-                rounded_triangle(&dc, &factory, &dest, direction, 2.5, tri_rgb)
+                rounded_triangle(&dc, &factory, &brush, &dest, direction, 2.5, tri_rgb)
                     .expect("rounded_triangle");
                 dc.EndDraw(None, None).expect("EndDraw");
             }
@@ -1152,10 +1689,26 @@ mod tests {
         // SAFETY: creating offscreen D2D1 bitmaps on our test device context.
         let (target, read) = unsafe {
             let t = dc
-                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &target_props,
+                )
                 .expect("target bitmap");
             let r = dc
-                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &read_props)
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &read_props,
+                )
                 .expect("readback bitmap");
             dc.SetTarget(&t);
             (t, r)
@@ -1166,13 +1719,16 @@ mod tests {
             right: 120.0,
             bottom: 34.0,
         };
+        let format = create_text_format(14.0, TextAlign::Right).expect("text format");
         // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
         unsafe {
+            let brush = dc
+                .CreateSolidColorBrush(&color(0), None)
+                .expect("test brush");
             dc.BeginDraw();
             let clear = color(0xff_ffff);
             dc.Clear(Some(&clear));
-            draw_text(&dc, &dest, "18/320", 14.0, 0x27_272A, 0.85, TextAlign::Right)
-                .expect("draw_text");
+            draw_text(&dc, &brush, &format, &dest, "18/320", 0x27272a, 0.85);
             dc.EndDraw(None, None).expect("EndDraw");
         }
         let copy_rect = D2D_RECT_U {

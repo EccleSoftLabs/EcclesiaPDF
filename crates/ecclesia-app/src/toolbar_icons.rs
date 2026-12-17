@@ -13,7 +13,6 @@ use nsh_base::{TooltipElement, theme, tooltip};
 use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 
-use crate::commands::{COMMANDS, CommandId};
 use crate::settings::Live;
 
 /// `toolbar_icon_pack` in `settings.toml`: which of the 8 icon packs the toolbar uses (absent: Default).
@@ -242,11 +241,6 @@ pub(crate) const fn mode_icon_key(mode: Mode) -> &'static str {
         Mode::Present => "mode.present",
         Mode::Markdown => "mode.markdown",
     }
-}
-
-/// Canonical icon key for a command, if it is registered in `COMMANDS`.
-pub(crate) fn command_icon_key(id: CommandId) -> Option<&'static str> {
-    COMMANDS.iter().find(|cmd| cmd.id == id).map(|cmd| cmd.name)
 }
 
 /// Returns the lazily cached `data:image/svg+xml;base64,...` URI for `(pack, item_id)`.

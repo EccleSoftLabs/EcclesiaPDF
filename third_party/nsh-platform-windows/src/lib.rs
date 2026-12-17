@@ -98,8 +98,8 @@ pub use crate::{
     compose::Placement,
     image::AssetBase,
     native::{
-        ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
-        Wheel,
+        ComponentContext, ComponentFactory, Components, NativeComponent, Pointer,
+        PointerHistorySample, PointerKind, Wheel,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
     text::DWriteTextEngine,

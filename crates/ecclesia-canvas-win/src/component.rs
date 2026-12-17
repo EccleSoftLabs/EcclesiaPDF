@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ecclesia_canvas::page::host::PopoverWheel;
-use ecclesia_canvas::page::{ClickLimits, Cursor as CanvasCursor};
+use ecclesia_canvas::page::{ClickLimits, Cursor as CanvasCursor, PenSample, Tilt};
 use nsh_core::{Cursor as NshCursor, JsonValue};
 use nsh_platform_windows::{ComponentContext, NativeComponent, Pointer, PointerKind, Wheel};
 use windows::Win32::Graphics::Direct2D::{
@@ -30,7 +30,6 @@ const DEFAULT_PPP: f32 = 96.0 / 72.0;
 
 /// A page canvas rendered directly inside an NSH view's Direct2D pass.
 pub(crate) struct PageCanvas {
-    context: ComponentContext,
     canvas: RefCell<Canvas>,
     jobs_pending: Arc<AtomicBool>,
     scale: Cell<(f32, f32)>,
@@ -40,11 +39,11 @@ pub(crate) struct PageCanvas {
 impl PageCanvas {
     /// Creates a new page canvas component bound to NSH's `context`.
     pub(crate) fn new(context: ComponentContext) -> Self {
+        window_bridge::ensure_window_hooks();
         let jobs_pending = Arc::new(AtomicBool::new(false));
-        let host = WinHost::new(context.clone(), Arc::clone(&jobs_pending));
+        let host = WinHost::new(context, Arc::clone(&jobs_pending));
         let canvas = RefCell::new(Canvas::new(host, DEFAULT_PPP));
         Self {
-            context,
             canvas,
             jobs_pending,
             scale: Cell::new((1.0, 1.0)),
@@ -55,7 +54,6 @@ impl PageCanvas {
 
 impl NativeComponent for PageCanvas {
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
-        window_bridge::ensure_window_hooks();
         if !(size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0) {
             return;
         }
@@ -84,6 +82,7 @@ impl NativeComponent for PageCanvas {
         let Ok(mut canvas) = self.canvas.try_borrow_mut() else {
             return;
         };
+        canvas.host_mut().set_scale(scale_x, scale_y);
         let device_changed = canvas.host_mut().attach_dc(dc);
         let metrics = (phys_w_u32, phys_h_u32, ppp.to_bits());
         if device_changed || self.last_metrics.get() != metrics {
@@ -128,12 +127,10 @@ impl NativeComponent for PageCanvas {
             return;
         }
         self.canvas.borrow_mut().set_prop(name, value);
-        self.context.redraw();
     }
 
     fn command(&mut self, name: &str, args: &JsonValue) {
         self.canvas.borrow_mut().command(name, args);
-        self.context.redraw();
     }
 
     fn hit(&self, _x: f32, _y: f32, size: (f32, f32)) -> bool {
@@ -147,6 +144,69 @@ impl NativeComponent for PageCanvas {
         let px_x = px_xf.round() as i32;
         let px_y = px_yf.round() as i32;
         let mut canvas = self.canvas.borrow_mut();
+        if event.is_pen {
+            if let Some(time_ms) = event.time_ms {
+                if matches!(event.kind, PointerKind::Leave) {
+                    canvas.pen_gone(time_ms);
+                } else {
+                    canvas.pen_near(time_ms);
+                }
+            }
+            match event.kind {
+                PointerKind::Down => {
+                    canvas.pressed();
+                    canvas.pen_contact();
+                    if canvas.stop_pan() {
+                        return true;
+                    }
+                    let samples = pen_samples_from_event(event, sx, sy, true);
+                    if let Some((first, rest)) = samples.split_first()
+                        && canvas.pen_down(first)
+                    {
+                        if !rest.is_empty() {
+                            canvas.pen_moved(rest);
+                        }
+                        return true;
+                    }
+                    // Fall back to standard interaction when stylus touched outside a page or lasso is on.
+                    let _ = canvas.mouse_down_f32(px_xf, px_yf, tick_ms(), click_limits());
+                    return true;
+                }
+                PointerKind::Move => {
+                    if canvas.is_drawing(event.pointer_id) {
+                        let samples = pen_samples_from_event(event, sx, sy, true);
+                        canvas.pen_moved(&samples);
+                    } else {
+                        canvas.mouse_moved_f32(Some((px_xf, px_yf)));
+                    }
+                    return true;
+                }
+                PointerKind::Up => {
+                    if canvas.is_drawing(event.pointer_id) {
+                        if !event.history.is_empty() {
+                            let samples = pen_samples_from_event(event, sx, sy, true);
+                            canvas.pen_moved(&samples);
+                        }
+                        canvas.pen_up();
+                    } else {
+                        let _ = canvas.mouse_up_f32(px_xf, px_yf);
+                    }
+                    return true;
+                }
+                PointerKind::Cancel => {
+                    if canvas.is_drawing(event.pointer_id) {
+                        canvas.pen_up();
+                    }
+                    canvas.capture_lost();
+                    return true;
+                }
+                PointerKind::Leave => {
+                    canvas.mouse_moved_f32(None);
+                    return true;
+                }
+                _ => return true,
+            }
+        }
         match event.kind {
             PointerKind::Down => {
                 canvas.pressed();
@@ -222,6 +282,40 @@ impl NativeComponent for PageCanvas {
             CanvasCursor::ResizeNesw => NshCursor::NeswResize,
         })
     }
+}
+
+/// Builds chronological [`PenSample`] entries from all coalesced hardware history points followed
+/// by the current pointer event, scaled from logical DIPs to physical canvas pixels.
+fn pen_samples_from_event(event: &Pointer, sx: f32, sy: f32, contact: bool) -> Vec<PenSample> {
+    let mut samples = Vec::with_capacity(event.history.len() + 1);
+    for sample in &event.history {
+        samples.push(PenSample {
+            id: event.pointer_id,
+            x: sample.x * sx,
+            y: sample.y * sy,
+            pressure: sample.pressure,
+            tilt: Some(Tilt {
+                x: sample.tilt_x,
+                y: sample.tilt_y,
+            }),
+            time: Some(sample.time_ms),
+            contact,
+            eraser: event.eraser,
+            input: 0,
+        });
+    }
+    samples.push(PenSample {
+        id: event.pointer_id,
+        x: event.x * sx,
+        y: event.y * sy,
+        pressure: event.pressure,
+        tilt: event.tilt.map(|(x, y)| Tilt { x, y }),
+        time: event.time_ms,
+        contact,
+        eraser: event.eraser,
+        input: 0,
+    });
+    samples
 }
 
 /// System tick count in milliseconds, used for multi-click detection.

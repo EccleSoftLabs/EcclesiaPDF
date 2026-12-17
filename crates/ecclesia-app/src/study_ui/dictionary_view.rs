@@ -134,30 +134,15 @@ fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, Ad
 fn pos_badge_colors(pos: &str) -> (AdaptiveColor, AdaptiveColor) {
     let low = pos.trim().to_ascii_lowercase();
     if low.starts_with("noun") || low == "n" || low == "n." {
-        (
-            adaptive(0xDBEAFE, 0x1E3A8A),
-            adaptive(0x1D4ED8, 0xBFDBFE),
-        )
+        (adaptive(0xDBEAFE, 0x1E3A8A), adaptive(0x1D4ED8, 0xBFDBFE))
     } else if low.starts_with("verb") || low == "v" || low == "v." {
-        (
-            adaptive(0xF3E8FF, 0x4C1D95),
-            adaptive(0x7E22CE, 0xDDD6FE),
-        )
+        (adaptive(0xF3E8FF, 0x4C1D95), adaptive(0x7E22CE, 0xDDD6FE))
     } else if low.starts_with("adj") {
-        (
-            adaptive(0xFEF3C7, 0x78350F),
-            adaptive(0xB45309, 0xFDE68A),
-        )
+        (adaptive(0xFEF3C7, 0x78350F), adaptive(0xB45309, 0xFDE68A))
     } else if low.starts_with("adv") {
-        (
-            adaptive(0xCCFBF1, 0x134E4A),
-            adaptive(0x0F766E, 0x99F6E4),
-        )
+        (adaptive(0xCCFBF1, 0x134E4A), adaptive(0x0F766E, 0x99F6E4))
     } else {
-        (
-            adaptive(0xF1F5F9, 0x1E293B),
-            adaptive(0x475569, 0xCBD5E1),
-        )
+        (adaptive(0xF1F5F9, 0x1E293B), adaptive(0x475569, 0xCBD5E1))
     }
 }
 
@@ -241,11 +226,7 @@ impl InlineColorCtx {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-        let related = agg
-            .related
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
+        let related = agg.related.iter().map(|s| s.to_ascii_lowercase()).collect();
         let mastery = bookmarks
             .familiarity_entries()
             .map(|(k, v)| (k.to_owned(), v))
@@ -291,8 +272,317 @@ impl InlineColorCtx {
     }
 }
 
-/// Renders a definition or example sentence with clickable color-coded inline words when
-/// `color_coding` is enabled, or standard fluent text when disabled or very long.
+/// Structured display body extracted from an [`OfflineMeaning`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FormattedBody {
+    /// Cleanly unwrapped prose paragraphs (GCIDE, Webster, Century, Kaikki, WordNet, WMKeyboard).
+    Prose(Vec<String>),
+    /// Structured bilingual translation / gloss lines (FreeDict / StarDict bilingual packs).
+    Bilingual {
+        /// Deduplicated translation and gloss lines to display.
+        lines: Vec<String>,
+        /// Count of omitted trailing lines when a bilingual entry has very many sub-entries.
+        extra_count: usize,
+    },
+}
+
+/// Normalized, display-ready view of a single [`OfflineMeaning`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattedMeaning {
+    /// Resolved part of speech (from the pack metadata or hoisted from a standalone FreeDict POS line).
+    part_of_speech: String,
+    /// Optional compact inline IPA string (capped to 2 variants) extracted from bilingual packs.
+    inline_ipa: Option<String>,
+    /// Cleaned definition body ready for full-width rendering.
+    body: FormattedBody,
+    /// Optional unwrapped example sentence.
+    example: Option<String>,
+}
+
+impl FormattedMeaning {
+    /// Returns `true` when there is no definition text to display (e.g. thesaurus-only Moby rows).
+    fn is_empty(&self) -> bool {
+        match &self.body {
+            FormattedBody::Prose(p) => p.is_empty(),
+            FormattedBody::Bilingual { lines, .. } => lines.is_empty(),
+        }
+    }
+
+    /// Produces a single clean plain-text summary suitable for bookmarks, study cards, and Word Wise.
+    fn plain_summary(&self) -> String {
+        match &self.body {
+            FormattedBody::Prose(paragraphs) => paragraphs.join(" "),
+            FormattedBody::Bilingual { lines, .. } => {
+                lines.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+            }
+        }
+    }
+}
+
+/// Maximum number of bilingual lines shown per FreeDict card before summarizing the remainder.
+const MAX_BILINGUAL_LINES: usize = 12;
+
+/// Maximum words per paragraph that receive per-word clickable color-coded pills.
+const MAX_INTERACTIVE_PROSE_WORDS: usize = 160;
+
+/// Returns `true` when `line` consists purely of `/.../` IPA transcriptions (optionally comma-separated).
+fn is_ipa_only_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_part = false;
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        saw_part = true;
+        if !(p.starts_with('/') && p.ends_with('/') && p.len() >= 3) {
+            return false;
+        }
+    }
+    saw_part
+}
+
+/// Extracts up to `max_items` clean IPA variants from a comma-separated `/.../` line.
+fn compact_ipa_line(line: &str, max_items: usize) -> Option<String> {
+    let mut picked = Vec::new();
+    let mut seen = HashSet::new();
+    for part in line.split(',') {
+        let p = part.trim();
+        if p.starts_with('/') && p.ends_with('/') && p.len() >= 3 {
+            let key = p.to_lowercase();
+            if seen.insert(key) {
+                picked.push(p.to_owned());
+                if picked.len() >= max_items {
+                    break;
+                }
+            }
+        }
+    }
+    (!picked.is_empty()).then(|| picked.join(", "))
+}
+
+/// Recognizes standalone part-of-speech marker lines inside bilingual FreeDict definitions.
+fn normalize_standalone_pos(line: &str) -> Option<&'static str> {
+    match line
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "n" | "noun" => Some("noun"),
+        "v" | "vt" | "vi" | "verb" => Some("verb"),
+        "a" | "adj" | "adjective" => Some("adjective"),
+        "adv" | "adverb" => Some("adverb"),
+        "pron" | "pronoun" => Some("pronoun"),
+        "prep" | "preposition" => Some("preposition"),
+        "conj" | "conjunction" => Some("conjunction"),
+        "interj" | "intj" | "interjection" => Some("interjection"),
+        "det" | "determiner" | "art" | "article" => Some("determiner"),
+        "phrase" => Some("phrase"),
+        "idiom" => Some("idiom"),
+        _ => None,
+    }
+}
+
+/// Collapses internal whitespace (spaces, tabs, newlines) into single spaces.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns `true` when `line` clearly opens a new sub-entry or numbered sense rather than continuing prose.
+fn starts_new_sense_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    // Numbered sense such as `1. `, `2. `, `12. `
+    let digit_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digit_end)
+        && bytes.get(digit_end) == Some(&b'.')
+        && bytes
+            .get(digit_end + 1)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        return true;
+    }
+    // Lettered sense `(a) ` or `a. `
+    if bytes.len() >= 4
+        && bytes[0] == b'('
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b')'
+        && bytes[3].is_ascii_whitespace()
+    {
+        return true;
+    }
+    // Classic sub-entry prefixes such as `n. `, `v. `, `a. `, `adj. `, `adv. `, `Syn. `, `Note:`
+    let prefixes = [
+        "n. ", "v. ", "v. t. ", "v. i. ", "a. ", "adj. ", "adv. ", "prep. ", "Syn.", "Note:",
+    ];
+    prefixes.iter().any(|p| t.starts_with(p))
+}
+
+/// Returns `true` when `line` ends with terminal punctuation that can plausibly conclude a full paragraph.
+fn ends_sentence_like(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.ends_with(['.', '!', '?', ')', '"', '\'', '\u{201d}'])
+}
+
+/// Splits dense inline numbered senses (`1. ... 2. ... 3. ...`, common in Webster's 1913) into paragraphs.
+fn split_inline_numbered_senses(paragraph: &str) -> Vec<String> {
+    let trimmed = paragraph.trim();
+    if !trimmed.starts_with("1. ") {
+        return vec![trimmed.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut start = 0_usize;
+    let mut expected = 2_u32;
+    let mut search_from = 3_usize;
+    while search_from < trimmed.len() {
+        let marker = format!(" {expected}. ");
+        let Some(rel) = trimmed[search_from..].find(&marker) else {
+            break;
+        };
+        let split_at = search_from + rel;
+        let segment = trimmed[start..split_at].trim();
+        if !segment.is_empty() {
+            out.push(segment.to_owned());
+        }
+        start = split_at + 1;
+        search_from = start + marker.len().saturating_sub(1);
+        expected = expected.saturating_add(1);
+        if expected > 40 {
+            break;
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    if out.is_empty() {
+        vec![trimmed.to_owned()]
+    } else {
+        out
+    }
+}
+
+/// Unwraps hard-wrapped 60-column source prose (such as GCIDE 0.54) into clean full-width paragraphs
+/// while keeping intentional paragraph breaks, sub-entry headers, and numbered senses intact.
+fn unwrap_prose_paragraphs(raw: &str, force_single_newlines: bool) -> Vec<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut raw_paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for raw_line in normalized.split('\n') {
+        let line = collapse_whitespace(raw_line);
+        if line.is_empty() {
+            if !current.is_empty() {
+                raw_paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if current.is_empty() {
+            current.push_str(&line);
+            continue;
+        }
+        let break_here = if force_single_newlines {
+            starts_new_sense_line(&line)
+        } else {
+            starts_new_sense_line(&line)
+                || (ends_sentence_like(&current)
+                    && line.chars().next().is_some_and(char::is_uppercase))
+        };
+        if break_here {
+            raw_paragraphs.push(std::mem::take(&mut current));
+            current.push_str(&line);
+        } else {
+            current.push(' ');
+            current.push_str(&line);
+        }
+    }
+    if !current.is_empty() {
+        raw_paragraphs.push(current);
+    }
+
+    let mut out = Vec::with_capacity(raw_paragraphs.len());
+    for para in raw_paragraphs {
+        for split in split_inline_numbered_senses(&para) {
+            if !split.is_empty() {
+                out.push(split);
+            }
+        }
+    }
+    out
+}
+
+/// Cleans prose fields such as etymology or example sentences by unwrapping hard-wrapped newlines.
+fn clean_prose_text(raw: &str) -> String {
+    unwrap_prose_paragraphs(raw, true).join(" ")
+}
+
+/// Formats an [`OfflineMeaning`] from any installed `.edp` pack into clean, full-width display data.
+fn format_meaning_for_display(m: &OfflineMeaning) -> FormattedMeaning {
+    let dict_low = m.dictionary_id.to_ascii_lowercase();
+    let mut pos = m.part_of_speech.trim().to_owned();
+    let example = {
+        let cleaned = clean_prose_text(&m.example);
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+
+    if dict_low.starts_with("freedict") {
+        let normalized = m.definition.replace("\r\n", "\n").replace('\r', "\n");
+        let mut inline_ipa: Option<String> = None;
+        let mut lines: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+
+        for raw_line in normalized.split('\n') {
+            let line = collapse_whitespace(raw_line);
+            if line.is_empty() {
+                continue;
+            }
+            if inline_ipa.is_none() && lines.is_empty() && is_ipa_only_line(&line) {
+                inline_ipa = compact_ipa_line(&line, 2);
+                continue;
+            }
+            if lines.is_empty()
+                && let Some(hoisted_pos) = normalize_standalone_pos(&line)
+            {
+                if pos.is_empty() {
+                    pos = hoisted_pos.to_owned();
+                }
+                continue;
+            }
+            let dedup_key = line.to_lowercase();
+            if seen.insert(dedup_key) {
+                lines.push(line);
+            }
+        }
+
+        let extra_count = lines.len().saturating_sub(MAX_BILINGUAL_LINES);
+        lines.truncate(MAX_BILINGUAL_LINES);
+        return FormattedMeaning {
+            part_of_speech: pos,
+            inline_ipa,
+            body: FormattedBody::Bilingual { lines, extra_count },
+            example,
+        };
+    }
+
+    let force_unwrap = dict_low.contains("gcide") || dict_low.contains("webster");
+    let paragraphs = unwrap_prose_paragraphs(&m.definition, force_unwrap);
+    FormattedMeaning {
+        part_of_speech: pos,
+        inline_ipa: None,
+        body: FormattedBody::Prose(paragraphs),
+        example,
+    }
+}
+
+/// Renders a single cleaned definition or example paragraph with clickable color-coded inline words
+/// when `color_coding` is enabled, or full-width fluent text when disabled or encyclopedic.
 fn interactive_prose(
     content: &str,
     typo: &DictionaryTypography,
@@ -302,31 +592,34 @@ fn interactive_prose(
     ctx: &InlineColorCtx,
     on_lookup: impl Fn(String) + Copy + 'static,
 ) -> View {
-    let words: Vec<&str> = content.split_whitespace().collect();
-    if !color_coding || words.is_empty() || words.len() > 65 {
-        let mut el = styled_text(content.to_owned(), typo, size_px);
+    let cleaned_prose = collapse_whitespace(content);
+    let words: Vec<&str> = cleaned_prose.split_whitespace().collect();
+    if !color_coding || words.is_empty() || words.len() > MAX_INTERACTIVE_PROSE_WORDS {
+        let mut el = styled_text(cleaned_prose, typo, size_px).w_full();
         if italic {
             el = el.italic().text_color(move || theme().muted_foreground);
         } else {
             el = el.text_color(move || theme().foreground);
         }
-        return view().child(el);
+        return view().w_full().min_w(px(0.0)).child(el);
     }
 
     let has_any_highlight = words
         .iter()
         .any(|raw| ctx.classify(&clean_lookup_token(raw)) != InlineHighlight::None);
     if !has_any_highlight {
-        let mut el = styled_text(content.to_owned(), typo, size_px);
+        let mut el = styled_text(cleaned_prose, typo, size_px).w_full();
         if italic {
             el = el.italic().text_color(move || theme().muted_foreground);
         } else {
             el = el.text_color(move || theme().foreground);
         }
-        return view().child(el);
+        return view().w_full().min_w(px(0.0)).child(el);
     }
 
     let mut flow = view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -344,26 +637,22 @@ fn interactive_prose(
         if kind != InlineHighlight::None {
             highlight_budget = highlight_budget.saturating_sub(1);
             let (bg_col, fg_col) = match kind {
-                InlineHighlight::Synonym => (
-                    adaptive(0xECFDF5, 0x064E3B),
-                    adaptive(0x047857, 0xA7F3D0),
-                ),
-                InlineHighlight::Antonym => (
-                    adaptive(0xFFF1F2, 0x4C0519),
-                    adaptive(0xBE123C, 0xFECDD3),
-                ),
-                InlineHighlight::Related => (
-                    adaptive(0xEEF2FF, 0x312E81),
-                    adaptive(0x4338CA, 0xE0E7FF),
-                ),
+                InlineHighlight::Synonym => {
+                    (adaptive(0xECFDF5, 0x064E3B), adaptive(0x047857, 0xA7F3D0))
+                }
+                InlineHighlight::Antonym => {
+                    (adaptive(0xFFF1F2, 0x4C0519), adaptive(0xBE123C, 0xFECDD3))
+                }
+                InlineHighlight::Related => {
+                    (adaptive(0xEEF2FF, 0x312E81), adaptive(0x4338CA, 0xE0E7FF))
+                }
                 InlineHighlight::Mastery(lvl) => {
                     let (bg, _, fg) = mastery_palette(lvl, false);
                     (bg, fg)
                 }
-                InlineHighlight::Notable => (
-                    adaptive(0xF0F9FF, 0x0F2942),
-                    adaptive(0x0369A1, 0x7DD3FC),
-                ),
+                InlineHighlight::Notable => {
+                    (adaptive(0xF0F9FF, 0x0F2942), adaptive(0x0369A1, 0x7DD3FC))
+                }
                 InlineHighlight::None => unreachable!(),
             };
             let lookup_term = cleaned;
@@ -428,28 +717,48 @@ impl AggregatedEntry {
         let mut src_seen = BTreeSet::new();
 
         for m in &meanings {
-            if agg.phonetic_us.is_empty() && !m.phonetic.trim().is_empty() {
-                agg.phonetic_us = m.phonetic.trim().to_owned();
+            let mut formatted = format_meaning_for_display(m);
+            if agg.phonetic_us.is_empty() {
+                if !m.phonetic.trim().is_empty() {
+                    agg.phonetic_us = m.phonetic.trim().to_owned();
+                } else if let Some(ipa) = formatted.inline_ipa.take() {
+                    agg.phonetic_us = ipa;
+                }
             }
             if agg.phonetic_uk.is_empty() && !m.phonetic_uk.trim().is_empty() {
                 agg.phonetic_uk = m.phonetic_uk.trim().to_owned();
             }
-            if !m.dictionary.trim().is_empty() {
+            if !m.dictionary.trim().is_empty() && !formatted.is_empty() {
                 src_seen.insert(m.dictionary.trim().to_owned());
             }
-            if !m.etymology.trim().is_empty()
-                && !agg
-                    .etymologies
-                    .iter()
-                    .any(|(_, text)| text == m.etymology.trim())
+            let cleaned_ety = clean_prose_text(&m.etymology);
+            if !cleaned_ety.is_empty()
+                && !agg.etymologies.iter().any(|(_, text)| text == &cleaned_ety)
             {
-                agg.etymologies
-                    .push((m.dictionary.clone(), m.etymology.trim().to_owned()));
+                agg.etymologies.push((m.dictionary.clone(), cleaned_ety));
             }
-            collect_terms(&m.synonyms, &agg.headword, &mut syn_seen, &mut agg.synonyms, 24);
-            collect_terms(&m.antonyms, &agg.headword, &mut ant_seen, &mut agg.antonyms, 16);
+            collect_terms(
+                &m.synonyms,
+                &agg.headword,
+                &mut syn_seen,
+                &mut agg.synonyms,
+                24,
+            );
+            collect_terms(
+                &m.antonyms,
+                &agg.headword,
+                &mut ant_seen,
+                &mut agg.antonyms,
+                16,
+            );
             if m.dictionary_id.contains("moby") {
-                collect_terms(&m.definition, &agg.headword, &mut syn_seen, &mut agg.synonyms, 24);
+                collect_terms(
+                    &m.definition,
+                    &agg.headword,
+                    &mut syn_seen,
+                    &mut agg.synonyms,
+                    24,
+                );
             }
             for tag in &m.tags {
                 let t = tag.trim();
@@ -682,10 +991,25 @@ pub(crate) fn dictionary_studio_content(
         if entry.headword.trim().is_empty() {
             return;
         }
-        let primary = entry.meanings.first().cloned().unwrap_or_else(|| OfflineMeaning {
-            headword: entry.headword.clone(),
-            ..OfflineMeaning::default()
-        });
+        let primary = entry
+            .meanings
+            .iter()
+            .find_map(|m| {
+                let fmt = format_meaning_for_display(m);
+                if fmt.is_empty() {
+                    return None;
+                }
+                let mut cleaned = m.clone();
+                cleaned.definition = fmt.plain_summary();
+                if cleaned.part_of_speech.trim().is_empty() {
+                    cleaned.part_of_speech = fmt.part_of_speech;
+                }
+                Some(cleaned)
+            })
+            .unwrap_or_else(|| OfflineMeaning {
+                headword: entry.headword.clone(),
+                ..OfflineMeaning::default()
+            });
         let mut bm = DictionaryBookmark::from_meaning(&primary, now_secs());
         if !entry.synonyms.is_empty() {
             bm.synonyms = entry.synonyms.join(", ");
@@ -696,7 +1020,9 @@ pub(crate) fn dictionary_studio_content(
         if !entry.etymologies.is_empty() {
             bm.etymology = entry.etymologies[0].1.clone();
         }
-        let outcome = state.dict_bookmarks.with(|store| store.toggle(bm, now_secs()));
+        let outcome = state
+            .dict_bookmarks
+            .with(|store| store.toggle(bm, now_secs()));
         persist_bookmarks();
         match outcome {
             BookmarkToggle::Added => {
@@ -717,16 +1043,14 @@ pub(crate) fn dictionary_studio_content(
             return;
         }
         state.ensure_vocabulary_loaded();
-        let def = entry
+        let (def, dict_id) = entry
             .meanings
-            .first()
-            .map(|m| m.definition.clone())
-            .unwrap_or_default();
-        let dict_id = entry
-            .meanings
-            .first()
-            .map(|m| m.dictionary_id.clone())
-            .unwrap_or_else(|| "offline-edp".to_owned());
+            .iter()
+            .find_map(|m| {
+                let fmt = format_meaning_for_display(m);
+                (!fmt.is_empty()).then(|| (fmt.plain_summary(), m.dictionary_id.clone()))
+            })
+            .unwrap_or_else(|| (String::new(), "offline-edp".to_owned()));
         let _ = state.vocabulary.with(|v| {
             v.add(
                 NewVocabularyWord {
@@ -771,7 +1095,9 @@ pub(crate) fn dictionary_studio_content(
             if let Ok(Some(paths)) = answer.await
                 && let Some(src) = paths.into_iter().next()
             {
-                let res = state.dict_bookmarks.with(|store| store.import_merge_file(&src));
+                let res = state
+                    .dict_bookmarks
+                    .with(|store| store.import_merge_file(&src));
                 match res {
                     Ok(rep) => {
                         persist_bookmarks();
@@ -994,35 +1320,36 @@ pub(crate) fn dictionary_studio_content(
                         .auto_focus(true),
                 ),
             )
-            .child(crate::shell::primary_button("study.dict.lookup", move || {
-                let q = untracked(|| query.get());
-                run_lookup(q, true);
-            }))
+            .child(crate::shell::primary_button(
+                "study.dict.lookup",
+                move || {
+                    let q = untracked(|| query.get());
+                    run_lookup(q, true);
+                },
+            ))
             .child(bookmark_btn);
 
         let hist = trail.get();
         let trail_bar = if hist.len() > 1 {
-            hist.iter()
-                .enumerate()
-                .fold(
-                    view().flex_row().flex_wrap().items_center().gap_1().child(
-                        text("Trail:")
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-                    |row, (idx, w)| {
-                        let word_jump = w.clone();
-                        let label = if idx + 1 < hist.len() {
-                            format!("{w} >")
-                        } else {
-                            w.clone()
-                        };
-                        row.child(pill_button(label, 11.0, PillTone::Link, move || {
-                            trail.update(|t| t.truncate(idx + 1));
-                            run_lookup(word_jump.clone(), false);
-                        }))
-                    },
-                )
+            hist.iter().enumerate().fold(
+                view().flex_row().flex_wrap().items_center().gap_1().child(
+                    text("Trail:")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+                |row, (idx, w)| {
+                    let word_jump = w.clone();
+                    let label = if idx + 1 < hist.len() {
+                        format!("{w} >")
+                    } else {
+                        w.clone()
+                    };
+                    row.child(pill_button(label, 11.0, PillTone::Link, move || {
+                        trail.update(|t| t.truncate(idx + 1));
+                        run_lookup(word_jump.clone(), false);
+                    }))
+                },
+            )
         } else {
             view()
         };
@@ -1069,56 +1396,58 @@ pub(crate) fn dictionary_studio_content(
                 );
             }
 
-            items.into_iter().fold(view().gap_2().child(top), |col, bm| {
-                let hw_open = bm.headword.clone();
-                let hw_del = bm.headword.clone();
-                col.child(
-                    view()
-                        .p(px(10.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(pill_button(
-                                    format!(
-                                        "{}  ({})  [Level {}/5]",
-                                        bm.headword, bm.part_of_speech, bm.familiarity
-                                    ),
-                                    typo.font_size,
-                                    if color_coding {
-                                        PillTone::Mastery(bm.familiarity, false)
-                                    } else {
-                                        PillTone::Link
-                                    },
-                                    move || {
-                                        active_tab.set(DictTab::Meanings);
-                                        run_lookup(hw_open.clone(), true);
-                                    },
-                                ))
-                                .child(pill_button(
-                                    "Remove".to_owned(),
-                                    11.0,
-                                    PillTone::Outline,
-                                    move || {
-                                        state
-                                            .dict_bookmarks
-                                            .with(|s| s.remove(&hw_del, now_secs()));
-                                        persist_bookmarks();
-                                    },
-                                )),
-                        )
-                        .child(
-                            styled_text(bm.definition, typo, typo.meta_size())
-                                .text_color(move || theme().muted_foreground),
-                        ),
-                )
-            })
+            items
+                .into_iter()
+                .fold(view().gap_2().child(top), |col, bm| {
+                    let hw_open = bm.headword.clone();
+                    let hw_del = bm.headword.clone();
+                    col.child(
+                        view()
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(pill_button(
+                                        format!(
+                                            "{}  ({})  [Level {}/5]",
+                                            bm.headword, bm.part_of_speech, bm.familiarity
+                                        ),
+                                        typo.font_size,
+                                        if color_coding {
+                                            PillTone::Mastery(bm.familiarity, false)
+                                        } else {
+                                            PillTone::Link
+                                        },
+                                        move || {
+                                            active_tab.set(DictTab::Meanings);
+                                            run_lookup(hw_open.clone(), true);
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        "Remove".to_owned(),
+                                        11.0,
+                                        PillTone::Outline,
+                                        move || {
+                                            state
+                                                .dict_bookmarks
+                                                .with(|s| s.remove(&hw_del, now_secs()));
+                                            persist_bookmarks();
+                                        },
+                                    )),
+                            )
+                            .child(
+                                styled_text(bm.definition, typo, typo.meta_size())
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                })
         };
 
         let build_study_panel = |typo: &DictionaryTypography, show_quiz: bool| -> View {
@@ -1534,8 +1863,15 @@ pub(crate) fn dictionary_studio_content(
         };
 
         let build_sense_list = |meanings: &[OfflineMeaning], typo: &DictionaryTypography| -> View {
-            if meanings.is_empty() {
-                return view().p_3().child(
+            let formatted_items: Vec<(&OfflineMeaning, FormattedMeaning)> = meanings
+                .iter()
+                .filter_map(|m| {
+                    let fmt = format_meaning_for_display(m);
+                    (!fmt.is_empty()).then_some((m, fmt))
+                })
+                .collect();
+            if formatted_items.is_empty() {
+                return view().w_full().p_3().child(
                     styled_text(t!("study.dict.empty"), typo, typo.font_size)
                         .text_color(move || theme().muted_foreground),
                 );
@@ -1544,81 +1880,168 @@ pub(crate) fn dictionary_studio_content(
                 active_tab.set(DictTab::Meanings);
                 run_lookup(word, true);
             };
-            meanings.iter().enumerate().fold(view().gap_2(), |col, (i, m)| {
-                let pos_header = if color_coding {
-                    let (pos_bg, pos_fg) = pos_badge_colors(&m.part_of_speech);
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
+            formatted_items.into_iter().enumerate().fold(
+                view().w_full().min_w(px(0.0)).gap_2(),
+                |col, (i, (m, fmt))| {
+                    let pos_text = fmt.part_of_speech;
+                    let pos_header = if pos_text.is_empty() {
+                        view().flex_row().items_center().gap(px(6.0)).child(
                             text(format!("{}.", i + 1))
                                 .text_size(px(typo.meta_size()))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || theme().muted_foreground),
                         )
-                        .child(
-                            view()
-                                .px(px(7.0))
-                                .py(px(1.5))
-                                .rounded(px(99.0))
-                                .bg(pos_bg)
-                                .child(
-                                    text(m.part_of_speech.clone())
-                                        .text_size(px((typo.meta_size() - 1.0).max(10.0)))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pos_fg),
-                                ),
-                        )
-                } else {
-                    view().child(
-                        text(format!("{}. {}", i + 1, m.part_of_speech))
-                            .text_size(px(typo.meta_size()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().primary),
-                    )
-                };
-                let mut item = view()
-                    .p(px(10.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .gap(px(5.0))
-                    .child(
+                    } else if color_coding {
+                        let (pos_bg, pos_fg) = pos_badge_colors(&pos_text);
                         view()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .child(pos_header)
+                            .gap(px(6.0))
                             .child(
-                                text(m.dictionary.clone())
-                                    .text_size(px(11.0))
+                                text(format!("{}.", i + 1))
+                                    .text_size(px(typo.meta_size()))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(interactive_prose(
-                        &m.definition,
-                        typo,
-                        typo.font_size,
-                        false,
-                        color_coding,
-                        &inline_ctx,
-                        click_word,
-                    ));
-                if !m.example.trim().is_empty() {
-                    let quote = format!("\"{}\"", m.example.trim());
-                    item = item.child(interactive_prose(
-                        &quote,
-                        typo,
-                        typo.meta_size(),
-                        true,
-                        color_coding,
-                        &inline_ctx,
-                        click_word,
-                    ));
-                }
-                col.child(item)
-            })
+                            )
+                            .child(
+                                view()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded(px(99.0))
+                                    .bg(pos_bg)
+                                    .child(
+                                        text(pos_text)
+                                            .text_size(px((typo.meta_size() - 1.0).max(10.0)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pos_fg),
+                                    ),
+                            )
+                    } else {
+                        view().child(
+                            text(format!("{}. {}", i + 1, pos_text))
+                                .text_size(px(typo.meta_size()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().primary),
+                        )
+                    };
+
+                    let mut header_left = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pos_header);
+                    if let Some(ipa) = fmt.inline_ipa {
+                        header_left = header_left.child(
+                            text(ipa)
+                                .text_size(px((typo.meta_size() - 0.5).max(10.5)))
+                                .text_color(move || theme().muted_foreground),
+                        );
+                    }
+
+                    let mut item = view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(header_left)
+                                .child(
+                                    text(m.dictionary.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        );
+
+                    match fmt.body {
+                        FormattedBody::Prose(paragraphs) => {
+                            let mut prose_col = view().w_full().min_w(px(0.0)).gap(px(6.0));
+                            for para in paragraphs {
+                                prose_col = prose_col.child(interactive_prose(
+                                    &para,
+                                    typo,
+                                    typo.font_size,
+                                    false,
+                                    color_coding,
+                                    &inline_ctx,
+                                    click_word,
+                                ));
+                            }
+                            item = item.child(prose_col);
+                        }
+                        FormattedBody::Bilingual { lines, extra_count } => {
+                            let mut list_col = view().w_full().min_w(px(0.0)).gap(px(4.0));
+                            for (line_idx, line) in lines.into_iter().enumerate() {
+                                if line_idx == 0 {
+                                    list_col = list_col.child(
+                                        styled_text(line, typo, typo.font_size + 0.5)
+                                            .w_full()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().popover_foreground),
+                                    );
+                                } else {
+                                    list_col = list_col.child(
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .items_start()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text("\u{2022}")
+                                                    .text_size(px(typo.meta_size()))
+                                                    .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(view().flex_1().min_w(px(0.0)).child(
+                                                interactive_prose(
+                                                    &line,
+                                                    typo,
+                                                    typo.font_size,
+                                                    false,
+                                                    color_coding,
+                                                    &inline_ctx,
+                                                    click_word,
+                                                ),
+                                            )),
+                                    );
+                                }
+                            }
+                            if extra_count > 0 {
+                                list_col = list_col.child(
+                                    text(format!("+{extra_count} more translations"))
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                );
+                            }
+                            item = item.child(list_col);
+                        }
+                    }
+
+                    if let Some(ex) = fmt.example {
+                        let quote = format!("\"{ex}\"");
+                        item = item.child(interactive_prose(
+                            &quote,
+                            typo,
+                            typo.meta_size(),
+                            true,
+                            color_coding,
+                            &inline_ctx,
+                            click_word,
+                        ));
+                    }
+                    col.child(item)
+                },
+            )
         };
 
         let build_origins_view = |agg: &AggregatedEntry, typo: &DictionaryTypography| -> View {
@@ -1912,7 +2335,12 @@ pub(crate) fn dictionary_studio_content(
                             v = v.child(build_relations_block(&agg, &typo, false));
                         }
                         v.child(build_sense_list(
-                            &agg.meanings.iter().take(4).cloned().collect::<Vec<_>>(),
+                            &agg.meanings
+                                .iter()
+                                .filter(|m| !format_meaning_for_display(m).is_empty())
+                                .take(4)
+                                .cloned()
+                                .collect::<Vec<_>>(),
                             &typo,
                         ))
                     }
@@ -1961,13 +2389,7 @@ pub(crate) fn dictionary_studio_content(
                             .justify_center()
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(move || {
-                                if on {
-                                    theme().primary
-                                } else {
-                                    theme().border
-                                }
-                            })
+                            .border_color(move || if on { theme().primary } else { theme().border })
                             .bg(move || {
                                 if on {
                                     theme().primary
@@ -2062,6 +2484,7 @@ pub(crate) fn dictionary_studio_content(
 
                 let mut center_pane = view()
                     .flex_1()
+                    .min_w(px(0.0))
                     .gap_2()
                     .child(build_headword_banner(&agg, &typo));
                 if !agg.headword.is_empty() {
@@ -2103,11 +2526,9 @@ pub(crate) fn dictionary_studio_content(
         };
 
         let scroll_area = match host {
-            DictionaryHost::StandaloneWindow => {
-                crate::scroll_bar::popup_scroll(main_content)
-                    .flex_1()
-                    .min_h(px(0.0))
-            }
+            DictionaryHost::StandaloneWindow => crate::scroll_bar::popup_scroll(main_content)
+                .flex_1()
+                .min_h(px(0.0)),
             DictionaryHost::ModalFallback => {
                 crate::scroll_bar::popup_scroll(main_content).max_h(px(460.0))
             }
@@ -2144,7 +2565,109 @@ pub(crate) fn dictionary_studio_content(
     });
 
     match host {
-        DictionaryHost::StandaloneWindow => view().flex_1().w_full().h_full().child(body),
+        DictionaryHost::StandaloneWindow => view()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(body),
         DictionaryHost::ModalFallback => view().child(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_meaning(dict_id: &str, pos: &str, def: &str) -> OfflineMeaning {
+        OfflineMeaning {
+            headword: "electricity".to_owned(),
+            dictionary_id: dict_id.to_owned(),
+            dictionary: dict_id.to_owned(),
+            part_of_speech: pos.to_owned(),
+            definition: def.to_owned(),
+            ..OfflineMeaning::default()
+        }
+    }
+
+    #[test]
+    fn gcide_hard_wrapped_lines_unwrap_to_single_full_width_paragraph() {
+        let raw = "a property of certain of the\nfundamental particles of which matter is composed, called also\nelectric charge, and being of two types, designated\npositive and negative; the property of electric charge on a\nparticle or physical body creates a force field.";
+        let fmt = format_meaning_for_display(&sample_meaning("gcide-0.54", "noun", raw));
+        assert_eq!(fmt.part_of_speech, "noun");
+        assert!(fmt.inline_ipa.is_none());
+        match fmt.body {
+            FormattedBody::Prose(paragraphs) => {
+                assert_eq!(paragraphs.len(), 1);
+                assert!(!paragraphs[0].contains('\n'));
+                assert!(paragraphs[0].contains("certain of the fundamental particles"));
+                assert!(paragraphs[0].ends_with("force field."));
+            }
+            FormattedBody::Bilingual { .. } => panic!("expected prose body for GCIDE"),
+        }
+    }
+
+    #[test]
+    fn freedict_bilingual_extracts_compact_ipa_hoists_pos_and_preserves_lines() {
+        let raw = "/[ɪˌlɛkˈtɹɪsɪɾi]/, /ˌɛlɪkˈtɹɪsɪti/, /ɪˌlɛkˈtɹɪsɪti/, /ˌiːlɛkˈtɹɪsɪti/\nnoun\nelectricidad\nform of energy\nelectrical power\nexcitement\nfield of physical science and technology";
+        let fmt = format_meaning_for_display(&sample_meaning("freedict-eng-spa", "", raw));
+        assert_eq!(fmt.part_of_speech, "noun");
+        assert_eq!(
+            fmt.inline_ipa.as_deref(),
+            Some("/[ɪˌlɛkˈtɹɪsɪɾi]/, /ˌɛlɪkˈtɹɪsɪti/")
+        );
+        match fmt.body {
+            FormattedBody::Bilingual { lines, extra_count } => {
+                assert_eq!(extra_count, 0);
+                assert_eq!(
+                    lines,
+                    vec![
+                        "electricidad",
+                        "form of energy",
+                        "electrical power",
+                        "excitement",
+                        "field of physical science and technology",
+                    ]
+                );
+            }
+            FormattedBody::Prose(_) => panic!("expected bilingual body for FreeDict"),
+        }
+    }
+
+    #[test]
+    fn freedict_deduplicates_and_caps_long_translation_lists() {
+        let mut lines: Vec<String> = (1..=20).map(|i| format!("entry {i}")).collect();
+        lines.push("ENTRY 1".to_owned());
+        let raw = lines.join("\n");
+        let fmt = format_meaning_for_display(&sample_meaning("freedict-eng-deu", "", &raw));
+        match fmt.body {
+            FormattedBody::Bilingual { lines, extra_count } => {
+                assert_eq!(lines.len(), MAX_BILINGUAL_LINES);
+                assert_eq!(extra_count, 20 - MAX_BILINGUAL_LINES);
+            }
+            FormattedBody::Prose(_) => panic!("expected bilingual body"),
+        }
+    }
+
+    #[test]
+    fn webster_inline_numbered_senses_split_into_paragraphs() {
+        let raw = "1. A power in nature, a manifestation of energy. 2. The science which treats of electric phenomena. 3. Keen excitement.";
+        let fmt = format_meaning_for_display(&sample_meaning("webster-1913", "", raw));
+        match fmt.body {
+            FormattedBody::Prose(paragraphs) => {
+                assert_eq!(paragraphs.len(), 3);
+                assert!(paragraphs[0].starts_with("1. A power"));
+                assert!(paragraphs[1].starts_with("2. The science"));
+                assert!(paragraphs[2].starts_with("3. Keen excitement."));
+            }
+            FormattedBody::Bilingual { .. } => panic!("expected prose body"),
+        }
+    }
+
+    #[test]
+    fn moby_empty_definition_is_detected_as_empty() {
+        let fmt = format_meaning_for_display(&sample_meaning("moby-thesaurus", "", "   "));
+        assert!(fmt.is_empty());
     }
 }

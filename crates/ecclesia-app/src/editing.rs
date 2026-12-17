@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use ecclesia_core::annot::Shape;
 use ecclesia_core::document::{self, Document};
 use ecclesia_core::edit::{Change, Operation};
 use ecclesia_core::shared::registry;
@@ -30,6 +31,10 @@ pub(crate) struct Editing {
     /// Goes up with every edit made, undone, redone, recovered or saved here: views of what edits change (the
     /// outline) read the document again when it moves.
     revision: Signal<u64>,
+    /// Goes up with every edit EXCEPT pure ink stroke creates/updates: AcroForm overlays and
+    /// callout margin scans follow this signal so drawing ink never re-parses the PDF or scans
+    /// callout annotations on the UI thread.
+    non_ink_revision: Signal<u64>,
     /// The documents edited since they were last saved: a tab shown no more is still saved.
     unsaved: Stored<Vec<Arc<Document>>>,
     /// The save waiting for the reader to stop editing.
@@ -46,25 +51,47 @@ pub(crate) struct Editing {
     owner: Owner,
 }
 
+/// Whether an edit only creates or updates pure ink strokes (no comments, replies, or callout icons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    /// Pure ink stroke create/update: bumps only `revision`, skipping form and callout refreshes.
+    PureInk,
+    /// Any other edit (undo/redo, deletes, callouts, markups, shapes, layers, forms, save, reload).
+    General,
+}
+
+/// Whether `operation` consists solely of pure ink stroke creates or updates without comment text,
+/// thread replies, or callout icons.
+fn is_pure_ink_operation(operation: &Operation) -> bool {
+    !operation.changes.is_empty()
+        && operation.changes.iter().all(|change| match change {
+            Change::CreateAnnotation(annot) | Change::UpdateAnnotation(annot) => {
+                matches!(annot.shape, Shape::Ink(_))
+                    && annot.contents.trim().is_empty()
+                    && annot.reply_to.is_none()
+                    && annot.icon.is_empty()
+                    && annot.icon_pos.is_none()
+            }
+            _ => false,
+        })
+}
+
 /// `operation` with each new annotation on its author's layer, when the document has one (A.22): a reviewer who has
 /// a layer keeps annotating on it.
 fn on_author_layers<'a>(document: &Document, operation: &'a Operation) -> Cow<'a, Operation> {
-    let creates = operation
-        .changes
-        .iter()
-        .any(|change| matches!(change, Change::CreateAnnotation(_)));
-    if !creates {
+    let needs_default_layer = operation.changes.iter().any(|change| {
+        matches!(
+            change,
+            Change::CreateAnnotation(made) if made.layer.is_none() && !made.is_reply()
+        )
+    });
+    if !needs_default_layer {
         return Cow::Borrowed(operation);
     }
-    let all = match document.mupdf() {
-        Ok(shared) => shared
-            .lock()
-            .expect("document lock poisoned")
-            .layers()
-            .map_err(|err| log::warn!("layers: cannot read them: {err}"))
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
+    let all = document
+        .layers()
+        .map_err(|err| log::warn!("layers: cannot read them: {err}"))
+        .unwrap_or_default();
     if all.is_empty() {
         return Cow::Borrowed(operation);
     }
@@ -89,6 +116,7 @@ impl Editing {
         let editing = Self {
             tabs,
             revision,
+            non_ink_revision: signal(0),
             unsaved: stored(Vec::new()),
             pending: stored(None),
             asked: stored(Vec::new()),
@@ -97,15 +125,28 @@ impl Editing {
             owner: Owner::current(),
         };
         // Another tab shown (or this one closed): what was edited is saved, and a file with a crash's edits gets
-        // them back.
+        // them back. Track the previously shown path so non-navigation updates never break the 2 s save debounce.
+        let prev_shown: Stored<Option<Option<PathBuf>>> = stored(None);
         effect(move || {
-            let shown = tabs.shown_path();
-            untracked(|| {
-                editing.save_now();
-                if let Some(path) = shown {
-                    editing.recover(&path);
+            let next_shown = tabs.shown_path();
+            let transition = prev_shown.with(|prev| {
+                if prev.as_ref() == Some(&next_shown) {
+                    return None;
                 }
+                let had_prev = prev.is_some();
+                *prev = Some(next_shown.clone());
+                Some(had_prev)
             });
+            if let Some(had_prev) = transition {
+                untracked(|| {
+                    if had_prev {
+                        editing.save_now();
+                    }
+                    if let Some(path) = next_shown {
+                        editing.recover(&path);
+                    }
+                });
+            }
         });
         on_app_quit(move || {
             editing.save_at_quit();
@@ -117,6 +158,21 @@ impl Editing {
     /// The edit count views follow (tracked).
     pub(crate) fn revision(self) -> u64 {
         self.revision.get()
+    }
+
+    /// The edit count for non-ink edits (tracked): excludes pure ink stroke creates/updates so
+    /// form overlays and callout margin scans skip work while drawing ink.
+    #[must_use]
+    pub(crate) fn non_ink_revision(self) -> u64 {
+        self.non_ink_revision.get()
+    }
+
+    /// Bumps both `revision` and `non_ink_revision` in one reactive batch.
+    fn bump_all_revisions(self) {
+        batch(|| {
+            self.revision.update(|revision| *revision += 1);
+            self.non_ink_revision.update(|revision| *revision += 1);
+        });
     }
 
     /// The currently shown tab's path (tracked), or `None` when no document is shown.
@@ -153,7 +209,7 @@ impl Editing {
 
     /// Has the views draw the shown document again, its file unchanged: which annotations it hides changed (A.19).
     pub(crate) fn redraw(self) {
-        self.revision.update(|revision| *revision += 1);
+        self.bump_all_revisions();
     }
 
     /// Whether the document at `path` currently has unsaved local edits in memory (including
@@ -231,9 +287,14 @@ impl Editing {
     /// shown to the reader.
     pub(crate) fn apply_to(self, document: Arc<Document>, operation: &Operation) -> bool {
         let operation = on_author_layers(&document, operation);
+        let kind = if is_pure_ink_operation(&operation) {
+            EditKind::PureInk
+        } else {
+            EditKind::General
+        };
         match document.apply(&operation) {
             Ok(()) => {
-                self.edited(document);
+                self.edited(document, kind);
                 true
             }
             Err(err) => {
@@ -267,7 +328,7 @@ impl Editing {
             return;
         };
         match step(&document) {
-            Ok(true) => self.edited(document),
+            Ok(true) => self.edited(document, EditKind::General),
             Ok(false) => {}
             Err(err) => show_problem(t!(problem), &err),
         }
@@ -275,10 +336,13 @@ impl Editing {
 
     /// The document changed: views read it again, and it is saved once the reader stops. Edits brought back from a
     /// crash are kept with it.
-    fn edited(self, document: Arc<Document>) {
+    fn edited(self, document: Arc<Document>, kind: EditKind) {
         self.settle(document.path());
         self.tabs.set_dirty_resolved(document.path(), true);
-        self.revision.update(|revision| *revision += 1);
+        match kind {
+            EditKind::PureInk => self.revision.update(|revision| *revision += 1),
+            EditKind::General => self.bump_all_revisions(),
+        }
         self.unsaved.with(|unsaved| {
             if !unsaved.iter().any(|kept| Arc::ptr_eq(kept, &document)) {
                 unsaved.push(document);
@@ -343,7 +407,7 @@ impl Editing {
                     Err(err) => log::error!("save: the saving thread failed: {err}"),
                 }
                 // A file rewritten whole is a new document underneath: views read it again.
-                self.revision.update(|revision| *revision += 1);
+                self.bump_all_revisions();
             });
         });
     }
@@ -388,7 +452,7 @@ impl Editing {
                 let temp = target.with_extension("pdf.tmp");
                 let saved = mupdf
                     .lock()
-                    .expect("document lock poisoned")
+                    .map_err(|_| "document lock poisoned".to_owned())?
                     .save_pdf(&temp);
                 if let Err(err) = saved {
                     let _ = std::fs::remove_file(&temp);
@@ -422,7 +486,7 @@ impl Editing {
         match document.revert() {
             Ok(()) => {
                 self.tabs.set_dirty_resolved(document.path(), false);
-                self.revision.update(|revision| *revision += 1);
+                self.bump_all_revisions();
             }
             Err(err) => show_problem(t!("tabs.discard_failed"), &err),
         }
@@ -475,7 +539,7 @@ impl Editing {
             match outcome {
                 Ok(Some(Ok(changes))) => {
                     self.tabs.set_dirty_resolved(&path, true);
-                    self.revision.update(|revision| *revision += 1);
+                    self.bump_all_revisions();
                     self.recovered
                         .update(|recovered| recovered.push(Recovered { path, changes }));
                 }
@@ -500,7 +564,7 @@ impl Editing {
     /// Keeps the shown file's recovered edits: saved like any other.
     pub(crate) fn keep_recovered(self) {
         if let Some(document) = self.document() {
-            self.edited(document);
+            self.edited(document, EditKind::General);
         }
     }
 
@@ -513,7 +577,7 @@ impl Editing {
         match document.revert() {
             Ok(()) => {
                 self.tabs.set_dirty_resolved(document.path(), false);
-                self.revision.update(|revision| *revision += 1);
+                self.bump_all_revisions();
             }
             Err(err) => show_problem(t!("recover.discard_failed"), &err),
         }

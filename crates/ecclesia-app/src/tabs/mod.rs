@@ -328,6 +328,23 @@ pub(crate) fn title_bar_height_px(settings: &crate::settings::Settings) -> f32 {
 #[derive(Clone, Copy)]
 pub(crate) struct TabState {
     tabs: Signal<Tabs>,
+    /// Active non-missing tab's path, memoized so dirty-flag flips and unrelated tab edits never
+    /// notify document-level listeners (`thumbnails`, `bookmarks`, `autoreload`, `editing`,
+    /// `shell`, `panes/grid`).
+    shown_path: Memo<Option<PathBuf>>,
+    /// Whether a non-missing tab is shown, memoized independently of dirty flags and path swaps.
+    has_shown: Memo<bool>,
+    /// Active missing tab, memoized independently of dirty flags.
+    shown_missing: Memo<Option<(TabId, PathBuf)>>,
+    /// Whether any tab is open, memoized independently of dirty flags.
+    has_tabs: Memo<bool>,
+    /// Number of open tabs, memoized independently of dirty flags.
+    tab_count: Memo<usize>,
+    /// Open non-missing `(path, saved_page)` pairs, memoized independently of dirty flags.
+    open_places: Memo<Vec<(PathBuf, usize)>>,
+    /// Bumped on structural tab/session mutations (never on pure dirty-flag flips) so session
+    /// persistence ignores pen-up dirty toggles.
+    session_rev: Signal<u64>,
     /// Where to go once the canvas has opened the shown tab's file.
     restore: Stored<Option<Restore>>,
     /// Bumped whenever [`Self::come_back`] finishes restoring the shown tab so effects tracking
@@ -367,8 +384,42 @@ impl TabState {
     ) -> Self {
         // The shown tab's view comes back once its file is open.
         let restore = tabs.active().map(Restore::of);
+        let tabs = signal(tabs);
+        let shown_path = computed(move || {
+            tabs.with(|tabs| {
+                tabs.active()
+                    .filter(|tab| !tab.missing)
+                    .map(|tab| tab.path.clone())
+            })
+        });
+        let has_shown = computed(move || shown_path.with(Option::is_some));
+        let shown_missing = computed(move || {
+            tabs.with(|tabs| {
+                tabs.active()
+                    .filter(|tab| tab.missing)
+                    .map(|tab| (tab.id, tab.path.clone()))
+            })
+        });
+        let has_tabs = computed(move || tabs.with(|tabs| !tabs.all().is_empty()));
+        let tab_count = computed(move || tabs.with(|tabs| tabs.all().len()));
+        let open_places = computed(move || {
+            tabs.with(|tabs| {
+                tabs.all()
+                    .iter()
+                    .filter(|tab| !tab.missing)
+                    .map(|tab| (tab.path.clone(), tab.page))
+                    .collect()
+            })
+        });
         Self {
-            tabs: signal(tabs),
+            tabs,
+            shown_path,
+            has_shown,
+            shown_missing,
+            has_tabs,
+            tab_count,
+            open_places,
+            session_rev: signal(0),
             restore: stored(restore),
             settled_rev: signal(0),
             shown_view: stored(None),
@@ -382,13 +433,18 @@ impl TabState {
         }
     }
 
+    /// Applies a structural tab mutation and bumps `session_rev` in one batch so session
+    /// persistence observes it while pure dirty-flag updates bypass it.
+    fn update_tabs(self, f: impl FnOnce(&mut Tabs)) {
+        batch(|| {
+            self.tabs.update(f);
+            self.session_rev.update(|rev| *rev = rev.wrapping_add(1));
+        });
+    }
+
     /// The shown tab's file, while it is there.
     pub(crate) fn shown_path(self) -> Option<PathBuf> {
-        self.tabs.with(|tabs| {
-            tabs.active()
-                .filter(|tab| !tab.missing)
-                .map(|tab| tab.path.clone())
-        })
+        self.shown_path.get()
     }
 
     /// The shown tab's file name, while its file is there.
@@ -401,17 +457,12 @@ impl TabState {
 
     /// Whether a tab is shown whose file is there: the canvas has a document.
     pub(crate) fn has_shown(self) -> bool {
-        self.tabs
-            .with(|tabs| tabs.active().is_some_and(|tab| !tab.missing))
+        self.has_shown.get()
     }
 
     /// The shown tab, when its file has gone: the tab and where its file was.
     pub(crate) fn shown_missing(self) -> Option<(TabId, PathBuf)> {
-        self.tabs.with(|tabs| {
-            tabs.active()
-                .filter(|tab| tab.missing)
-                .map(|tab| (tab.id, tab.path.clone()))
-        })
+        self.shown_missing.get()
     }
 
     /// The shown tab's file, while it is there, and the page it shows: what the recent list notes (R.10).
@@ -425,13 +476,7 @@ impl TabState {
 
     /// Every non-missing open tab in this pane as `(path, saved_page)` (tracked).
     pub(crate) fn open_places(self) -> Vec<(PathBuf, usize)> {
-        self.tabs.with(|tabs| {
-            tabs.all()
-                .iter()
-                .filter(|tab| !tab.missing)
-                .map(|tab| (tab.path.clone(), tab.page))
-                .collect()
-        })
+        self.open_places.get()
     }
 
     /// Like [`Self::shown_place`], along with the document's total page count and last reported
@@ -446,7 +491,7 @@ impl TabState {
 
     /// Whether any tab is open.
     pub(crate) fn has_tabs(self) -> bool {
-        self.tabs.with(|tabs| !tabs.all().is_empty())
+        self.has_tabs.get()
     }
 
     /// Whether a tab of the file at `path` is open (untracked).
@@ -456,14 +501,15 @@ impl TabState {
 
     /// How many tabs are open.
     pub(crate) fn count(self) -> usize {
-        self.tabs.with(|tabs| tabs.all().len())
+        self.tab_count.get()
     }
 
     /// The tabs as they are now, the shown one at the page and in the view it shows: what the session saves (R.9).
-    /// It tracks the tabs and the page (a new view on the same page is saved with the next change, or on quitting).
+    /// It tracks structural tab changes (`session_rev`) and the page, ignoring pure dirty-flag updates.
     pub(crate) fn current(self) -> Tabs {
+        let _ = self.session_rev.get();
         let page = self.pages.current();
-        let mut tabs = self.tabs.get();
+        let mut tabs = self.tabs.get_untracked();
         // Until the canvas has gone to the page a switch brings back, the page it reports is the last file's.
         let settled = self.restore.with(|restore| restore.is_none());
         if let Some(id) = tabs.active().filter(|tab| !tab.missing).map(|tab| tab.id)
@@ -543,17 +589,25 @@ impl TabState {
     /// Marks every tab pointing to `doc_path` (directly or via `.expdf` working PDF) as dirty or clean.
     pub(crate) fn set_dirty_resolved(self, doc_path: &std::path::Path, dirty: bool) {
         let needle = doc_path.to_string_lossy().to_lowercase();
+        let matches = |tab_path: &Path| {
+            tab_path.to_string_lossy().to_lowercase() == needle
+                || crate::expdf::resolve_open_path(tab_path)
+                    .to_string_lossy()
+                    .to_lowercase()
+                    == needle
+        };
+        let needs_update = self.tabs.with_untracked(|tabs| {
+            tabs.all()
+                .iter()
+                .any(|tab| tab.dirty != dirty && matches(&tab.path))
+        });
+        if !needs_update {
+            return;
+        }
+        // Only `self.tabs` updates here (not `session_rev`): the tab strip's dirty badge updates
+        // immediately while memoized `shown_path`/`has_shown` and session persistence stay quiet.
         self.tabs.update(|tabs| {
-            tabs.set_dirty_matching(
-                |tab_path| {
-                    tab_path.to_string_lossy().to_lowercase() == needle
-                        || crate::expdf::resolve_open_path(tab_path)
-                            .to_string_lossy()
-                            .to_lowercase()
-                            == needle
-                },
-                dirty,
-            );
+            let _ = tabs.set_dirty_matching(matches, dirty);
         });
     }
 
@@ -594,7 +648,7 @@ impl TabState {
 
     /// Pins or unpins the tab `id`.
     pub(crate) fn toggle_pin(self, id: TabId) {
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             let pinned = tabs.get(id).is_some_and(|tab| tab.pinned);
             tabs.set_pinned(id, !pinned);
         });
@@ -611,7 +665,7 @@ impl TabState {
         let Some(target) = target else {
             return false;
         };
-        self.tabs.update(|tabs| tabs.move_to(id, target));
+        self.update_tabs(|tabs| tabs.move_to(id, target));
         true
     }
 
@@ -632,7 +686,7 @@ impl TabState {
 
     /// Sets or clears a custom accent colour on the tab `id`.
     pub(crate) fn set_color(self, id: TabId, color: Option<GroupColor>) {
-        self.tabs.update(|tabs| tabs.set_tab_color(id, color));
+        self.update_tabs(|tabs| tabs.set_tab_color(id, color));
     }
 
     /// Closes any open tab showing `path` if it has no unsaved edits. Returns `false` if a matching
@@ -699,7 +753,7 @@ impl TabState {
             return Err(t!("rename.already_exists"));
         }
         std::fs::rename(&old_path, &target).map_err(|err| err.to_string())?;
-        self.tabs.update(|tabs| tabs.relocate(id, target.clone()));
+        self.update_tabs(|tabs| tabs.relocate(id, target.clone()));
         Ok(target)
     }
 
@@ -740,7 +794,7 @@ impl TabState {
             return;
         }
         self.leave_shown();
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             for entry in entries {
                 let id = match tabs.find(&entry.path) {
                     Some(existing) => {
@@ -772,12 +826,12 @@ impl TabState {
 
     /// Names the group `id`.
     pub(crate) fn rename_group(self, id: GroupId, name: &str) {
-        self.tabs.update(|tabs| tabs.rename_group(id, name));
+        self.update_tabs(|tabs| tabs.rename_group(id, name));
     }
 
     /// Colours the group `id`.
     pub(crate) fn recolor_group(self, id: GroupId, color: GroupColor) {
-        self.tabs.update(|tabs| tabs.recolor_group(id, color));
+        self.update_tabs(|tabs| tabs.recolor_group(id, color));
     }
 
     /// Collapses or expands the group `id` (which may show another tab).
@@ -789,7 +843,7 @@ impl TabState {
 
     /// Dissolves the group `id`, keeping its tabs.
     pub(crate) fn ungroup(self, id: GroupId) {
-        self.tabs.update(|tabs| tabs.ungroup(id));
+        self.update_tabs(|tabs| tabs.ungroup(id));
     }
 
     /// Closes the group `id` with its tabs.
@@ -814,7 +868,7 @@ impl TabState {
             match answer.await {
                 Ok(Some(paths)) => {
                     if let Some(path) = paths.into_iter().next() {
-                        self.tabs.update(|tabs| tabs.relocate(id, path));
+                        self.update_tabs(|tabs| tabs.relocate(id, path));
                         self.arrive();
                     }
                 }
@@ -830,7 +884,7 @@ impl TabState {
             return;
         }
         self.leave_shown();
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             for path in paths {
                 match self.recent.remembered_position(self.live, &path) {
                     Some((page, view)) => {
@@ -850,7 +904,7 @@ impl TabState {
     pub(crate) fn launch(self, launch: &Launch) -> bool {
         let before = self.tabs.with(|tabs| tabs.active().map(|tab| tab.id));
         self.leave_shown();
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             tabs.launch(&launch.files, launch.page, |path| {
                 self.recent.remembered_position(self.live, path)
             });
@@ -872,7 +926,7 @@ impl TabState {
             None => {
                 let remembered = self.recent.remembered_position(self.live, &path);
                 self.leave_shown();
-                self.tabs.update(|tabs| match remembered {
+                self.update_tabs(|tabs| match remembered {
                     Some((page, view)) => {
                         tabs.open_with_view(path, page, view);
                     }
@@ -891,7 +945,7 @@ impl TabState {
             Some(id) => self.show(id),
             None => {
                 self.leave_shown();
-                self.tabs.update(|tabs| {
+                self.update_tabs(|tabs| {
                     tabs.open(path, page);
                 });
                 self.arrive();
@@ -905,7 +959,7 @@ impl TabState {
             return;
         }
         self.leave_shown();
-        self.tabs.update(|tabs| tabs.activate(id));
+        self.update_tabs(|tabs| tabs.activate(id));
         self.arrive();
     }
 
@@ -952,7 +1006,7 @@ impl TabState {
             self.leave_shown();
         }
         let mut taken = Vec::new();
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             taken = tabs.take_many(ids);
         });
         if takes_shown && !taken.is_empty() {
@@ -997,7 +1051,7 @@ impl TabState {
 
     /// Keeps `closed` to reopen, as if closed here (a closing pane's tabs, V.6).
     pub(crate) fn remember_closed(self, closed: Vec<Closed>) {
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             for tab in closed {
                 tabs.remember_closed(tab);
             }
@@ -1068,8 +1122,8 @@ impl TabState {
                     self.show(to);
                 }
             }
-            Action::Move(step) => self.tabs.update(|tabs| tabs.move_by(id, step)),
-            Action::TogglePin => self.tabs.update(|tabs| {
+            Action::Move(step) => self.update_tabs(|tabs| tabs.move_by(id, step)),
+            Action::TogglePin => self.update_tabs(|tabs| {
                 let pinned = tabs.get(id).is_some_and(|tab| tab.pinned);
                 tabs.set_pinned(id, !pinned);
             }),
@@ -1078,7 +1132,7 @@ impl TabState {
                 Some(group) => self.edit(group),
                 None => self.new_group(id),
             },
-            Action::LeaveGroup => self.tabs.update(|tabs| tabs.leave_group(id)),
+            Action::LeaveGroup => self.update_tabs(|tabs| tabs.leave_group(id)),
             Action::ToggleGroup => {
                 if let Some(group) = self.group_of(id) {
                     self.toggle_group(group);
@@ -1182,7 +1236,7 @@ impl TabState {
     /// Puts the tab `id` in a new group and opens the group's edit dialog, to name it.
     fn new_group(self, id: TabId) {
         let mut group = None;
-        self.tabs.update(|tabs| group = tabs.new_group(id));
+        self.update_tabs(|tabs| group = tabs.new_group(id));
         if let Some(group) = group {
             self.edit(group);
         }
@@ -1242,7 +1296,10 @@ impl TabState {
     pub(crate) fn replace(self, tabs: Tabs, canvas: ElementRef) {
         let before = untracked(|| self.shown_path());
         self.leave_shown();
-        self.tabs.set(tabs);
+        batch(|| {
+            self.tabs.set(tabs);
+            self.session_rev.update(|rev| *rev = rev.wrapping_add(1));
+        });
         self.arrive();
         if before.is_some() && untracked(|| self.shown_path()) == before {
             self.come_back(canvas);
@@ -1253,7 +1310,7 @@ impl TabState {
     fn change(self, f: impl FnOnce(&mut Tabs)) {
         let before = self.tabs.with(|tabs| tabs.active().map(|tab| tab.id));
         self.leave_shown();
-        self.tabs.update(f);
+        self.update_tabs(f);
         if self.tabs.with(|tabs| tabs.active().map(|tab| tab.id)) != before {
             self.arrive();
         }
@@ -1269,7 +1326,7 @@ impl TabState {
         let page = untracked(|| self.pages.current());
         let total = untracked(|| self.pages.count());
         let mut leaving: Option<PathBuf> = None;
-        self.tabs.update(|tabs| {
+        self.update_tabs(|tabs| {
             if let Some((id, path)) = tabs
                 .active()
                 .map(|tab| (tab.id, (!tab.missing).then(|| tab.path.clone())))
@@ -1289,12 +1346,18 @@ impl TabState {
 
     /// A tab is shown now: its page is to come back, and if its file has gone it says so.
     fn arrive(self) {
-        self.tabs.update(|tabs| {
-            if let Some((id, missing)) = tabs.active().map(|tab| (tab.id, !tab.path.is_file())) {
-                tabs.set_missing(id, missing);
-            }
+        let changed_missing = self.tabs.with_untracked(|tabs| {
+            tabs.active().and_then(|tab| {
+                let missing = !tab.path.is_file();
+                (tab.missing != missing).then_some((tab.id, missing))
+            })
         });
-        let restore = self.tabs.with(|tabs| tabs.active().map(Restore::of));
+        if let Some((id, missing)) = changed_missing {
+            self.update_tabs(|tabs| tabs.set_missing(id, missing));
+        }
+        let restore = self
+            .tabs
+            .with_untracked(|tabs| tabs.active().map(Restore::of));
         self.restore.with(|slot| *slot = restore);
         self.shown_view.with(Option::take);
     }

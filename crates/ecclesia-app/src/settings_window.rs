@@ -53,18 +53,18 @@ use crate::pro_tool_icons::{PRO_TOOLS_ICON_PACK, ProToolIconPack};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
     EBOOK_PAGE_NUMBER_FORMAT, EBOOK_PAGE_NUMBER_POSITION, EbookPageNumberFormat,
-    EbookPageNumberPosition, FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
-    MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
-    MARKDOWN_MARGIN_BOTTOM, MARKDOWN_MARGIN_LEFT, MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP,
-    MARKDOWN_MARGIN_UNIT, MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_PREVIEW_FONT_FAMILY,
-    MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK,
-    READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY,
-    REFLOW_FONT_SIZE, REFLOW_MARGIN_BOTTOM, REFLOW_MARGIN_LEFT, REFLOW_MARGIN_RIGHT,
-    REFLOW_MARGIN_TOP, REFLOW_MARGIN_UNIT, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE,
-    REFLOW_PAGE_HEIGHT,
-    REFLOW_PAGE_LANDSCAPE, REFLOW_PAGE_PRESET, REFLOW_PAGE_UNIT, REFLOW_PAGE_WIDTH,
-    REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH, REMEMBER_READING_POSITION, RULER_COLOR,
-    RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex, remember_reading_position,
+    EbookPageNumberPosition, FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE,
+    MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES,
+    MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MARGIN_BOTTOM, MARKDOWN_MARGIN_LEFT,
+    MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP, MARKDOWN_MARGIN_UNIT, MARKDOWN_MATH_FONT_FAMILY,
+    MARKDOWN_PREVIEW_FONT_FAMILY, MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH,
+    PAPER_TEXTURE, READING_INK, READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY,
+    REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MARGIN_BOTTOM,
+    REFLOW_MARGIN_LEFT, REFLOW_MARGIN_RIGHT, REFLOW_MARGIN_TOP, REFLOW_MARGIN_UNIT,
+    REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, REFLOW_PAGE_HEIGHT, REFLOW_PAGE_LANDSCAPE,
+    REFLOW_PAGE_PRESET, REFLOW_PAGE_UNIT, REFLOW_PAGE_WIDTH, REFLOW_USE_DOCUMENT_CSS,
+    REFLOW_USER_CSS_PATH, REMEMBER_READING_POSITION, RULER_COLOR, RULER_HEIGHT, RULER_INVERT,
+    RULER_OPACITY, Reading, hex, parse_hex, remember_reading_position,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
@@ -76,12 +76,12 @@ use crate::shell::{
 };
 use crate::study_ui::dict_settings::{
     DEFAULT_DICTIONARY_FONT_SIZE, DEFAULT_DICTIONARY_LINE_SPACING, DICTIONARY_BOOKMARKS_DIR,
-    DICTIONARY_COLOR_CODING, DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY,
-    DICTIONARY_FONT_SIZE, DICTIONARY_LINE_SPACING, DICTIONARY_PDF_HIGHLIGHTS,
-    DICTIONARY_SHOW_RELATIONS, DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle,
-    LINE_SPACING_PRESETS, MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, WordWiseDensity,
-    color_coding_enabled, disabled_pack_ids, pdf_highlights_enabled, resolved_bookmarks_dir,
-    resolved_bookmarks_file, resolved_download_dir, show_relations_upfront, toggle_pack_enabled,
+    DICTIONARY_COLOR_CODING, DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY, DICTIONARY_FONT_SIZE,
+    DICTIONARY_LINE_SPACING, DICTIONARY_PDF_HIGHLIGHTS, DICTIONARY_SHOW_RELATIONS,
+    DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle, LINE_SPACING_PRESETS,
+    MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, WordWiseDensity, color_coding_enabled,
+    disabled_pack_ids, pdf_highlights_enabled, resolved_bookmarks_dir, resolved_bookmarks_file,
+    resolved_download_dir, show_relations_upfront, toggle_pack_enabled,
 };
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
@@ -506,6 +506,9 @@ impl SettingsSection {
                 ("settings.star_points", "settings.star_points_hint"),
                 ("settings.pen_to_write", "settings.pen_to_write_hint"),
                 ("settings.finger_draws", "settings.finger_draws_hint"),
+                ("settings.pen_icon_style", "settings.pen_icon_style_hint"),
+                ("settings.ink_nib_min_pt", "settings.ink_nib_min_pt_hint"),
+                ("settings.ink_nib_max_pt", "settings.ink_nib_max_pt_hint"),
                 ("settings.toolbar", "settings.toolbar_hint"),
                 (
                     "settings.section.selection_popup",
@@ -531,10 +534,7 @@ impl SettingsSection {
                     "settings.ref_preview_max_width",
                     "settings.ref_preview_max_width_hint",
                 ),
-                (
-                    "settings.url_hover_style",
-                    "settings.url_hover_style_hint",
-                ),
+                ("settings.url_hover_style", "settings.url_hover_style_hint"),
                 ("settings.url_color_https", "settings.url_hover_colors"),
                 ("settings.url_color_http", "settings.url_hover_colors"),
                 ("settings.url_color_host", "settings.url_hover_colors"),
@@ -2378,9 +2378,7 @@ fn reflow_page_size_control(live: Live) -> impl IntoElement {
 
     let open = signal(false);
     let unit_open = signal(false);
-    let active_preset = move || {
-        live.read(|s| ReflowPagePreset::parse(s.text(REFLOW_PAGE_PRESET)))
-    };
+    let active_preset = move || live.read(|s| ReflowPagePreset::parse(s.text(REFLOW_PAGE_PRESET)));
     let active_unit = move || {
         live.read(|s| {
             s.text(REFLOW_PAGE_UNIT)
@@ -2389,16 +2387,8 @@ fn reflow_page_size_control(live: Live) -> impl IntoElement {
         })
     };
     let is_landscape = move || live.read(|s| s.flag(REFLOW_PAGE_LANDSCAPE).unwrap_or(false));
-    let width_text = signal(live.read(|s| {
-        s.text(REFLOW_PAGE_WIDTH)
-            .unwrap_or("210")
-            .to_owned()
-    }));
-    let height_text = signal(live.read(|s| {
-        s.text(REFLOW_PAGE_HEIGHT)
-            .unwrap_or("297")
-            .to_owned()
-    }));
+    let width_text = signal(live.read(|s| s.text(REFLOW_PAGE_WIDTH).unwrap_or("210").to_owned()));
+    let height_text = signal(live.read(|s| s.text(REFLOW_PAGE_HEIGHT).unwrap_or("297").to_owned()));
 
     let trigger = button()
         .accessibility_label(t!("settings.reflow_page_size"))
@@ -3691,12 +3681,14 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     use ecclesia_features::dictionary::{DictionaryBookmarkStore, scan_edp_directory};
     use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 
-    let current_style = move || live.read(|s| DictionaryStyle::from_setting(s.text(DICTIONARY_STYLE)));
+    let current_style =
+        move || live.read(|s| DictionaryStyle::from_setting(s.text(DICTIONARY_STYLE)));
     let choose_style = move |style: DictionaryStyle| {
         live.change(|s| s.set_text(DICTIONARY_STYLE, style.to_setting()));
     };
 
-    let current_ww = move || live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
+    let current_ww =
+        move || live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
     let choose_ww = move |ww: WordWiseDensity| {
         live.change(|s| s.set_text(DICTIONARY_WORD_WISE, ww.to_setting()));
     };
@@ -3912,13 +3904,15 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
         ],
     );
 
-    let spacing_seg = LINE_SPACING_PRESETS.into_iter().fold(segmented(), |bar, val| {
-        bar.child(segment_of(
-            move || format!("{val:.2}x"),
-            move || (current_spacing() - val).abs() < 0.03,
-            move || choose_spacing(val),
-        ))
-    });
+    let spacing_seg = LINE_SPACING_PRESETS
+        .into_iter()
+        .fold(segmented(), |bar, val| {
+            bar.child(segment_of(
+                move || format!("{val:.2}x"),
+                move || (current_spacing() - val).abs() < 0.03,
+                move || choose_spacing(val),
+            ))
+        });
 
     let typography_card = card_from_rows(
         "settings.dict.group_typography",
@@ -4514,7 +4508,7 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
         MIN_MARGIN_ICON_SIZE,
     };
     use crate::annotate::margin::MARGIN_NOTES;
-    use crate::annotate::{POLYGON_SIDES, STAR_POINTS, colors};
+    use crate::annotate::{POLYGON_SIDES, STAR_POINTS, colors, favorites};
     use ecclesia_features::annotate::colors::Palette as AnnotPalette;
     use ecclesia_features::annotate::polygons::{DEFAULT_SIDES, SIDES};
 
@@ -4741,6 +4735,41 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     "settings.finger_draws",
                     move || live.read(|s| s.flag(FINGER_DRAWS).unwrap_or(false)),
                     move |on| live.change(|s| s.set_flag(FINGER_DRAWS, on.then_some(true))),
+                ),
+            ),
+            RowItem::new(
+                "settings.pen_icon_style",
+                "settings.pen_icon_style_hint",
+                pen_icon_style_selector(live),
+            ),
+            RowItem::new(
+                "settings.ink_nib_min_pt",
+                "settings.ink_nib_min_pt_hint",
+                custom_number_field(
+                    "settings.ink_nib_min_pt",
+                    move || f64::from(favorites::nib_size_bounds(live).0),
+                    move || {
+                        let (_, max_pt) = favorites::nib_size_bounds(live);
+                        (0.1, 20.0_f64.min(f64::from(max_pt)).max(0.1))
+                    },
+                    move |val| favorites::set_nib_min_pt(live, val),
+                    0.25,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
+                "settings.ink_nib_max_pt",
+                "settings.ink_nib_max_pt_hint",
+                custom_number_field(
+                    "settings.ink_nib_max_pt",
+                    move || f64::from(favorites::nib_size_bounds(live).1),
+                    move || {
+                        let (min_pt, _) = favorites::nib_size_bounds(live);
+                        (1.0_f64.max(f64::from(min_pt)).min(120.0), 120.0)
+                    },
+                    move |val| favorites::set_nib_max_pt(live, val),
+                    1.0,
+                    "settings.unit.points",
                 ),
             ),
             RowItem::new(
@@ -7646,6 +7675,182 @@ fn number_field_with_default(
             s.set_number(key, (!is_def).then_some(next));
         });
         draft.set(format_setting_number(next));
+    };
+
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(32.0))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || {
+            if focused.get() {
+                theme().ring
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || theme().background)
+        .overflow_hidden()
+        .child(
+            button()
+                .accessibility_label(t!("settings.number.decrease", name = t!(label)))
+                .on_press(move || step_by(-step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_r_1()
+                .border_r_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .child(
+                    text("−")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            input()
+                .value(move || draft.get())
+                .element_ref(&input_ref)
+                .on_change(move |s: &str| draft.set(s.to_owned()))
+                .on_submit(move |_: &str| commit())
+                .label(t!(label))
+                .text_color(move || theme().foreground)
+                .text_size(px(13.0))
+                .tabular_nums()
+                .w(px(54.0))
+                .px_2(),
+        )
+        .child(
+            text(move || t!(unit))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .pr_1(),
+        )
+        .child(
+            button()
+                .accessibility_label(t!("settings.number.increase", name = t!(label)))
+                .on_press(move || step_by(step))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_l_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .child(
+                    text("+")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
+/// Segmented selector for the Write-mode pen icon style with live fountain-pen previews.
+fn pen_icon_style_selector(live: Live) -> impl IntoElement {
+    use crate::annotate::pen_icons::{self, PenIconStyle};
+    use ecclesia_ink::pens::{InkEffect, PenKind};
+
+    const PREVIEW_INK: u32 = 0x2563eb;
+
+    PenIconStyle::ALL
+        .into_iter()
+        .fold(segmented(), |row, choice| {
+            let label_key = choice.label_key();
+            let chosen = move || PenIconStyle::from_live(live) == choice;
+            row.child(
+                toggle()
+                    .pressed(chosen)
+                    .accessibility_label(t!(label_key))
+                    .on_change(move |_: &bool| PenIconStyle::set(live, choice))
+                    .h(px(34.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(pen_icons::pen_icon_element(
+                        choice,
+                        PenKind::Fountain,
+                        PREVIEW_INK,
+                        InkEffect::Solid,
+                        16.0,
+                        24.0,
+                    ))
+                    .child(
+                        text(move || t!(label_key))
+                            .text_size(px(12.5))
+                            .text_color(move || {
+                                if chosen() {
+                                    theme().popover_foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    ),
+            )
+        })
+}
+
+/// A custom-backed numeric setting field with `-` / `+` step buttons, editable decimal input,
+/// and unit suffix, reading reactively from `read_val` and committing through `write_val`.
+fn custom_number_field(
+    label: &'static str,
+    read_val: impl Fn() -> f64 + Copy + 'static,
+    read_bounds: impl Fn() -> (f64, f64) + Copy + 'static,
+    write_val: impl Fn(f64) + Copy + 'static,
+    step: f64,
+    unit: &'static str,
+) -> impl IntoElement {
+    let draft = signal(format_setting_number(untracked(read_val)));
+    let focused = signal(false);
+    let input_ref = element_ref();
+
+    effect(move || {
+        let v = read_val();
+        if !focused.get() {
+            let formatted = format_setting_number(v);
+            if untracked(|| draft.get()) != formatted {
+                draft.set(formatted);
+            }
+        }
+    });
+
+    let commit = move || {
+        let raw = untracked(|| draft.get());
+        let (min, max) = untracked(read_bounds);
+        if let Some(v) = parse_and_clamp_setting_number(&raw, min, max) {
+            write_val(v);
+        }
+        draft.set(format_setting_number(untracked(read_val)));
+    };
+
+    input_ref.on_focus_in(move || focused.set(true));
+    input_ref.on_focus_out(move || {
+        focused.set(false);
+        commit();
+    });
+
+    let step_by = move |delta: f64| {
+        let (min, max) = untracked(read_bounds);
+        let base = parse_and_clamp_setting_number(&untracked(|| draft.get()), min, max)
+            .unwrap_or_else(|| untracked(read_val));
+        let next = ((base + delta).clamp(min, max) * 100.0).round() / 100.0;
+        let next = next.clamp(min, max);
+        write_val(next);
+        draft.set(format_setting_number(untracked(read_val)));
     };
 
     view()

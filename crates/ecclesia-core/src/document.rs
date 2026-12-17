@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
-use ecclesia_mupdf::{DisplayList, MuError, Reflow, ReflowStyle, Save, UndoState};
+use ecclesia_mupdf::{DisplayList, Layer, MuError, Reflow, ReflowStyle, Save, UndoState};
 
 pub use identity::FileId;
 
-use crate::edit::{Operation, Pages};
+use crate::edit::{Change, Operation, Pages};
 use crate::oplog::{self, Log, Record};
 
 /// A MuPDF document as the render pool takes it: one thread uses it at a time.
@@ -193,12 +193,25 @@ struct PendingMarkdownUpgrade {
     upgrade: Arc<MarkdownUpgrade>,
 }
 
+/// Cached PDF optional-content layers paired with a monotonic invalidation generation so an
+/// in-flight MuPDF layer read can never overwrite a concurrent layer edit.
+#[derive(Default)]
+struct LayersCache {
+    generation: u64,
+    layers: Option<Vec<Layer>>,
+}
+
 /// One open file, shared by its views.
 pub struct Document {
     /// The path it was opened by, to open it again after hibernating and to save over.
     path: PathBuf,
     /// Its operation log's file; `None` when it can't be edited (not a PDF).
     log_path: Option<PathBuf>,
+    /// Serializes mutating document operations so the MuPDF lock can be released before writing
+    /// to the operation log without allowing concurrent saves or edits to interleave.
+    edit_gate: Mutex<()>,
+    /// Cached PDF optional-content groups populated lazily on [`Document::layers`].
+    layers: Mutex<LayersCache>,
     state: Mutex<State>,
 }
 
@@ -418,6 +431,8 @@ impl Document {
         Ok(Self {
             path: path.to_owned(),
             log_path,
+            edit_gate: Mutex::new(()),
+            layers: Mutex::new(LayersCache::default()),
             state: Mutex::new(State {
                 id,
                 mupdf: Some(Arc::new(Mutex::new(mupdf))),
@@ -495,6 +510,72 @@ impl Document {
         self.state.lock().expect("document lock poisoned")
     }
 
+    fn lock_edit(&self) -> Result<MutexGuard<'_, ()>> {
+        self.edit_gate
+            .lock()
+            .map_err(|_| Error::Io(io::Error::other("document edit lock poisoned")))
+    }
+
+    fn invalidate_layers(&self) {
+        if let Ok(mut cache) = self.layers.lock() {
+            cache.layers = None;
+            cache.generation = cache.generation.wrapping_add(1);
+        }
+    }
+
+    fn operation_invalidates_layers(&self, operation: &Operation) -> bool {
+        if operation
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::SetLayer { .. }))
+        {
+            return true;
+        }
+        let Ok(cache) = self.layers.lock() else {
+            return true;
+        };
+        let Some(cached) = cache.layers.as_ref() else {
+            return false;
+        };
+        operation.changes.iter().any(|change| match change {
+            Change::CreateAnnotation(annot) | Change::UpdateAnnotation(annot) => annot
+                .layer
+                .as_deref()
+                .is_some_and(|name| !cached.iter().any(|layer| layer.name == name)),
+            _ => false,
+        })
+    }
+
+    /// The document's optional-content layers (PDF OCGs), cached after the first read so hot
+    /// annotation paths take zero MuPDF locks until a layer-changing edit, save, or reload.
+    ///
+    /// # Errors
+    ///
+    /// Waking failed, or MuPDF couldn't read the document's layers.
+    pub fn layers(&self) -> Result<Vec<Layer>> {
+        let (cached, generation) = {
+            let cache = self
+                .layers
+                .lock()
+                .map_err(|_| Error::Io(io::Error::other("layers lock poisoned")))?;
+            (cache.layers.clone(), cache.generation)
+        };
+        if let Some(layers) = cached {
+            return Ok(layers);
+        }
+        let shared = self.mupdf()?;
+        let fresh = {
+            let mupdf = lock_mupdf(&shared)?;
+            mupdf.layers()?
+        };
+        if let Ok(mut cache) = self.layers.lock()
+            && cache.generation == generation
+        {
+            cache.layers = Some(fresh.clone());
+        }
+        Ok(fresh)
+    }
+
     /// Which file it is, as last opened or saved.
     pub fn id(&self) -> FileId {
         self.lock().id.clone()
@@ -551,20 +632,24 @@ impl Document {
     ///
     /// [`Error::UnsavedChanges`]: a document with unsaved changes never hibernates.
     pub fn hibernate(&self) -> Result<()> {
-        let mut state = self.lock();
-        if state.unsaved() {
-            return Err(Error::UnsavedChanges);
+        let _edit = self.lock_edit()?;
+        {
+            let mut state = self.lock();
+            if state.unsaved() {
+                return Err(Error::UnsavedChanges);
+            }
+            if let Some(prev) = state.markdown_upgrade.take() {
+                prev.cancel();
+            }
+            state.pending_upgrade = None;
+            state.lists.clear();
+            state.mupdf = None;
+            // Everything is saved, and the journal goes with the document.
+            if let Some(log) = state.log.as_mut() {
+                log.remove();
+            }
         }
-        if let Some(prev) = state.markdown_upgrade.take() {
-            prev.cancel();
-        }
-        state.pending_upgrade = None;
-        state.lists.clear();
-        state.mupdf = None;
-        // Everything is saved, and the journal goes with the document.
-        if let Some(log) = state.log.as_mut() {
-            log.remove();
-        }
+        self.invalidate_layers();
         Ok(())
     }
 
@@ -795,21 +880,40 @@ impl Document {
         if operation.changes.is_empty() {
             return Ok(());
         }
-        // The MuPDF document, then the state: the order every method takes them in.
+        let _edit = self.lock_edit()?;
         let shared = self.mupdf()?;
-        let mut mupdf = shared.lock().expect("document lock poisoned");
-        let mut state = self.lock();
-        let log = state.log.as_mut().ok_or(Error::ReadOnly)?;
-        operation.apply(&mut mupdf)?;
-        if let Err(err) = log.operation(operation) {
-            // An edit the log can't recover isn't kept.
-            let _ = mupdf.undo();
-            return Err(err.into());
+        // Apply to MuPDF under its lock, then release the MuPDF lock immediately before logging
+        // so background render workers never block on oplog serialization or dispatch.
+        {
+            let mut mupdf = lock_mupdf(&shared)?;
+            operation.apply(&mut mupdf)?;
         }
-        // A new log replaced the earlier run's.
-        state.recovery = None;
-        state.pages_changed(&operation.pages());
-        state.edits += 1;
+        let logged = {
+            let mut state = self.lock();
+            match state.log.as_mut() {
+                Some(log) => match log.operation(operation) {
+                    Ok(()) => {
+                        // A new log replaced the earlier run's.
+                        state.recovery = None;
+                        state.pages_changed(&operation.pages());
+                        state.edits += 1;
+                        Ok(())
+                    }
+                    Err(err) => Err(Error::from(err)),
+                },
+                None => Err(Error::ReadOnly),
+            }
+        };
+        if let Err(err) = logged {
+            // An edit the log can't recover isn't kept.
+            if let Ok(mut mupdf) = lock_mupdf(&shared) {
+                let _ = mupdf.undo();
+            }
+            return Err(err);
+        }
+        if self.operation_invalidates_layers(operation) {
+            self.invalidate_layers();
+        }
         Ok(())
     }
 
@@ -832,37 +936,55 @@ impl Document {
     }
 
     fn step(&self, direction: Direction) -> Result<bool> {
-        let shared = self.mupdf()?;
-        let mut mupdf = shared.lock().expect("document lock poisoned");
-        let mut state = self.lock();
-        let Some(log) = state.log.as_mut() else {
-            return Ok(false);
+        let _edit = self.lock_edit()?;
+        let pages = {
+            let state = self.lock();
+            let Some(log) = state.log.as_ref() else {
+                return Ok(false);
+            };
+            let undo = log.history().state();
+            match direction {
+                Direction::Back if undo.can_undo() => log.history().undo_pages().clone(),
+                Direction::Forward if undo.can_redo() => log.history().redo_pages().clone(),
+                Direction::Back | Direction::Forward => return Ok(false),
+            }
         };
-        let undo = log.history().state();
-        let pages = match direction {
-            Direction::Back => log.history().undo_pages(),
-            Direction::Forward => log.history().redo_pages(),
-        }
-        .clone();
-        match direction {
-            Direction::Back if undo.can_undo() => {
-                mupdf.undo()?;
-                if let Err(err) = log.undo() {
-                    let _ = mupdf.redo();
-                    return Err(err.into());
-                }
+        let shared = self.mupdf()?;
+        {
+            let mut mupdf = lock_mupdf(&shared)?;
+            match direction {
+                Direction::Back => mupdf.undo()?,
+                Direction::Forward => mupdf.redo()?,
             }
-            Direction::Forward if undo.can_redo() => {
-                mupdf.redo()?;
-                if let Err(err) = log.redo() {
-                    let _ = mupdf.undo();
-                    return Err(err.into());
-                }
-            }
-            Direction::Back | Direction::Forward => return Ok(false),
         }
-        state.pages_changed(&pages);
-        state.edits += 1;
+        let logged = {
+            let mut state = self.lock();
+            let Some(log) = state.log.as_mut() else {
+                return Ok(false);
+            };
+            let res = match direction {
+                Direction::Back => log.undo(),
+                Direction::Forward => log.redo(),
+            };
+            match res {
+                Ok(()) => {
+                    state.pages_changed(&pages);
+                    state.edits += 1;
+                    Ok(())
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        };
+        if let Err(err) = logged {
+            if let Ok(mut mupdf) = lock_mupdf(&shared) {
+                let _ = match direction {
+                    Direction::Back => mupdf.redo(),
+                    Direction::Forward => mupdf.undo(),
+                };
+            }
+            return Err(err);
+        }
+        self.invalidate_layers();
         Ok(true)
     }
 
@@ -889,33 +1011,51 @@ impl Document {
     /// The file couldn't be written or verified (the old one stays as it was), or the log couldn't record the
     /// save.
     pub fn save(&self) -> Result<()> {
-        let Some(shared) = self.lock().mupdf.clone() else {
-            return Ok(()); // Hibernating: nothing is unsaved.
+        let _edit = self.lock_edit()?;
+        let shared = {
+            let state = self.lock();
+            let Some(shared) = state.mupdf.clone() else {
+                return Ok(()); // Hibernating: nothing is unsaved.
+            };
+            if !state.unsaved() {
+                return Ok(());
+            }
+            // Flush any queued oplog records before modifying the PDF on disk (outside the MuPDF lock).
+            if let Some(log) = state.log.as_ref() {
+                log.flush()?;
+            }
+            shared
         };
-        let mut mupdf = shared.lock().expect("document lock poisoned");
-        if !self.has_unsaved_changes() {
-            return Ok(());
-        }
-        let save = crate::save::replace(&mut mupdf, &self.path)?;
-        let id = FileId::of(&self.path)?;
-        let mut state = self.lock();
-        state.id = id.clone();
-        match save {
-            Save::Incremental => {
-                if let Some(log) = state.log.as_mut() {
-                    log.saved(id.fingerprint())?;
-                }
-            }
-            Save::Rewritten => {
-                // The log's operations apply to bytes the new file no longer starts with: start both again from it.
+        let save = {
+            let mut mupdf = lock_mupdf(&shared)?;
+            let save = crate::save::replace(&mut mupdf, &self.path)?;
+            if matches!(save, Save::Rewritten) {
+                // The log's operations apply to bytes the new file no longer starts with: reopen it.
                 *mupdf = ecclesia_mupdf::Document::open_pdf(&self.path)?;
-                if let Some(log) = state.log.as_mut() {
-                    log.restart(id.fingerprint());
+            }
+            save
+        };
+        let id = FileId::of(&self.path)?;
+        {
+            let mut state = self.lock();
+            state.id = id.clone();
+            match save {
+                Save::Incremental => {
+                    if let Some(log) = state.log.as_mut() {
+                        log.saved(id.fingerprint())?;
+                        log.flush()?;
+                    }
                 }
-                state.all_pages_changed();
-                state.edits += 1;
+                Save::Rewritten => {
+                    if let Some(log) = state.log.as_mut() {
+                        log.restart(id.fingerprint());
+                    }
+                    state.all_pages_changed();
+                    state.edits += 1;
+                }
             }
         }
+        self.invalidate_layers();
         Ok(())
     }
 
@@ -932,20 +1072,25 @@ impl Document {
     ///
     /// The file as the log started can't be had back, or the log doesn't replay; the document stays as it was.
     pub fn recover(&self) -> Result<Vec<String>> {
+        let _edit = self.lock_edit()?;
         let (Some(log_path), shared) = (self.log_path.clone(), self.mupdf()?) else {
             return Ok(Vec::new());
         };
-        let mut mupdf = shared.lock().expect("document lock poisoned");
-        let mut state = self.lock();
-        let Some(read) = state.recovery.take() else {
-            return Ok(Vec::new());
+        let restored = {
+            let mut mupdf = lock_mupdf(&shared)?;
+            let mut state = self.lock();
+            let Some(read) = state.recovery.take() else {
+                return Ok(Vec::new());
+            };
+            let mut document = replay(&self.path, &log_path, &read)?;
+            std::mem::swap(&mut *mupdf, &mut document);
+            state.log = Some(Log::resume(log_path, &read)?);
+            state.all_pages_changed();
+            state.edits += 1;
+            read.restored()
         };
-        let mut document = replay(&self.path, &log_path, &read)?;
-        std::mem::swap(&mut *mupdf, &mut document);
-        state.log = Some(Log::resume(log_path, &read)?);
-        state.all_pages_changed();
-        state.edits += 1;
-        Ok(read.restored())
+        self.invalidate_layers();
+        Ok(restored)
     }
 
     /// Drops every unsaved edit (A.15's Discard): the document is its file as last saved again, its undo history
@@ -958,18 +1103,22 @@ impl Document {
         if !self.is_editable() {
             return Ok(());
         }
+        let _edit = self.lock_edit()?;
         let shared = self.mupdf()?;
-        let mut mupdf = shared.lock().expect("document lock poisoned");
-        let mut state = self.lock();
-        let mut reopened = ecclesia_mupdf::Document::open_pdf(&self.path)?;
-        std::mem::swap(&mut *mupdf, &mut reopened);
-        let base = state.id.fingerprint();
-        if let Some(log) = state.log.as_mut() {
-            log.restart(base);
+        {
+            let mut mupdf = lock_mupdf(&shared)?;
+            let mut state = self.lock();
+            let mut reopened = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+            std::mem::swap(&mut *mupdf, &mut reopened);
+            let base = state.id.fingerprint();
+            if let Some(log) = state.log.as_mut() {
+                log.restart(base);
+            }
+            state.recovery = None;
+            state.all_pages_changed();
+            state.edits += 1;
         }
-        state.recovery = None;
-        state.all_pages_changed();
-        state.edits += 1;
+        self.invalidate_layers();
         Ok(())
     }
 
@@ -997,6 +1146,7 @@ impl Document {
     /// Returns an error if the file on disk cannot be read or MuPDF cannot open the updated file;
     /// in that case the currently loaded document is left untouched.
     pub fn reload_from_disk(&self) -> Result<()> {
+        let _edit = self.lock_edit()?;
         let new_id = FileId::of(&self.path)?;
         let pdf = is_pdf_file(&self.path)?;
         let (reflow, reflow_style) = {
@@ -1017,7 +1167,7 @@ impl Document {
         let shared = self.lock().mupdf.clone();
         match shared {
             Some(shared) => {
-                let mut mupdf = shared.lock().expect("document lock poisoned");
+                let mut mupdf = lock_mupdf(&shared)?;
                 let mut state = self.lock();
                 if state
                     .mupdf
@@ -1032,7 +1182,7 @@ impl Document {
                 let mut state = self.lock();
                 if let Some(woken) = state.mupdf.clone() {
                     drop(state);
-                    let mut mupdf = woken.lock().expect("document lock poisoned");
+                    let mut mupdf = lock_mupdf(&woken)?;
                     let mut state = self.lock();
                     if state
                         .mupdf
@@ -1047,6 +1197,7 @@ impl Document {
                 }
             }
         }
+        self.invalidate_layers();
         Ok(())
     }
 
@@ -1082,6 +1233,13 @@ impl Drop for Document {
             }
         }
     }
+}
+
+/// Locks a shared MuPDF document, turning a poisoned mutex into an I/O error.
+fn lock_mupdf(shared: &SharedMupdf) -> Result<MutexGuard<'_, ecclesia_mupdf::Document>> {
+    shared
+        .lock()
+        .map_err(|_| Error::Io(io::Error::other("document lock poisoned")))
 }
 
 /// Which way [`Document::step`] goes through the history.

@@ -433,6 +433,8 @@ impl Annot<'_> {
             points,
             widths,
             outline: Vec::new(),
+            ink_effect_stops: Vec::new(),
+            ink_effect_sparkles: false,
         })
     }
 
@@ -553,6 +555,12 @@ pub struct AnnotData {
     /// The outlines an ink annotation's appearance fills instead of a constant-width line (H.9), page space; empty
     /// leaves MuPDF's appearance. Written only: reading gives none.
     pub outline: Vec<Vec<PagePoint>>,
+    /// Gradient stops `(t, [r, g, b])` in `0.0..=1.0` for effect-ink appearances; empty for solid ink. Written only:
+    /// reading gives none.
+    pub ink_effect_stops: Vec<(f32, [f32; 3])>,
+    /// Whether an effect-ink appearance paints subtle starlight sparkles clipped inside the stroke. Written only:
+    /// reading gives `false`.
+    pub ink_effect_sparkles: bool,
     /// A line's two ends, or a polygon's or polyline's vertices.
     pub points: Vec<PagePoint>,
 }
@@ -691,6 +699,41 @@ impl AnnotData {
             outline_lengths: outline_lengths.as_ptr(),
             outline: outline.as_ptr(),
             outline_count: count(outline_lengths.len())?,
+        };
+        struct InkEffectGuard;
+        impl Drop for InkEffectGuard {
+            fn drop(&mut self) {
+                // SAFETY: clears thread-local effect-ink stops; null pointers with count 0 are valid.
+                unsafe {
+                    sys::ex_set_ink_effect_for_write(ptr::null(), ptr::null(), 0, 0);
+                }
+            }
+        }
+        let _effect_guard = if self.ink_effect_stops.len() >= 2 {
+            let positions: Vec<f32> = self.ink_effect_stops.iter().map(|&(t, _)| t).collect();
+            let rgb: Vec<f32> = self
+                .ink_effect_stops
+                .iter()
+                .flat_map(|&(_, stop_color)| stop_color)
+                .collect();
+            let stop_count = count(positions.len())?;
+            // SAFETY: `positions` holds `stop_count` floats and `rgb` holds `stop_count * 3`
+            // floats; the shim copies both arrays into thread-local storage before returning.
+            unsafe {
+                sys::ex_set_ink_effect_for_write(
+                    positions.as_ptr(),
+                    rgb.as_ptr(),
+                    stop_count,
+                    c_int::from(self.ink_effect_sparkles),
+                );
+            }
+            Some(InkEffectGuard)
+        } else {
+            // SAFETY: clears any stale thread-local effect-ink stops before writing solid ink.
+            unsafe {
+                sys::ex_set_ink_effect_for_write(ptr::null(), ptr::null(), 0, 0);
+            }
+            None
         };
         write(&raw)
     }

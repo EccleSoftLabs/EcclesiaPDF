@@ -378,10 +378,10 @@ pub(crate) fn forms_overlay(
         }
     });
 
-    // Reload cached AcroForm off the UI thread ONLY when the active file path or editing revision changes.
+    // Reload cached AcroForm off the UI thread ONLY when the active file path or non-ink revision changes.
     effect(move || {
         let shown = pane.tabs.shown_path();
-        let rev = pane.editing.revision();
+        let rev = pane.editing.non_ink_revision();
         let changed_path =
             untracked(|| cache.with(|c| c.key.as_ref().map(|(p, _)| p) != shown.as_ref()));
         if changed_path {
@@ -448,7 +448,7 @@ pub(crate) fn forms_overlay(
             let still_current = untracked(|| {
                 cache.with(|c| c.load_gen == generation)
                     && pane.tabs.shown_path().as_ref() == Some(&target_path)
-                    && pane.editing.revision() == rev
+                    && pane.editing.non_ink_revision() == rev
             });
             if !still_current {
                 return;

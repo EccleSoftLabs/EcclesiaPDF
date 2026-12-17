@@ -400,17 +400,21 @@ impl Tabs {
         }
     }
 
-    /// Marks every open tab whose path satisfies `matches` as having unsaved changes (`dirty`) or clean.
+    /// Marks every open tab whose path satisfies `matches` as having unsaved changes (`dirty`) or
+    /// clean, returning `true` when at least one tab's dirty flag changed.
     pub(crate) fn set_dirty_matching(
         &mut self,
         mut matches: impl FnMut(&Path) -> bool,
         dirty: bool,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         for tab in &mut self.tabs {
-            if matches(&tab.path) {
+            if matches(&tab.path) && tab.dirty != dirty {
                 tab.dirty = dirty;
+                changed = true;
             }
         }
+        changed
     }
 
     /// Closes every tab of a file but `keep`.
@@ -1132,5 +1136,26 @@ mod tests {
         );
         // Originals remain intact.
         assert_eq!(titles(&tabs), ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]);
+    }
+
+    #[test]
+    fn set_dirty_matching_reports_whether_any_tab_changed() {
+        let (mut tabs, ids) = tabs(&["a", "b"]);
+        let is_a = |path: &Path| path == Path::new("C:/docs/a.pdf");
+
+        assert!(tabs.set_dirty_matching(is_a, true));
+        assert!(tabs.get(ids[0]).is_some_and(|tab| tab.dirty));
+        assert!(tabs.get(ids[1]).is_some_and(|tab| !tab.dirty));
+
+        // Marking an already-dirty tab dirty again must report no change.
+        assert!(!tabs.set_dirty_matching(is_a, true));
+
+        // A predicate matching no tab reports no change.
+        assert!(!tabs.set_dirty_matching(|path| path == Path::new("C:/docs/z.pdf"), true));
+
+        // Clearing back to clean reports a change once, then no change when repeated.
+        assert!(tabs.set_dirty_matching(is_a, false));
+        assert!(tabs.get(ids[0]).is_some_and(|tab| !tab.dirty));
+        assert!(!tabs.set_dirty_matching(is_a, false));
     }
 }

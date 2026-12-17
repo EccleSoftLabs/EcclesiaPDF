@@ -13,7 +13,7 @@ use ecclesia_features::read::focus::Scope;
 use ecclesia_features::read::ruler::{Step, Style};
 use ecclesia_features::search::find::{Case, Direction, HitId, Marks, Options, Words};
 use ecclesia_ink::erase::Eraser;
-use ecclesia_ink::pens::{DEFAULT_SIZE, Pen, PenKind};
+use ecclesia_ink::pens::{DEFAULT_SIZE, InkEffect, Pen, PenKind};
 use ecclesia_mupdf::{PagePoint, ReflowStyle};
 use nsh_core::JsonValue;
 
@@ -113,6 +113,12 @@ impl<H: Host> PageCanvas<H> {
                 self.set_annotation_colors(value.map(Colors::from_json).unwrap_or_default())
             }
             "drawing" => self.set_drawing(text.and_then(Kind::parse)),
+            "snapToGrid" => {
+                self.set_snap_to_grid(value.and_then(JsonValue::as_bool).unwrap_or(false))
+            }
+            "autoShapes" => {
+                self.set_auto_shapes(value.and_then(JsonValue::as_bool).unwrap_or(true))
+            }
             "pen" => self.set_pen(value.map_or_else(Pen::default, pen)),
             "eraser" => self.set_eraser(text.and_then(Eraser::from_name)),
             "lasso" => self.set_lasso(value.and_then(JsonValue::as_bool).unwrap_or(false)),
@@ -452,8 +458,9 @@ fn parse_rgb(text: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-/// The `pen` prop, `{kind, size, color, pressure}` (H.2, H.7): the kind by name, the size in points, the colour as
-/// `#rrggbb` and what the width curve's exponent is multiplied by; what is missing or unknown comes as the kind has it.
+/// The `pen` prop, `{kind, size, color, pressure, effect}` (H.2, H.7): the kind by name, the size
+/// in points, the colour as `#rrggbb`, what the width curve's exponent is multiplied by, and an
+/// optional decorative ink effect name; what is missing or unknown comes as the kind has it.
 fn pen(value: &JsonValue) -> Pen {
     let kind = value
         .get("kind")
@@ -468,6 +475,16 @@ fn pen(value: &JsonValue) -> Pen {
         .and_then(parse_rgb)
     {
         pen.color = color;
+    }
+    if let Some(effect) = value
+        .get("effect")
+        .and_then(JsonValue::as_str)
+        .and_then(InkEffect::parse)
+    {
+        pen.effect = effect;
+        if effect.is_effect() {
+            pen.color = effect.primary_color();
+        }
     }
     if let Some(pressure) = value.get("pressure").and_then(JsonValue::as_f64) {
         pen.curve.exponent *= (pressure as f32).clamp(0.25, 4.0);
