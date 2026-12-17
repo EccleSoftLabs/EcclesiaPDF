@@ -24,8 +24,9 @@ use nsh_core::prelude::*;
 
 use super::AnnotateState;
 use super::pen_icons::{
-    AddMenuIcon, PenIconStyle, ShapeMenuIcon, add_menu_icon_element, effect_swatch_data_uri,
-    eraser_icon_element, laser_icon_element, pen_icon_element, shape_icon_element,
+    AddMenuIcon, COMPACT_PEN_ASPECT, PenIconLength, PenIconStyle, ShapeMenuIcon,
+    add_menu_icon_element, effect_swatch_data_uri, eraser_icon_element, laser_icon_element,
+    pen_icon_element, shape_icon_element,
 };
 use super::selection_popup::{picker_icon_glyph, selected_picker_icon};
 use crate::bookmarks::caption;
@@ -120,13 +121,14 @@ struct SlotMetrics {
 }
 
 impl SlotMetrics {
-    /// Computes crisp vertical pen slot and ribbon button dimensions from `icon_px`.
+    /// Computes compact docked pen slot and ribbon button dimensions from `icon_px` so the
+    /// upper-cropped pens match the standard uniform toolbar button height cleanly.
     fn from_icon_px(icon_px: f32) -> Self {
-        let pen_h = (icon_px + 14.0).clamp(34.0, 44.0);
-        let pen_w = (pen_h * 0.64).round().clamp(22.0, 28.0);
-        let slot_w = (pen_w + 8.0).clamp(30.0, 38.0);
-        let slot_h = (pen_h + 2.0).clamp(36.0, 46.0);
         let tool_side = (icon_px + 10.0).clamp(28.0, 42.0);
+        let slot_h = tool_side;
+        let pen_h = (slot_h - 4.0).clamp(24.0, 38.0);
+        let pen_w = (pen_h * COMPACT_PEN_ASPECT).round().clamp(22.0, 35.0);
+        let slot_w = (pen_w + 4.0).clamp(26.0, 39.0);
         let glyph_px = (icon_px - 4.0).clamp(15.0, 26.0);
         Self {
             slot_w,
@@ -826,7 +828,8 @@ fn eraser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetri
         .h(px(metrics.slot_h))
         .rounded(px(8.0))
         .items_center()
-        .justify_center()
+        .justify_start()
+        .pt(px(1.0))
         .border_1()
         .border_color(move || {
             if active.get() {
@@ -844,7 +847,12 @@ fn eraser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetri
         })
         .hover(|s| s.bg(move || theme().accent))
         .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-        .child(eraser_icon_element(pen_style, metrics.pen_w, metrics.pen_h));
+        .child(eraser_icon_element(
+            pen_style,
+            PenIconLength::Compact,
+            metrics.pen_w,
+            metrics.pen_h,
+        ));
     with_tooltip(t!("favorites.eraser_tooltip"), btn)
 }
 
@@ -860,7 +868,8 @@ fn laser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetric
         .h(px(metrics.slot_h))
         .rounded(px(8.0))
         .items_center()
-        .justify_center()
+        .justify_start()
+        .pt(px(1.0))
         .border_1()
         .border_color(move || {
             if active.get() {
@@ -881,6 +890,7 @@ fn laser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetric
         .child(laser_icon_element(
             pen_style,
             LASER_COLOR_RED,
+            PenIconLength::Compact,
             metrics.pen_w,
             metrics.pen_h,
         ));
@@ -925,7 +935,15 @@ fn pen_slot(
             pen_visual
                 .get()
                 .unwrap_or((PenKind::Fountain, INK, InkEffect::Solid));
-        pen_icon_element(pen_style, kind, color, effect, metrics.pen_w, metrics.pen_h)
+        pen_icon_element(
+            pen_style,
+            kind,
+            color,
+            effect,
+            PenIconLength::Compact,
+            metrics.pen_w,
+            metrics.pen_h,
+        )
     });
 
     let trigger = button()
@@ -936,7 +954,8 @@ fn pen_slot(
         .h(px(metrics.slot_h))
         .rounded(px(8.0))
         .items_center()
-        .justify_center()
+        .justify_start()
+        .pt(px(1.0))
         .border_1()
         .border_color(move || {
             if is_active.get() || is_open.get() {
@@ -1567,7 +1586,7 @@ fn pen_editor_sections(live: Live, index: usize) -> View {
         .justify_center()
         .child(dynamic(move || {
             let (kind, color, effect, style) = preview_key.get();
-            pen_icon_element(style, kind, color, effect, 24.0, 38.0)
+            pen_icon_element(style, kind, color, effect, PenIconLength::Full, 24.0, 38.0)
         }));
 
     let header = view()

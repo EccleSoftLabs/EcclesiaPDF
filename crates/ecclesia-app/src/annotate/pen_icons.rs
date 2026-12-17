@@ -5,13 +5,19 @@
 //! the 22 monochrome shapes, coordinate graphs, and Write ribbon icons.
 //!
 //! Supports three user-switchable visual styles via [`PenIconStyle`] (`pen_icon_style` in
-//! `settings.toml`):
-//! - [`PenIconStyle::AtelierDarkEdge`] (default, Plate 3): wide `72x116` 3D Atelier instruments
-//!   with crisp `#0F172A` outer contours and collar seam lines.
-//! - [`PenIconStyle::AtelierSoftEdge`] (Plate 1): wide `72x116` 3D Atelier instruments with a soft
-//!   outer rim.
-//! - [`PenIconStyle::OneNoteClassic`]: classic flat OneNote-style `36x56` instruments with clean
-//!   bold `#18181B` outlines.
+//! `settings.toml`) and two vertical framings via [`PenIconLength`]:
+//! - [`PenIconLength::Compact`]: upper-barrel-cropped silhouettes (`72x78` Atelier / `36x39`
+//!   Classic) for the docked Write toolbar so the toolbar row keeps its standard compact height
+//!   while keeping every collar, button, and writing tip sharp and unobstructed.
+//! - [`PenIconLength::Full`]: full-length luxury silhouettes (`72x116` Atelier / `36x56` Classic),
+//!   preserved for the Customize Pen Slot / Settings previews and the upcoming floating writing
+//!   toolbar.
+//! - [`PenIconStyle::AtelierDarkEdge`] (default, Plate 3): wide 3D Atelier instruments with crisp
+//!   `#0F172A` outer contours and collar seam lines.
+//! - [`PenIconStyle::AtelierSoftEdge`] (Plate 1): wide 3D Atelier instruments with a soft outer
+//!   rim.
+//! - [`PenIconStyle::OneNoteClassic`]: classic flat OneNote-style instruments with clean bold
+//!   `#18181B` outlines.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -173,15 +179,64 @@ pub(crate) enum ShapeMenuIcon {
     InkToMath,
 }
 
+/// Vertical framing for pen, eraser, and laser pointer SVG silhouettes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum PenIconLength {
+    /// Full-length silhouette (`72x116` Atelier / `36x56` Classic), preserved for previews and
+    /// the future floating writing toolbar.
+    #[default]
+    Full,
+    /// Upper-barrel-cropped silhouette (`72x78` Atelier / `36x39` Classic) so docked toolbar
+    /// pens preserve the full tip, collar, and laser button without expanding toolbar height.
+    Compact,
+}
+
+/// Root `<svg>` framing header for full-length Atelier instruments (`72x116`).
+const ATELIER_FULL_HEADER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="72" height="116" viewBox="0 0 72 116" fill="none">"#;
+
+/// Root `<svg>` framing header for upper-cropped docked Atelier instruments (`72x78`, `y=36..114`).
+const ATELIER_COMPACT_HEADER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="72" height="78" viewBox="0 36 72 78" fill="none">"#;
+
+/// Root `<svg>` framing header for full-length Classic instruments (`36x56`).
+const CLASSIC_FULL_HEADER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="56" viewBox="0 0 36 56" fill="none">"#;
+
+/// Root `<svg>` framing header for upper-cropped docked Classic instruments (`36x39`, `y=17..56`).
+const CLASSIC_COMPACT_HEADER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="39" viewBox="0 17 36 39" fill="none">"#;
+
+/// Aspect ratio (`width / height`) of [`PenIconLength::Compact`] pen silhouettes (`72 / 78`).
+pub(crate) const COMPACT_PEN_ASPECT: f32 = 72.0 / 78.0;
+
 /// Internal key for the bounded base64 SVG data-URI cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CacheKey {
-    Pen(PenIconStyle, PenKind, u32, InkEffect),
-    Eraser(PenIconStyle),
-    Laser(PenIconStyle, u32),
+    Pen(PenIconStyle, PenKind, u32, InkEffect, PenIconLength),
+    Eraser(PenIconStyle, PenIconLength),
+    Laser(PenIconStyle, u32, PenIconLength),
     EffectSwatch(InkEffect),
     AddMenu(AddMenuIcon),
     Shape(ShapeMenuIcon),
+}
+
+/// Applies [`PenIconLength`] framing to a full-length instrument SVG by cropping only the upper
+/// barrel shaft when `length == PenIconLength::Compact`, leaving the writing tip intact.
+fn apply_pen_length(svg: String, style: PenIconStyle, length: PenIconLength) -> String {
+    if length == PenIconLength::Full {
+        return svg;
+    }
+    let (from, to) = match style {
+        PenIconStyle::AtelierDarkEdge | PenIconStyle::AtelierSoftEdge => {
+            (ATELIER_FULL_HEADER, ATELIER_COMPACT_HEADER)
+        }
+        PenIconStyle::OneNoteClassic => (CLASSIC_FULL_HEADER, CLASSIC_COMPACT_HEADER),
+    };
+    if let Some(rest) = svg.strip_prefix(from) {
+        let mut cropped = String::with_capacity(to.len() + rest.len());
+        cropped.push_str(to);
+        cropped.push_str(rest);
+        cropped
+    } else {
+        svg
+    }
 }
 
 /// Process-wide bounded cache mapping [`CacheKey`] to `data:image/svg+xml;base64,...` URIs.
@@ -810,15 +865,23 @@ fn append_atelier_contour(out: &mut String, edge: AtelierEdge, path_d: &str) {
     }
 }
 
-/// Generates a standalone vector SVG for a pen instrument in `style`, `kind`, `color`, and `effect`.
+/// Generates a standalone vector SVG for a pen instrument in `style`, `kind`, `color`, `effect`,
+/// and `length`.
 #[must_use]
-pub(crate) fn pen_svg(style: PenIconStyle, kind: PenKind, color: u32, effect: InkEffect) -> String {
+pub(crate) fn pen_svg(
+    style: PenIconStyle,
+    kind: PenKind,
+    color: u32,
+    effect: InkEffect,
+    length: PenIconLength,
+) -> String {
     let palette = BarrelPalette::from_rgb(color);
-    match style {
+    let full = match style {
         PenIconStyle::AtelierDarkEdge => atelier_pen_svg(AtelierEdge::Dark, kind, &palette, effect),
         PenIconStyle::AtelierSoftEdge => atelier_pen_svg(AtelierEdge::Soft, kind, &palette, effect),
         PenIconStyle::OneNoteClassic => classic_pen_svg(kind, &palette, effect),
-    }
+    };
+    apply_pen_length(full, style, length)
 }
 
 /// Returns the cached `data:image/svg+xml;base64,...` URI for a pen instrument.
@@ -828,15 +891,17 @@ pub(crate) fn pen_data_uri(
     kind: PenKind,
     color: u32,
     effect: InkEffect,
+    length: PenIconLength,
 ) -> String {
     let cache_color = if effect.is_effect() {
         0
     } else {
         color & 0x00ff_ffff
     };
-    cached_uri(CacheKey::Pen(style, kind, cache_color, effect), || {
-        pen_svg(style, kind, color, effect)
-    })
+    cached_uri(
+        CacheKey::Pen(style, kind, cache_color, effect, length),
+        || pen_svg(style, kind, color, effect, length),
+    )
 }
 
 /// Generates a `72x116` Atelier pen SVG (Plate 3 dark-edge or Plate 1 soft-edge).
@@ -1666,20 +1731,24 @@ fn classic_pen_svg(kind: PenKind, palette: &BarrelPalette, effect: InkEffect) ->
     svg
 }
 
-/// Generates a standalone vector SVG for the eraser instrument in `style`.
+/// Generates a standalone vector SVG for the eraser instrument in `style` and `length`.
 #[must_use]
-pub(crate) fn eraser_svg(style: PenIconStyle) -> String {
-    match style {
+pub(crate) fn eraser_svg(style: PenIconStyle, length: PenIconLength) -> String {
+    let full = match style {
         PenIconStyle::AtelierDarkEdge => atelier_eraser_svg(AtelierEdge::Dark),
         PenIconStyle::AtelierSoftEdge => atelier_eraser_svg(AtelierEdge::Soft),
         PenIconStyle::OneNoteClassic => classic_eraser_svg(),
-    }
+    };
+    apply_pen_length(full, style, length)
 }
 
-/// Returns the cached `data:image/svg+xml;base64,...` URI for the eraser instrument in `style`.
+/// Returns the cached `data:image/svg+xml;base64,...` URI for the eraser instrument in `style`
+/// and `length`.
 #[must_use]
-pub(crate) fn eraser_data_uri(style: PenIconStyle) -> String {
-    cached_uri(CacheKey::Eraser(style), || eraser_svg(style))
+pub(crate) fn eraser_data_uri(style: PenIconStyle, length: PenIconLength) -> String {
+    cached_uri(CacheKey::Eraser(style, length), || {
+        eraser_svg(style, length)
+    })
 }
 
 /// Generates the Atelier studio eraser SVG (`72x116`, brushed aluminum sleeve & pink rubber tip).
@@ -1758,22 +1827,26 @@ fn classic_eraser_svg() -> String {
     .to_owned()
 }
 
-/// Generates a standalone vector SVG for the optical laser pointer in `style` and `color`.
+/// Generates a standalone vector SVG for the optical laser pointer in `style`, `color`, and
+/// `length`.
 #[must_use]
-pub(crate) fn laser_svg(style: PenIconStyle, color: u32) -> String {
+pub(crate) fn laser_svg(style: PenIconStyle, color: u32, length: PenIconLength) -> String {
     let palette = BarrelPalette::from_rgb(color);
-    match style {
+    let full = match style {
         PenIconStyle::AtelierDarkEdge => atelier_laser_svg(AtelierEdge::Dark, &palette),
         PenIconStyle::AtelierSoftEdge => atelier_laser_svg(AtelierEdge::Soft, &palette),
         PenIconStyle::OneNoteClassic => classic_laser_svg(&palette),
-    }
+    };
+    apply_pen_length(full, style, length)
 }
 
 /// Returns the cached `data:image/svg+xml;base64,...` URI for the laser pointer.
 #[must_use]
-pub(crate) fn laser_data_uri(style: PenIconStyle, color: u32) -> String {
+pub(crate) fn laser_data_uri(style: PenIconStyle, color: u32, length: PenIconLength) -> String {
     let rgb = color & 0x00ff_ffff;
-    cached_uri(CacheKey::Laser(style, rgb), || laser_svg(style, rgb))
+    cached_uri(CacheKey::Laser(style, rgb, length), || {
+        laser_svg(style, rgb, length)
+    })
 }
 
 /// Generates the Atelier optical laser pointer SVG (`72x116`, dynamic emitter color & beam).
@@ -1825,7 +1898,7 @@ fn atelier_laser_svg(edge: AtelierEdge, palette: &BarrelPalette) -> String {
         AtelierEdge::Soft => {
             let _ = write!(
                 svg,
-                r##"<circle cx="36" cy="44" r="8.8" fill="#CBD5E1"/><circle cx="36" cy="44" r="6.8" fill="{}"/>"##,
+                r##"<circle cx="36" cy="44" r="8.0" fill="#CBD5E1"/><circle cx="36" cy="44" r="6.8" fill="{}"/>"##,
                 palette.tip,
             );
         }
@@ -2099,34 +2172,45 @@ fn color_icon_element(uri: String, width: f32, height: f32) -> AnyElement {
         .into_element()
 }
 
-/// Renders a full-color pen icon element in `style`, `kind`, `color`, and `effect`.
+/// Renders a full-color pen icon element in `style`, `kind`, `color`, `effect`, and `length`.
 #[must_use]
 pub(crate) fn pen_icon_element(
     style: PenIconStyle,
     kind: PenKind,
     color: u32,
     effect: InkEffect,
+    length: PenIconLength,
     width: f32,
     height: f32,
 ) -> AnyElement {
-    color_icon_element(pen_data_uri(style, kind, color, effect), width, height)
+    color_icon_element(
+        pen_data_uri(style, kind, color, effect, length),
+        width,
+        height,
+    )
 }
 
-/// Renders a full-color eraser icon element in `style`.
+/// Renders a full-color eraser icon element in `style` and `length`.
 #[must_use]
-pub(crate) fn eraser_icon_element(style: PenIconStyle, width: f32, height: f32) -> AnyElement {
-    color_icon_element(eraser_data_uri(style), width, height)
+pub(crate) fn eraser_icon_element(
+    style: PenIconStyle,
+    length: PenIconLength,
+    width: f32,
+    height: f32,
+) -> AnyElement {
+    color_icon_element(eraser_data_uri(style, length), width, height)
 }
 
-/// Renders a full-color laser pointer icon element in `style` and `color`.
+/// Renders a full-color laser pointer icon element in `style`, `color`, and `length`.
 #[must_use]
 pub(crate) fn laser_icon_element(
     style: PenIconStyle,
     color: u32,
+    length: PenIconLength,
     width: f32,
     height: f32,
 ) -> AnyElement {
-    color_icon_element(laser_data_uri(style, color), width, height)
+    color_icon_element(laser_data_uri(style, color, length), width, height)
 }
 
 /// Renders a duo-tone `+ Add` menu nib icon element at `width` x `height` points.
@@ -2296,7 +2380,7 @@ mod tests {
             for kind in PenKind::ALL {
                 let mut seen = HashSet::new();
                 for &color in &colors {
-                    let svg = pen_svg(style, kind, color, InkEffect::Solid);
+                    let svg = pen_svg(style, kind, color, InkEffect::Solid, PenIconLength::Full);
                     assert_valid_svg(&svg, &format!("{style:?}/{kind:?}/#{color:06X}"));
                     let palette = BarrelPalette::from_rgb(color);
                     assert!(
@@ -2307,12 +2391,74 @@ mod tests {
                         seen.insert(svg),
                         "color #{color:06X} collided for {style:?}/{kind:?}"
                     );
-                    let uri = pen_data_uri(style, kind, color, InkEffect::Solid);
+                    let uri =
+                        pen_data_uri(style, kind, color, InkEffect::Solid, PenIconLength::Full);
                     let decoded =
                         decode_data_uri(&uri, &format!("uri {style:?}/{kind:?}/#{color:06X}"));
-                    assert_eq!(decoded, pen_svg(style, kind, color, InkEffect::Solid));
+                    assert_eq!(
+                        decoded,
+                        pen_svg(style, kind, color, InkEffect::Solid, PenIconLength::Full)
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compact_framing_crops_upper_barrel_while_preserving_full_length_silhouettes() {
+        for style in PenIconStyle::ALL {
+            let expected_compact_header = match style {
+                PenIconStyle::AtelierDarkEdge | PenIconStyle::AtelierSoftEdge => {
+                    ATELIER_COMPACT_HEADER
+                }
+                PenIconStyle::OneNoteClassic => CLASSIC_COMPACT_HEADER,
+            };
+            let expected_full_header = match style {
+                PenIconStyle::AtelierDarkEdge | PenIconStyle::AtelierSoftEdge => {
+                    ATELIER_FULL_HEADER
+                }
+                PenIconStyle::OneNoteClassic => CLASSIC_FULL_HEADER,
+            };
+
+            for kind in PenKind::ALL {
+                let full = pen_svg(style, kind, 0x2563eb, InkEffect::Solid, PenIconLength::Full);
+                let compact = pen_svg(
+                    style,
+                    kind,
+                    0x2563eb,
+                    InkEffect::Solid,
+                    PenIconLength::Compact,
+                );
+                assert!(
+                    full.starts_with(expected_full_header),
+                    "full header mismatch for {style:?}/{kind:?}"
+                );
+                assert!(
+                    compact.starts_with(expected_compact_header),
+                    "compact header mismatch for {style:?}/{kind:?}"
+                );
+                assert_ne!(full, compact);
+                assert_valid_svg(&compact, &format!("compact {style:?}/{kind:?}"));
+                let compact_uri = pen_data_uri(
+                    style,
+                    kind,
+                    0x2563eb,
+                    InkEffect::Solid,
+                    PenIconLength::Compact,
+                );
+                assert_eq!(
+                    decode_data_uri(&compact_uri, &format!("compact uri {style:?}/{kind:?}")),
+                    compact
+                );
+            }
+
+            let eraser_compact = eraser_svg(style, PenIconLength::Compact);
+            assert!(eraser_compact.starts_with(expected_compact_header));
+            assert_valid_svg(&eraser_compact, &format!("compact eraser {style:?}"));
+
+            let laser_compact = laser_svg(style, 0xdc2626, PenIconLength::Compact);
+            assert!(laser_compact.starts_with(expected_compact_header));
+            assert_valid_svg(&laser_compact, &format!("compact laser {style:?}"));
         }
     }
 
@@ -2322,10 +2468,10 @@ mod tests {
         for style in PenIconStyle::ALL {
             for kind in PenKind::ALL {
                 let mut seen = HashSet::new();
-                let solid = pen_svg(style, kind, 0x2563eb, InkEffect::Solid);
+                let solid = pen_svg(style, kind, 0x2563eb, InkEffect::Solid, PenIconLength::Full);
                 seen.insert(solid);
                 for effect in InkEffect::EFFECTS {
-                    let svg = pen_svg(style, kind, 0x2563eb, effect);
+                    let svg = pen_svg(style, kind, 0x2563eb, effect, PenIconLength::Full);
                     assert_valid_svg(&svg, &format!("{style:?}/{kind:?}/{effect:?}"));
                     assert!(
                         seen.insert(svg),
@@ -2352,21 +2498,28 @@ mod tests {
     #[test]
     fn eraser_laser_add_menu_and_shape_icons_produce_valid_data_uris() {
         for style in PenIconStyle::ALL {
-            let eraser_decoded =
-                decode_data_uri(&eraser_data_uri(style), &format!("eraser {style:?}"));
-            assert_valid_svg(&eraser_decoded, &format!("eraser {style:?}"));
+            for length in [PenIconLength::Full, PenIconLength::Compact] {
+                let eraser_decoded = decode_data_uri(
+                    &eraser_data_uri(style, length),
+                    &format!("eraser {style:?} {length:?}"),
+                );
+                assert_valid_svg(&eraser_decoded, &format!("eraser {style:?} {length:?}"));
 
-            let red_laser = decode_data_uri(
-                &laser_data_uri(style, 0xdc2626),
-                &format!("laser red {style:?}"),
-            );
-            let green_laser = decode_data_uri(
-                &laser_data_uri(style, 0x16a34a),
-                &format!("laser green {style:?}"),
-            );
-            assert_valid_svg(&red_laser, &format!("laser red {style:?}"));
-            assert_valid_svg(&green_laser, &format!("laser green {style:?}"));
-            assert_ne!(red_laser, green_laser, "laser color must tint {style:?}");
+                let red_laser = decode_data_uri(
+                    &laser_data_uri(style, 0xdc2626, length),
+                    &format!("laser red {style:?} {length:?}"),
+                );
+                let green_laser = decode_data_uri(
+                    &laser_data_uri(style, 0x16a34a, length),
+                    &format!("laser green {style:?} {length:?}"),
+                );
+                assert_valid_svg(&red_laser, &format!("laser red {style:?} {length:?}"));
+                assert_valid_svg(&green_laser, &format!("laser green {style:?} {length:?}"));
+                assert_ne!(
+                    red_laser, green_laser,
+                    "laser color must tint {style:?} {length:?}"
+                );
+            }
         }
 
         for icon in ALL_ADD_MENU_ICONS {

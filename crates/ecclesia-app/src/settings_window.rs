@@ -7786,6 +7786,7 @@ fn pen_icon_style_selector(live: Live) -> impl IntoElement {
                         PenKind::Fountain,
                         PREVIEW_INK,
                         InkEffect::Solid,
+                        pen_icons::PenIconLength::Full,
                         16.0,
                         24.0,
                     ))
