@@ -2654,7 +2654,7 @@ fn window_bar(
         .child(tab_list_button(run))
 }
 
-/// Vivaldi-style top-right framed dropdown trigger opening the searchable workspace-grouped tab list.
+/// Compact rounded-square top-right dropdown trigger opening the searchable workspace-grouped tab list.
 fn tab_list_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement {
     view().window_drag(false).flex_shrink(0.0).child(
         button()
@@ -2664,19 +2664,19 @@ fn tab_list_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement
                 )))
             })
             .on_press(move || run(CommandId::TabList))
-            .w(px(32.0))
-            .h(px(26.0))
+            .w(px(22.0))
+            .h(px(22.0))
             .rounded(px(6.0))
-            .border_1()
-            .border_color(move || theme().muted_foreground)
-            .bg(move || theme().secondary)
+            .border(px(1.5))
+            .border_color(move || theme().foreground.opacity(0.38))
+            .bg(move || theme().foreground.opacity(0.09))
             .items_center()
             .justify_center()
             .hover(|s| {
-                s.bg(move || theme().sidebar_accent)
-                    .border_color(move || theme().foreground)
+                s.bg(move || theme().foreground.opacity(0.16))
+                    .border_color(move || theme().foreground.opacity(0.58))
             })
-            .active(|s| s.opacity(0.7))
+            .active(|s| s.bg(move || theme().foreground.opacity(0.22)))
             .focus_visible(|s| s.border_2().border_color(move || theme().ring))
             .child(app_menu::tab_list_chevron()),
     )

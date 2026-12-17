@@ -207,13 +207,15 @@ pub(crate) fn submenu_arrow_left() -> impl IntoElement {
         .tint_color(move || theme().popover_foreground)
 }
 
-/// Renders the Vivaldi-style downward chevron for the top-right tab-list dropdown button.
+/// Renders the bold downward chevron for the compact top-right tab-list dropdown button.
 pub(crate) fn tab_list_chevron() -> impl IntoElement {
     image(tab_list_chevron_src())
-        .w(px(14.0))
-        .h(px(14.0))
+        .w(px(13.0))
+        .h(px(13.0))
+        .flex_shrink(0.0)
         .object_fit(ResizeMode::Contain)
         .tint_color(move || theme().foreground)
+        .accessibility_elements_hidden(true)
 }
 
 /// Renders a monochrome SVG chrome icon tinted with `tint` at `size` points square.
