@@ -95,6 +95,10 @@ pub use crate::{
         AppOptions, AppSource, AppView, debug_output, fatal_error, run_app, set_components,
         set_ui_sets,
     },
+    chrome::{
+        CaptionAppearance, CaptionButtonConfig, CaptionColorMode, CaptionKeycapStyle,
+        CaptionLayout, caption_button_config, set_caption_button_config,
+    },
     compose::Placement,
     image::AssetBase,
     native::{

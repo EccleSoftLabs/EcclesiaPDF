@@ -2530,6 +2530,10 @@ fn window_bar(
         ..
     } = shared;
     let live = panes.live();
+    // Apply configured Windows caption button layout / keycap style before the first frame paints
+    // and keep every open window synced live whenever Settings change.
+    untracked(|| live.read(app_menu::sync_windows_caption_chrome));
+    effect(move || live.read(app_menu::sync_windows_caption_chrome));
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
     bar.height = Some(px(untracked(|| live.read(tabs::title_bar_height_px))));
@@ -2566,12 +2570,21 @@ fn window_bar(
         .window_drag(true)
         .pl(move || left.title_bar().left + px(8.0))
         .pr(move || {
-            let min_right = if cfg!(target_os = "windows") {
-                WINDOWS_CAPTION_MIN_RIGHT_PX
+            let layout = live.read(|s| {
+                app_menu::WindowCaptionLayout::parse(s.text(app_menu::WINDOW_CAPTION_LAYOUT))
+            });
+            let (min_right, trail) = if cfg!(target_os = "windows") {
+                match layout {
+                    app_menu::WindowCaptionLayout::CompactBoxed => (100.0, 6.0),
+                    app_menu::WindowCaptionLayout::WideBoxed
+                    | app_menu::WindowCaptionLayout::WindowsStandard => {
+                        (WINDOWS_CAPTION_MIN_RIGHT_PX, 8.0)
+                    }
+                }
             } else {
-                0.0
+                (0.0, 8.0)
             };
-            px(window.title_bar().right.0.max(min_right) + 8.0)
+            px(window.title_bar().right.0.max(min_right) + trail)
         })
         .bg(move || {
             live.read(|s| tabs::TabStyle::parse(s.text(tabs::TAB_STYLE)))
@@ -2651,34 +2664,65 @@ fn window_bar(
         })))
         // ~1 cm draggable grip area to the left of the top-right tab-list dropdown (shrinks gracefully on narrow windows).
         .child(view().w(px(38.0)).min_w(px(16.0)).flex_shrink(1.0).h_full())
-        .child(tab_list_button(run))
+        .child(tab_list_button(run, live))
 }
 
-/// Compact rounded-square top-right dropdown trigger opening the searchable workspace-grouped tab list.
-fn tab_list_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement {
+/// Sleek `24 x 21 DIP` top-right keycap dropdown trigger opening the searchable workspace-grouped
+/// tab list, styled live from [`app_menu::TitleBarKeycapStyle`] (Options A, B, and C).
+fn tab_list_button(
+    run: impl Fn(CommandId) + Copy + 'static,
+    live: settings::Live,
+) -> impl IntoElement {
+    let keycap_style = move || {
+        live.read(|s| {
+            app_menu::TitleBarKeycapStyle::parse(s.text(app_menu::TITLE_BAR_KEYCAP_STYLE))
+        })
+    };
+    let palette = move || {
+        let style = keycap_style();
+        let tab_style = live.read(|s| tabs::TabStyle::parse(s.text(tabs::TAB_STYLE)));
+        app_menu::title_bar_keycap_colors(style, tab_style)
+    };
     view().window_drag(false).flex_shrink(0.0).child(
         button()
+            .relative()
             .accessibility_label(move || {
                 Some(SharedString::from(commands::label_with_shortcut(
                     CommandId::TabList,
                 )))
             })
             .on_press(move || run(CommandId::TabList))
-            .w(px(22.0))
-            .h(px(22.0))
-            .rounded(px(6.0))
-            .border(px(1.5))
-            .border_color(move || theme().foreground.opacity(0.38))
-            .bg(move || theme().foreground.opacity(0.09))
+            .w(px(24.0))
+            .h(px(21.0))
+            .rounded(move || px(keycap_style().corner_radius()))
+            .border_1()
+            .border_color(move || palette().border)
+            .bg(move || palette().bg)
             .items_center()
             .justify_center()
-            .hover(|s| {
-                s.bg(move || theme().foreground.opacity(0.16))
-                    .border_color(move || theme().foreground.opacity(0.58))
+            .hover(move |s| {
+                s.bg(move || palette().hover_bg)
+                    .border_color(move || palette().hover_border)
             })
-            .active(|s| s.bg(move || theme().foreground.opacity(0.22)))
+            .active(move |s| s.bg(move || palette().active_bg))
             .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-            .child(app_menu::tab_list_chevron()),
+            .child(when(
+                move || keycap_style() == app_menu::TitleBarKeycapStyle::AtelierKeycap,
+                move || {
+                    view()
+                        .absolute()
+                        .top(px(1.0))
+                        .left(px(3.5))
+                        .right(px(3.5))
+                        .h(px(1.0))
+                        .bg(move || palette().top_sheen)
+                        .accessibility_elements_hidden(true)
+                },
+            ))
+            .child(app_menu::tab_list_chevron_for(
+                keycap_style,
+                move || palette().ink,
+            )),
     )
 }
 

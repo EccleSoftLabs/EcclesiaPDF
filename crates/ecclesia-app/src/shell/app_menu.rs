@@ -22,6 +22,7 @@ const TRIANGLE_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-dow
 const TRIANGLE_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-right.svg");
 const TRIANGLE_LEFT_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-left.svg");
 const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down.svg");
+const CHEVRON_DOWN_BOLD_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down-bold.svg");
 const SIDEBAR_LEFT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-left.svg");
 const SIDEBAR_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-right.svg");
 const RAIL_PAGES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-pages.svg");
@@ -163,10 +164,333 @@ pub(crate) fn check_mark(
         .accessibility_elements_hidden(true)
 }
 
-fn tab_list_chevron_src() -> String {
-    static SRC: OnceLock<String> = OnceLock::new();
-    SRC.get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", CHEVRON_DOWN_SVG))
-        .clone()
+/// `settings.toml` key for the top-right tab-list dropdown & boxed caption keycap style:
+/// `"vivaldi"` (default, Option A), `"bold_precision"` (Option B), or `"atelier_keycap"` (Option C).
+pub(crate) const TITLE_BAR_KEYCAP_STYLE: &str = "title_bar_keycap_style";
+
+/// `settings.toml` key for the Windows hidden-title-bar caption button layout:
+/// `"windows_standard"` (default, no boxes), `"compact_boxed"`, or `"wide_boxed"`.
+pub(crate) const WINDOW_CAPTION_LAYOUT: &str = "window_caption_layout";
+
+/// `settings.toml` key for Windows hidden-title-bar caption button colors:
+/// `"close_hover_only"` (default, only Close red on hover), `"hover_colors"` (yellow Min,
+/// light green Max, red Close on hover), or `"always_colored"` (always on).
+pub(crate) const WINDOW_CAPTION_COLORS: &str = "window_caption_colors";
+
+/// Visual keycap frame and stroke-weight preset shared by the top-right tab-list dropdown button
+/// and boxed Windows caption controls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TitleBarKeycapStyle {
+    /// Option A: Exact Vivaldi match (`24 x 21 DIP`, `r = 4.5`, crisp `1 px` border, razor-sharp mitered V).
+    #[default]
+    ExactVivaldi,
+    /// Option B: Bold Precision (`24 x 21 DIP`, `r = 4.5`, heavier stroke weight with softly rounded tips).
+    BoldPrecision,
+    /// Option C: Atelier Keycap (`24 x 21 DIP`, `r = 5.0`, subtle top rim highlight sheen and soft depth).
+    AtelierKeycap,
+}
+
+impl TitleBarKeycapStyle {
+    /// All selectable keycap presets in Settings display order.
+    pub(crate) const ALL: [Self; 3] = [
+        Self::ExactVivaldi,
+        Self::BoldPrecision,
+        Self::AtelierKeycap,
+    ];
+
+    /// Parses a persisted setting string into a [`TitleBarKeycapStyle`], defaulting to [`Self::ExactVivaldi`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("bold_precision") => Self::BoldPrecision,
+            Some("atelier_keycap") => Self::AtelierKeycap,
+            _ => Self::ExactVivaldi,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::ExactVivaldi`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::ExactVivaldi => None,
+            Self::BoldPrecision => Some("bold_precision"),
+            Self::AtelierKeycap => Some("atelier_keycap"),
+        }
+    }
+
+    /// Localization key for this preset's short Settings label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::ExactVivaldi => "settings.title_bar_keycap_style.vivaldi",
+            Self::BoldPrecision => "settings.title_bar_keycap_style.bold",
+            Self::AtelierKeycap => "settings.title_bar_keycap_style.atelier",
+        }
+    }
+
+    /// Corner radius of the `24 x 21 DIP` keycap box, in logical pixels.
+    pub(crate) const fn corner_radius(self) -> f32 {
+        match self {
+            Self::AtelierKeycap => 5.0,
+            Self::ExactVivaldi | Self::BoldPrecision => 4.5,
+        }
+    }
+
+    /// Maps this preset to the Windows platform chrome keycap enum.
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn to_windows(self) -> nsh_platform_windows::CaptionKeycapStyle {
+        match self {
+            Self::ExactVivaldi => nsh_platform_windows::CaptionKeycapStyle::ExactVivaldi,
+            Self::BoldPrecision => nsh_platform_windows::CaptionKeycapStyle::BoldPrecision,
+            Self::AtelierKeycap => nsh_platform_windows::CaptionKeycapStyle::AtelierKeycap,
+        }
+    }
+}
+
+/// Spacing and boxing layout for Windows hidden-title-bar caption buttons (`-`, `[]`, `x`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WindowCaptionLayout {
+    /// Default: Native Windows 11 borderless `46 px` caption buttons (no boxes on Min/Max/Close).
+    #[default]
+    WindowsStandard,
+    /// Optional: Unified `24 x 21 DIP` keycap boxes with `6 px` gaps and a quiet vertical divider.
+    CompactBoxed,
+    /// Optional: Standard Windows `46 px` horizontal slots with centered `24 x 21 DIP` keycap boxes.
+    WideBoxed,
+}
+
+impl WindowCaptionLayout {
+    /// All selectable caption layouts in Settings display order (default first).
+    pub(crate) const ALL: [Self; 3] = [
+        Self::WindowsStandard,
+        Self::CompactBoxed,
+        Self::WideBoxed,
+    ];
+
+    /// Parses a persisted setting string into a [`WindowCaptionLayout`], defaulting to
+    /// [`Self::WindowsStandard`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("compact_boxed") => Self::CompactBoxed,
+            Some("wide_boxed") => Self::WideBoxed,
+            _ => Self::WindowsStandard,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::WindowsStandard`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::WindowsStandard => None,
+            Self::CompactBoxed => Some("compact_boxed"),
+            Self::WideBoxed => Some("wide_boxed"),
+        }
+    }
+
+    /// Localization key for this layout's short Settings label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::WindowsStandard => "settings.window_caption_layout.windows_standard",
+            Self::CompactBoxed => "settings.window_caption_layout.compact_boxed",
+            Self::WideBoxed => "settings.window_caption_layout.wide_boxed",
+        }
+    }
+
+    /// Maps this layout to the Windows platform chrome caption layout enum.
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn to_windows(self) -> nsh_platform_windows::CaptionLayout {
+        match self {
+            Self::WindowsStandard => nsh_platform_windows::CaptionLayout::WindowsStandard,
+            Self::CompactBoxed => nsh_platform_windows::CaptionLayout::CompactBoxed,
+            Self::WideBoxed => nsh_platform_windows::CaptionLayout::WideBoxed,
+        }
+    }
+}
+
+/// Colorization policy for Windows hidden-title-bar caption buttons (`-`, `[]`, `x`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WindowCaptionColors {
+    /// Default: no colors on Minimize / Maximize; only Close turns red when hovered.
+    #[default]
+    CloseHoverOnly,
+    /// Optional: yellow Minimize, light green Maximize / Restore, and crimson red Close on hover.
+    HoverColors,
+    /// Optional: keep yellow Minimize, light green Maximize / Restore, and crimson red Close always on.
+    AlwaysColored,
+}
+
+impl WindowCaptionColors {
+    /// All selectable caption color modes in Settings display order (default first).
+    pub(crate) const ALL: [Self; 3] = [
+        Self::CloseHoverOnly,
+        Self::HoverColors,
+        Self::AlwaysColored,
+    ];
+
+    /// Parses a persisted setting string into a [`WindowCaptionColors`], defaulting to
+    /// [`Self::CloseHoverOnly`].
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("hover_colors") => Self::HoverColors,
+            Some("always_colored") => Self::AlwaysColored,
+            _ => Self::CloseHoverOnly,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::CloseHoverOnly`]).
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::CloseHoverOnly => None,
+            Self::HoverColors => Some("hover_colors"),
+            Self::AlwaysColored => Some("always_colored"),
+        }
+    }
+
+    /// Localization key for this color mode's short Settings label.
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::CloseHoverOnly => "settings.window_caption_colors.close_hover_only",
+            Self::HoverColors => "settings.window_caption_colors.hover_colors",
+            Self::AlwaysColored => "settings.window_caption_colors.always_colored",
+        }
+    }
+
+    /// Maps this color mode to the Windows platform chrome caption color enum.
+    #[cfg(target_os = "windows")]
+    pub(crate) const fn to_windows(self) -> nsh_platform_windows::CaptionColorMode {
+        match self {
+            Self::CloseHoverOnly => nsh_platform_windows::CaptionColorMode::CloseHoverOnly,
+            Self::HoverColors => nsh_platform_windows::CaptionColorMode::HoverColors,
+            Self::AlwaysColored => nsh_platform_windows::CaptionColorMode::AlwaysColored,
+        }
+    }
+}
+
+/// Resolved adaptive colors for the `24 x 21 DIP` top-right tab-list keycap button.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TitleBarKeycapColors {
+    /// Resting keycap fill.
+    pub(crate) bg: AdaptiveColor,
+    /// Hover keycap fill.
+    pub(crate) hover_bg: AdaptiveColor,
+    /// Pressed keycap fill.
+    pub(crate) active_bg: AdaptiveColor,
+    /// Resting `1 px` border color.
+    pub(crate) border: AdaptiveColor,
+    /// Hover `1 px` border color.
+    pub(crate) hover_border: AdaptiveColor,
+    /// Crisp pure black / white chevron ink color.
+    pub(crate) ink: AdaptiveColor,
+    /// Subtle top rim highlight color for [`TitleBarKeycapStyle::AtelierKeycap`].
+    pub(crate) top_sheen: AdaptiveColor,
+}
+
+/// Computes surface-matched colors for the `24 x 21 DIP` keycap given `style` and active `tab_style`.
+pub(crate) fn title_bar_keycap_colors(
+    style: TitleBarKeycapStyle,
+    tab_style: crate::tabs::TabStyle,
+) -> TitleBarKeycapColors {
+    let pair = |light: Hsla, dark: Hsla| match tab_style {
+        crate::tabs::TabStyle::FloatingLight => AdaptiveColor { light, dark: light },
+        crate::tabs::TabStyle::FloatingDark => AdaptiveColor { light: dark, dark },
+        _ => AdaptiveColor { light, dark },
+    };
+    let black = Hsla::from(rgb(0x00_0000));
+    let white = Hsla::from(rgb(0xFF_FFFF));
+    let slate = Hsla::from(rgb(0x0F_172A));
+
+    let (bg_l, bg_d, border_l, border_d) = match style {
+        TitleBarKeycapStyle::ExactVivaldi => (
+            black.alpha(0.105),
+            white.alpha(0.11),
+            black.alpha(0.34),
+            white.alpha(0.32),
+        ),
+        TitleBarKeycapStyle::BoldPrecision => (
+            black.alpha(0.105),
+            white.alpha(0.115),
+            black.alpha(0.36),
+            white.alpha(0.34),
+        ),
+        TitleBarKeycapStyle::AtelierKeycap => (
+            black.alpha(0.095),
+            white.alpha(0.115),
+            slate.alpha(0.30),
+            white.alpha(0.28),
+        ),
+    };
+
+    TitleBarKeycapColors {
+        bg: pair(bg_l, bg_d),
+        hover_bg: pair(black.alpha(0.18), white.alpha(0.19)),
+        active_bg: pair(black.alpha(0.24), white.alpha(0.25)),
+        border: pair(border_l, border_d),
+        hover_border: pair(black.alpha(0.52), white.alpha(0.52)),
+        ink: pair(black, white),
+        top_sheen: pair(white.alpha(0.48), white.alpha(0.20)),
+    }
+}
+
+/// Synchronizes Windows hidden-title-bar caption button layout, keycap style, color policy, and
+/// surface theme from `settings` into `nsh-platform-windows`.
+#[cfg(target_os = "windows")]
+pub(crate) fn sync_windows_caption_chrome(settings: &crate::settings::Settings) {
+    let layout = WindowCaptionLayout::parse(settings.text(WINDOW_CAPTION_LAYOUT)).to_windows();
+    let keycap = TitleBarKeycapStyle::parse(settings.text(TITLE_BAR_KEYCAP_STYLE)).to_windows();
+    let color_mode = WindowCaptionColors::parse(settings.text(WINDOW_CAPTION_COLORS)).to_windows();
+    let appearance = match crate::tabs::TabStyle::parse(settings.text(crate::tabs::TAB_STYLE)) {
+        crate::tabs::TabStyle::FloatingLight => nsh_platform_windows::CaptionAppearance::Light,
+        crate::tabs::TabStyle::FloatingDark => nsh_platform_windows::CaptionAppearance::Dark,
+        _ => nsh_platform_windows::CaptionAppearance::Auto,
+    };
+    nsh_platform_windows::set_caption_button_config(nsh_platform_windows::CaptionButtonConfig {
+        layout,
+        keycap,
+        appearance,
+        color_mode,
+    });
+}
+
+/// No-op on non-Windows platforms where OS-native traffic lights or CSD window buttons are used.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn sync_windows_caption_chrome(_settings: &crate::settings::Settings) {}
+
+fn tab_list_chevron_src(style: TitleBarKeycapStyle) -> String {
+    static SHARP: OnceLock<String> = OnceLock::new();
+    static BOLD: OnceLock<String> = OnceLock::new();
+    match style {
+        TitleBarKeycapStyle::BoldPrecision => BOLD
+            .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", CHEVRON_DOWN_BOLD_SVG))
+            .clone(),
+        TitleBarKeycapStyle::ExactVivaldi | TitleBarKeycapStyle::AtelierKeycap => SHARP
+            .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", CHEVRON_DOWN_SVG))
+            .clone(),
+    }
+}
+
+/// Renders a live `24 x 21 DIP` keycap preview tile for Settings segmented selectors.
+pub(crate) fn title_bar_keycap_preview(style: TitleBarKeycapStyle) -> impl IntoElement {
+    let colors = title_bar_keycap_colors(style, crate::tabs::TabStyle::Capsules);
+    let mut tile = view()
+        .relative()
+        .w(px(24.0))
+        .h(px(21.0))
+        .flex_shrink(0.0)
+        .rounded(px(style.corner_radius()))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.bg)
+        .items_center()
+        .justify_center()
+        .accessibility_elements_hidden(true);
+    if style == TitleBarKeycapStyle::AtelierKeycap {
+        tile = tile.child(
+            view()
+                .absolute()
+                .top(px(1.0))
+                .left(px(3.5))
+                .right(px(3.5))
+                .h(px(1.0))
+                .bg(colors.top_sheen),
+        );
+    }
+    tile.child(tab_list_chevron_for(move || style, move || colors.ink))
 }
 
 /// Renders the softly rounded downward triangle used on the app-menu dropdown trigger.
@@ -207,15 +531,28 @@ pub(crate) fn submenu_arrow_left() -> impl IntoElement {
         .tint_color(move || theme().popover_foreground)
 }
 
-/// Renders the bold downward chevron for the compact top-right tab-list dropdown button.
-pub(crate) fn tab_list_chevron() -> impl IntoElement {
-    image(tab_list_chevron_src())
-        .w(px(13.0))
-        .h(px(13.0))
+/// Renders the crisp `14 x 10 DIP` downward chevron for the top-right tab-list keycap button,
+/// optically shifted `+0.7 px` down and switching between razor-sharp mitered V (`ExactVivaldi` /
+/// `AtelierKeycap`) and heavier rounded-tip V (`BoldPrecision`).
+pub(crate) fn tab_list_chevron_for(
+    style: impl Fn() -> TitleBarKeycapStyle + Copy + 'static,
+    ink: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .pt(px(0.8))
         .flex_shrink(0.0)
-        .object_fit(ResizeMode::Contain)
-        .tint_color(move || theme().foreground)
+        .items_center()
+        .justify_center()
         .accessibility_elements_hidden(true)
+        .child(
+            image(move || tab_list_chevron_src(style()))
+                .w(px(14.0))
+                .h(px(10.0))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
+                .tint_color(ink)
+                .accessibility_elements_hidden(true),
+        )
 }
 
 /// Renders a monochrome SVG chrome icon tinted with `tint` at `size` points square.
@@ -623,7 +960,9 @@ mod tests {
             dropdown_arrow_src(),
             triangle_right_src(),
             triangle_left_src(),
-            tab_list_chevron_src(),
+            tab_list_chevron_src(TitleBarKeycapStyle::ExactVivaldi),
+            tab_list_chevron_src(TitleBarKeycapStyle::BoldPrecision),
+            tab_list_chevron_src(TitleBarKeycapStyle::AtelierKeycap),
         ];
         for uri in uris {
             let encoded = uri
@@ -715,5 +1054,41 @@ mod tests {
             .expect("press Settings item in open app menu");
         app.wait_for_within("text:open=false chosen=OpenSettings", Duration::from_secs(3))
             .expect("clicking Settings must run OpenSettings and close the dropdown");
+    }
+
+    #[test]
+    fn title_bar_keycap_style_and_caption_layout_round_trip() {
+        for style in TitleBarKeycapStyle::ALL {
+            assert_eq!(TitleBarKeycapStyle::parse(style.setting_value()), style);
+        }
+        assert_eq!(TitleBarKeycapStyle::parse(None), TitleBarKeycapStyle::ExactVivaldi);
+        assert_eq!(
+            TitleBarKeycapStyle::parse(Some("unknown")),
+            TitleBarKeycapStyle::ExactVivaldi
+        );
+
+        for layout in WindowCaptionLayout::ALL {
+            assert_eq!(WindowCaptionLayout::parse(layout.setting_value()), layout);
+        }
+        assert_eq!(
+            WindowCaptionLayout::parse(None),
+            WindowCaptionLayout::WindowsStandard
+        );
+        assert_eq!(
+            WindowCaptionLayout::parse(Some("unknown")),
+            WindowCaptionLayout::WindowsStandard
+        );
+
+        for colors in WindowCaptionColors::ALL {
+            assert_eq!(WindowCaptionColors::parse(colors.setting_value()), colors);
+        }
+        assert_eq!(
+            WindowCaptionColors::parse(None),
+            WindowCaptionColors::CloseHoverOnly
+        );
+        assert_eq!(
+            WindowCaptionColors::parse(Some("unknown")),
+            WindowCaptionColors::CloseHoverOnly
+        );
     }
 }

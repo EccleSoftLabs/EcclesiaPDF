@@ -947,7 +947,7 @@ pub fn ui_font_scale() -> Option<f32> {
     }
 }
 
-fn invoke_ui(f: impl FnOnce() + Send + 'static) {
+pub(crate) fn invoke_ui(f: impl FnOnce() + Send + 'static) {
     let current = DISPATCHER.with(Cell::get);
     if current != 0 {
         f();

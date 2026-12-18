@@ -43,7 +43,10 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -101,8 +104,284 @@ use crate::{
 /// (Windows 11's caption).
 const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 
-/// A caption button's width, in points.
+/// A caption button's width in standard / wide layouts, in points.
 const BUTTON_WIDTH: f32 = 46.0;
+
+/// Width of each boxed caption keycap, in points (matches the `24 x 21 DIP` tab dropdown).
+const KEYCAP_WIDTH: f32 = 24.0;
+
+/// Height of each boxed caption keycap, in points.
+const KEYCAP_HEIGHT: f32 = 21.0;
+
+/// Gap between adjacent boxed caption keycaps in compact mode, in points.
+const COMPACT_GAP: f32 = 6.0;
+
+/// Pitch between adjacent boxed caption keycaps in compact mode (`24 + 6 = 30 DIP`).
+const COMPACT_SLOT_PITCH: f32 = KEYCAP_WIDTH + COMPACT_GAP;
+
+/// Right visual inset from the window edge to the Close keycap in compact mode, in points.
+const COMPACT_RIGHT_INSET: f32 = 8.0;
+
+/// Leading space to the left of the leftmost boxed caption keycap in compact mode (houses the
+/// subtle `1 DIP` vertical separator between the app's tab-list button and OS window controls).
+const COMPACT_LEADING_INSET: f32 = 8.0;
+
+/// Layout mode for hidden-title-bar Windows caption buttons (Minimize, Maximize / Restore, Close).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CaptionLayout {
+    /// Unified `24 x 21 DIP` keycap cluster with `6 DIP` gaps, a subtle leading divider, and
+    /// Fitts's Law corner-slam Close hit-testing.
+    CompactBoxed = 0,
+    /// Standard Windows `46 DIP` slot spacing with centered `24 x 21 DIP` rounded keycap boxes.
+    WideBoxed = 1,
+    /// Native Windows 11 borderless `46 DIP` caption buttons.
+    #[default]
+    WindowsStandard = 2,
+}
+
+impl CaptionLayout {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::CompactBoxed,
+            1 => Self::WideBoxed,
+            _ => Self::WindowsStandard,
+        }
+    }
+}
+
+/// Visual frame and stroke-weight preset applied to boxed Windows caption keycaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CaptionKeycapStyle {
+    /// Exact Vivaldi match: `r = 4.5 DIP`, `1 DIP` crisp hairline border, sharp flat-cap strokes.
+    #[default]
+    ExactVivaldi = 0,
+    /// Bold Precision: `r = 4.5 DIP`, heavier stroke weight with softly rounded terminals.
+    BoldPrecision = 1,
+    /// Atelier Keycap: `r = 5.0 DIP`, subtle top rim specular highlight and soft depth gradient.
+    AtelierKeycap = 2,
+}
+
+impl CaptionKeycapStyle {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::BoldPrecision,
+            2 => Self::AtelierKeycap,
+            _ => Self::ExactVivaldi,
+        }
+    }
+}
+
+/// Optional light/dark appearance override for hidden-title-bar caption buttons (for example when
+/// a standalone dark or light floating tab strip overrides the window theme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CaptionAppearance {
+    /// Follow the window's active appearance.
+    #[default]
+    Auto = 0,
+    /// Force light-surface dark ink and recessed light keycaps.
+    Light = 1,
+    /// Force dark-surface white ink and recessed dark keycaps.
+    Dark = 2,
+}
+
+impl CaptionAppearance {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Colorization policy for hidden-title-bar Windows caption buttons (`Minimize`,
+/// `Maximize / Restore`, and `Close`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum CaptionColorMode {
+    /// Default: no colors on Minimize / Maximize; only Close shows red when hovered.
+    #[default]
+    CloseHoverOnly = 0,
+    /// Show yellow on Minimize, light green on Maximize / Restore, and crimson red on Close on hover.
+    HoverColors = 1,
+    /// Keep yellow on Minimize, light green on Maximize / Restore, and crimson red on Close always on.
+    AlwaysColored = 2,
+}
+
+impl CaptionColorMode {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::HoverColors,
+            2 => Self::AlwaysColored,
+            _ => Self::CloseHoverOnly,
+        }
+    }
+}
+
+/// Process-wide configuration for hidden-title-bar Windows caption buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptionButtonConfig {
+    /// Spacing and boxing layout (`WindowsStandard`, `CompactBoxed`, or `WideBoxed`).
+    pub layout: CaptionLayout,
+    /// Keycap frame and glyph stroke preset synced with the top-right tab-list dropdown.
+    pub keycap: CaptionKeycapStyle,
+    /// Appearance override for the title-bar strip surface.
+    pub appearance: CaptionAppearance,
+    /// Colorization policy for Minimize, Maximize / Restore, and Close.
+    pub color_mode: CaptionColorMode,
+}
+
+impl CaptionButtonConfig {
+    const fn pack(self) -> u32 {
+        (self.layout as u32)
+            | ((self.keycap as u32) << 8)
+            | ((self.appearance as u32) << 16)
+            | ((self.color_mode as u32) << 24)
+    }
+
+    const fn unpack(bits: u32) -> Self {
+        Self {
+            layout: CaptionLayout::from_u8((bits & 0xFF) as u8),
+            keycap: CaptionKeycapStyle::from_u8(((bits >> 8) & 0xFF) as u8),
+            appearance: CaptionAppearance::from_u8(((bits >> 16) & 0xFF) as u8),
+            color_mode: CaptionColorMode::from_u8(((bits >> 24) & 0xFF) as u8),
+        }
+    }
+}
+
+static CAPTION_CONFIG_BITS: AtomicU32 = AtomicU32::new(
+    CaptionButtonConfig {
+        layout: CaptionLayout::WindowsStandard,
+        keycap: CaptionKeycapStyle::ExactVivaldi,
+        appearance: CaptionAppearance::Auto,
+        color_mode: CaptionColorMode::CloseHoverOnly,
+    }
+    .pack(),
+);
+
+/// Returns the active hidden-title-bar Windows caption button configuration.
+pub fn caption_button_config() -> CaptionButtonConfig {
+    CaptionButtonConfig::unpack(CAPTION_CONFIG_BITS.load(Ordering::Acquire))
+}
+
+/// Updates the hidden-title-bar Windows caption button configuration and live-refreshes every open
+/// window's reserved title-bar area and caption rendering.
+pub fn set_caption_button_config(config: CaptionButtonConfig) {
+    let next = config.pack();
+    let prev = CAPTION_CONFIG_BITS.swap(next, Ordering::AcqRel);
+    if prev == next {
+        return;
+    }
+    crate::window::invoke_ui(|| {
+        for surface in Surface::all() {
+            let mut windows = crate::app_window::hwnds(&surface);
+            let host = surface.hwnd();
+            if !host.is_invalid() {
+                windows.insert(0, host);
+            }
+            for hwnd in windows {
+                update_area(&surface, hwnd);
+                crate::window::invalidate(hwnd);
+            }
+            surface.invalidate();
+        }
+    });
+}
+
+/// Geometry of a single caption button slot in client DIPs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaptionSlot {
+    /// Left edge of the `WM_NCHITTEST` hit zone.
+    hit_left: f32,
+    /// Right edge of the `WM_NCHITTEST` hit zone.
+    hit_right: f32,
+    /// Left edge of the `24 x 21` visual keycap box (for boxed layouts).
+    box_left: f32,
+}
+
+/// Total right-side title-bar width reserved for `count` caption buttons under `layout`, in points.
+fn caption_total_width(layout: CaptionLayout, count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    match layout {
+        CaptionLayout::WindowsStandard | CaptionLayout::WideBoxed => count as f32 * BUTTON_WIDTH,
+        CaptionLayout::CompactBoxed => {
+            COMPACT_RIGHT_INSET
+                + count as f32 * KEYCAP_WIDTH
+                + (count.saturating_sub(1)) as f32 * COMPACT_GAP
+                + COMPACT_LEADING_INSET
+        }
+    }
+}
+
+/// Computes the hit-zone and keycap geometry of caption button `index` (0 = Close from the right).
+fn caption_slot(layout: CaptionLayout, width: f32, right: f32, index: usize) -> CaptionSlot {
+    match layout {
+        CaptionLayout::WindowsStandard | CaptionLayout::WideBoxed => {
+            let hit_right = width - right - BUTTON_WIDTH * index as f32;
+            let hit_left = hit_right - BUTTON_WIDTH;
+            let box_left = hit_left + (BUTTON_WIDTH - KEYCAP_WIDTH) / 2.0;
+            CaptionSlot {
+                hit_left,
+                hit_right,
+                box_left,
+            }
+        }
+        CaptionLayout::CompactBoxed => {
+            let box_right = width - right - COMPACT_RIGHT_INSET - COMPACT_SLOT_PITCH * index as f32;
+            let box_left = box_right - KEYCAP_WIDTH;
+            // Extend Close's hit target to the right window edge for Fitts's Law corner closing.
+            let hit_right = if index == 0 {
+                width - right
+            } else {
+                box_right + COMPACT_GAP / 2.0
+            };
+            let hit_left = box_left - COMPACT_GAP / 2.0;
+            CaptionSlot {
+                hit_left,
+                hit_right,
+                box_left,
+            }
+        }
+    }
+}
+
+/// Returns the index (`0..count`, right-to-left) of the caption button under client `x`, if any.
+fn caption_hit_index(
+    layout: CaptionLayout,
+    width: f32,
+    right: f32,
+    count: usize,
+    x: f32,
+) -> Option<usize> {
+    (0..count).find(|&i| {
+        let slot = caption_slot(layout, width, right, i);
+        x >= slot.hit_left && x < slot.hit_right
+    })
+}
+
+/// X coordinate (in client DIPs) of the quiet `1 DIP` vertical separator between the app's
+/// tab-list dropdown button and the OS window controls in [`CaptionLayout::CompactBoxed`].
+fn caption_separator_x(layout: CaptionLayout, width: f32, right: f32, count: usize) -> Option<f32> {
+    if layout != CaptionLayout::CompactBoxed || count == 0 {
+        return None;
+    }
+    let leftmost = caption_slot(layout, width, right, count - 1);
+    Some(leftmost.box_left - 7.0)
+}
+
+/// Distance from the client right edge to the center of the Close button (for dev tests).
+#[cfg(feature = "dev")]
+fn close_center_from_right(layout: CaptionLayout) -> f32 {
+    match layout {
+        CaptionLayout::CompactBoxed => COMPACT_RIGHT_INSET + KEYCAP_WIDTH / 2.0,
+        CaptionLayout::WideBoxed | CaptionLayout::WindowsStandard => BUTTON_WIDTH / 2.0,
+    }
+}
 
 /// The undocumented messages that draw the menu bar (uxtheme's
 /// "UAH" menus): the whole bar, then each item.
@@ -378,15 +657,16 @@ fn client_width(surface: &Surface, hwnd: HWND) -> f32 {
 /// the width the drawn caption buttons take; nothing while the system's.
 pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
-        Some(attrs) if attrs.hidden_title_bar() => Edges {
-            top: Points(caption_height(hwnd)),
-            right: Points(
-                caption_band(hwnd).2
-                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
-            ),
-            bottom: Points(0.0),
-            left: Points(0.0),
-        },
+        Some(attrs) if attrs.hidden_title_bar() => {
+            let count = crate::shell::caption_buttons(&attrs).len();
+            let layout = caption_button_config().layout;
+            Edges {
+                top: Points(caption_height(hwnd)),
+                right: Points(caption_band(hwnd).2 + caption_total_width(layout, count)),
+                bottom: Points(0.0),
+                left: Points(0.0),
+            }
+        }
         _ => Edges::default(),
     }
 }
@@ -889,12 +1169,10 @@ fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     if !(top..bottom).contains(&y) {
         return None;
     }
-    let from_right = client_width(surface, hwnd) - right - x;
-    if from_right < 0.0 {
-        return None;
-    }
-    let i = (from_right / BUTTON_WIDTH).floor() as usize;
-    crate::shell::caption_buttons(&attrs).get(i).copied()
+    let buttons = crate::shell::caption_buttons(&attrs);
+    let layout = caption_button_config().layout;
+    let i = caption_hit_index(layout, client_width(surface, hwnd), right, buttons.len(), x)?;
+    buttons.get(i).copied()
 }
 
 /// `WM_NCHITTEST`: what the pointer is over, for the system to move,
@@ -1890,7 +2168,8 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let scale = crate::window::effective_scale(hwnd);
-            p.x = client.right - (BUTTON_WIDTH * scale / 2.0) as i32;
+            let close_offset = close_center_from_right(caption_button_config().layout);
+            p.x = client.right - (close_offset * scale) as i32;
             p.y = (caption_height(hwnd) * scale / 2.0) as i32;
             let _ = ClientToScreen(hwnd, &mut p);
         } else {
@@ -1951,6 +2230,646 @@ pub(crate) fn nc_activate(
     Some(unsafe { DefWindowProcW(hwnd, WM_NCACTIVATE, wparam, LPARAM(-1)) })
 }
 
+/// Colors resolved for one boxed caption keycap (`Minimize`, `Maximize/Restore`, or `Close`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoxedKeycapColors {
+    fill_top: Color,
+    fill_bottom: Color,
+    border: Color,
+    top_sheen: Option<Color>,
+    glyph: Color,
+}
+
+/// Scales the alpha channel of `color` by `factor` (`0.0..=1.0`).
+fn scale_alpha(color: Color, factor: f32) -> Color {
+    let a = ((color.0 & 0xFF) as f32 * factor.clamp(0.0, 1.0)).round() as u8;
+    Color((color.0 & 0xFFFF_FF00) | a as u32)
+}
+
+/// Returns `(fill, border, glyph)` for a colorized caption button (`Minimize` = yellow,
+/// `Maximize / Restore` = light green, `Close` = crimson red) in rest, hover, or pressed intensity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorIntensity {
+    Rest,
+    Hover,
+    Pressed,
+}
+
+fn caption_semantic_colors(code: u32, intensity: ColorIntensity) -> (Color, Color, Color) {
+    match (code, intensity) {
+        (HTMINBUTTON, ColorIntensity::Rest) => (
+            Color::rgba(0xFD, 0xE0, 0x47, 0xFF),
+            Color::rgba(0xCA, 0x9A, 0x04, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (HTMINBUTTON, ColorIntensity::Hover) => (
+            Color::rgba(0xFA, 0xCC, 0x15, 0xFF),
+            Color::rgba(0xA1, 0x62, 0x07, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (HTMINBUTTON, ColorIntensity::Pressed) => (
+            Color::rgba(0xEA, 0xB3, 0x08, 0xFF),
+            Color::rgba(0x85, 0x4D, 0x0E, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (HTMAXBUTTON, ColorIntensity::Rest) => (
+            Color::rgba(0x86, 0xEF, 0xAC, 0xFF),
+            Color::rgba(0x34, 0xB3, 0x65, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (HTMAXBUTTON, ColorIntensity::Hover) => (
+            Color::rgba(0x4A, 0xDE, 0x80, 0xFF),
+            Color::rgba(0x22, 0x96, 0x50, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (HTMAXBUTTON, ColorIntensity::Pressed) => (
+            Color::rgba(0x22, 0xC5, 0x5E, 0xFF),
+            Color::rgba(0x15, 0x80, 0x3D, 0xFF),
+            Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        ),
+        (_, ColorIntensity::Rest) => (
+            Color::rgba(0xC4, 0x2B, 0x1C, 0xFF),
+            Color::rgba(0xA5, 0x22, 0x15, 0xFF),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        ),
+        (_, ColorIntensity::Hover) => (
+            Color::rgba(0xD9, 0x30, 0x25, 0xFF),
+            Color::rgba(0xA5, 0x1E, 0x15, 0xFF),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        ),
+        (_, ColorIntensity::Pressed) => (
+            Color::rgba(0xA8, 0x23, 0x16, 0xFF),
+            Color::rgba(0x8C, 0x1B, 0x10, 0xFF),
+            Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        ),
+    }
+}
+
+/// Resolves the fill, border, optional top sheen, and glyph colors for a boxed caption keycap.
+///
+/// Honors [`CaptionColorMode`]:
+/// - [`CaptionColorMode::CloseHoverOnly`]: neutral recessed boxes; only Close turns red on hover.
+/// - [`CaptionColorMode::HoverColors`]: neutral at rest; yellow Min, light green Max, red Close on hover.
+/// - [`CaptionColorMode::AlwaysColored`]: yellow Min, light green Max, red Close always active.
+fn boxed_keycap_colors(
+    code: u32,
+    keycap: CaptionKeycapStyle,
+    color_mode: CaptionColorMode,
+    hovered: bool,
+    pressed: bool,
+    dark: bool,
+    dimmed: bool,
+) -> BoxedKeycapColors {
+    let semantic_always = color_mode == CaptionColorMode::AlwaysColored;
+    let semantic_on_hover = hovered
+        && match color_mode {
+            CaptionColorMode::CloseHoverOnly => code == HTCLOSE,
+            CaptionColorMode::HoverColors | CaptionColorMode::AlwaysColored => true,
+        };
+
+    if semantic_always || semantic_on_hover {
+        let intensity = if semantic_always {
+            if pressed {
+                ColorIntensity::Pressed
+            } else if hovered {
+                ColorIntensity::Hover
+            } else {
+                ColorIntensity::Rest
+            }
+        } else if pressed {
+            ColorIntensity::Hover
+        } else {
+            ColorIntensity::Rest
+        };
+        let (mut fill, mut border, mut glyph) = caption_semantic_colors(code, intensity);
+        let mut top_sheen = (keycap == CaptionKeycapStyle::AtelierKeycap && !hovered)
+            .then_some(Color::rgba(0xFF, 0xFF, 0xFF, 76));
+        if dimmed && !hovered {
+            fill = scale_alpha(fill, 0.48);
+            border = scale_alpha(border, 0.48);
+            glyph = scale_alpha(glyph, 0.48);
+            top_sheen = top_sheen.map(|s| scale_alpha(s, 0.48));
+        }
+        return BoxedKeycapColors {
+            fill_top: fill,
+            fill_bottom: fill,
+            border,
+            top_sheen,
+            glyph,
+        };
+    }
+
+    if hovered {
+        let (fill, border, glyph) = match (pressed, dark) {
+            (false, false) => (
+                Color::rgba(0x00, 0x00, 0x00, 46),
+                Color::rgba(0x00, 0x00, 0x00, 133),
+                Color::rgba(0x00, 0x00, 0x00, 0xFF),
+            ),
+            (true, false) => (
+                Color::rgba(0x00, 0x00, 0x00, 61),
+                Color::rgba(0x00, 0x00, 0x00, 150),
+                Color::rgba(0x00, 0x00, 0x00, 0xFF),
+            ),
+            (false, true) => (
+                Color::rgba(0xFF, 0xFF, 0xFF, 48),
+                Color::rgba(0xFF, 0xFF, 0xFF, 133),
+                Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            ),
+            (true, true) => (
+                Color::rgba(0xFF, 0xFF, 0xFF, 64),
+                Color::rgba(0xFF, 0xFF, 0xFF, 150),
+                Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            ),
+        };
+        return BoxedKeycapColors {
+            fill_top: fill,
+            fill_bottom: fill,
+            border,
+            top_sheen: None,
+            glyph,
+        };
+    }
+
+    let mut colors = match (keycap, dark) {
+        (CaptionKeycapStyle::ExactVivaldi, false) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x00, 0x00, 0x00, 27),
+            fill_bottom: Color::rgba(0x00, 0x00, 0x00, 27),
+            border: Color::rgba(0x00, 0x00, 0x00, 87),
+            top_sheen: None,
+            glyph: Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        },
+        (CaptionKeycapStyle::ExactVivaldi, true) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xFF, 0xFF, 0xFF, 28),
+            fill_bottom: Color::rgba(0xFF, 0xFF, 0xFF, 28),
+            border: Color::rgba(0xFF, 0xFF, 0xFF, 82),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (CaptionKeycapStyle::BoldPrecision, false) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x00, 0x00, 0x00, 27),
+            fill_bottom: Color::rgba(0x00, 0x00, 0x00, 27),
+            border: Color::rgba(0x00, 0x00, 0x00, 92),
+            top_sheen: None,
+            glyph: Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        },
+        (CaptionKeycapStyle::BoldPrecision, true) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xFF, 0xFF, 0xFF, 29),
+            fill_bottom: Color::rgba(0xFF, 0xFF, 0xFF, 29),
+            border: Color::rgba(0xFF, 0xFF, 0xFF, 87),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (CaptionKeycapStyle::AtelierKeycap, false) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x00, 0x00, 0x00, 14),
+            fill_bottom: Color::rgba(0x00, 0x00, 0x00, 32),
+            border: Color::rgba(0x0F, 0x17, 0x2A, 77),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 122)),
+            glyph: Color::rgba(0x00, 0x00, 0x00, 0xFF),
+        },
+        (CaptionKeycapStyle::AtelierKeycap, true) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xFF, 0xFF, 0xFF, 37),
+            fill_bottom: Color::rgba(0xFF, 0xFF, 0xFF, 19),
+            border: Color::rgba(0xFF, 0xFF, 0xFF, 72),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 51)),
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+    };
+    if dimmed {
+        colors.fill_top = scale_alpha(colors.fill_top, 0.48);
+        colors.fill_bottom = scale_alpha(colors.fill_bottom, 0.48);
+        colors.border = scale_alpha(colors.border, 0.48);
+        colors.top_sheen = colors.top_sheen.map(|s| scale_alpha(s, 0.48));
+        colors.glyph = scale_alpha(colors.glyph, 0.48);
+    }
+    colors
+}
+
+/// Resolves `(background, pill_only, foreground)` for borderless [`CaptionLayout::WindowsStandard`]
+/// caption buttons under [`CaptionColorMode`].
+fn standard_caption_colors(
+    code: u32,
+    color_mode: CaptionColorMode,
+    hovered: bool,
+    pressed: bool,
+    dark: bool,
+    dimmed: bool,
+) -> (Option<Color>, bool, Color) {
+    match color_mode {
+        CaptionColorMode::CloseHoverOnly => {
+            let bg = match (code == HTCLOSE, hovered, pressed, dark) {
+                (_, false, ..) => None,
+                (true, true, false, _) => Some(Color::rgba(0xC4, 0x2B, 0x1C, 0xFF)),
+                (true, true, true, _) => Some(Color::rgba(0xC4, 0x2B, 0x1C, 0xE6)),
+                (false, true, false, false) => Some(Color::rgba(0, 0, 0, 0x12)),
+                (false, true, true, false) => Some(Color::rgba(0, 0, 0, 0x1C)),
+                (false, true, false, true) => Some(Color::rgba(0xFF, 0xFF, 0xFF, 0x14)),
+                (false, true, true, true) => Some(Color::rgba(0xFF, 0xFF, 0xFF, 0x0C)),
+            };
+            let fg = if code == HTCLOSE && hovered {
+                Color(0xFFFF_FFFF)
+            } else {
+                let alpha = if dimmed { 0x70 } else { 0xFF };
+                if dark {
+                    Color::rgba(0xFF, 0xFF, 0xFF, alpha)
+                } else {
+                    Color::rgba(0, 0, 0, alpha)
+                }
+            };
+            (bg, false, fg)
+        }
+        CaptionColorMode::HoverColors => {
+            if hovered {
+                let intensity = if pressed {
+                    ColorIntensity::Hover
+                } else {
+                    ColorIntensity::Rest
+                };
+                let (fill, _, glyph) = caption_semantic_colors(code, intensity);
+                (Some(fill), false, glyph)
+            } else {
+                let alpha = if dimmed { 0x70 } else { 0xFF };
+                let fg = if dark {
+                    Color::rgba(0xFF, 0xFF, 0xFF, alpha)
+                } else {
+                    Color::rgba(0, 0, 0, alpha)
+                };
+                (None, false, fg)
+            }
+        }
+        CaptionColorMode::AlwaysColored => {
+            let intensity = if pressed {
+                ColorIntensity::Pressed
+            } else if hovered {
+                ColorIntensity::Hover
+            } else {
+                ColorIntensity::Rest
+            };
+            let (mut fill, _, mut glyph) = caption_semantic_colors(code, intensity);
+            if dimmed && !hovered {
+                fill = scale_alpha(fill, 0.48);
+                glyph = scale_alpha(glyph, 0.48);
+            }
+            (Some(fill), true, glyph)
+        }
+    }
+}
+
+/// Cached Direct2D stroke styles for boxed caption glyphs (rebuilt if the D2D factory resets).
+struct CaptionStrokeStyles {
+    generation: u64,
+    flat: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
+    round: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
+}
+
+fn caption_stroke_style(
+    keycap: CaptionKeycapStyle,
+) -> Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> {
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_MITER,
+        D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES, ID2D1Factory,
+    };
+    thread_local! {
+        static STYLES: RefCell<Option<CaptionStrokeStyles>> = const { RefCell::new(None) };
+    }
+    let generation = crate::gfx::generation();
+    STYLES.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.as_ref().is_none_or(|s| s.generation != generation) {
+            let gfx = crate::gfx::get().ok()?;
+            let make = |cap, join| {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: cap,
+                    endCap: cap,
+                    dashCap: cap,
+                    lineJoin: join,
+                    miterLimit: 6.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                };
+                // SAFETY: COM call on the live Direct2D factory with valid properties.
+                unsafe { ID2D1Factory::CreateStrokeStyle(&gfx.factory, &props, None) }.ok()
+            };
+            let flat = make(D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER)?;
+            let round = make(D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND)?;
+            *guard = Some(CaptionStrokeStyles {
+                generation,
+                flat,
+                round,
+            });
+        }
+        guard.as_ref().map(|s| match keycap {
+            CaptionKeycapStyle::BoldPrecision => s.round.clone(),
+            CaptionKeycapStyle::ExactVivaldi | CaptionKeycapStyle::AtelierKeycap => s.flat.clone(),
+        })
+    })
+}
+
+/// Draws the 3 boxed Windows caption keycaps (`CompactBoxed` or `WideBoxed`) with Direct2D vector
+/// boxes, optional Atelier top rim sheen, and color-coded hover fills.
+fn draw_boxed_captions(
+    surface: &Surface,
+    hwnd: HWND,
+    dc: &ID2D1DeviceContext,
+    scale: f32,
+    width: f32,
+    attrs: &crate::shell::Attrs,
+    shell: &crate::shell::Shell,
+    config: CaptionButtonConfig,
+) {
+    use windows::Win32::Graphics::Direct2D::{
+        Common::{
+            D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_SIZE_F,
+        },
+        D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
+        D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    };
+
+    let dark = match config.appearance {
+        CaptionAppearance::Auto => crate::shell::dark(surface, hwnd),
+        CaptionAppearance::Light => false,
+        CaptionAppearance::Dark => true,
+    };
+    let px = 1.0 / scale;
+    let snap_edge = |v: f32| (v * scale).round() / scale;
+    let (band_top, bottom, right) = caption_band(hwnd);
+    let caption = bottom - band_top;
+    let buttons = crate::shell::caption_buttons(attrs);
+    let is_zoomed = zoomed(hwnd);
+    let inactive = shell.inactive.get();
+    let stroke_style = caption_stroke_style(config.keycap);
+    let radius = match config.keycap {
+        CaptionKeycapStyle::AtelierKeycap => 5.0,
+        CaptionKeycapStyle::ExactVivaldi | CaptionKeycapStyle::BoldPrecision => 4.5,
+    };
+    let gfx = crate::gfx::get().ok();
+
+    // Quiet 1 DIP vertical hairline separator between the app's tab-list dropdown and OS controls.
+    if let Some(sep_x) = caption_separator_x(config.layout, width, right, buttons.len()) {
+        let sep_alpha = if inactive { 18 } else { 36 };
+        let sep_color = if dark {
+            Color::rgba(0xFF, 0xFF, 0xFF, sep_alpha)
+        } else {
+            Color::rgba(0x00, 0x00, 0x00, sep_alpha)
+        };
+        let sx = snap_edge(sep_x) + px * 0.5;
+        let sep_h = 14.0_f32.min((caption - 6.0).max(8.0));
+        let sy = snap_edge(band_top + (caption - sep_h) / 2.0);
+        // SAFETY: drawing on the active Direct2D context inside BeginDraw / EndDraw.
+        unsafe {
+            if let Ok(brush) = dc.CreateSolidColorBrush(&color_f(sep_color), None) {
+                dc.DrawLine(
+                    Vector2 { X: sx, Y: sy },
+                    Vector2 {
+                        X: sx,
+                        Y: sy + sep_h,
+                    },
+                    &brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+    }
+
+    for (i, code) in buttons.into_iter().enumerate() {
+        let slot = caption_slot(config.layout, width, right, i);
+        let box_x = snap_edge(slot.box_left);
+        let box_y = snap_edge(band_top + (caption - KEYCAP_HEIGHT) / 2.0);
+        let enabled = code != HTCLOSE || attrs.closable;
+        let hovered = enabled && shell.hover.get() == code;
+        let pressed = hovered && shell.pressed.get() == code;
+        let dimmed = !enabled || (inactive && !hovered);
+        let colors = boxed_keycap_colors(
+            code,
+            config.keycap,
+            config.color_mode,
+            hovered,
+            pressed,
+            dark,
+            dimmed,
+        );
+
+        let fill_rr = D2D1_ROUNDED_RECT {
+            rect: rect_f(box_x, box_y, KEYCAP_WIDTH, KEYCAP_HEIGHT),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let border_inset = 0.5;
+        let border_rr = D2D1_ROUNDED_RECT {
+            rect: rect_f(
+                box_x + border_inset,
+                box_y + border_inset,
+                KEYCAP_WIDTH - border_inset * 2.0,
+                KEYCAP_HEIGHT - border_inset * 2.0,
+            ),
+            radiusX: (radius - border_inset).max(0.5),
+            radiusY: (radius - border_inset).max(0.5),
+        };
+
+        // SAFETY: drawing on the live Direct2D device context inside BeginDraw / EndDraw.
+        unsafe {
+            if colors.fill_top == colors.fill_bottom {
+                if let Ok(brush) = dc.CreateSolidColorBrush(&color_f(colors.fill_top), None) {
+                    dc.FillRoundedRectangle(&fill_rr, &brush);
+                }
+            } else {
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: color_f(colors.fill_top),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: color_f(colors.fill_bottom),
+                    },
+                ];
+                if let Ok(collection) = dc.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                ) {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: box_x, Y: box_y },
+                        endPoint: Vector2 {
+                            X: box_x,
+                            Y: box_y + KEYCAP_HEIGHT,
+                        },
+                    };
+                    if let Ok(grad) = dc.CreateLinearGradientBrush(&props, None, &collection) {
+                        dc.FillRoundedRectangle(&fill_rr, &grad);
+                    }
+                }
+            }
+
+            if let Some(sheen) = colors.top_sheen
+                && let Ok(sheen_brush) = dc.CreateSolidColorBrush(&color_f(sheen), None)
+            {
+                let sy = box_y + 1.5;
+                dc.DrawLine(
+                    Vector2 {
+                        X: box_x + 3.5,
+                        Y: sy,
+                    },
+                    Vector2 {
+                        X: box_x + KEYCAP_WIDTH - 3.5,
+                        Y: sy,
+                    },
+                    &sheen_brush,
+                    1.0,
+                    None,
+                );
+            }
+
+            if let Ok(border_brush) = dc.CreateSolidColorBrush(&color_f(colors.border), None) {
+                dc.DrawRoundedRectangle(&border_rr, &border_brush, 1.0, None);
+            }
+
+            let Ok(glyph_brush) = dc.CreateSolidColorBrush(&color_f(colors.glyph), None) else {
+                continue;
+            };
+            let style_ref = stroke_style.as_ref();
+            let bold = config.keycap == CaptionKeycapStyle::BoldPrecision;
+            // Anchor a 12 x 12 DIP vector glyph canvas centered inside the 24 x 21 DIP keycap.
+            let gx = box_x + (KEYCAP_WIDTH - 12.0) / 2.0;
+            let gy = box_y + (KEYCAP_HEIGHT - 12.0) / 2.0;
+
+            match code {
+                HTMINBUTTON => {
+                    let sw = if bold {
+                        1.8
+                    } else if hovered {
+                        1.5
+                    } else {
+                        1.45
+                    };
+                    let inset = if bold { 1.8 } else { 1.5 };
+                    let y = snap_edge(gy + 6.2) + px * 0.5;
+                    dc.DrawLine(
+                        Vector2 {
+                            X: gx + inset,
+                            Y: y,
+                        },
+                        Vector2 {
+                            X: gx + 12.0 - inset,
+                            Y: y,
+                        },
+                        &glyph_brush,
+                        sw,
+                        style_ref,
+                    );
+                }
+                HTMAXBUTTON if is_zoomed => {
+                    let sw_front = if bold {
+                        1.6
+                    } else if hovered {
+                        1.4
+                    } else {
+                        1.35
+                    };
+                    let sw_back = if bold { 1.5 } else { 1.3 };
+                    let (fx, fy, fw, fr) = if bold {
+                        (gx + 1.7, gy + 3.7, 6.6, 1.2)
+                    } else {
+                        (gx + 1.6, gy + 3.6, 6.8, 1.1)
+                    };
+                    let front = D2D1_ROUNDED_RECT {
+                        rect: rect_f(fx, fy, fw, fw),
+                        radiusX: fr,
+                        radiusY: fr,
+                    };
+                    dc.DrawRoundedRectangle(&front, &glyph_brush, sw_front, style_ref);
+
+                    // Back overlapping window frame arch matching Windows 11 Restore geometry.
+                    if let Some(ref g) = gfx
+                        && let Ok(path) = g.factory.CreatePathGeometry()
+                        && let Ok(sink) = path.Open()
+                    {
+                        let r = 1.0_f32;
+                        let bx = gx + 3.6;
+                        let by = gy + 1.4;
+                        let br = gx + 10.4;
+                        let bb = gy + 8.2;
+                        let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
+                            point: Vector2 { X: x, Y: y },
+                            size: D2D_SIZE_F {
+                                width: r,
+                                height: r,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        };
+                        sink.BeginFigure(Vector2 { X: bx, Y: fy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(Vector2 { X: bx, Y: by + r });
+                        sink.AddArc(&arc(bx + r, by));
+                        sink.AddLine(Vector2 { X: br - r, Y: by });
+                        sink.AddArc(&arc(br, by + r));
+                        sink.AddLine(Vector2 { X: br, Y: bb - r });
+                        sink.AddArc(&arc(br - r, bb));
+                        sink.AddLine(Vector2 {
+                            X: fx + fw,
+                            Y: bb,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            dc.DrawGeometry(&path, &glyph_brush, sw_back, style_ref);
+                        }
+                    }
+                }
+                HTMAXBUTTON => {
+                    let sw = if bold {
+                        1.65
+                    } else if hovered {
+                        1.4
+                    } else {
+                        1.35
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(gx + 2.1, gy + 2.1, 7.8, 7.8),
+                        radiusX: 1.1,
+                        radiusY: 1.1,
+                    };
+                    dc.DrawRoundedRectangle(&rr, &glyph_brush, sw, style_ref);
+                }
+                _ => {
+                    let sw = if bold {
+                        1.8
+                    } else if hovered {
+                        1.5
+                    } else {
+                        1.45
+                    };
+                    let inset = if bold { 2.4 } else { 2.2 };
+                    let a = Vector2 {
+                        X: gx + inset,
+                        Y: gy + inset,
+                    };
+                    let b = Vector2 {
+                        X: gx + 12.0 - inset,
+                        Y: gy + 12.0 - inset,
+                    };
+                    let c = Vector2 {
+                        X: gx + 12.0 - inset,
+                        Y: gy + inset,
+                    };
+                    let d = Vector2 {
+                        X: gx + inset,
+                        Y: gy + 12.0 - inset,
+                    };
+                    dc.DrawLine(a, b, &glyph_brush, sw, style_ref);
+                    dc.DrawLine(c, d, &glyph_brush, sw, style_ref);
+                }
+            }
+        }
+    }
+}
+
 /// Draws the caption buttons over the app in window `hwnd` (`width`
 /// points wide), with its title bar hidden.
 pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale: f32, width: f32) {
@@ -1960,7 +2879,16 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     let Some(shell) = crate::window::shell(hwnd) else {
         return;
     };
-    let dark = crate::shell::dark(surface, hwnd);
+    let config = caption_button_config();
+    if config.layout != CaptionLayout::WindowsStandard {
+        draw_boxed_captions(surface, hwnd, dc, scale, width, &attrs, &shell, config);
+        return;
+    }
+    let dark = match config.appearance {
+        CaptionAppearance::Auto => crate::shell::dark(surface, hwnd),
+        CaptionAppearance::Light => false,
+        CaptionAppearance::Dark => true,
+    };
     // Lines one device pixel wide, on pixel centers.
     let px = 1.0 / scale;
     let snap = |v: f32| (v * scale).round() / scale + px / 2.0;
@@ -1976,38 +2904,32 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
         let enabled = code != HTCLOSE || attrs.closable;
         let hovered = enabled && shell.hover.get() == code;
         let pressed = hovered && shell.pressed.get() == code;
-        let background = match (code == HTCLOSE, hovered, pressed, dark) {
-            (_, false, ..) => None,
-            (true, true, false, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xff)),
-            (true, true, true, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xe6)),
-            (false, true, false, false) => Some(Color::rgba(0, 0, 0, 0x12)),
-            (false, true, true, false) => Some(Color::rgba(0, 0, 0, 0x1c)),
-            (false, true, false, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x14)),
-            (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
-        };
-        let foreground = if code == HTCLOSE && hovered {
-            Color(0xffff_ffff)
-        } else {
-            let alpha = if !enabled || (shell.inactive.get() && !hovered) {
-                0x70
-            } else {
-                0xff
-            };
-            if dark {
-                Color::rgba(0xff, 0xff, 0xff, alpha)
-            } else {
-                Color::rgba(0, 0, 0, alpha)
-            }
-        };
+        let dimmed = !enabled || (shell.inactive.get() && !hovered);
+        let (background, pill_only, foreground) =
+            standard_caption_colors(code, config.color_mode, hovered, pressed, dark, dimmed);
         // SAFETY: drawing on the context between its BeginDraw / EndDraw.
         unsafe {
             use windows::Win32::Graphics::{
-                Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT},
+                DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             };
             if let Some(bg) = background
                 && let Ok(brush) = dc.CreateSolidColorBrush(&color_f(bg), None)
             {
-                dc.FillRectangle(&rect_f(x, band_top, BUTTON_WIDTH, caption), &brush);
+                if pill_only {
+                    let pill_w = 28.0_f32;
+                    let pill_h = KEYCAP_HEIGHT;
+                    let pill_x = ((x + (BUTTON_WIDTH - pill_w) / 2.0) * scale).round() / scale;
+                    let pill_y = ((band_top + (caption - pill_h) / 2.0) * scale).round() / scale;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(pill_x, pill_y, pill_w, pill_h),
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    };
+                    dc.FillRoundedRectangle(&rr, &brush);
+                } else {
+                    dc.FillRectangle(&rect_f(x, band_top, BUTTON_WIDTH, caption), &brush);
+                }
             }
             let Ok(brush) = dc.CreateSolidColorBrush(&color_f(foreground), None) else {
                 continue;
@@ -3937,5 +4859,172 @@ mod tests {
         let step = window.send(Mouse::ClientLeave, Some(HTCAPTION));
         assert_eq!(step.heard, Heard::Here);
         assert!(!step.after_hold);
+    }
+
+    #[test]
+    fn caption_button_config_pack_round_trips() {
+        for layout in [
+            CaptionLayout::CompactBoxed,
+            CaptionLayout::WideBoxed,
+            CaptionLayout::WindowsStandard,
+        ] {
+            for keycap in [
+                CaptionKeycapStyle::ExactVivaldi,
+                CaptionKeycapStyle::BoldPrecision,
+                CaptionKeycapStyle::AtelierKeycap,
+            ] {
+                for appearance in [
+                    CaptionAppearance::Auto,
+                    CaptionAppearance::Light,
+                    CaptionAppearance::Dark,
+                ] {
+                    for color_mode in [
+                        CaptionColorMode::CloseHoverOnly,
+                        CaptionColorMode::HoverColors,
+                        CaptionColorMode::AlwaysColored,
+                    ] {
+                        let cfg = CaptionButtonConfig {
+                            layout,
+                            keycap,
+                            appearance,
+                            color_mode,
+                        };
+                        assert_eq!(CaptionButtonConfig::unpack(cfg.pack()), cfg);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_boxed_geometry_preserves_gaps_and_fitts_corner_close() {
+        let width = 1280.0;
+        assert_eq!(caption_total_width(CaptionLayout::CompactBoxed, 3), 100.0);
+        assert_eq!(caption_total_width(CaptionLayout::WideBoxed, 3), 138.0);
+        assert_eq!(caption_total_width(CaptionLayout::WindowsStandard, 3), 138.0);
+        assert_eq!(caption_total_width(CaptionLayout::CompactBoxed, 0), 0.0);
+
+        let close = caption_slot(CaptionLayout::CompactBoxed, width, 0.0, 0);
+        let max = caption_slot(CaptionLayout::CompactBoxed, width, 0.0, 1);
+        let min = caption_slot(CaptionLayout::CompactBoxed, width, 0.0, 2);
+        // Fitts's Law: Close hit target reaches the window's right edge.
+        assert_eq!(close.hit_right, width);
+        assert_eq!(close.box_left, width - 32.0);
+        assert_eq!(max.box_left, width - 62.0);
+        assert_eq!(min.box_left, width - 92.0);
+        // Contiguous hit targets with no dead gaps between buttons.
+        assert_eq!(max.hit_right, close.hit_left);
+        assert_eq!(min.hit_right, max.hit_left);
+        assert_eq!(
+            caption_separator_x(CaptionLayout::CompactBoxed, width, 0.0, 3),
+            Some(width - 99.0)
+        );
+        assert_eq!(
+            caption_separator_x(CaptionLayout::WideBoxed, width, 0.0, 3),
+            None
+        );
+
+        // Corner click hits Close (index 0); midpoint clicks hit Max (1) and Min (2).
+        assert_eq!(
+            caption_hit_index(CaptionLayout::CompactBoxed, width, 0.0, 3, width - 1.0),
+            Some(0)
+        );
+        assert_eq!(
+            caption_hit_index(CaptionLayout::CompactBoxed, width, 0.0, 3, width - 50.0),
+            Some(1)
+        );
+        assert_eq!(
+            caption_hit_index(CaptionLayout::CompactBoxed, width, 0.0, 3, width - 80.0),
+            Some(2)
+        );
+        assert_eq!(
+            caption_hit_index(CaptionLayout::CompactBoxed, width, 0.0, 3, width - 102.0),
+            None
+        );
+    }
+
+    #[test]
+    fn boxed_and_standard_caption_color_modes_match_spec() {
+        // Default CloseHoverOnly: Min/Max stay neutral on hover; only Close turns red.
+        let (bg_min_std, _, _) = standard_caption_colors(
+            HTMINBUTTON,
+            CaptionColorMode::CloseHoverOnly,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(bg_min_std, Some(Color::rgba(0, 0, 0, 0x12)));
+        let (bg_close_std, _, fg_close_std) = standard_caption_colors(
+            HTCLOSE,
+            CaptionColorMode::CloseHoverOnly,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(bg_close_std, Some(Color::rgba(0xC4, 0x2B, 0x1C, 0xFF)));
+        assert_eq!(fg_close_std, Color(0xFFFF_FFFF));
+
+        let min_neutral_box = boxed_keycap_colors(
+            HTMINBUTTON,
+            CaptionKeycapStyle::ExactVivaldi,
+            CaptionColorMode::CloseHoverOnly,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(min_neutral_box.fill_top, Color::rgba(0x00, 0x00, 0x00, 46));
+
+        // HoverColors: yellow Min, light green Max, crimson red Close on hover.
+        let min_hover = boxed_keycap_colors(
+            HTMINBUTTON,
+            CaptionKeycapStyle::ExactVivaldi,
+            CaptionColorMode::HoverColors,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(min_hover.fill_top, Color::rgba(0xFD, 0xE0, 0x47, 0xFF));
+        assert_eq!(min_hover.glyph, Color::rgba(0x00, 0x00, 0x00, 0xFF));
+
+        let max_hover = boxed_keycap_colors(
+            HTMAXBUTTON,
+            CaptionKeycapStyle::ExactVivaldi,
+            CaptionColorMode::HoverColors,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(max_hover.fill_top, Color::rgba(0x86, 0xEF, 0xAC, 0xFF));
+        assert_eq!(max_hover.glyph, Color::rgba(0x00, 0x00, 0x00, 0xFF));
+
+        // AlwaysColored: active even at rest (hovered = false), both standard and boxed.
+        let (std_min_always, pill, std_min_fg) = standard_caption_colors(
+            HTMINBUTTON,
+            CaptionColorMode::AlwaysColored,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(pill);
+        assert_eq!(std_min_always, Some(Color::rgba(0xFD, 0xE0, 0x47, 0xFF)));
+        assert_eq!(std_min_fg, Color::rgba(0x00, 0x00, 0x00, 0xFF));
+
+        let box_max_always = boxed_keycap_colors(
+            HTMAXBUTTON,
+            CaptionKeycapStyle::ExactVivaldi,
+            CaptionColorMode::AlwaysColored,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(box_max_always.fill_top, Color::rgba(0x86, 0xEF, 0xAC, 0xFF));
+        assert_eq!(box_max_always.glyph, Color::rgba(0x00, 0x00, 0x00, 0xFF));
     }
 }

@@ -422,6 +422,18 @@ impl SettingsSection {
             Self::TabsAndPanes => &[
                 ("settings.tab_style", "settings.tab_style_hint"),
                 (
+                    "settings.title_bar_keycap_style",
+                    "settings.title_bar_keycap_style_hint",
+                ),
+                (
+                    "settings.window_caption_layout",
+                    "settings.window_caption_layout_hint",
+                ),
+                (
+                    "settings.window_caption_colors",
+                    "settings.window_caption_colors_hint",
+                ),
+                (
                     "settings.tab_unsaved_icon",
                     "settings.tab_unsaved_icon_hint",
                 ),
@@ -3541,6 +3553,21 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
                         move || choose_style(style),
                     ))
                 }),
+            ),
+            RowItem::new(
+                "settings.title_bar_keycap_style",
+                "settings.title_bar_keycap_style_hint",
+                title_bar_keycap_style_selector(live),
+            ),
+            RowItem::new(
+                "settings.window_caption_layout",
+                "settings.window_caption_layout_hint",
+                window_caption_layout_selector(live),
+            ),
+            RowItem::new(
+                "settings.window_caption_colors",
+                "settings.window_caption_colors_hint",
+                window_caption_colors_selector(live),
             ),
             RowItem::new(
                 "settings.tab_unsaved_icon",
@@ -7753,6 +7780,92 @@ fn number_field_with_default(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+}
+
+/// Segmented selector for the top-right tab-list & boxed window-control keycap style with live
+/// `24 x 21 DIP` previews (Option A: Exact Vivaldi, Option B: Bold Precision, Option C: Atelier Keycap).
+fn title_bar_keycap_style_selector(live: Live) -> impl IntoElement {
+    use crate::shell::app_menu::{
+        TITLE_BAR_KEYCAP_STYLE, TitleBarKeycapStyle, title_bar_keycap_preview,
+    };
+
+    TitleBarKeycapStyle::ALL
+        .into_iter()
+        .fold(segmented(), |row, choice| {
+            let label_key = choice.label_key();
+            let chosen = move || {
+                live.read(|s| TitleBarKeycapStyle::parse(s.text(TITLE_BAR_KEYCAP_STYLE))) == choice
+            };
+            row.child(
+                toggle()
+                    .pressed(chosen)
+                    .accessibility_label(t!(label_key))
+                    .on_change(move |_: &bool| {
+                        live.change(|s| s.set_text(TITLE_BAR_KEYCAP_STYLE, choice.setting_value()));
+                    })
+                    .h(px(34.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(title_bar_keycap_preview(choice))
+                    .child(
+                        text(move || t!(label_key))
+                            .text_size(px(12.5))
+                            .text_color(move || {
+                                if chosen() {
+                                    theme().popover_foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    ),
+            )
+        })
+}
+
+/// Segmented selector for the Windows title-bar caption button layout (`Windows 11` default,
+/// `Compact Boxed`, or `Wide Boxed`).
+fn window_caption_layout_selector(live: Live) -> impl IntoElement {
+    use crate::shell::app_menu::{WINDOW_CAPTION_LAYOUT, WindowCaptionLayout};
+
+    let current =
+        move || live.read(|s| WindowCaptionLayout::parse(s.text(WINDOW_CAPTION_LAYOUT)));
+    WindowCaptionLayout::ALL
+        .into_iter()
+        .fold(segmented(), |bar, choice| {
+            bar.child(segment(
+                choice.label_key(),
+                move || current() == choice,
+                move || {
+                    live.change(|s| s.set_text(WINDOW_CAPTION_LAYOUT, choice.setting_value()));
+                },
+            ))
+        })
+}
+
+/// Segmented selector for the Windows title-bar caption button color policy (`Close Hover Only`
+/// default, `Hover Colors`, or `Always On`).
+fn window_caption_colors_selector(live: Live) -> impl IntoElement {
+    use crate::shell::app_menu::{WINDOW_CAPTION_COLORS, WindowCaptionColors};
+
+    let current =
+        move || live.read(|s| WindowCaptionColors::parse(s.text(WINDOW_CAPTION_COLORS)));
+    WindowCaptionColors::ALL
+        .into_iter()
+        .fold(segmented(), |bar, choice| {
+            bar.child(segment(
+                choice.label_key(),
+                move || current() == choice,
+                move || {
+                    live.change(|s| s.set_text(WINDOW_CAPTION_COLORS, choice.setting_value()));
+                },
+            ))
+        })
 }
 
 /// Segmented selector for the Write-mode pen icon style with live fountain-pen previews.
