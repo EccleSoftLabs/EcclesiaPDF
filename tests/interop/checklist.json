@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "readers": ["Adobe Acrobat Reader", "PDF-XChange Editor", "Apple Preview", "Mozilla pdf.js", "SumatraPDF"],
+  "readers": ["ISO 32000 Desktop Viewer", "macOS System Preview", "Browser PDF.js", "Poppler / MuPDF CLI"],
   "oracles": ["qpdf --check", "pdftotext", "pdfsig"],
   "cases": [
     {

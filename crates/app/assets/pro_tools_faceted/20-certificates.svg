@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none">
+<rect x="4" y="7" width="40" height="28" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="2.4"/>
+      <rect x="8" y="11" width="32" height="20" stroke="#BFDBFE" stroke-width="1.5"/>
+      <rect x="11" y="15" width="16" height="2.6" fill="#1D4ED8"/>
+      <rect x="11" y="21" width="12" height="2.2" fill="#93C5FD"/>
+      <rect x="11" y="26" width="9" height="2.2" fill="#93C5FD"/>
+      <polygon points="30.5,33 30.5,45 34.5,41.5 38.5,45 38.5,33" fill="#B45309"/>
+      <path d="M34.50,20.90 L36.29,22.84 L38.80,22.05 L39.38,24.62 L41.95,25.20 L41.16,27.71 L43.10,29.50 L41.16,31.29 L41.95,33.80 L39.38,34.38 L38.80,36.95 L36.29,36.16 L34.50,38.10 L32.71,36.16 L30.20,36.95 L29.62,34.38 L27.05,33.80 L27.84,31.29 L25.90,29.50 L27.84,27.71 L27.05,25.20 L29.62,24.62 L30.20,22.05 L32.71,22.84 Z" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="miter"/>
+      <path d="M31.4 29.5l2.2 2.3 4.2-4.5" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

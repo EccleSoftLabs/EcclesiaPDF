@@ -14,8 +14,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ecclesia-core = { path = "../../crates/ecclesia-core" }
-ecclesia-mupdf = { path = "../../crates/ecclesia-mupdf" }
+ecclesia-core = { path = "../../crates/core" }
+ecclesia-mupdf = { path = "../../crates/mupdf" }
 
 [[bin]]
 name = "open_render"

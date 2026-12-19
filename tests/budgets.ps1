@@ -1,7 +1,7 @@
-﻿# Budget checks (plan §13.1, K.24), task T10+: measures a release build against tests/size/budgets.json and
+﻿# Budget checks: measures a release build against tests/size/budgets.json and
 # tests/perf/budgets.json, prints a table (and writes it to the GitHub job summary), and fails when a measurement is
-# worse than its recorded baseline by more than the tolerance. Being over a budget is reported, not failed: Phase 0
-# starts over some budgets, and only regressions block a pull request (AGENTS §7).
+# worse than its recorded baseline by more than the tolerance. Being over a budget is reported, not failed; only
+# regressions block a pull request.
 #
 #   pwsh tests/budgets.ps1 -Exe target/release/ecclesiapdf.exe
 #

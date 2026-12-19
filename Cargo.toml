@@ -1,17 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "third_party/djvu-rs"]
+members = ["crates/*", "vendor/djvu-rs"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
+license = "AGPL-3.0-only"
 publish = false
-repository = "https://github.com/abelokoj/EcclesiaPDF"
+repository = "https://github.com/EccleSoftLabs/EcclesiaPDF"
 
 [workspace.lints.rust]
 missing_docs = "warn"
 unreachable_pub = "deny"
+private_interfaces = "deny"
 
 # Every dependency is declared here once; crates use `name.workspace = true`.
 [workspace.dependencies]
@@ -19,7 +21,7 @@ unreachable_pub = "deny"
 cc = { version = "1.2", features = ["parallel"] }
 bindgen = "0.73"
 
-# UI: NSH (semver range matching the installed CLI, AGENTS D2). Opt into `editor` (rope-backed Markdown source
+# UI: NSH (semver range matching the installed CLI). Opt into `editor` (rope-backed Markdown source
 # editor) and `math` (RaTeX pure-Rust KaTeX Direct2D vector math outlines) while skipping QuickJS/plots/terminal.
 nsh-core = { version = "0.9", features = ["svg"] }
 nsh-base = { version = "0.9", default-features = false, features = ["editor", "math"] }
@@ -79,7 +81,7 @@ sha2 = "0.10"
 ureq = "3.5"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 # DjVu and ebook conversion dependencies (already cached in Cargo.lock).
-djvu-rs = { path = "third_party/djvu-rs", default-features = false, features = ["std", "epub"] }
+djvu-rs = { path = "vendor/djvu-rs", default-features = false, features = ["std", "epub"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 image-webp = "0.2"
 png = "0.18"
@@ -129,21 +131,21 @@ windows = { version = "0.62", features = [
 ] }
 windows-numerics = { version = "0.3", default-features = false }
 
-# Our crates
-ecclesia-mupdf-sys = { path = "crates/ecclesia-mupdf-sys" }
-ecclesia-mupdf = { path = "crates/ecclesia-mupdf" }
-ecclesia-core = { path = "crates/ecclesia-core" }
-ecclesia-canvas = { path = "crates/ecclesia-canvas" }
-ecclesia-canvas-win = { path = "crates/ecclesia-canvas-win" }
-ecclesia-canvas-mac = { path = "crates/ecclesia-canvas-mac" }
-ecclesia-canvas-gtk = { path = "crates/ecclesia-canvas-gtk" }
-ecclesia-ink = { path = "crates/ecclesia-ink" }
-ecclesia-text = { path = "crates/ecclesia-text" }
-ecclesia-store = { path = "crates/ecclesia-store" }
-ecclesia-platform = { path = "crates/ecclesia-platform" }
-ecclesia-packs = { path = "crates/ecclesia-packs" }
-ecclesia-ai = { path = "crates/ecclesia-ai" }
-ecclesia-features = { path = "crates/ecclesia-features" }
+# Workspace crates
+ecclesia-mupdf-sys = { path = "crates/mupdf-sys" }
+ecclesia-mupdf = { path = "crates/mupdf" }
+ecclesia-core = { path = "crates/core" }
+ecclesia-canvas = { path = "crates/canvas" }
+ecclesia-canvas-win = { path = "crates/canvas-win" }
+ecclesia-canvas-mac = { path = "crates/canvas-mac" }
+ecclesia-canvas-gtk = { path = "crates/canvas-gtk" }
+ecclesia-ink = { path = "crates/ink" }
+ecclesia-text = { path = "crates/text" }
+ecclesia-store = { path = "crates/store" }
+ecclesia-platform = { path = "crates/platform" }
+ecclesia-packs = { path = "crates/packs" }
+ecclesia-ai = { path = "crates/ai" }
+ecclesia-features = { path = "crates/features" }
 
 # Shipping builds (T10): smaller and faster code. Panics stay `unwind`: NSH catches a component's panic
 # (`catch_unwind` in nsh-core) so one broken view doesn't take the window down.
@@ -163,4 +165,4 @@ opt-level = 3
 # Patch nsh-platform-windows (0.9.0) for visible '-' hyphens at U+00AD soft-hyphen line breaks
 # and live process-wide interface zoom (50%-300%) and UI font scaling.
 [patch.crates-io]
-nsh-platform-windows = { path = "third_party/nsh-platform-windows" }
+nsh-platform-windows = { path = "vendor/nsh-platform-windows" }

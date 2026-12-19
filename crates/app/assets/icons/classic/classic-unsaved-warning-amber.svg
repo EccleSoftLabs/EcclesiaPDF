@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fff475"/>
+      <stop offset="50%" stop-color="#f5c914"/>
+      <stop offset="100%" stop-color="#d49300"/>
+    </linearGradient>
+    <linearGradient id="hi1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.88"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.12"/>
+    </linearGradient>
+    <radialGradient id="sh1" cx="24" cy="43" r="18" gradientTransform="matrix(1 0 0 0.25 0 32)" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="24" cy="43" rx="18" ry="4.5" fill="url(#sh1)"/>
+  <path d="M21.2 7.2 C22.5 4.8 25.5 4.8 26.8 7.2 L43.4 37.4 C44.6 39.6 43.0 42.3 40.5 42.3 L7.5 42.3 C5.0 42.3 3.4 39.6 4.6 37.4 Z" fill="url(#g1)" stroke="#9a6400" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M22.2 9.4 C23.0 7.9 25.0 7.9 25.8 9.4 L40.9 37.0 C41.6 38.3 40.6 39.9 39.1 39.9 L8.9 39.9 C7.4 39.9 6.4 38.3 7.1 37.0 Z" fill="none" stroke="url(#hi1)" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M21.6 17.5 L26.4 17.5 L25.6 30.2 L22.4 30.2 Z" fill="#2e2408"/>
+  <circle cx="24" cy="35.0" r="2.55" fill="#2e2408"/>
+</svg>

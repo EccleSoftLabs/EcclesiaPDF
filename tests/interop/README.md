@@ -8,4 +8,4 @@ Tracks compatibility of saved and exported PDFs across external readers and comm
   - `pdfsig`: verifies PAdES / CMS digital signatures when present.
   - Structural fallback check (always runs even when Poppler/qpdf are not installed): `%PDF-` header, `%%EOF` trailer, `/Catalog`, `/Pages`, and security preflight compatibility.
 - **External reader checklist** (`tests/interop/checklist.json`):
-  - Adobe Acrobat Reader, PDF-XChange Editor, Apple Preview, Mozilla pdf.js, and SumatraPDF.
+  - Cross-platform ISO 32000 desktop, browser, and CLI PDF reference viewers.

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none">
+<path d="M7 4h21l10 10v30H7V4Z" fill="#FFFFFF" stroke="#047857" stroke-width="2.4" stroke-linejoin="miter"/>
+      <path d="M28 4v10h10L28 4Z" fill="#A7F3D0" stroke="#047857" stroke-width="2" stroke-linejoin="miter"/>
+      <rect x="12" y="18" width="15" height="2.5" fill="#059669"/>
+      <rect x="12" y="24" width="12" height="2.2" fill="#6EE7B7"/>
+      <rect x="12" y="30" width="10" height="2.2" fill="#6EE7B7"/>
+      <path d="M34.50,25.70 L36.34,27.64 L38.90,26.88 L39.52,29.48 L42.12,30.10 L41.36,32.66 L43.30,34.50 L41.36,36.34 L42.12,38.90 L39.52,39.52 L38.90,42.12 L36.34,41.36 L34.50,43.30 L32.66,41.36 L30.10,42.12 L29.48,39.52 L26.88,38.90 L27.64,36.34 L25.70,34.50 L27.64,32.66 L26.88,30.10 L29.48,29.48 L30.10,26.88 L32.66,27.64 Z" fill="#D97706" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="miter"/>
+      <path d="M31.2 34.5l2.3 2.4 4.5-4.8" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>
