@@ -4,7 +4,7 @@ Upgrades vendor/mupdf directly from upstream Artifex MuPDF and replays EcclesiaP
 
 .DESCRIPTION
 Clones the requested ArtifexSoftware/mupdf release tag (e.g. 1.28.7, 1.28.8, 1.29.0) into a temporary
-working tree, exports a clean LF archive, applies every patch in vendor/mupdf-patches/00*.patch,
+working tree, exports a clean LF archive, applies every numbered patch in vendor/mupdf-patches/ (01-*.patch..),
 and syncs the vendored include/, source/, scripts/, and resources/ files into vendor/mupdf.
 
 .PARAMETER Tag
@@ -46,7 +46,7 @@ try {
     tar -xf $tarPath -C $workDir
     if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
 
-    $patches = Get-ChildItem $patchDir -Filter '00*.patch' | Sort-Object Name
+    $patches = Get-ChildItem $patchDir -Filter '*.patch' | Where-Object { $_.Name -match '^\d{2}-' } | Sort-Object Name
     foreach ($p in $patches) {
         Write-Host ("Applying " + $p.Name + " ...")
         git -C $workDir -c core.autocrlf=false -c core.eol=lf apply $p.FullName
