@@ -32,7 +32,7 @@ const STREAMING_SHARD_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum entries buffered per streaming shard.
 const STREAMING_SHARD_MAX_ENTRIES: usize = 120_000;
 
-/// Supported input dictionary formats for `ecclesia-cli dict-pack`.
+/// Supported input dictionary formats for `ecclesiapdf-cli dict-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DictInputFormat {
     /// Detect input format automatically from filename, extension, or directory contents.
@@ -82,7 +82,7 @@ impl FromStr for DictInputFormat {
     }
 }
 
-/// Request parameters for `ecclesia-cli dict-pack`.
+/// Request parameters for `ecclesiapdf-cli dict-pack`.
 #[derive(Debug, Clone)]
 pub struct DictPackRequest {
     /// Input file or directory path.
@@ -1800,7 +1800,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "ecclesia_cli_edp_{label}_{}_{nanos}",
+            "ecclesiapdf_cli_edp_{label}_{}_{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");

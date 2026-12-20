@@ -1,4 +1,4 @@
-//! Execution of every `ecclesia-cli` subcommand (plan E.1, E.2, E.3, E.4).
+//! Execution of every `ecclesiapdf-cli` subcommand (plan E.1, E.2, E.3, E.4).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -58,9 +58,9 @@ pub fn execute<W: Write>(cli: &ParsedCli, stdout: &mut W) -> Result<(), CliError
         Command::Version => {
             let ver = env!("CARGO_PKG_VERSION");
             if cli.json {
-                write_json(stdout, &json!({ "name": "ecclesia-cli", "version": ver }))?;
+                write_json(stdout, &json!({ "name": "ecclesiapdf-cli", "version": ver }))?;
             } else {
-                writeln!(stdout, "ecclesia-cli {ver}")?;
+                writeln!(stdout, "ecclesiapdf-cli {ver}")?;
             }
             Ok(())
         }

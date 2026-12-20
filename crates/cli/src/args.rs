@@ -1,4 +1,4 @@
-//! Zero-dependency typed CLI argument parser for `ecclesia-cli` (plan E.1).
+//! Zero-dependency typed CLI argument parser for `ecclesiapdf-cli` (plan E.1).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ pub struct ParsedCli {
     pub command: Command,
 }
 
-/// All subcommands supported by `ecclesia-cli`.
+/// All subcommands supported by `ecclesiapdf-cli`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Show top-level usage help.
@@ -267,7 +267,7 @@ pub enum Command {
     },
 }
 
-/// Sub-actions under `ecclesia-cli control`.
+/// Sub-actions under `ecclesiapdf-cli control`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlAction {
     /// Start a control server (`control serve`).
@@ -1454,12 +1454,12 @@ fn parse_dict_lookup(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
-/// Help text printed by `ecclesia-cli --help`.
+/// Help text printed by `ecclesiapdf-cli --help`.
 pub const HELP_TEXT: &str = "\
-ecclesia-cli - Batch PDF tools, Agent Tool runner, MCP server, and UI control client
+ecclesiapdf-cli - Batch PDF tools, Agent Tool runner, MCP server, and UI control client
 
 USAGE:
-  ecclesia-cli [--json] <SUBCOMMAND> [OPTIONS]
+  ecclesiapdf-cli [--json] <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
   info <input>                              Inspect document metadata and page dimensions
@@ -1488,7 +1488,7 @@ mod tests {
 
     #[test]
     fn parses_json_flag_before_or_after_subcommand() {
-        let a = parse_args(["ecclesia-cli", "--json", "info", "doc.pdf"]).expect("parse a");
+        let a = parse_args(["ecclesiapdf-cli", "--json", "info", "doc.pdf"]).expect("parse a");
         assert!(a.json);
         assert_eq!(
             a.command,
@@ -1497,7 +1497,7 @@ mod tests {
             }
         );
 
-        let b = parse_args(["ecclesia-cli", "info", "doc.pdf", "--json"]).expect("parse b");
+        let b = parse_args(["ecclesiapdf-cli", "info", "doc.pdf", "--json"]).expect("parse b");
         assert!(b.json);
         assert_eq!(a.command, b.command);
     }
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn parses_run_tool_with_inline_json_without_swallowing_payload() {
         let parsed = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "run",
             "doc.info",
             "--json",
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn parses_djvu_convert_with_all_flags() {
         let parsed = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "djvu-convert",
             "books",
             "--out-dir",
@@ -1593,7 +1593,7 @@ mod tests {
     #[test]
     fn parses_convert_pdf_with_all_flags() {
         let parsed = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "--json",
             "convert-pdf",
             "novel.epub",
@@ -1635,7 +1635,7 @@ mod tests {
     #[test]
     fn rejects_multi_input_with_single_output_for_both_converters() {
         let djvu_err = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "djvu-convert",
             "a.djvu",
             "b.djvu",
@@ -1647,7 +1647,7 @@ mod tests {
         assert!(djvu_err.message.contains("--out-dir"));
 
         let ebook_err = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "convert-pdf",
             "a.epub",
             "b.epub",
@@ -1658,12 +1658,12 @@ mod tests {
         assert_eq!(ebook_err.exit, crate::error::CliExit::Usage);
         assert!(ebook_err.message.contains("--out-dir"));
 
-        let neither_djvu = parse_args(["ecclesia-cli", "djvu-convert", "a.djvu"])
+        let neither_djvu = parse_args(["ecclesiapdf-cli", "djvu-convert", "a.djvu"])
             .expect_err("djvu-convert requires -o or --out-dir");
         assert_eq!(neither_djvu.exit, crate::error::CliExit::Usage);
 
         let both_ebook = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "convert-pdf",
             "a.epub",
             "-o",
@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn parses_dict_pack_install_and_lookup_subcommands() {
         let pack = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "--json",
             "dict-pack",
             "--input",
@@ -1720,7 +1720,7 @@ mod tests {
         );
 
         let install = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "dict-install",
             "--wire",
             "wordnet-3.0.edp.br",
@@ -1742,7 +1742,7 @@ mod tests {
         );
 
         let lookup = parse_args([
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "dict-lookup",
             "--pack",
             "wordnet-3.0.edp",

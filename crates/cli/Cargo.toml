@@ -1,8 +1,9 @@
 [package]
-name = "ecclesia-cli"
+name = "ecclesiapdf-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "Batch tools (merge, split, convert, OCR, redact) on the same core"

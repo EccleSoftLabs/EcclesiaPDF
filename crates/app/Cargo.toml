@@ -3,6 +3,7 @@ name = "ecclesia-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "The NSH app: root component, shell and wiring"

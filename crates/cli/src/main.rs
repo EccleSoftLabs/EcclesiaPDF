@@ -1,7 +1,7 @@
-//! Binary entry point for `ecclesia-cli` (plan E.1).
+//! Binary entry point for `ecclesiapdf-cli`.
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    ecclesia_cli::run_cli(std::env::args_os())
+    ecclesiapdf_cli::run_cli(std::env::args_os())
 }

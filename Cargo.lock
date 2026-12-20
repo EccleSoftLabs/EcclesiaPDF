@@ -865,22 +865,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ecclesia-cli"
-version = "0.1.0"
-dependencies = [
- "brotli",
- "djvu-rs",
- "ecclesia-core",
- "ecclesia-features",
- "ecclesia-mupdf",
- "ecclesia-store",
- "flate2",
- "serde_json",
- "zip",
- "zstd",
-]
-
-[[package]]
 name = "ecclesia-core"
 version = "0.1.0"
 dependencies = [
@@ -987,6 +971,22 @@ name = "ecclesia-text"
 version = "0.1.0"
 dependencies = [
  "ecclesia-mupdf",
+]
+
+[[package]]
+name = "ecclesiapdf-cli"
+version = "0.1.0"
+dependencies = [
+ "brotli",
+ "djvu-rs",
+ "ecclesia-core",
+ "ecclesia-features",
+ "ecclesia-mupdf",
+ "ecclesia-store",
+ "flate2",
+ "serde_json",
+ "zip",
+ "zstd",
 ]
 
 [[package]]

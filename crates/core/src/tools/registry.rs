@@ -133,7 +133,7 @@ pub enum ScriptFailurePolicy {
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     registry: Arc<Registry>,
-    /// Optional root folder confining all file reads and writes (for `ecclesia-cli mcp --root`).
+    /// Optional root folder confining all file reads and writes (for `ecclesiapdf-cli mcp --root`).
     pub root_dir: Option<PathBuf>,
 }
 

@@ -1,11 +1,11 @@
-//! Integration tests for `ecclesia-cli` subcommands, tool scripts, MCP server, and control channel.
+//! Integration tests for `ecclesiapdf-cli` subcommands, tool scripts, MCP server, and control channel.
 
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ecclesia_cli::{CliExit, build_full_tool_registry, run_cli_with_io};
+use ecclesiapdf_cli::{CliExit, build_full_tool_registry, run_cli_with_io};
 use ecclesia_core::tools::McpServer;
 use ecclesia_core::tools::control::{
     ControlCapability, ControlClient, ControlCommand, ControlErrorCode, ControlToken,
@@ -25,7 +25,7 @@ fn corpus(name: &str) -> PathBuf {
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir =
-        std::env::temp_dir().join(format!("ecclesia-cli-test-{label}-{}", std::process::id()));
+        std::env::temp_dir().join(format!("ecclesiapdf-cli-test-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -56,14 +56,14 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let vector_str = vector_pdf.to_string_lossy().into_owned();
 
     // 1. info --json
-    let info_out = run_ok(&["ecclesia-cli", "--json", "info", &base_str]);
+    let info_out = run_ok(&["ecclesiapdf-cli", "--json", "info", &base_str]);
     let info_json: Value = serde_json::from_str(&info_out).expect("info json");
     assert_eq!(info_json["page_count"], 2);
     assert_eq!(info_json["is_pdf"], true);
     assert_eq!(info_json["outline_count"], 2);
 
     // 2. text --json
-    let text_out = run_ok(&["ecclesia-cli", "text", &base_str, "--json"]);
+    let text_out = run_ok(&["ecclesiapdf-cli", "text", &base_str, "--json"]);
     let text_json: Value = serde_json::from_str(&text_out).expect("text json");
     assert!(
         !text_json["full_text"]
@@ -74,7 +74,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     );
 
     // 3. search --json
-    let search_out = run_ok(&["ecclesia-cli", "--json", "search", &zlib_str, "deflate"]);
+    let search_out = run_ok(&["ecclesiapdf-cli", "--json", "search", &zlib_str, "deflate"]);
     let search_json: Value = serde_json::from_str(&search_out).expect("search json");
     assert!(search_json["total_hits"].as_u64().is_some_and(|n| n > 0));
 
@@ -82,7 +82,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let merged_path = dir.join("merged.pdf");
     let merged_str = merged_path.to_string_lossy().into_owned();
     let merge_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "merge",
         &base_str,
@@ -104,7 +104,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let split_dir = dir.join("split");
     let split_dir_str = split_dir.to_string_lossy().into_owned();
     let split_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "split",
         &base_str,
@@ -118,7 +118,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let compressed_path = dir.join("compressed.pdf");
     let compressed_str = compressed_path.to_string_lossy().into_owned();
     let compress_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "compress",
         &zlib_str,
@@ -135,7 +135,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let ocr_path = dir.join("ocr.pdf");
     let ocr_str = ocr_path.to_string_lossy().into_owned();
     let ocr_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "ocr",
         &vector_str,
@@ -162,7 +162,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let redacted_path = dir.join("redacted.pdf");
     let redacted_str = redacted_path.to_string_lossy().into_owned();
     let redact_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "redact",
         &ocr_str,
@@ -183,7 +183,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let xfdf_path = dir.join("annots.xfdf");
     let xfdf_str = xfdf_path.to_string_lossy().into_owned();
     run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "export",
         &base_str,
@@ -198,7 +198,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let md_path = dir.join("doc.md");
     let md_str = md_path.to_string_lossy().into_owned();
     run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "export",
         &base_str,
         "--format",
@@ -212,7 +212,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let flat_path = dir.join("flat.pdf");
     let flat_str = flat_path.to_string_lossy().into_owned();
     run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "export",
         &base_str,
@@ -227,7 +227,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
     let png_path = dir.join("page0.png");
     let png_str = png_path.to_string_lossy().into_owned();
     run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "render",
         &base_str,
@@ -243,7 +243,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
 
     // 11. run <tool> --json AND run <script.json>
     let inline_args = json!({ "path": base_str }).to_string();
-    let run_single = run_ok(&["ecclesia-cli", "run", "doc.info", "--json", &inline_args]);
+    let run_single = run_ok(&["ecclesiapdf-cli", "run", "doc.info", "--json", &inline_args]);
     let run_single_json: Value = serde_json::from_str(&run_single).expect("run single");
     assert_eq!(run_single_json["page_count"], 2);
 
@@ -253,7 +253,7 @@ fn cli_subcommands_run_end_to_end_on_corpus() {
         { "tool": "doc.outline", "arguments": { "path": base_str } }
     ]);
     fs::write(&script_path, script_body.to_string()).expect("write script");
-    let script_out = run_ok(&["ecclesia-cli", "run", &script_path.to_string_lossy()]);
+    let script_out = run_ok(&["ecclesiapdf-cli", "run", &script_path.to_string_lossy()]);
     let script_json: Value = serde_json::from_str(&script_out).expect("script json");
     assert_eq!(script_json["ok"], true);
     assert_eq!(script_json["results"].as_array().map(Vec::len), Some(2));
@@ -275,7 +275,7 @@ fn all_full_registry_tools_have_valid_schemas_and_examples() {
 
 #[test]
 fn binary_process_mcp_and_exit_codes_work() {
-    let bin = env!("CARGO_BIN_EXE_ecclesia-cli");
+    let bin = env!("CARGO_BIN_EXE_ecclesiapdf-cli");
     let corpus_dir = fs::canonicalize(corpus("base14-outline-annot.pdf"))
         .expect("corpus")
         .parent()
@@ -469,7 +469,7 @@ fn build_minimal_epub() -> Vec<u8> {
             br#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="uid">urn:uuid:ecclesia-cli-epub</dc:identifier>
+    <dc:identifier id="uid">urn:uuid:ecclesiapdf-cli-epub</dc:identifier>
     <dc:title>CLI Ebook Fixture</dc:title>
     <dc:language>en</dc:language>
   </metadata>
@@ -803,7 +803,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let djvu_pdf = dir.join("scan_ocr.pdf");
     let djvu_pdf_str = djvu_pdf.to_string_lossy().into_owned();
     let pdf_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "djvu-convert",
         &djvu_str,
         "-o",
@@ -838,7 +838,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let djvu_epub = dir.join("scan_reflow.epub");
     let djvu_epub_str = djvu_epub.to_string_lossy().into_owned();
     let reflow_out = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "djvu-convert",
         &djvu_str,
         "-o",
@@ -883,7 +883,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let mut stderr = Vec::new();
     let code = run_cli_with_io(
         [
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "--json",
             "djvu-convert",
             &batch_in.to_string_lossy(),
@@ -904,7 +904,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let mut err_dir_err = Vec::new();
     let dir_code = run_cli_with_io(
         [
-            "ecclesia-cli",
+            "ecclesiapdf-cli",
             "djvu-convert",
             &batch_in.to_string_lossy(),
             "-o",
@@ -919,7 +919,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let epub_pdf = dir.join("book.pdf");
     let epub_pdf_str = epub_pdf.to_string_lossy().into_owned();
     let epub_res = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "convert-pdf",
         &epub_str,
@@ -941,7 +941,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let svg_pdf = dir.join("diagram.pdf");
     let svg_pdf_str = svg_pdf.to_string_lossy().into_owned();
     let svg_res = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "convert-pdf",
         &svg_str,
@@ -963,7 +963,7 @@ fn djvu_convert_and_convert_pdf_cli_end_to_end() {
     let djvu_via_convert_pdf = dir.join("djvu_delegated.pdf");
     let djvu_del_str = djvu_via_convert_pdf.to_string_lossy().into_owned();
     let djvu_del_res = run_ok(&[
-        "ecclesia-cli",
+        "ecclesiapdf-cli",
         "--json",
         "convert-pdf",
         &djvu_str,

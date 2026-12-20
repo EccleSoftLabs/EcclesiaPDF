@@ -1,4 +1,4 @@
-//! MCP stdio server entry point for `ecclesia-cli mcp` (plan E.3).
+//! MCP stdio server entry point for `ecclesiapdf-cli mcp` (plan E.3).
 
 use std::path::PathBuf;
 

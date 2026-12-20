@@ -91,7 +91,7 @@ impl ControlHandler for AppControlHandler {
             }
             ControlCommand::RunTool { name, .. } => Err(ControlError::new(
                 ControlErrorCode::ExecutionFailed,
-                format!("use ecclesia-cli run {name} for headless document tools"),
+                format!("use ecclesiapdf-cli run {name} for headless document tools"),
             )),
             ControlCommand::InspectState => {
                 let names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
@@ -103,7 +103,7 @@ impl ControlHandler for AppControlHandler {
             }
             ControlCommand::Screenshot { output, page, dpi } => Ok(json!({
                 "captured": false,
-                "reason": "use ecclesia-cli render for deterministic headless page rendering",
+                "reason": "use ecclesiapdf-cli render for deterministic headless page rendering",
                 "output": output,
                 "page": page.unwrap_or(guard.current_page),
                 "dpi": dpi.unwrap_or(150),

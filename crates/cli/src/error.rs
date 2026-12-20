@@ -1,4 +1,4 @@
-//! Exit codes and structured CLI errors for `ecclesia-cli` (plan E.1).
+//! Exit codes and structured CLI errors for `ecclesiapdf-cli` (plan E.1).
 
 use std::fmt;
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use ecclesia_features::djvu_convert::DjvuConvertError;
 use ecclesia_features::ocr::OcrError;
 use ecclesia_mupdf::MuError;
 
-/// Process exit codes returned by `ecclesia-cli`.
+/// Process exit codes returned by `ecclesiapdf-cli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum CliExit {

@@ -966,7 +966,7 @@ fn register_doc_ocr_stub(registry: &mut ToolRegistry) {
         },
         |_ctx, _args| {
             Err(ToolError::Execution(
-                "doc.ocr requires ecclesia-features::ocr handler registration (available via ecclesia-cli)".to_owned(),
+                "doc.ocr requires ecclesia-features::ocr handler registration (available via ecclesiapdf-cli)".to_owned(),
             ))
         },
     );
