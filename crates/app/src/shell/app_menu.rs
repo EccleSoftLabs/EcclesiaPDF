@@ -172,9 +172,9 @@ pub(crate) const TITLE_BAR_KEYCAP_STYLE: &str = "title_bar_keycap_style";
 /// `"windows_standard"` (default, no boxes), `"compact_boxed"`, or `"wide_boxed"`.
 pub(crate) const WINDOW_CAPTION_LAYOUT: &str = "window_caption_layout";
 
-/// `settings.toml` key for Windows hidden-title-bar caption button colors:
-/// `"close_hover_only"` (default, only Close red on hover), `"hover_colors"` (yellow Min,
-/// light green Max, red Close on hover), or `"always_colored"` (always on).
+/// `settings.toml` key for Windows hidden-title-bar caption button & tab-dropdown colors:
+/// `"close_hover_only"` (default, only Close red on hover), `"hover_colors"`, `"always_colored"`,
+/// `"luminous_outlined"`, `"pure_linework"`, or `"frosted_tinted"`.
 pub(crate) const WINDOW_CAPTION_COLORS: &str = "window_caption_colors";
 
 /// Visual keycap frame and stroke-weight preset shared by the top-right tab-list dropdown button
@@ -258,11 +258,7 @@ pub(crate) enum WindowCaptionLayout {
 
 impl WindowCaptionLayout {
     /// All selectable caption layouts in Settings display order (default first).
-    pub(crate) const ALL: [Self; 3] = [
-        Self::WindowsStandard,
-        Self::CompactBoxed,
-        Self::WideBoxed,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::WindowsStandard, Self::CompactBoxed, Self::WideBoxed];
 
     /// Parses a persisted setting string into a [`WindowCaptionLayout`], defaulting to
     /// [`Self::WindowsStandard`].
@@ -303,7 +299,8 @@ impl WindowCaptionLayout {
     }
 }
 
-/// Colorization policy for Windows hidden-title-bar caption buttons (`-`, `[]`, `x`).
+/// Colorization policy for the top-right tab-list dropdown and Windows hidden-title-bar caption
+/// buttons (`v`, `-`, `[]`, `x`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WindowCaptionColors {
     /// Default: no colors on Minimize / Maximize; only Close turns red when hovered.
@@ -313,14 +310,23 @@ pub(crate) enum WindowCaptionColors {
     HoverColors,
     /// Optional: keep yellow Minimize, light green Maximize / Restore, and crimson red Close always on.
     AlwaysColored,
+    /// Optional: colored keycap outlines and matching colored glyphs (Blue / Amber / Emerald / Coral).
+    LuminousOutlined,
+    /// Optional: borderless bold colored vector strokes with soft hover halos (no boxes or underline).
+    PureLinework,
+    /// Optional: subtle translucent tinted glass keycaps with top rim highlight and vivid glyphs.
+    FrostedTinted,
 }
 
 impl WindowCaptionColors {
     /// All selectable caption color modes in Settings display order (default first).
-    pub(crate) const ALL: [Self; 3] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::CloseHoverOnly,
         Self::HoverColors,
         Self::AlwaysColored,
+        Self::LuminousOutlined,
+        Self::PureLinework,
+        Self::FrostedTinted,
     ];
 
     /// Parses a persisted setting string into a [`WindowCaptionColors`], defaulting to
@@ -329,6 +335,9 @@ impl WindowCaptionColors {
         match value.map(str::trim) {
             Some("hover_colors") => Self::HoverColors,
             Some("always_colored") => Self::AlwaysColored,
+            Some("luminous_outlined") => Self::LuminousOutlined,
+            Some("pure_linework") => Self::PureLinework,
+            Some("frosted_tinted") => Self::FrostedTinted,
             _ => Self::CloseHoverOnly,
         }
     }
@@ -339,6 +348,9 @@ impl WindowCaptionColors {
             Self::CloseHoverOnly => None,
             Self::HoverColors => Some("hover_colors"),
             Self::AlwaysColored => Some("always_colored"),
+            Self::LuminousOutlined => Some("luminous_outlined"),
+            Self::PureLinework => Some("pure_linework"),
+            Self::FrostedTinted => Some("frosted_tinted"),
         }
     }
 
@@ -348,7 +360,19 @@ impl WindowCaptionColors {
             Self::CloseHoverOnly => "settings.window_caption_colors.close_hover_only",
             Self::HoverColors => "settings.window_caption_colors.hover_colors",
             Self::AlwaysColored => "settings.window_caption_colors.always_colored",
+            Self::LuminousOutlined => "settings.window_caption_colors.luminous_outlined",
+            Self::PureLinework => "settings.window_caption_colors.pure_linework",
+            Self::FrostedTinted => "settings.window_caption_colors.frosted_tinted",
         }
+    }
+
+    /// Returns `true` when this mode uses colored vector linework styling across all 4 top-right
+    /// controls (`LuminousOutlined`, `PureLinework`, or `FrostedTinted`).
+    pub(crate) const fn is_colored_linework(self) -> bool {
+        matches!(
+            self,
+            Self::LuminousOutlined | Self::PureLinework | Self::FrostedTinted
+        )
     }
 
     /// Maps this color mode to the Windows platform window-frame caption color enum.
@@ -358,7 +382,22 @@ impl WindowCaptionColors {
             Self::CloseHoverOnly => nsh_platform_windows::CaptionColorMode::CloseHoverOnly,
             Self::HoverColors => nsh_platform_windows::CaptionColorMode::HoverColors,
             Self::AlwaysColored => nsh_platform_windows::CaptionColorMode::AlwaysColored,
+            Self::LuminousOutlined => nsh_platform_windows::CaptionColorMode::LuminousOutlined,
+            Self::PureLinework => nsh_platform_windows::CaptionColorMode::PureLinework,
+            Self::FrostedTinted => nsh_platform_windows::CaptionColorMode::FrostedTinted,
         }
+    }
+}
+
+/// Resolves the corner radius (`4.5` or `5.0 DIP`) for the top-right tab-list keycap trigger.
+pub(crate) const fn title_bar_keycap_radius(
+    style: TitleBarKeycapStyle,
+    color_mode: WindowCaptionColors,
+) -> f32 {
+    if color_mode.is_colored_linework() {
+        5.0
+    } else {
+        style.corner_radius()
     }
 }
 
@@ -381,10 +420,12 @@ pub(crate) struct TitleBarKeycapColors {
     pub(crate) top_sheen: AdaptiveColor,
 }
 
-/// Computes surface-matched colors for the `24 x 21 DIP` keycap given `style` and active `tab_style`.
+/// Computes surface-matched colors for the `24 x 21 DIP` top-right tab-list keycap given `style`,
+/// active `tab_style`, and [`WindowCaptionColors`].
 pub(crate) fn title_bar_keycap_colors(
     style: TitleBarKeycapStyle,
     tab_style: crate::tabs::TabStyle,
+    color_mode: WindowCaptionColors,
 ) -> TitleBarKeycapColors {
     let pair = |light: Hsla, dark: Hsla| match tab_style {
         crate::tabs::TabStyle::FloatingLight => AdaptiveColor { light, dark: light },
@@ -393,6 +434,58 @@ pub(crate) fn title_bar_keycap_colors(
     };
     let black = Hsla::from(rgb(0x00_0000));
     let white = Hsla::from(rgb(0xFF_FFFF));
+    let clear = black.alpha(0.0);
+
+    match color_mode {
+        WindowCaptionColors::LuminousOutlined => {
+            let blue_l = Hsla::from(rgb(0x2D_6AE0));
+            let blue_l_hov = Hsla::from(rgb(0x1D_4ED8));
+            let blue_d = Hsla::from(rgb(0x5B_8DEF));
+            let blue_d_hov = Hsla::from(rgb(0x7A_A7FF));
+            return TitleBarKeycapColors {
+                bg: pair(blue_l.alpha(0.05), blue_d.alpha(0.05)),
+                hover_bg: pair(blue_l.alpha(0.16), blue_d.alpha(0.22)),
+                active_bg: pair(blue_l.alpha(0.24), blue_d.alpha(0.30)),
+                border: pair(blue_l, blue_d),
+                hover_border: pair(blue_l_hov, blue_d_hov),
+                ink: pair(blue_l, blue_d),
+                top_sheen: pair(clear, clear),
+            };
+        }
+        WindowCaptionColors::PureLinework => {
+            let blue_l = Hsla::from(rgb(0x2D_6AE0));
+            let blue_d = Hsla::from(rgb(0x5B_8DEF));
+            return TitleBarKeycapColors {
+                bg: pair(clear, clear),
+                hover_bg: pair(blue_l.alpha(0.13), blue_d.alpha(0.16)),
+                active_bg: pair(blue_l.alpha(0.20), blue_d.alpha(0.24)),
+                border: pair(clear, clear),
+                hover_border: pair(clear, clear),
+                ink: pair(blue_l, blue_d),
+                top_sheen: pair(clear, clear),
+            };
+        }
+        WindowCaptionColors::FrostedTinted => {
+            let violet_l = Hsla::from(rgb(0x7C_3AED));
+            let violet_l_ink = Hsla::from(rgb(0x6D_28D9));
+            let violet_d = Hsla::from(rgb(0xA4_83DF));
+            let violet_d_ink = Hsla::from(rgb(0xB9_9CF0));
+            let violet_d_hov = Hsla::from(rgb(0xC7_AEFA));
+            return TitleBarKeycapColors {
+                bg: pair(violet_l.alpha(0.11), violet_d.alpha(0.14)),
+                hover_bg: pair(violet_l.alpha(0.22), violet_d.alpha(0.30)),
+                active_bg: pair(violet_l.alpha(0.30), violet_d.alpha(0.38)),
+                border: pair(violet_l.alpha(0.38), violet_d.alpha(0.48)),
+                hover_border: pair(violet_l_ink, violet_d_hov),
+                ink: pair(violet_l_ink, violet_d_ink),
+                top_sheen: pair(white.alpha(0.65), white.alpha(0.10)),
+            };
+        }
+        WindowCaptionColors::CloseHoverOnly
+        | WindowCaptionColors::HoverColors
+        | WindowCaptionColors::AlwaysColored => {}
+    }
+
     let slate = Hsla::from(rgb(0x0F_172A));
 
     let (bg_l, bg_d, border_l, border_d) = match style {
@@ -466,7 +559,11 @@ fn tab_list_chevron_src(style: TitleBarKeycapStyle) -> String {
 
 /// Renders a live `24 x 21 DIP` keycap preview tile for Settings segmented selectors.
 pub(crate) fn title_bar_keycap_preview(style: TitleBarKeycapStyle) -> impl IntoElement {
-    let colors = title_bar_keycap_colors(style, crate::tabs::TabStyle::Capsules);
+    let colors = title_bar_keycap_colors(
+        style,
+        crate::tabs::TabStyle::Capsules,
+        WindowCaptionColors::CloseHoverOnly,
+    );
     let mut tile = view()
         .relative()
         .w(px(24.0))
@@ -1034,7 +1131,9 @@ mod tests {
                     move |cmd| chosen.set(format!("{cmd:?}")),
                     || false,
                 ))
-                .child(text(move || format!("open={} chosen={}", open.get(), chosen.get())))
+                .child(text(move || {
+                    format!("open={} chosen={}", open.get(), chosen.get())
+                }))
         }
 
         let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
@@ -1044,16 +1143,18 @@ mod tests {
         let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
         app.wait_for_within("text:open=false chosen=none", Duration::from_secs(3))
             .expect("app menu starts closed");
-        app.press("label:Menu")
-            .expect("press app menu trigger");
+        app.press("label:Menu").expect("press app menu trigger");
         app.wait_for_within("text:open=true chosen=none", Duration::from_secs(3))
             .expect("clicking app menu trigger must open the controlled dropdown");
         app.wait_for_within("text:Settings", Duration::from_secs(3))
             .expect("open app menu must render Settings item");
         app.press("text:Settings")
             .expect("press Settings item in open app menu");
-        app.wait_for_within("text:open=false chosen=OpenSettings", Duration::from_secs(3))
-            .expect("clicking Settings must run OpenSettings and close the dropdown");
+        app.wait_for_within(
+            "text:open=false chosen=OpenSettings",
+            Duration::from_secs(3),
+        )
+        .expect("clicking Settings must run OpenSettings and close the dropdown");
     }
 
     #[test]
@@ -1093,5 +1194,31 @@ mod tests {
             WindowCaptionColors::parse(Some("unknown")),
             WindowCaptionColors::CloseHoverOnly
         );
+
+        let pure = title_bar_keycap_colors(
+            TitleBarKeycapStyle::PrecisionMiter,
+            crate::tabs::TabStyle::Capsules,
+            WindowCaptionColors::PureLinework,
+        );
+        assert_eq!(pure.bg.dark.a, 0.0);
+        assert_eq!(pure.border.dark.a, 0.0);
+        assert!(pure.hover_bg.dark.a > 0.10);
+        assert!(pure.ink.dark.s > 0.40);
+
+        let lum = title_bar_keycap_colors(
+            TitleBarKeycapStyle::PrecisionMiter,
+            crate::tabs::TabStyle::Capsules,
+            WindowCaptionColors::LuminousOutlined,
+        );
+        assert_eq!(lum.border.dark.a, 1.0);
+        assert!(lum.bg.dark.a > 0.0 && lum.bg.dark.a < 0.10);
+
+        let frost = title_bar_keycap_colors(
+            TitleBarKeycapStyle::PrecisionMiter,
+            crate::tabs::TabStyle::Capsules,
+            WindowCaptionColors::FrostedTinted,
+        );
+        assert!(frost.bg.dark.a >= 0.12);
+        assert!(frost.top_sheen.dark.a > 0.0);
     }
 }

@@ -21,8 +21,10 @@ use nsh_core::prelude::*;
 use super::group_dialog::color_name;
 use super::model::Tab;
 use super::{
-    GroupColor, GroupId, TAB_STYLE, TAB_UNSAVED_ICON, TabId, TabState, TabStyle, Tabs,
-    UnsavedTabIcon, min_width_px, tab_font_size_px, tab_height_px,
+    GroupColor, GroupId, TAB_STYLE, TAB_UNSAVED_ICON, TabBorderMode, TabFileIcon, TabId, TabState,
+    TabStyle, Tabs, UnsavedTabIcon, min_width_px, outlined_tab_height_px,
+    resolved_tab_outline_colors, show_tab_file_icons, tab_file_icon_view, tab_font_size_px,
+    tab_height_px, tab_outline_color, title_bar_height_px,
 };
 use crate::commands::{self, CommandId};
 use crate::editing::Editing;
@@ -39,6 +41,8 @@ const CAPSULES_TAB_GAP: f32 = 3.0;
 const BLENDED_TAB_GAP: f32 = 0.0;
 /// Horizontal gap between tabs in Floating Light and Floating Dark modes (logical pixels).
 const FLOATING_TAB_GAP: f32 = 2.0;
+/// Horizontal gap between tabs in Outlined folder-tab mode (logical pixels) so adjacent borders stay crisp.
+const OUTLINED_TAB_GAP: f32 = 1.0;
 /// Minimum horizontal pointer travel before a left-button press becomes a tab reorder drag.
 const DRAG_START_THRESHOLD_PX: f32 = 6.0;
 /// Fraction of one tab slot stride the pointer must cross before stepping one slot (prevents ping-pong).
@@ -59,6 +63,7 @@ fn tab_slot_stride(pinned: bool, min_tab_px: f32, style: TabStyle) -> f32 {
     let gap = match style {
         TabStyle::Capsules => CAPSULES_TAB_GAP,
         TabStyle::FloatingLight | TabStyle::FloatingDark => FLOATING_TAB_GAP,
+        TabStyle::Outlined => OUTLINED_TAB_GAP,
         TabStyle::Elevated | TabStyle::Fluid | TabStyle::IndigoTrack => BLENDED_TAB_GAP,
     };
     width + gap
@@ -186,6 +191,10 @@ pub(crate) fn tab_strip(
             |s| s.h_full().items_end().gap(px(BLENDED_TAB_GAP)),
         )
         .style_when(
+            move || tab_style() == TabStyle::Outlined,
+            |s| s.h_full().items_end().gap(px(OUTLINED_TAB_GAP)),
+        )
+        .style_when(
             move || tab_style() == TabStyle::IndigoTrack,
             |s| {
                 s.items_center()
@@ -198,7 +207,12 @@ pub(crate) fn tab_strip(
             },
         )
         .style_when(
-            move || matches!(tab_style(), TabStyle::FloatingLight | TabStyle::FloatingDark),
+            move || {
+                matches!(
+                    tab_style(),
+                    TabStyle::FloatingLight | TabStyle::FloatingDark
+                )
+            },
             |s| s.h_full().items_center().gap(px(FLOATING_TAB_GAP)),
         )
         .child(each(
@@ -250,13 +264,11 @@ pub(crate) fn tab_strip(
             CommandId::OpenFile,
             run,
             tab_style,
-            text("+")
-                .text_size(px(18.0))
-                .text_color(move || {
-                    tab_style()
-                        .floating_palette()
-                        .map_or_else(|| theme().sidebar_foreground, |p| p.inactive_fg)
-                }),
+            text("+").text_size(px(18.0)).text_color(move || {
+                tab_style()
+                    .floating_palette()
+                    .map_or_else(|| theme().sidebar_foreground, |p| p.inactive_fg)
+            }),
         ))
         .child(when(
             move || overflow() > 0,
@@ -540,6 +552,9 @@ fn tab_view(
     } = cx;
     let tab = computed(move || state.tabs.with(|tabs| tabs.get(id).cloned()));
     let tab_style = move || state.live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
+    let border_mode = move || state.live.read(TabBorderMode::from_settings);
+    let custom_outline = move || state.live.read(tab_outline_color);
+    let show_file_icons = move || state.live.read(show_tab_file_icons);
     let unsaved_icon = move || {
         state
             .live
@@ -547,6 +562,7 @@ fn tab_view(
     };
     let min_tab_px = move || state.live.read(min_width_px);
     let tab_h = move || state.live.read(tab_height_px);
+    let title_bar_h = move || state.live.read(title_bar_height_px);
     let tab_font_px = move || state.live.read(tab_font_size_px);
     let close_pressed = signal(false);
     let is_dragging = move || drag.with(|active| active.is_some_and(|d| d.tab == id));
@@ -587,11 +603,16 @@ fn tab_view(
         }
     });
     let show_trailing_divider = move || {
-        if !matches!(
-            tab_style(),
+        let mode = border_mode();
+        if mode == TabBorderMode::ShowAll || shown() {
+            return false;
+        }
+        let style = tab_style();
+        let wants_divider = matches!(
+            style,
             TabStyle::Elevated | TabStyle::Fluid | TabStyle::IndigoTrack
-        ) || shown()
-        {
+        ) || (style == TabStyle::Outlined && mode == TabBorderMode::HideAll);
+        if !wants_divider {
             return false;
         }
         let active_id = if home_open.get() {
@@ -643,6 +664,10 @@ fn tab_view(
         light: Hsla::from(rgb(0x18_265C)),
         dark: Hsla::from(rgb(0xE8_F0FF)),
     };
+    let edge_border_color = move || {
+        let (active_edge, inactive_edge) = resolved_tab_outline_colors(custom_outline());
+        if shown() { active_edge } else { inactive_edge }
+    };
     let modifier_press = signal(false);
     let tab_view = nsh_base::tab()
         .selected(shown)
@@ -663,13 +688,14 @@ fn tab_view(
             let h = tab_h();
             px(match tab_style() {
                 TabStyle::Fluid => h + 3.0,
+                TabStyle::Outlined => outlined_tab_height_px(h, title_bar_h()),
                 TabStyle::IndigoTrack | TabStyle::FloatingLight | TabStyle::FloatingDark => {
                     (h - 4.0).max(24.0)
                 }
                 TabStyle::Capsules | TabStyle::Elevated => h,
             })
         })
-        // D1: Full-Capsule Rounded Pills (Opera / Arc style, default)
+        // D1: Full-Capsule Rounded Pills (default)
         .style_when(
             move || tab_style() == TabStyle::Capsules,
             |s| {
@@ -680,10 +706,24 @@ fn tab_view(
                     .border_color(move || {
                         if let Some(fill) = custom_fill() {
                             fill.into()
-                        } else if shown() {
-                            theme().border
                         } else {
-                            adaptive_alpha(theme().border, 0.35)
+                            match border_mode() {
+                                TabBorderMode::ShowAll => edge_border_color(),
+                                TabBorderMode::HideAll => Hsla::transparent_black().into(),
+                                TabBorderMode::StyleDefault => {
+                                    if let Some(outline) = custom_outline() {
+                                        if shown() {
+                                            outline.into()
+                                        } else {
+                                            outline.alpha(0.55).into()
+                                        }
+                                    } else if shown() {
+                                        theme().border
+                                    } else {
+                                        adaptive_alpha(theme().border, 0.35)
+                                    }
+                                }
+                            }
                         }
                     })
                     .bg(move || {
@@ -710,10 +750,19 @@ fn tab_view(
                     .border_color(move || {
                         if let Some(fill) = custom_fill() {
                             fill.into()
-                        } else if shown() {
-                            theme().border
                         } else {
-                            Hsla::transparent_black().into()
+                            match border_mode() {
+                                TabBorderMode::ShowAll => edge_border_color(),
+                                TabBorderMode::HideAll => Hsla::transparent_black().into(),
+                                TabBorderMode::StyleDefault => {
+                                    if shown() {
+                                        custom_outline()
+                                            .map_or_else(|| theme().border, AdaptiveColor::from)
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                }
+                            }
                         }
                     })
                     .bg(move || {
@@ -753,6 +802,57 @@ fn tab_view(
                     })
             },
         )
+        .style_when(
+            move || tab_style() == TabStyle::Fluid && border_mode() == TabBorderMode::ShowAll,
+            |s| {
+                s.border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_t_color(edge_border_color)
+                    .border_l_color(edge_border_color)
+                    .border_r_color(edge_border_color)
+            },
+        )
+        // Outlined: Classic full-edge top-rounded folder tabs with compact top spacing
+        .style_when(
+            move || tab_style() == TabStyle::Outlined,
+            |s| {
+                s.pl(px(11.0))
+                    .pr(px(6.0))
+                    .rounded_t(px(8.0))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_t_color(move || {
+                        if border_mode() == TabBorderMode::HideAll {
+                            Hsla::transparent_black().into()
+                        } else {
+                            edge_border_color()
+                        }
+                    })
+                    .border_l_color(move || {
+                        if border_mode() == TabBorderMode::HideAll {
+                            Hsla::transparent_black().into()
+                        } else {
+                            edge_border_color()
+                        }
+                    })
+                    .border_r_color(move || {
+                        if border_mode() == TabBorderMode::HideAll {
+                            Hsla::transparent_black().into()
+                        } else {
+                            edge_border_color()
+                        }
+                    })
+                    .bg(move || {
+                        if shown() {
+                            theme().background
+                        } else {
+                            theme().secondary
+                        }
+                    })
+            },
+        )
         // D5: Pill Track + Distinct Soft-Indigo Active Capsule
         .style_when(
             move || tab_style() == TabStyle::IndigoTrack,
@@ -764,10 +864,29 @@ fn tab_view(
                     .border_color(move || {
                         if let Some(fill) = custom_fill() {
                             fill.into()
-                        } else if shown() {
-                            indigo_active_border
                         } else {
-                            Hsla::transparent_black().into()
+                            match border_mode() {
+                                TabBorderMode::ShowAll => {
+                                    if custom_outline().is_some() {
+                                        edge_border_color()
+                                    } else if shown() {
+                                        indigo_active_border
+                                    } else {
+                                        edge_border_color()
+                                    }
+                                }
+                                TabBorderMode::HideAll => Hsla::transparent_black().into(),
+                                TabBorderMode::StyleDefault => {
+                                    if shown() {
+                                        custom_outline().map_or(
+                                            indigo_active_border,
+                                            AdaptiveColor::from,
+                                        )
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                }
+                            }
                         }
                     })
                     .bg(move || {
@@ -794,12 +913,36 @@ fn tab_view(
                     .border_color(move || {
                         if let Some(fill) = custom_fill() {
                             fill.into()
-                        } else if shown() {
-                            tab_style()
-                                .floating_palette()
-                                .map_or_else(|| theme().border, |p| p.active_border)
                         } else {
-                            Hsla::transparent_black().into()
+                            match border_mode() {
+                                TabBorderMode::ShowAll => {
+                                    if custom_outline().is_some() {
+                                        edge_border_color()
+                                    } else if shown() {
+                                        tab_style()
+                                            .floating_palette()
+                                            .map_or_else(edge_border_color, |p| p.active_border)
+                                    } else {
+                                        tab_style()
+                                            .floating_palette()
+                                            .map_or_else(edge_border_color, |p| p.strip_border)
+                                    }
+                                }
+                                TabBorderMode::HideAll => Hsla::transparent_black().into(),
+                                TabBorderMode::StyleDefault => {
+                                    if shown() {
+                                        if let Some(outline) = custom_outline() {
+                                            outline.into()
+                                        } else {
+                                            tab_style()
+                                                .floating_palette()
+                                                .map_or_else(|| theme().border, |p| p.active_border)
+                                        }
+                                    } else {
+                                        Hsla::transparent_black().into()
+                                    }
+                                }
+                            }
                         }
                     })
                     .bg(move || {
@@ -864,6 +1007,25 @@ fn tab_view(
                 .flex_shrink(0.0)
                 .bg(move || custom_fill().unwrap_or_else(Hsla::transparent_black))
         }))
+        .child(when(
+            move || show_file_icons() && !pinned(),
+            move || {
+                view()
+                    .test_id("tab-filetype-icon")
+                    .flex_shrink(0.0)
+                    .items_center()
+                    .justify_center()
+                    .child(dynamic(move || {
+                        let kind = tab.with(|t| {
+                            t.as_ref().map_or(TabFileIcon::Generic, |t| {
+                                TabFileIcon::from_path(&t.path)
+                            })
+                        });
+                        tab_file_icon_view(kind, move || (tab_font_px() + 3.0).clamp(14.0, 20.0))
+                            .into_element()
+                    }))
+            },
+        ))
         .child(when(pinned, move || {
             pin_mark(move || {
                 if let Some(p) = tab_style().floating_palette() {
@@ -1735,6 +1897,16 @@ mod tests {
                     < f32::EPSILON
             );
         }
+        assert!(
+            (tab_slot_stride(true, 250.0, TabStyle::Outlined)
+                - (PINNED_TAB_WIDTH + OUTLINED_TAB_GAP))
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (tab_slot_stride(false, 250.0, TabStyle::Outlined) - (250.0 + OUTLINED_TAB_GAP)).abs()
+                < f32::EPSILON
+        );
         assert!((tab_slot_stride(false, 250.0, TabStyle::Capsules) - 253.0).abs() < f32::EPSILON);
         for icon in UnsavedTabIcon::ALL {
             assert!(

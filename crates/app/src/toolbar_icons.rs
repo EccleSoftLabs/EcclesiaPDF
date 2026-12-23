@@ -17,6 +17,8 @@ use crate::settings::Live;
 
 /// `toolbar_icon_pack` in `settings.toml`: which of the 8 icon packs the toolbar uses (absent: Default).
 pub(crate) const TOOLBAR_ICON_PACK: &str = "toolbar_icon_pack";
+/// `ui_icon_colors` in `settings.toml`: `monochrome` (default) or `luminous` semantic jewel colors.
+pub(crate) const UI_ICON_COLORS: &str = "ui_icon_colors";
 /// `toolbar_display_style` in `settings.toml`: `icons_only` (default), `icons_and_text`, or `text_only`.
 pub(crate) const TOOLBAR_DISPLAY_STYLE: &str = "toolbar_display_style";
 /// `toolbar_icon_size` in `settings.toml`: icon glyph size on the mode bar in points (default 24 px).
@@ -155,6 +157,365 @@ impl ToolbarDisplayStyle {
     pub(crate) const fn shows_text(self) -> bool {
         !matches!(self, Self::IconsOnly)
     }
+}
+
+/// Color styling mode for toolbar icons, sidebar rail icons, and Settings navigation icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IconColorMode {
+    /// Default: icons inherit the active theme's monochrome foreground and muted tones.
+    #[default]
+    Monochrome,
+    /// Semantic jewel-toned coloring applied across all toolbar icon packs and sidebar controls.
+    Luminous,
+}
+
+impl IconColorMode {
+    /// All selectable UI icon color modes in Settings display order.
+    pub(crate) const ALL: [Self; 2] = [Self::Monochrome, Self::Luminous];
+
+    /// Persisted `settings.toml` string identifier.
+    #[must_use]
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Monochrome => "monochrome",
+            Self::Luminous => "luminous",
+        }
+    }
+
+    /// Parses a persisted `ui_icon_colors` value.
+    #[must_use]
+    pub(crate) fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monochrome" | "mono" | "default" => Some(Self::Monochrome),
+            "luminous" | "colored" | "color" | "jewel" => Some(Self::Luminous),
+            _ => None,
+        }
+    }
+
+    /// Localization key for this mode's selector label.
+    #[must_use]
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Monochrome => "toolbar.icon_colors.monochrome",
+            Self::Luminous => "toolbar.icon_colors.luminous",
+        }
+    }
+
+    /// Whether semantic jewel coloring is enabled.
+    #[must_use]
+    pub(crate) const fn is_luminous(self) -> bool {
+        matches!(self, Self::Luminous)
+    }
+}
+
+/// Visual intensity state for a semantically colored UI icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IconColorState {
+    /// Full resting or active jewel saturation.
+    #[default]
+    Normal,
+    /// Slightly softened jewel tint for secondary / inactive navigation entries.
+    Subtle,
+    /// Dimmed translucent tint for unavailable or disabled commands.
+    Disabled,
+}
+
+/// Curated jewel-tone icon accents calibrated for both Day and Night themes.
+///
+/// The first five variants form the core five-color palette (`Blue`, `Coral`, `Emerald`,
+/// `Violet`, `Amber`); the remaining three (`Teal`, `Rose`, `Indigo`) extend semantic coverage
+/// across all 186 toolbar commands so adjacent tool groups stay visually distinct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IconAccent {
+    Blue,
+    Coral,
+    Emerald,
+    Violet,
+    Amber,
+    Teal,
+    Rose,
+    Indigo,
+}
+
+impl IconAccent {
+    /// All eight semantic accents in palette order.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Coral,
+        Self::Emerald,
+        Self::Violet,
+        Self::Amber,
+        Self::Teal,
+        Self::Rose,
+        Self::Indigo,
+    ];
+
+    /// Core five reference swatches displayed in the Settings icon-color selector.
+    pub(crate) const REFERENCE_SWATCHES: [Self; 5] = [
+        Self::Blue,
+        Self::Coral,
+        Self::Emerald,
+        Self::Violet,
+        Self::Amber,
+    ];
+
+    /// Returns `(light_rgb, dark_rgb)` hex triplets calibrated for Day and Night contrast.
+    #[must_use]
+    const fn hex_pair(self) -> (u32, u32) {
+        match self {
+            Self::Blue => (0x25_63EB, 0x5B_8DEF),
+            Self::Coral => (0xDC_3B30, 0xEC_6A5E),
+            Self::Emerald => (0x16_8A4A, 0x54_B46A),
+            Self::Violet => (0x7C_3AED, 0xA4_83DF),
+            Self::Amber => (0xC2_7D0E, 0xE0_A43A),
+            Self::Teal => (0x0D_8EA3, 0x38_B6C9),
+            Self::Rose => (0xC8_3E7B, 0xE8_79A8),
+            Self::Indigo => (0x4F_5F8A, 0x88_99C6),
+        }
+    }
+
+    /// Resolves this jewel accent into an [`AdaptiveColor`] scaled for `state`.
+    #[must_use]
+    pub(crate) fn adaptive(self, state: IconColorState) -> AdaptiveColor {
+        let (light_hex, dark_hex) = self.hex_pair();
+        let alpha = match state {
+            IconColorState::Normal => 1.0,
+            IconColorState::Subtle => 0.86,
+            IconColorState::Disabled => 0.36,
+        };
+        AdaptiveColor {
+            light: Hsla::from(rgb(light_hex)).alpha(alpha),
+            dark: Hsla::from(rgb(dark_hex)).alpha(alpha),
+        }
+    }
+}
+
+/// Reads the persisted UI icon color mode (`Monochrome` if unset).
+#[must_use]
+pub(crate) fn active_color_mode(live: Live) -> IconColorMode {
+    live.read(|s| s.text(UI_ICON_COLORS).and_then(IconColorMode::from_id))
+        .unwrap_or_default()
+}
+
+/// Persists `mode` to `settings.toml` (omits the key when set to default `Monochrome`).
+pub(crate) fn set_color_mode(live: Live, mode: IconColorMode) {
+    live.change(|s| {
+        s.set_text(
+            UI_ICON_COLORS,
+            (mode != IconColorMode::Monochrome).then_some(mode.id()),
+        );
+    });
+}
+
+/// Explicit per-command jewel assignment covering all 186 canonical toolbar item IDs.
+#[must_use]
+fn explicit_toolbar_icon_accent(item_id: &str) -> Option<IconAccent> {
+    let accent = match item_id {
+        // Modes and toolbar utility
+        "mode.read" => IconAccent::Blue,
+        "mode.annotate" => IconAccent::Amber,
+        "mode.write" => IconAccent::Violet,
+        "mode.study" => IconAccent::Emerald,
+        "mode.present" => IconAccent::Coral,
+        "mode.markdown" => IconAccent::Teal,
+        "toolbar.customize" => IconAccent::Emerald,
+
+        // View, zoom, layout, and navigation
+        "view.zoom_out" | "view.zoom_in" | "go.first_page" | "go.last_page" => IconAccent::Blue,
+        "view.fit_width"
+        | "view.fit_page"
+        | "view.reflow_mode"
+        | "view.bionic_reading"
+        | "view.cad_mode"
+        | "go.screen_up"
+        | "go.screen_down" => IconAccent::Teal,
+        "view.layout_single" | "view.layout_facing" | "view.toggle_continuous" => {
+            IconAccent::Violet
+        }
+        "view.reading_theme" => IconAccent::Rose,
+        "view.full_screen" => IconAccent::Indigo,
+        "view.auto_scroll" => IconAccent::Emerald,
+        "view.reading_ruler" => IconAccent::Amber,
+
+        // Find, library, AI, forms, tools, and workspace
+        "find.open" | "tools.visual_search" | "tools.plugins" => IconAccent::Amber,
+        "library.open" | "tools.ocr" | "forms.fill" => IconAccent::Emerald,
+        "library.knowledge_graph"
+        | "ai.panel"
+        | "ai.quiz"
+        | "ai.study_materials"
+        | "ai.extract" => IconAccent::Violet,
+        "tools.snapshot" => IconAccent::Rose,
+        "tools.screencast" | "workspace.live_relay" => IconAccent::Coral,
+        "workspace.sync_share" => IconAccent::Blue,
+
+        // Document, file, bookmark, outline, and history edits
+        "document.attachments"
+        | "document.page_organizer"
+        | "document.edit_content"
+        | "edit.redo" => IconAccent::Blue,
+        "document.signatures" | "document.redact" | "document.security" => IconAccent::Coral,
+        "document.compare" | "bookmark.add" | "edit.undo" => IconAccent::Amber,
+        "document.extract_tables" | "file.export_convert" => IconAccent::Emerald,
+        "document.print_production" | "document.bates_headers" => IconAccent::Indigo,
+        "document.camera_scan" => IconAccent::Rose,
+        "outline.add" | "outline.generate" | "outline.import_export" => IconAccent::Teal,
+
+        // Text markup and annotations
+        "markup.highlight" | "annotate.note" | "annotate.sticky" | "annotate.star"
+        | "annotate.history" => IconAccent::Amber,
+        "markup.underline"
+        | "annotate.text_box"
+        | "annotate.typewriter"
+        | "annotate.line"
+        | "annotate.arrow"
+        | "annotate.transfer"
+        | "annotate.export" => IconAccent::Blue,
+        "markup.squiggly" | "annotate.polygon" | "annotate.polyline" | "annotate.margin_notes" => {
+            IconAccent::Violet
+        }
+        "markup.strikeout" | "annotate.stamp" | "annotate.cut" | "annotate.delete" => {
+            IconAccent::Coral
+        }
+        "markup.replace" | "annotate.callout" | "annotate.cloud" | "annotate.colors" => {
+            IconAccent::Rose
+        }
+        "markup.insert"
+        | "annotate.regular_polygon"
+        | "annotate.import"
+        | "annotate.grading"
+        | "annotate.paste" => IconAccent::Emerald,
+        "annotate.block_select"
+        | "annotate.rectangle"
+        | "annotate.ellipse"
+        | "annotate.measure" => IconAccent::Teal,
+        "annotate.list" | "annotate.flatten" | "annotate.report" => IconAccent::Indigo,
+
+        // Ink studio and pens
+        "ink.pen_fountain" | "ink.zoom_pad" | "ink.replay" => IconAccent::Blue,
+        "ink.pen_ballpoint" => IconAccent::Indigo,
+        "ink.pen_pencil"
+        | "ink.pen_highlighter"
+        | "ink.tape"
+        | "ink.handwriting_search"
+        | "ink.fill" => IconAccent::Amber,
+        "ink.pen_brush" | "ink.lasso" | "ink.beautify" | "ink.restyle" => IconAccent::Violet,
+        "ink.pen_calligraphy" | "ink.pattern_brush" | "ink.palettes" | "ink.eyedropper" => {
+            IconAccent::Rose
+        }
+        "ink.pen_marker" | "ink.eraser_stroke" | "ink.eraser_area" | "ink.eraser_highlighter" => {
+            IconAccent::Coral
+        }
+        "ink.ruler" | "ink.protractor" | "ink.compass" | "ink.straighten" | "ink.symmetry"
+        | "ink.math_to_latex" => IconAccent::Teal,
+        "ink.handwriting_to_text" | "ink.vectorize" => IconAccent::Emerald,
+
+        // Notebooks
+        "notebook.new" | "notebook.insert_page" | "notebook.export_pdf" => IconAccent::Emerald,
+        "notebook.planner" | "notebook.quick_note" => IconAccent::Amber,
+        "notebook.template_packs" | "notebook.insert_image" => IconAccent::Rose,
+        "notebook.versions" => IconAccent::Indigo,
+        "notebook.expand_margins" | "notebook.infinite" | "notebook.markdown" => IconAccent::Teal,
+        "notebook.text_block" | "notebook.links" => IconAccent::Blue,
+        "notebook.sections" | "notebook.condense_slides" => IconAccent::Violet,
+        "notebook.audio" | "notebook.audio_transcript" => IconAccent::Coral,
+
+        // Study tools
+        "study.flashcard" | "study.vocabulary" | "study.import_anki" => IconAccent::Emerald,
+        "study.daily_review" | "study.highlight_summary" => IconAccent::Amber,
+        "study.cloze" | "study.dictionary" | "study.export" | "study.export_anki" => {
+            IconAccent::Blue
+        }
+        "study.occlusion" | "study.translate_selection" => IconAccent::Violet,
+        "study.language_learning" | "study.read_aloud" => IconAccent::Teal,
+        "study.assignments" | "study.exam_mode" => IconAccent::Coral,
+        "study.statistics" => IconAccent::Indigo,
+        "study.excerpt_board" => IconAccent::Rose,
+
+        // Presentation tools
+        "present.classroom" => IconAccent::Emerald,
+        "present.presenter_view" => IconAccent::Blue,
+        "present.curtain" => IconAccent::Violet,
+        "present.whiteboard" => IconAccent::Teal,
+        "present.fading_ink" => IconAccent::Rose,
+        "present.blank_black" | "present.blank_white" => IconAccent::Indigo,
+        "present.magnifier" | "present.spotlight" => IconAccent::Amber,
+        "present.laser" => IconAccent::Coral,
+
+        // Markdown workspace
+        "markdown.mode.read" | "markdown.format.heading" | "markdown.format.link" => {
+            IconAccent::Blue
+        }
+        "markdown.mode.split" | "markdown.format.code" | "markdown.format.code_block" => {
+            IconAccent::Violet
+        }
+        "markdown.mode.edit" | "markdown.format.list" | "markdown.save" | "markdown.save_as" => {
+            IconAccent::Emerald
+        }
+        "markdown.font_decrease"
+        | "markdown.font_increase"
+        | "markdown.format.bold"
+        | "markdown.format.italic" => IconAccent::Indigo,
+        "markdown.format.quote" | "markdown.reload" => IconAccent::Amber,
+        "markdown.format.math" => IconAccent::Teal,
+        "markdown.format.table" => IconAccent::Rose,
+        "markdown.export_pdf" => IconAccent::Coral,
+
+        _ => return None,
+    };
+    Some(accent)
+}
+
+/// Resolves the semantic jewel color for any toolbar item ID (including future/custom prefixes).
+#[must_use]
+pub(crate) fn semantic_toolbar_icon_color(item_id: &str, state: IconColorState) -> AdaptiveColor {
+    let accent = explicit_toolbar_icon_accent(item_id).unwrap_or_else(|| {
+        if item_id.starts_with("find.") || item_id.starts_with("markup.") {
+            IconAccent::Amber
+        } else if item_id.starts_with("library.")
+            || item_id.starts_with("study.")
+            || item_id.starts_with("notebook.")
+        {
+            IconAccent::Emerald
+        } else if item_id.starts_with("ai.")
+            || item_id.starts_with("annotate.")
+            || item_id.starts_with("ink.")
+        {
+            IconAccent::Violet
+        } else if item_id.starts_with("present.") {
+            IconAccent::Coral
+        } else if item_id.starts_with("markdown.") || item_id.starts_with("outline.") {
+            IconAccent::Teal
+        } else if item_id.starts_with("tools.") {
+            IconAccent::Rose
+        } else {
+            IconAccent::Blue
+        }
+    });
+    accent.adaptive(state)
+}
+
+/// Resolves the semantic jewel color for a shell chrome icon (`SidebarLeft`, left rail, theme toggle).
+#[must_use]
+pub(crate) fn semantic_shell_icon_color(
+    icon: crate::shell::app_menu::ShellIcon,
+    state: IconColorState,
+) -> AdaptiveColor {
+    use crate::shell::app_menu::ShellIcon;
+    let accent = match icon {
+        ShellIcon::SidebarLeft | ShellIcon::SidebarRight | ShellIcon::RailPages => IconAccent::Blue,
+        ShellIcon::RailBookmarks
+        | ShellIcon::BookmarkFilled
+        | ShellIcon::CloseX
+        | ShellIcon::Trash => IconAccent::Coral,
+        ShellIcon::RailLibrary => IconAccent::Emerald,
+        ShellIcon::RailAnnotations | ShellIcon::ThemeMoon => IconAccent::Violet,
+        ShellIcon::RailFavorites | ShellIcon::ThemeSun => IconAccent::Amber,
+        ShellIcon::RailOutline | ShellIcon::RailSearch => IconAccent::Teal,
+        ShellIcon::RailSettings => IconAccent::Indigo,
+    };
+    accent.adaptive(state)
 }
 
 /// Reads the persisted toolbar icon pack (`Default` if unset).
@@ -361,7 +722,10 @@ mod tests {
         }
         assert_eq!(IconPack::from_id("A"), Some(IconPack::Default));
         assert_eq!(IconPack::from_id("f"), Some(IconPack::Modern));
-        assert_eq!(IconPack::from_id("minimal_line"), Some(IconPack::MinimalLine));
+        assert_eq!(
+            IconPack::from_id("minimal_line"),
+            Some(IconPack::MinimalLine)
+        );
         assert_eq!(
             IconPack::from_id("minimal_filled"),
             Some(IconPack::MinimalFilled)
@@ -418,5 +782,93 @@ mod tests {
             .expect("valid base64");
         let text = String::from_utf8(decoded).expect("utf-8");
         assert!(text.starts_with("<svg ") && text.contains("#ffffff"));
+    }
+
+    #[test]
+    fn icon_color_mode_ids_round_trip_and_default_to_monochrome() {
+        assert_eq!(IconColorMode::default(), IconColorMode::Monochrome);
+        assert!(!IconColorMode::Monochrome.is_luminous());
+        assert!(IconColorMode::Luminous.is_luminous());
+        for mode in IconColorMode::ALL {
+            assert_eq!(IconColorMode::from_id(mode.id()), Some(mode));
+        }
+        assert_eq!(
+            IconColorMode::from_id("mono"),
+            Some(IconColorMode::Monochrome)
+        );
+        assert_eq!(
+            IconColorMode::from_id("colored"),
+            Some(IconColorMode::Luminous)
+        );
+        assert_eq!(IconColorMode::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn semantic_toolbar_colors_cover_every_canonical_id_with_saturated_accents() {
+        let mut used_accents = std::collections::HashSet::new();
+        for &id in data::ALL_IDS {
+            let accent = explicit_toolbar_icon_accent(id)
+                .unwrap_or_else(|| panic!("missing explicit jewel accent for toolbar ID {id}"));
+            used_accents.insert(accent);
+
+            let normal = semantic_toolbar_icon_color(id, IconColorState::Normal);
+            assert!(
+                normal.light.s >= 0.25 && normal.dark.s >= 0.25,
+                "expected saturated jewel color for {id}: light={:?}, dark={:?}",
+                normal.light,
+                normal.dark
+            );
+            assert!(
+                (normal.light.a - 1.0).abs() < f32::EPSILON
+                    && (normal.dark.a - 1.0).abs() < f32::EPSILON,
+                "normal state should be fully opaque for {id}"
+            );
+
+            let subtle = semantic_toolbar_icon_color(id, IconColorState::Subtle);
+            assert!(
+                subtle.light.a < normal.light.a && subtle.dark.a < normal.dark.a,
+                "subtle state should soften opacity for {id}"
+            );
+
+            let disabled = semantic_toolbar_icon_color(id, IconColorState::Disabled);
+            assert!(
+                disabled.light.a < 0.45 && disabled.dark.a < 0.45,
+                "disabled state should clearly dim opacity for {id}"
+            );
+        }
+        assert_eq!(
+            used_accents.len(),
+            IconAccent::ALL.len(),
+            "all eight jewel accents should be represented across the 186 toolbar IDs"
+        );
+    }
+
+    #[test]
+    fn semantic_shell_icon_colors_cover_all_shell_icons() {
+        use crate::shell::app_menu::ShellIcon;
+        let all_icons = [
+            ShellIcon::SidebarLeft,
+            ShellIcon::SidebarRight,
+            ShellIcon::RailPages,
+            ShellIcon::RailOutline,
+            ShellIcon::RailBookmarks,
+            ShellIcon::BookmarkFilled,
+            ShellIcon::RailFavorites,
+            ShellIcon::RailAnnotations,
+            ShellIcon::RailSearch,
+            ShellIcon::RailLibrary,
+            ShellIcon::RailSettings,
+            ShellIcon::CloseX,
+            ShellIcon::Trash,
+            ShellIcon::ThemeSun,
+            ShellIcon::ThemeMoon,
+        ];
+        for icon in all_icons {
+            let color = semantic_shell_icon_color(icon, IconColorState::Normal);
+            assert!(
+                color.light.s >= 0.25 && color.dark.s >= 0.25,
+                "expected saturated jewel color for shell icon {icon:?}"
+            );
+        }
     }
 }

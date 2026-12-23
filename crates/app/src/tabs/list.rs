@@ -702,12 +702,24 @@ fn tab_entry_row(
         .flex_row()
         .items_center()
         .gap(px(9.0))
-        .child(shell_icon(ShellIcon::RailPages, 15.0, move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().muted_foreground
-            }
+        .child(dynamic(move || {
+            let show_icons = state.live.read(super::show_tab_file_icons);
+            let name = title();
+            untracked(move || {
+                if show_icons {
+                    super::tab_file_icon_view(super::TabFileIcon::from_filename(&name), || 16.0)
+                        .into_element()
+                } else {
+                    shell_icon(ShellIcon::RailPages, 15.0, move || {
+                        if active() {
+                            theme().primary
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })
+                    .into_element()
+                }
+            })
         }))
         .child(
             text(title)

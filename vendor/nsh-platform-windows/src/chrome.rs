@@ -209,6 +209,12 @@ pub enum CaptionColorMode {
     HoverColors = 1,
     /// Keep yellow on Minimize, light green on Maximize / Restore, and crimson red on Close always on.
     AlwaysColored = 2,
+    /// Colored rounded outlines (`1.35 DIP`) and matching colored vector glyphs with a calm interior.
+    LuminousOutlined = 3,
+    /// Borderless bold colored vector strokes at rest with a soft color-matched pill halo on hover.
+    PureLinework = 4,
+    /// Subtle translucent tinted glass keycaps with soft colored rims, top sheen, and vivid glyphs.
+    FrostedTinted = 5,
 }
 
 impl CaptionColorMode {
@@ -216,8 +222,20 @@ impl CaptionColorMode {
         match raw {
             1 => Self::HoverColors,
             2 => Self::AlwaysColored,
+            3 => Self::LuminousOutlined,
+            4 => Self::PureLinework,
+            5 => Self::FrostedTinted,
             _ => Self::CloseHoverOnly,
         }
+    }
+
+    /// Returns `true` when this mode renders colored vector linework (`LuminousOutlined`,
+    /// `PureLinework`, or `FrostedTinted`).
+    const fn is_colored_linework(self) -> bool {
+        matches!(
+            self,
+            Self::LuminousOutlined | Self::PureLinework | Self::FrostedTinted
+        )
     }
 }
 
@@ -2305,12 +2323,580 @@ fn caption_semantic_colors(code: u32, intensity: ColorIntensity) -> (Color, Colo
     }
 }
 
+/// Surface brightness for resolving colored-linework caption palettes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptionSurface {
+    Light,
+    Dark,
+}
+
+/// Active/inactive dimming state for caption buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptionDim {
+    Active,
+    Dimmed,
+}
+
+/// Resolves fill, border, optional top sheen, and glyph colors for the three colored-linework
+/// modes (`LuminousOutlined`, `PureLinework`, and `FrostedTinted`) calibrated for Dark and Light
+/// title bars (Amber Minimize, Emerald Maximize/Restore, Coral Close).
+fn colored_linework_colors(
+    code: u32,
+    mode: CaptionColorMode,
+    intensity: ColorIntensity,
+    surface: CaptionSurface,
+    dim: CaptionDim,
+) -> BoxedKeycapColors {
+    let transparent = Color::rgba(0, 0, 0, 0);
+    let mut colors = match (mode, surface, code, intensity) {
+        // Option 1: Luminous Outlined Keycaps
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 13),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 13),
+            border: Color::rgba(0xE0, 0xA4, 0x3A, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xE0, 0xA4, 0x3A, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 56),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 56),
+            border: Color::rgba(0xF2, 0xBE, 0x5C, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xD1, 0x7A, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 82),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 82),
+            border: Color::rgba(0xF2, 0xBE, 0x5C, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xD9, 0x8F, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 13),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 13),
+            border: Color::rgba(0x54, 0xB4, 0x6A, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x54, 0xB4, 0x6A, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 56),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 56),
+            border: Color::rgba(0x6F, 0xD1, 0x85, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x8A, 0xE8, 0x9F, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 82),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 82),
+            border: Color::rgba(0x6F, 0xD1, 0x85, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xA4, 0xF2, 0xB5, 0xFF),
+        },
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Dark, _, ColorIntensity::Rest) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xEC, 0x6A, 0x5E, 13),
+                fill_bottom: Color::rgba(0xEC, 0x6A, 0x5E, 13),
+                border: Color::rgba(0xEC, 0x6A, 0x5E, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xEC, 0x6A, 0x5E, 0xFF),
+            }
+        }
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Dark, _, ColorIntensity::Hover) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+                fill_bottom: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+                border: Color::rgba(0xF0, 0x62, 0x57, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Dark, _, ColorIntensity::Pressed) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                border: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xC2, 0x7D, 0x0E, 15),
+            fill_bottom: Color::rgba(0xC2, 0x7D, 0x0E, 15),
+            border: Color::rgba(0xC2, 0x7D, 0x0E, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xB8, 0x73, 0x08, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 46),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 46),
+            border: Color::rgba(0xA1, 0x62, 0x07, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x92, 0x56, 0x04, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 68),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 68),
+            border: Color::rgba(0x85, 0x4D, 0x0E, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x78, 0x35, 0x0F, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x1E, 0x94, 0x50, 13),
+            fill_bottom: Color::rgba(0x1E, 0x94, 0x50, 13),
+            border: Color::rgba(0x1E, 0x94, 0x50, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x1A, 0x87, 0x48, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x1E, 0x94, 0x50, 41),
+            fill_bottom: Color::rgba(0x1E, 0x94, 0x50, 41),
+            border: Color::rgba(0x15, 0x80, 0x3D, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x14, 0x6E, 0x36, 0xFF),
+        },
+        (
+            CaptionColorMode::LuminousOutlined,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x1E, 0x94, 0x50, 64),
+            fill_bottom: Color::rgba(0x1E, 0x94, 0x50, 64),
+            border: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+        },
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Light, _, ColorIntensity::Rest) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xDC, 0x3B, 0x30, 13),
+                fill_bottom: Color::rgba(0xDC, 0x3B, 0x30, 13),
+                border: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+            }
+        }
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Light, _, ColorIntensity::Hover) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+                fill_bottom: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+                border: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (CaptionColorMode::LuminousOutlined, CaptionSurface::Light, _, ColorIntensity::Pressed) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                border: Color::rgba(0x99, 0x1B, 0x1B, 0xFF),
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+
+        // Option 2: Pure Colored Linework (Zero Boxes, Zero Underline)
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: transparent,
+            fill_bottom: transparent,
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0xE0, 0xA4, 0x3A, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 41),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 41),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0xF5, 0xC3, 0x64, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMINBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 66),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 66),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xD1, 0x7A, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: transparent,
+            fill_bottom: transparent,
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x54, 0xB4, 0x6A, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 41),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 41),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x6F, 0xD1, 0x85, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Dark,
+            HTMAXBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 66),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 66),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x8A, 0xE8, 0x9F, 0xFF),
+        },
+        (CaptionColorMode::PureLinework, CaptionSurface::Dark, _, ColorIntensity::Rest) => {
+            BoxedKeycapColors {
+                fill_top: transparent,
+                fill_bottom: transparent,
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xEC, 0x6A, 0x5E, 0xFF),
+            }
+        }
+        (CaptionColorMode::PureLinework, CaptionSurface::Dark, _, ColorIntensity::Hover) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+                fill_bottom: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (CaptionColorMode::PureLinework, CaptionSurface::Dark, _, ColorIntensity::Pressed) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: transparent,
+            fill_bottom: transparent,
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0xC2, 0x7D, 0x0E, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 41),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 41),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0xA1, 0x62, 0x07, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMINBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 64),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 64),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x85, 0x4D, 0x0E, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Rest,
+        ) => BoxedKeycapColors {
+            fill_top: transparent,
+            fill_bottom: transparent,
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x1E, 0x94, 0x50, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Hover,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x1E, 0x94, 0x50, 36),
+            fill_bottom: Color::rgba(0x1E, 0x94, 0x50, 36),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x15, 0x80, 0x3D, 0xFF),
+        },
+        (
+            CaptionColorMode::PureLinework,
+            CaptionSurface::Light,
+            HTMAXBUTTON,
+            ColorIntensity::Pressed,
+        ) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x1E, 0x94, 0x50, 56),
+            fill_bottom: Color::rgba(0x1E, 0x94, 0x50, 56),
+            border: transparent,
+            top_sheen: None,
+            glyph: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+        },
+        (CaptionColorMode::PureLinework, CaptionSurface::Light, _, ColorIntensity::Rest) => {
+            BoxedKeycapColors {
+                fill_top: transparent,
+                fill_bottom: transparent,
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+            }
+        }
+        (CaptionColorMode::PureLinework, CaptionSurface::Light, _, ColorIntensity::Hover) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+                fill_bottom: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+        (CaptionColorMode::PureLinework, CaptionSurface::Light, _, ColorIntensity::Pressed) => {
+            BoxedKeycapColors {
+                fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+                border: transparent,
+                top_sheen: None,
+                glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+            }
+        }
+
+        // Option 3: Frosted Tinted Keycaps
+        (_, CaptionSurface::Dark, HTMINBUTTON, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 46),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 26),
+            border: Color::rgba(0xE0, 0xA4, 0x3A, 122),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 26)),
+            glyph: Color::rgba(0xF0, 0xBA, 0x54, 0xFF),
+        },
+        (_, CaptionSurface::Dark, HTMINBUTTON, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 76),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 76),
+            border: Color::rgba(0xF7, 0xC9, 0x6E, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Dark, HTMINBUTTON, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xE0, 0xA4, 0x3A, 104),
+            fill_bottom: Color::rgba(0xE0, 0xA4, 0x3A, 104),
+            border: Color::rgba(0xF7, 0xC9, 0x6E, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Dark, HTMAXBUTTON, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 46),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 26),
+            border: Color::rgba(0x54, 0xB4, 0x6A, 122),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 26)),
+            glyph: Color::rgba(0x68, 0xCA, 0x7E, 0xFF),
+        },
+        (_, CaptionSurface::Dark, HTMAXBUTTON, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 76),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 76),
+            border: Color::rgba(0x7E, 0xE0, 0x93, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Dark, HTMAXBUTTON, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x54, 0xB4, 0x6A, 104),
+            fill_bottom: Color::rgba(0x54, 0xB4, 0x6A, 104),
+            border: Color::rgba(0x7E, 0xE0, 0x93, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Dark, _, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xEC, 0x6A, 0x5E, 51),
+            fill_bottom: Color::rgba(0xEC, 0x6A, 0x5E, 28),
+            border: Color::rgba(0xEC, 0x6A, 0x5E, 133),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 26)),
+            glyph: Color::rgba(0xF5, 0x7E, 0x73, 0xFF),
+        },
+        (_, CaptionSurface::Dark, _, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+            fill_bottom: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+            border: Color::rgba(0xF5, 0x7E, 0x73, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Dark, _, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+            fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+            border: Color::rgba(0xDC, 0x43, 0x38, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMINBUTTON, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 41),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 23),
+            border: Color::rgba(0xC2, 0x7D, 0x0E, 107),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 166)),
+            glyph: Color::rgba(0xA8, 0x64, 0x06, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMINBUTTON, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 66),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 66),
+            border: Color::rgba(0xA1, 0x62, 0x07, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x78, 0x35, 0x0F, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMINBUTTON, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xD9, 0x93, 0x12, 92),
+            fill_bottom: Color::rgba(0xD9, 0x93, 0x12, 92),
+            border: Color::rgba(0x85, 0x4D, 0x0E, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x78, 0x35, 0x0F, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMAXBUTTON, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x16, 0xA3, 0x4A, 36),
+            fill_bottom: Color::rgba(0x16, 0xA3, 0x4A, 20),
+            border: Color::rgba(0x16, 0xA3, 0x4A, 102),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 166)),
+            glyph: Color::rgba(0x15, 0x80, 0x3D, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMAXBUTTON, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x16, 0xA3, 0x4A, 56),
+            fill_bottom: Color::rgba(0x16, 0xA3, 0x4A, 56),
+            border: Color::rgba(0x15, 0x80, 0x3D, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+        },
+        (_, CaptionSurface::Light, HTMAXBUTTON, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0x16, 0xA3, 0x4A, 82),
+            fill_bottom: Color::rgba(0x16, 0xA3, 0x4A, 82),
+            border: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0x14, 0x53, 0x2D, 0xFF),
+        },
+        (_, CaptionSurface::Light, _, ColorIntensity::Rest) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xDC, 0x3B, 0x30, 36),
+            fill_bottom: Color::rgba(0xDC, 0x3B, 0x30, 20),
+            border: Color::rgba(0xDC, 0x3B, 0x30, 107),
+            top_sheen: Some(Color::rgba(0xFF, 0xFF, 0xFF, 166)),
+            glyph: Color::rgba(0xCC, 0x29, 0x20, 0xFF),
+        },
+        (_, CaptionSurface::Light, _, ColorIntensity::Hover) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+            fill_bottom: Color::rgba(0xDC, 0x3B, 0x30, 0xFF),
+            border: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+        (_, CaptionSurface::Light, _, ColorIntensity::Pressed) => BoxedKeycapColors {
+            fill_top: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+            fill_bottom: Color::rgba(0xB9, 0x1C, 0x1C, 0xFF),
+            border: Color::rgba(0x99, 0x1B, 0x1B, 0xFF),
+            top_sheen: None,
+            glyph: Color::rgba(0xFF, 0xFF, 0xFF, 0xFF),
+        },
+    };
+
+    if dim == CaptionDim::Dimmed {
+        colors.fill_top = scale_alpha(colors.fill_top, 0.48);
+        colors.fill_bottom = scale_alpha(colors.fill_bottom, 0.48);
+        colors.border = scale_alpha(colors.border, 0.48);
+        colors.top_sheen = colors.top_sheen.map(|s| scale_alpha(s, 0.48));
+        colors.glyph = scale_alpha(colors.glyph, 0.48);
+    }
+    colors
+}
+
 /// Resolves the fill, border, optional top sheen, and glyph colors for a boxed caption keycap.
 ///
 /// Honors [`CaptionColorMode`]:
 /// - [`CaptionColorMode::CloseHoverOnly`]: neutral recessed boxes; only Close turns red on hover.
 /// - [`CaptionColorMode::HoverColors`]: neutral at rest; yellow Min, light green Max, red Close on hover.
 /// - [`CaptionColorMode::AlwaysColored`]: yellow Min, light green Max, red Close always active.
+/// - [`CaptionColorMode::LuminousOutlined`]: colored keycap outlines and matching colored glyphs.
+/// - [`CaptionColorMode::PureLinework`]: borderless bold colored glyphs with soft hover halos.
+/// - [`CaptionColorMode::FrostedTinted`]: subtle translucent colored glass keycaps with vivid glyphs.
 fn boxed_keycap_colors(
     code: u32,
     keycap: CaptionKeycapStyle,
@@ -2320,11 +2906,35 @@ fn boxed_keycap_colors(
     dark: bool,
     dimmed: bool,
 ) -> BoxedKeycapColors {
+    if color_mode.is_colored_linework() {
+        let intensity = if pressed {
+            ColorIntensity::Pressed
+        } else if hovered {
+            ColorIntensity::Hover
+        } else {
+            ColorIntensity::Rest
+        };
+        let surface = if dark {
+            CaptionSurface::Dark
+        } else {
+            CaptionSurface::Light
+        };
+        let dim = if dimmed && !hovered {
+            CaptionDim::Dimmed
+        } else {
+            CaptionDim::Active
+        };
+        return colored_linework_colors(code, color_mode, intensity, surface, dim);
+    }
+
     let semantic_always = color_mode == CaptionColorMode::AlwaysColored;
     let semantic_on_hover = hovered
         && match color_mode {
             CaptionColorMode::CloseHoverOnly => code == HTCLOSE,
             CaptionColorMode::HoverColors | CaptionColorMode::AlwaysColored => true,
+            CaptionColorMode::LuminousOutlined
+            | CaptionColorMode::PureLinework
+            | CaptionColorMode::FrostedTinted => false,
         };
 
     if semantic_always || semantic_on_hover {
@@ -2512,6 +3122,30 @@ fn standard_caption_colors(
             }
             (Some(fill), true, glyph)
         }
+        CaptionColorMode::LuminousOutlined
+        | CaptionColorMode::PureLinework
+        | CaptionColorMode::FrostedTinted => {
+            let intensity = if pressed {
+                ColorIntensity::Pressed
+            } else if hovered {
+                ColorIntensity::Hover
+            } else {
+                ColorIntensity::Rest
+            };
+            let surface = if dark {
+                CaptionSurface::Dark
+            } else {
+                CaptionSurface::Light
+            };
+            let dim = if dimmed && !hovered {
+                CaptionDim::Dimmed
+            } else {
+                CaptionDim::Active
+            };
+            let resolved = colored_linework_colors(code, color_mode, intensity, surface, dim);
+            let bg = ((resolved.fill_top.0 & 0xFF) > 0).then_some(resolved.fill_top);
+            (bg, true, resolved.glyph)
+        }
     }
 }
 
@@ -2524,6 +3158,7 @@ struct CaptionStrokeStyles {
 
 fn caption_stroke_style(
     keycap: CaptionKeycapStyle,
+    color_mode: CaptionColorMode,
 ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> {
     use windows::Win32::Graphics::Direct2D::{
         D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_MITER,
@@ -2558,9 +3193,12 @@ fn caption_stroke_style(
                 round,
             });
         }
-        guard.as_ref().map(|s| match keycap {
-            CaptionKeycapStyle::BoldPrecision => s.round.clone(),
-            CaptionKeycapStyle::PrecisionMiter | CaptionKeycapStyle::AtelierKeycap => s.flat.clone(),
+        guard.as_ref().map(|s| {
+            if color_mode.is_colored_linework() || keycap == CaptionKeycapStyle::BoldPrecision {
+                s.round.clone()
+            } else {
+                s.flat.clone()
+            }
         })
     })
 }
@@ -2578,13 +3216,10 @@ fn draw_boxed_captions(
     config: CaptionButtonConfig,
 ) {
     use windows::Win32::Graphics::Direct2D::{
-        Common::{
-            D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_SIZE_F,
-        },
+        Common::{D2D_SIZE_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP},
         D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BUFFER_PRECISION_8BPC_UNORM,
-        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
-        D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     };
 
     let dark = match config.appearance {
@@ -2599,10 +3234,21 @@ fn draw_boxed_captions(
     let buttons = crate::shell::caption_buttons(attrs);
     let is_zoomed = zoomed(hwnd);
     let inactive = shell.inactive.get();
-    let stroke_style = caption_stroke_style(config.keycap);
-    let radius = match config.keycap {
-        CaptionKeycapStyle::AtelierKeycap => 5.0,
-        CaptionKeycapStyle::PrecisionMiter | CaptionKeycapStyle::BoldPrecision => 4.5,
+    let stroke_style = caption_stroke_style(config.keycap, config.color_mode);
+    let radius = if config.color_mode.is_colored_linework()
+        || config.keycap == CaptionKeycapStyle::AtelierKeycap
+    {
+        5.0
+    } else {
+        4.5
+    };
+    let border_width = match config.color_mode {
+        CaptionColorMode::LuminousOutlined => 1.35_f32,
+        CaptionColorMode::FrostedTinted => 1.1_f32,
+        CaptionColorMode::PureLinework => 0.0_f32,
+        CaptionColorMode::CloseHoverOnly
+        | CaptionColorMode::HoverColors
+        | CaptionColorMode::AlwaysColored => 1.0_f32,
     };
     let gfx = crate::gfx::get().ok();
 
@@ -2657,7 +3303,7 @@ fn draw_boxed_captions(
             radiusX: radius,
             radiusY: radius,
         };
-        let border_inset = 0.5;
+        let border_inset = (border_width * 0.5).max(0.5);
         let border_rr = D2D1_ROUNDED_RECT {
             rect: rect_f(
                 box_x + border_inset,
@@ -2671,11 +3317,12 @@ fn draw_boxed_captions(
 
         // SAFETY: drawing on the live Direct2D device context inside BeginDraw / EndDraw.
         unsafe {
-            if colors.fill_top == colors.fill_bottom {
+            let has_fill = (colors.fill_top.0 & 0xFF) > 0 || (colors.fill_bottom.0 & 0xFF) > 0;
+            if has_fill && colors.fill_top == colors.fill_bottom {
                 if let Ok(brush) = dc.CreateSolidColorBrush(&color_f(colors.fill_top), None) {
                     dc.FillRoundedRectangle(&fill_rr, &brush);
                 }
-            } else {
+            } else if has_fill {
                 let stops = [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
@@ -2726,15 +3373,19 @@ fn draw_boxed_captions(
                 );
             }
 
-            if let Ok(border_brush) = dc.CreateSolidColorBrush(&color_f(colors.border), None) {
-                dc.DrawRoundedRectangle(&border_rr, &border_brush, 1.0, None);
+            if border_width > 0.0
+                && (colors.border.0 & 0xFF) > 0
+                && let Ok(border_brush) = dc.CreateSolidColorBrush(&color_f(colors.border), None)
+            {
+                dc.DrawRoundedRectangle(&border_rr, &border_brush, border_width, None);
             }
 
             let Ok(glyph_brush) = dc.CreateSolidColorBrush(&color_f(colors.glyph), None) else {
                 continue;
             };
             let style_ref = stroke_style.as_ref();
-            let bold = config.keycap == CaptionKeycapStyle::BoldPrecision;
+            let bold = config.keycap == CaptionKeycapStyle::BoldPrecision
+                || config.color_mode == CaptionColorMode::PureLinework;
             // Anchor a 12 x 12 DIP vector glyph canvas centered inside the 24 x 21 DIP keycap.
             let gx = box_x + (KEYCAP_WIDTH - 12.0) / 2.0;
             let gy = box_y + (KEYCAP_HEIGHT - 12.0) / 2.0;
@@ -2812,10 +3463,7 @@ fn draw_boxed_captions(
                         sink.AddArc(&arc(br, by + r));
                         sink.AddLine(Vector2 { X: br, Y: bb - r });
                         sink.AddArc(&arc(br - r, bb));
-                        sink.AddLine(Vector2 {
-                            X: fx + fw,
-                            Y: bb,
-                        });
+                        sink.AddLine(Vector2 { X: fx + fw, Y: bb });
                         sink.EndFigure(D2D1_FIGURE_END_OPEN);
                         if sink.Close().is_ok() {
                             dc.DrawGeometry(&path, &glyph_brush, sw_back, style_ref);
@@ -2880,7 +3528,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
         return;
     };
     let config = caption_button_config();
-    if config.layout != CaptionLayout::WindowsStandard {
+    if config.layout != CaptionLayout::WindowsStandard || config.color_mode.is_colored_linework() {
         draw_boxed_captions(surface, hwnd, dc, scale, width, &attrs, &shell, config);
         return;
     }
@@ -4882,6 +5530,9 @@ mod tests {
                         CaptionColorMode::CloseHoverOnly,
                         CaptionColorMode::HoverColors,
                         CaptionColorMode::AlwaysColored,
+                        CaptionColorMode::LuminousOutlined,
+                        CaptionColorMode::PureLinework,
+                        CaptionColorMode::FrostedTinted,
                     ] {
                         let cfg = CaptionButtonConfig {
                             layout,
@@ -4901,7 +5552,10 @@ mod tests {
         let width = 1280.0;
         assert_eq!(caption_total_width(CaptionLayout::CompactBoxed, 3), 100.0);
         assert_eq!(caption_total_width(CaptionLayout::WideBoxed, 3), 138.0);
-        assert_eq!(caption_total_width(CaptionLayout::WindowsStandard, 3), 138.0);
+        assert_eq!(
+            caption_total_width(CaptionLayout::WindowsStandard, 3),
+            138.0
+        );
         assert_eq!(caption_total_width(CaptionLayout::CompactBoxed, 0), 0.0);
 
         let close = caption_slot(CaptionLayout::CompactBoxed, width, 0.0, 0);
@@ -5026,5 +5680,78 @@ mod tests {
         );
         assert_eq!(box_max_always.fill_top, Color::rgba(0x86, 0xEF, 0xAC, 0xFF));
         assert_eq!(box_max_always.glyph, Color::rgba(0x00, 0x00, 0x00, 0xFF));
+    }
+
+    #[test]
+    fn colored_linework_caption_modes_match_palette_and_states() {
+        // Option 1: LuminousOutlined has colored border + matching colored glyph at rest.
+        let lum_min_dark = boxed_keycap_colors(
+            HTMINBUTTON,
+            CaptionKeycapStyle::PrecisionMiter,
+            CaptionColorMode::LuminousOutlined,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(lum_min_dark.border, Color::rgba(0xE0, 0xA4, 0x3A, 0xFF));
+        assert_eq!(lum_min_dark.glyph, Color::rgba(0xE0, 0xA4, 0x3A, 0xFF));
+        assert_eq!(lum_min_dark.fill_top, Color::rgba(0xE0, 0xA4, 0x3A, 13));
+
+        // Option 2: PureLinework has transparent fill & border at rest, soft halo on hover,
+        // and solid coral fill with crisp white X on Close hover.
+        let pure_max_rest = boxed_keycap_colors(
+            HTMAXBUTTON,
+            CaptionKeycapStyle::PrecisionMiter,
+            CaptionColorMode::PureLinework,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(pure_max_rest.fill_top.0 & 0xFF, 0);
+        assert_eq!(pure_max_rest.border.0 & 0xFF, 0);
+        assert_eq!(pure_max_rest.glyph, Color::rgba(0x54, 0xB4, 0x6A, 0xFF));
+
+        let pure_close_hover = boxed_keycap_colors(
+            HTCLOSE,
+            CaptionKeycapStyle::PrecisionMiter,
+            CaptionColorMode::PureLinework,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            pure_close_hover.fill_top,
+            Color::rgba(0xDC, 0x43, 0x38, 0xFF)
+        );
+        assert_eq!(pure_close_hover.glyph, Color::rgba(0xFF, 0xFF, 0xFF, 0xFF));
+
+        // Option 3: FrostedTinted uses translucent gradient fill + top sheen + vivid glyph.
+        let frost_close_light = boxed_keycap_colors(
+            HTCLOSE,
+            CaptionKeycapStyle::PrecisionMiter,
+            CaptionColorMode::FrostedTinted,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_ne!(frost_close_light.fill_top, frost_close_light.fill_bottom);
+        assert!(frost_close_light.top_sheen.is_some());
+        assert_eq!(frost_close_light.glyph, Color::rgba(0xCC, 0x29, 0x20, 0xFF));
+
+        // Inactive dimming attenuates rest opacity without altering hue.
+        let lum_dimmed = boxed_keycap_colors(
+            HTMINBUTTON,
+            CaptionKeycapStyle::PrecisionMiter,
+            CaptionColorMode::LuminousOutlined,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!((lum_dimmed.glyph.0 & 0xFF) < 0xA0);
     }
 }

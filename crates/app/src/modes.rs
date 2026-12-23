@@ -22,9 +22,11 @@ use crate::pro_tool_icons::{ProToolIconPack, ProToolId};
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ShellIcon, shell_icon};
 use crate::toolbar_icons::{
-    DEFAULT_TOOLBAR_ICON_SIZE_PX, IconPack, MAX_TOOLBAR_ICON_SIZE_PX, MIN_TOOLBAR_ICON_SIZE_PX,
-    ToolbarDisplayStyle, active_display_style, active_pack, mode_icon_key, set_display_style,
-    set_pack, set_toolbar_icon_size, toolbar_icon, toolbar_icon_size, with_tooltip,
+    DEFAULT_TOOLBAR_ICON_SIZE_PX, IconAccent, IconColorMode, IconColorState, IconPack,
+    MAX_TOOLBAR_ICON_SIZE_PX, MIN_TOOLBAR_ICON_SIZE_PX, ToolbarDisplayStyle, active_color_mode,
+    active_display_style, active_pack, mode_icon_key, semantic_shell_icon_color,
+    semantic_toolbar_icon_color, set_color_mode, set_display_style, set_pack,
+    set_toolbar_icon_size, toolbar_icon, toolbar_icon_size, with_tooltip,
 };
 
 /// `mode` in `settings.toml`: the mode the window is in (absent: Read).
@@ -342,6 +344,11 @@ impl Modes {
         toolbar_icon_size(self.live)
     }
 
+    /// Whether toolbar and sidebar icons render monochrome or in semantic jewel colors.
+    pub(crate) fn icon_color_mode(self) -> IconColorMode {
+        active_color_mode(self.live)
+    }
+
     /// `mode`'s toolbar: the reader's, else as it comes.
     pub(crate) fn toolbar(self, mode: Mode) -> Toolbar {
         self.live
@@ -559,8 +566,14 @@ where
         let style = modes.display_style();
         let pack = modes.icon_pack();
         let icon_px = modes.icon_size();
+        let visuals = ToolVisuals {
+            live: modes.live,
+            style,
+            pack,
+            icon_px,
+        };
         untracked(move || {
-            let tools = tools(&toolbar, style, pack, icon_px, has_document, zoom, on, run);
+            let tools = tools(&toolbar, visuals, has_document, zoom, on, run);
             // The Write mode starts with the favourite pens (H.7), before its own tools.
             if mode == Mode::Write {
                 view()
@@ -731,7 +744,13 @@ fn day_night_button(
                     .hover(|s| s.bg(move || theme().accent))
                     .active(|s| s.opacity(0.7))
                     .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                    .child(shell_icon(icon, icon_px, move || theme().muted_foreground)),
+                    .child(shell_icon(icon, icon_px, move || {
+                        if modes.icon_color_mode().is_luminous() {
+                            semantic_shell_icon_color(icon, IconColorState::Normal)
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })),
             )
             .into_element()
         })
@@ -768,7 +787,14 @@ fn sidebar_toggle_button(
                     .active(|s| s.opacity(0.7))
                     .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                     .child(shell_icon(icon, icon_px, move || {
-                        if active() {
+                        if modes.icon_color_mode().is_luminous() {
+                            let state = if active() {
+                                IconColorState::Normal
+                            } else {
+                                IconColorState::Subtle
+                            };
+                            semantic_shell_icon_color(icon, state)
+                        } else if active() {
                             theme().foreground
                         } else {
                             theme().muted_foreground
@@ -802,7 +828,11 @@ fn customize_bar_button(
                 .shows_icons()
                 .then(|| {
                     toolbar_icon(pack, "toolbar.customize", glyph_px, move || {
-                        theme().muted_foreground
+                        if modes.icon_color_mode().is_luminous() {
+                            semantic_toolbar_icon_color("toolbar.customize", IconColorState::Normal)
+                        } else {
+                            theme().muted_foreground
+                        }
                     })
                 })
                 .flatten();
@@ -954,13 +984,19 @@ fn rule(icon_px: f32) -> impl IntoElement {
         .bg(move || theme().border)
 }
 
-/// `toolbar`'s tools, or a line saying it has none and how to add some.
-#[allow(clippy::too_many_arguments)]
-fn tools<F, G>(
-    toolbar: &Toolbar,
+/// Shared visual configuration for rendering buttons on a mode toolbar.
+#[derive(Clone, Copy)]
+struct ToolVisuals {
+    live: Live,
     style: ToolbarDisplayStyle,
     pack: IconPack,
     icon_px: f32,
+}
+
+/// `toolbar`'s tools, or a line saying it has none and how to add some.
+fn tools<F, G>(
+    toolbar: &Toolbar,
+    visuals: ToolVisuals,
     has_document: impl Fn() -> bool + Copy + 'static,
     zoom: ZoomControl<F, G>,
     on: impl Fn(CommandId) -> bool + Copy + 'static,
@@ -982,7 +1018,7 @@ where
     items.iter().enumerate().fold(
         view().flex_row().items_center().gap_1(),
         |row, (idx, item)| match item {
-            Item::Separator => row.child(rule(icon_px)),
+            Item::Separator => row.child(rule(visuals.icon_px)),
             Item::Command(name) => {
                 let row = match commands::find(name) {
                     Some(
@@ -1044,9 +1080,7 @@ where
                         id,
                         name,
                         short_label(name),
-                        style,
-                        pack,
-                        icon_px,
+                        visuals,
                         has_document,
                         move || on(id),
                         run,
@@ -1055,9 +1089,7 @@ where
                         id,
                         name,
                         short_label(name),
-                        style,
-                        pack,
-                        icon_px,
+                        visuals,
                         has_document,
                         run,
                     )),
@@ -1068,7 +1100,7 @@ where
                     Some(Item::Command(next)) if next == "view.zoom_in"
                 );
                 if name == "view.zoom_out" && next_is_zoom_in {
-                    row.child(zoom_percent_box(icon_px, has_document, zoom))
+                    row.child(zoom_percent_box(visuals.icon_px, has_document, zoom))
                 } else {
                     row
                 }
@@ -1285,32 +1317,35 @@ fn short_label(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A tool: its icon and/or short label per `style`, with a hover tooltip and screen-reader name carrying its shortcut.
-#[allow(clippy::too_many_arguments)]
+/// A tool: its icon and/or short label per `visuals`, with a hover tooltip and screen-reader name carrying its shortcut.
 fn tool_button(
     id: CommandId,
     name: &str,
     short: Option<&'static str>,
-    style: ToolbarDisplayStyle,
-    pack: IconPack,
-    icon_px: f32,
+    visuals: ToolVisuals,
     has_document: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let off = move || !id.is_available(has_document());
     let spoken = commands::label_with_shortcut(id);
-    let btn_h = (icon_px + 10.0).max(28.0);
-    let btn_w = (icon_px + 10.0).max(30.0);
-    let glyph_px = if style.shows_text() {
-        (icon_px - 2.0).max(12.0)
+    let btn_h = (visuals.icon_px + 10.0).max(28.0);
+    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let glyph_px = if visuals.style.shows_text() {
+        (visuals.icon_px - 2.0).max(12.0)
     } else {
-        icon_px
+        visuals.icon_px
     };
-    let icon = style
+    let jewel_normal = semantic_toolbar_icon_color(name, IconColorState::Normal);
+    let jewel_disabled = semantic_toolbar_icon_color(name, IconColorState::Disabled);
+    let live = visuals.live;
+    let icon = visuals
+        .style
         .shows_icons()
         .then(|| {
-            toolbar_icon(pack, name, glyph_px, move || {
-                if off() {
+            toolbar_icon(visuals.pack, name, glyph_px, move || {
+                if active_color_mode(live).is_luminous() {
+                    if off() { jewel_disabled } else { jewel_normal }
+                } else if off() {
                     theme().muted_foreground
                 } else {
                     theme().foreground
@@ -1318,7 +1353,7 @@ fn tool_button(
             })
         })
         .flatten();
-    let show_text = style.shows_text() || icon.is_none();
+    let show_text = visuals.style.shows_text() || icon.is_none();
     let mut btn = button()
         .accessibility_label(spoken.clone())
         .disabled(off)
@@ -1357,42 +1392,49 @@ fn tool_button(
 }
 
 /// A tool that chooses one of several (a pen, eraser, or mode toggle): pressed while chosen, with hover tooltip.
-#[allow(clippy::too_many_arguments)]
 fn choice_button(
     id: CommandId,
     name: &str,
     short: Option<&'static str>,
-    style: ToolbarDisplayStyle,
-    pack: IconPack,
-    icon_px: f32,
+    visuals: ToolVisuals,
     has_document: impl Fn() -> bool + Copy + 'static,
     chosen: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let off = move || !id.is_available(has_document());
     let spoken = commands::label_with_shortcut(id);
-    let btn_h = (icon_px + 10.0).max(28.0);
-    let btn_w = (icon_px + 10.0).max(30.0);
-    let glyph_px = if style.shows_text() {
-        (icon_px - 2.0).max(12.0)
+    let btn_h = (visuals.icon_px + 10.0).max(28.0);
+    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let glyph_px = if visuals.style.shows_text() {
+        (visuals.icon_px - 2.0).max(12.0)
     } else {
-        icon_px
+        visuals.icon_px
     };
-    let icon = style
+    let jewel_normal = semantic_toolbar_icon_color(name, IconColorState::Normal);
+    let jewel_disabled = semantic_toolbar_icon_color(name, IconColorState::Disabled);
+    let live = visuals.live;
+    let icon = visuals
+        .style
         .shows_icons()
         .then(|| {
-            toolbar_icon(pack, name, glyph_px, move || {
+            toolbar_icon(visuals.pack, name, glyph_px, move || {
                 if off() {
-                    theme().muted_foreground
+                    if active_color_mode(live).is_luminous() {
+                        jewel_disabled
+                    } else {
+                        theme().muted_foreground
+                    }
                 } else if chosen() {
                     theme().primary_foreground
+                } else if active_color_mode(live).is_luminous() {
+                    jewel_normal
                 } else {
                     theme().foreground
                 }
             })
         })
         .flatten();
-    let show_text = style.shows_text() || icon.is_none();
+    let show_text = visuals.style.shows_text() || icon.is_none();
     let mut btn = toggle()
         .pressed(move || !off() && chosen())
         .disabled(off)
@@ -1597,7 +1639,14 @@ pub(crate) fn toolbar_pack_picker(live: Live) -> impl IntoElement {
         |group, pack| {
             let chosen = move || active_pack(live) == pack;
             let preview = toolbar_icon(pack, "mode.read", 14.0, move || {
-                if chosen() {
+                if active_color_mode(live).is_luminous() {
+                    let state = if chosen() {
+                        IconColorState::Normal
+                    } else {
+                        IconColorState::Subtle
+                    };
+                    semantic_toolbar_icon_color("mode.read", state)
+                } else if chosen() {
                     theme().popover_foreground
                 } else {
                     theme().muted_foreground
@@ -1637,7 +1686,69 @@ pub(crate) fn toolbar_pack_picker(live: Live) -> impl IntoElement {
     )
 }
 
-/// Display style + 6-pack icon selector + toolbar icon size stepper shared by the customize modal and inline Settings customizer.
+/// Two-option UI icon color switcher (`Monochrome` default vs `Luminous Colors` semantic jewel palette).
+pub(crate) fn toolbar_icon_color_picker(live: Live) -> impl IntoElement {
+    IconColorMode::ALL.into_iter().fold(
+        toggle_group()
+            .flex_row()
+            .flex_wrap()
+            .p(px(3.0))
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .bg(move || theme().muted),
+        |group, mode| {
+            let chosen = move || active_color_mode(live) == mode;
+            let mut btn = toggle()
+                .pressed(chosen)
+                .accessibility_label(t!(mode.label_key()))
+                .on_change(move |_: &bool| set_color_mode(live, mode))
+                .h(px(28.0))
+                .px_2p5()
+                .gap(px(6.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+            if mode.is_luminous() {
+                let swatches = IconAccent::REFERENCE_SWATCHES.into_iter().fold(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .accessibility_elements_hidden(true),
+                    |row, accent| {
+                        row.child(
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(accent.adaptive(IconColorState::Normal)),
+                        )
+                    },
+                );
+                btn = btn.child(swatches);
+            }
+            group.child(
+                btn.child(
+                    text(t!(mode.label_key()))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if chosen() {
+                                theme().popover_foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+            )
+        },
+    )
+}
+
+/// Display style + 8-pack icon selector + icon color mode + toolbar icon size stepper shared by the customize modal and inline Settings customizer.
 fn appearance_controls(modes: Modes) -> impl IntoElement {
     let live = modes.live;
     view()
@@ -1740,6 +1851,17 @@ fn appearance_controls(modes: Modes) -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(toolbar_pack_picker(live)),
+        )
+        .child(
+            view()
+                .gap_1()
+                .child(
+                    text(t!("toolbar.icon_colors"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(toolbar_icon_color_picker(live)),
         )
 }
 
@@ -2031,9 +2153,17 @@ fn toolbar_row(
                 .text_size(px(13.0))
                 .text_color(move || theme().muted_foreground),
         );
-    if let Some(el) =
-        icon_key.and_then(|key| toolbar_icon(pack, key, 15.0, move || theme().popover_foreground))
-    {
+    if let Some(el) = icon_key.and_then(|key| {
+        let jewel = semantic_toolbar_icon_color(key, IconColorState::Normal);
+        let live = modes.live;
+        toolbar_icon(pack, key, 15.0, move || {
+            if active_color_mode(live).is_luminous() {
+                jewel
+            } else {
+                theme().popover_foreground
+            }
+        })
+    }) {
         handle = handle.child(el);
     }
     handle = handle.child(
@@ -2114,7 +2244,15 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
             .map_or("", |command| command.name);
         rows.child(when(matches, move || {
             let mut row = view().h(px(32.0)).flex_row().items_center().gap_2().px_2();
-            if let Some(el) = toolbar_icon(pack, name, 15.0, move || theme().popover_foreground) {
+            let jewel = semantic_toolbar_icon_color(name, IconColorState::Normal);
+            let live = modes.live;
+            if let Some(el) = toolbar_icon(pack, name, 15.0, move || {
+                if active_color_mode(live).is_luminous() {
+                    jewel
+                } else {
+                    theme().popover_foreground
+                }
+            }) {
                 row = row.child(el);
             }
             row.child(

@@ -86,8 +86,10 @@ use crate::study_ui::dict_settings::{
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
     MAX_TAB_FONT_SIZE_PX, MAX_TAB_HEIGHT_PX, MAX_TAB_MIN_WIDTH_PX, MIN_TAB_FONT_SIZE_PX,
-    MIN_TAB_HEIGHT_PX, MIN_TAB_MIN_WIDTH_PX, TAB_CYCLE_ORDER, TAB_FONT_SIZE_PX, TAB_HEIGHT_PX,
-    TAB_MIN_WIDTH_PX, TAB_STYLE, TAB_UNSAVED_ICON, TabStyle, UnsavedTabIcon, unsaved_icon_src,
+    MIN_TAB_HEIGHT_PX, MIN_TAB_MIN_WIDTH_PX, TAB_BORDERS, TAB_CYCLE_ORDER, TAB_FONT_SIZE_PX,
+    TAB_HEIGHT_PX, TAB_MIN_WIDTH_PX, TAB_OUTLINE_COLOR, TAB_SHOW_FILE_ICONS, TAB_STYLE,
+    TAB_UNSAVED_ICON, TabBorderMode, TabStyle, UnsavedTabIcon, show_tab_file_icons,
+    tab_borders_enabled, tab_outline_color, tab_outline_color_hex, unsaved_icon_src,
 };
 use crate::theme::{self as themes, ThemeChoice};
 use crate::workspaces::{Elsewhere, OPEN_ELSEWHERE};
@@ -251,6 +253,23 @@ impl SettingsSection {
         }
     }
 
+    /// Semantic jewel accent representing this section when Luminous UI icon colors are enabled.
+    const fn icon_accent(self) -> crate::toolbar_icons::IconAccent {
+        use crate::toolbar_icons::IconAccent;
+        match self {
+            Self::Appearance => IconAccent::Violet,
+            Self::Reading => IconAccent::Emerald,
+            Self::Dictionary => IconAccent::Amber,
+            Self::TabsAndPanes => IconAccent::Blue,
+            Self::HomePage => IconAccent::Teal,
+            Self::Annotations => IconAccent::Coral,
+            Self::PrintAndLinks => IconAccent::Rose,
+            Self::Shortcuts => IconAccent::Blue,
+            Self::Help => IconAccent::Emerald,
+            Self::Advanced => IconAccent::Indigo,
+        }
+    }
+
     /// Localization keys `(label, hint)` of every setting row in this section, used for live search.
     const fn row_keys(self) -> &'static [(&'static str, &'static str)] {
         match self {
@@ -286,6 +305,7 @@ impl SettingsSection {
                     "settings.pro_tools_icon_pack",
                     "settings.pro_tools_icon_pack_hint",
                 ),
+                ("settings.ui_icon_colors", "settings.ui_icon_colors_hint"),
                 ("settings.default_viewer", "settings.default_viewer_hint"),
             ],
             Self::Reading => &[
@@ -421,6 +441,15 @@ impl SettingsSection {
             ],
             Self::TabsAndPanes => &[
                 ("settings.tab_style", "settings.tab_style_hint"),
+                ("settings.tab_borders", "settings.tab_borders_hint"),
+                (
+                    "settings.tab_outline_color",
+                    "settings.tab_outline_color_hint",
+                ),
+                (
+                    "settings.tab_show_file_icons",
+                    "settings.tab_show_file_icons_hint",
+                ),
                 (
                     "settings.title_bar_keycap_style",
                     "settings.title_bar_keycap_style_hint",
@@ -521,6 +550,20 @@ impl SettingsSection {
                 ("settings.pen_icon_style", "settings.pen_icon_style_hint"),
                 ("settings.ink_nib_min_pt", "settings.ink_nib_min_pt_hint"),
                 ("settings.ink_nib_max_pt", "settings.ink_nib_max_pt_hint"),
+                ("settings.toolbar_style", "settings.toolbar_style_hint"),
+                (
+                    "settings.toolbar_icon_pack",
+                    "settings.toolbar_icon_pack_hint",
+                ),
+                ("settings.ui_icon_colors", "settings.ui_icon_colors_hint"),
+                (
+                    "settings.toolbar_icon_size",
+                    "settings.toolbar_icon_size_hint",
+                ),
+                (
+                    "settings.sidebar_icon_size",
+                    "settings.sidebar_icon_size_hint",
+                ),
                 ("settings.toolbar", "settings.toolbar_hint"),
                 (
                     "settings.section.selection_popup",
@@ -967,7 +1010,13 @@ fn sidebar(
                 .py(px(4.0))
                 .child(sidebar_group_label("settings.nav.general"));
             for section in SettingsSection::GENERAL {
-                list = list.child(sidebar_row(section, active_section, search_query, icon_px));
+                list = list.child(sidebar_row(
+                    live,
+                    section,
+                    active_section,
+                    search_query,
+                    icon_px,
+                ));
             }
             list = list
                 .child(
@@ -979,7 +1028,13 @@ fn sidebar(
                 )
                 .child(sidebar_group_label("settings.nav.advanced"));
             for section in SettingsSection::ADVANCED {
-                list = list.child(sidebar_row(section, active_section, search_query, icon_px));
+                list = list.child(sidebar_row(
+                    live,
+                    section,
+                    active_section,
+                    search_query,
+                    icon_px,
+                ));
             }
             list.into_element()
         })
@@ -1058,7 +1113,14 @@ fn search_field(live: Live, search_query: Signal<String>) -> View {
             let icon_px = crate::toolbar_icons::sidebar_icon_size(live).clamp(16.0, 26.0);
             untracked(move || {
                 shell_icon(ShellIcon::RailSearch, icon_px, move || {
-                    theme().muted_foreground
+                    if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                        crate::toolbar_icons::semantic_shell_icon_color(
+                            ShellIcon::RailSearch,
+                            crate::toolbar_icons::IconColorState::Normal,
+                        )
+                    } else {
+                        theme().muted_foreground
+                    }
                 })
                 .into_element()
             })
@@ -1087,6 +1149,7 @@ fn search_field(live: Live, search_query: Signal<String>) -> View {
 
 /// One section row in the left sidebar with a clean rounded active fill and minimal left inset.
 fn sidebar_row(
+    live: Live,
     section: SettingsSection,
     active_section: Signal<SettingsSection>,
     search_query: Signal<String>,
@@ -1095,6 +1158,12 @@ fn sidebar_row(
     let active =
         move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
     let row_h = (icon_px + 14.0).max(SIDEBAR_ROW_HEIGHT);
+    let jewel_active = section
+        .icon_accent()
+        .adaptive(crate::toolbar_icons::IconColorState::Normal);
+    let jewel_rest = section
+        .icon_accent()
+        .adaptive(crate::toolbar_icons::IconColorState::Subtle);
     view()
         .h(px(row_h))
         .flex_row()
@@ -1116,7 +1185,9 @@ fn sidebar_row(
             search_query.set(String::new());
         })
         .child(shell_icon(section.icon(), icon_px, move || {
-            if active() {
+            if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                if active() { jewel_active } else { jewel_rest }
+            } else if active() {
                 theme().foreground
             } else {
                 theme().muted_foreground
@@ -1751,6 +1822,11 @@ fn appearance_cards(
                         },
                     ))
                 }),
+        ),
+        RowItem::new(
+            "settings.ui_icon_colors",
+            "settings.ui_icon_colors_hint",
+            crate::modes::toolbar_icon_color_picker(live),
         ),
         RowItem::new(
             "settings.default_viewer",
@@ -3359,6 +3435,11 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
     let choose_style = move |style: TabStyle| {
         live.change(|s| {
             s.set_text(TAB_STYLE, style.setting_value());
+            if style == TabStyle::Outlined
+                && TabBorderMode::from_settings(s) == TabBorderMode::HideAll
+            {
+                s.set_flag(TAB_BORDERS, None);
+            }
         });
     };
     let unsaved_icon = move || live.read(|s| UnsavedTabIcon::parse(s.text(TAB_UNSAVED_ICON)));
@@ -3555,6 +3636,31 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 }),
             ),
             RowItem::new(
+                "settings.tab_borders",
+                "settings.tab_borders_hint",
+                on_off(
+                    "settings.tab_borders",
+                    move || live.read(tab_borders_enabled),
+                    move |on| live.change(|s| s.set_flag(TAB_BORDERS, Some(on))),
+                ),
+            ),
+            RowItem::new(
+                "settings.tab_outline_color",
+                "settings.tab_outline_color_hint",
+                tab_outline_color_control(live),
+            ),
+            RowItem::new(
+                "settings.tab_show_file_icons",
+                "settings.tab_show_file_icons_hint",
+                on_off(
+                    "settings.tab_show_file_icons",
+                    move || live.read(show_tab_file_icons),
+                    move |on| {
+                        live.change(|s| s.set_flag(TAB_SHOW_FILE_ICONS, (!on).then_some(false)))
+                    },
+                ),
+            ),
+            RowItem::new(
                 "settings.title_bar_keycap_style",
                 "settings.title_bar_keycap_style_hint",
                 title_bar_keycap_style_selector(live),
@@ -3698,6 +3804,187 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
     );
 
     [tabs_card, panes_card].into_iter().flatten().collect()
+}
+
+/// Curated quick-preset outline colors + live full-spectrum custom color picker + Auto reset
+/// for the `tab_outline_color` setting.
+fn tab_outline_color_control(live: Live) -> impl IntoElement {
+    const PRESETS: [(&str, u32, &str); 6] = [
+        ("#1e2228", 0x1E_2228, "settings.tab_outline_color.charcoal"),
+        ("#2d6ae0", 0x2D_6AE0, "settings.tab_outline_color.blue"),
+        ("#168a4a", 0x16_8A4A, "settings.tab_outline_color.emerald"),
+        ("#7c3aed", 0x7C_3AED, "settings.tab_outline_color.violet"),
+        ("#c27d0e", 0xC2_7D0E, "settings.tab_outline_color.amber"),
+        ("#dc3b30", 0xDC_3B30, "settings.tab_outline_color.coral"),
+    ];
+
+    let picker_open = signal(false);
+    let current_hex = move || live.read(tab_outline_color_hex);
+
+    let mut row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0))
+        .child(
+            toggle()
+                .pressed(move || current_hex().is_none())
+                .accessibility_label(t!("settings.tab_outline_color.default"))
+                .on_change(move |_: &bool| {
+                    live.change(|s| s.set_text(TAB_OUTLINE_COLOR, None));
+                })
+                .h(px(26.0))
+                .px_2p5()
+                .rounded(px(CONTROL_RADIUS))
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .pressed_style(|s| {
+                    s.bg(move || theme().accent)
+                        .border_color(move || theme().foreground)
+                })
+                .hover(|s| s.bg(move || theme().accent))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    text(move || t!("settings.tab_outline_color.default"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if current_hex().is_none() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        );
+
+    for (hex_str, rgb_u32, label_key) in PRESETS {
+        row = row.child(
+            toggle()
+                .pressed(move || current_hex().as_deref() == Some(hex_str))
+                .accessibility_label(t!(label_key))
+                .on_change(move |_: &bool| {
+                    live.change(|s| s.set_text(TAB_OUTLINE_COLOR, Some(hex_str)));
+                })
+                .size(px(24.0))
+                .rounded_full()
+                .bg(Hsla::from(nsh_core::color::rgb(rgb_u32)))
+                .border_1()
+                .border_color(move || theme().border)
+                .pressed_style(|s| s.border_2().border_color(move || theme().foreground))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring)),
+        );
+    }
+
+    let trigger = button()
+        .accessibility_label(t!(
+            "settings.reading_pick_color",
+            name = t!("settings.tab_outline_color")
+        ))
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if picker_open.get() {
+                theme().ring
+            } else if let Some(custom) = live.read(tab_outline_color) {
+                custom.into()
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || {
+            if picker_open.get() {
+                theme().accent
+            } else {
+                theme().background
+            }
+        })
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(dynamic(move || {
+            let icon = live.read(selected_picker_icon);
+            picker_icon_glyph(icon, 16.0)
+        }));
+
+    row.child(
+        popover()
+            .open(move || Some(picker_open.get()))
+            .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+                if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                    picker_open.set(next);
+                }
+            })
+            .placement(Placement::Bottom)
+            .align(Align::End)
+            .offset(px(6.0))
+            .margin(px(8.0))
+            .trigger(trigger)
+            .child(
+                view()
+                    .w(px(300.0))
+                    .p(px(12.0))
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(move || theme().popover)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .shadow_lg()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || t!("settings.tab_outline_color"))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().popover_foreground),
+                            )
+                            .child(
+                                button()
+                                    .accessibility_label(t!("settings.reading_picker_done"))
+                                    .on_press(move || picker_open.set(false))
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .child(
+                                        text(move || t!("settings.reading_picker_done"))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            ),
+                    )
+                    .child(nsh_full_picker(
+                        FullPickerConfig {
+                            area_height: 132.0,
+                            show_alpha: false,
+                        },
+                        move || {
+                            live.read(tab_outline_color)
+                                .unwrap_or_else(|| Hsla::from(nsh_core::color::rgb(0x1E_2228)))
+                        },
+                        move |chosen| {
+                            let hex_code = hex_from_hsla(chosen);
+                            live.change(|s| {
+                                s.set_text(TAB_OUTLINE_COLOR, Some(hex_code.as_str()));
+                            });
+                        },
+                        || view().into_element(),
+                    )),
+            ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4812,6 +5099,11 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 view()
                     .w(px(420.0))
                     .child(crate::modes::toolbar_pack_picker(live)),
+            ),
+            RowItem::new(
+                "settings.ui_icon_colors",
+                "settings.ui_icon_colors_hint",
+                crate::modes::toolbar_icon_color_picker(live),
             ),
             RowItem::new(
                 "settings.toolbar_icon_size",
@@ -6001,7 +6293,14 @@ fn shortcuts_cards(live: Live, query: Option<&str>, shortcut_capture: Signal<boo
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .child(shell_icon(ShellIcon::RailSearch, 14.0, move || {
-            theme().muted_foreground
+            if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                crate::toolbar_icons::semantic_shell_icon_color(
+                    ShellIcon::RailSearch,
+                    crate::toolbar_icons::IconColorState::Normal,
+                )
+            } else {
+                theme().muted_foreground
+            }
         }))
         .child(
             input()
@@ -7833,8 +8132,7 @@ fn title_bar_keycap_style_selector(live: Live) -> impl IntoElement {
 fn window_caption_layout_selector(live: Live) -> impl IntoElement {
     use crate::shell::app_menu::{WINDOW_CAPTION_LAYOUT, WindowCaptionLayout};
 
-    let current =
-        move || live.read(|s| WindowCaptionLayout::parse(s.text(WINDOW_CAPTION_LAYOUT)));
+    let current = move || live.read(|s| WindowCaptionLayout::parse(s.text(WINDOW_CAPTION_LAYOUT)));
     WindowCaptionLayout::ALL
         .into_iter()
         .fold(segmented(), |bar, choice| {
@@ -7848,13 +8146,13 @@ fn window_caption_layout_selector(live: Live) -> impl IntoElement {
         })
 }
 
-/// Segmented selector for the Windows title-bar caption button color policy (`Close Hover Only`
-/// default, `Hover Colors`, or `Always On`).
+/// Segmented selector for the top-right tab-list dropdown & Windows caption color policy
+/// (`Close Hover Only` default, `Color on Hover`, `Always On`, `Luminous Outlined`,
+/// `Pure Linework`, or `Frosted Tinted`).
 fn window_caption_colors_selector(live: Live) -> impl IntoElement {
     use crate::shell::app_menu::{WINDOW_CAPTION_COLORS, WindowCaptionColors};
 
-    let current =
-        move || live.read(|s| WindowCaptionColors::parse(s.text(WINDOW_CAPTION_COLORS)));
+    let current = move || live.read(|s| WindowCaptionColors::parse(s.text(WINDOW_CAPTION_COLORS)));
     WindowCaptionColors::ALL
         .into_iter()
         .fold(segmented(), |bar, choice| {

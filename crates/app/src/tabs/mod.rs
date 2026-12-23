@@ -10,6 +10,7 @@
 //! Tabs can be gathered into named, coloured groups (R.13, [`groups`]): a chip in the strip names each, collapses
 //! and expands it, and opens its edit dialog ([`group_dialog`]).
 
+mod file_icons;
 mod group_dialog;
 mod groups;
 mod list;
@@ -28,6 +29,7 @@ use crate::goto::PageState;
 use crate::open::Launch;
 use crate::settings::Live;
 
+pub(crate) use file_icons::{TabFileIcon, tab_file_icon_view};
 pub(crate) use group_dialog::{Tone, action_button, color_name, group_dialog};
 pub(crate) use groups::{GroupColor, GroupId};
 pub(crate) use list::tab_list;
@@ -39,8 +41,20 @@ pub(crate) use strip::{home_icon_src, pin_mark_sized, tab_strip, unsaved_icon_sr
 pub(crate) const TAB_CYCLE_ORDER: &str = "tab_cycle_order";
 
 /// `settings.toml`'s key for the tab bar style: `"capsules"` (D1, default), `"elevated"` (D2),
-/// `"fluid"` (D3), `"indigo_track"` (D5), `"floating_light"`, or `"floating_dark"`.
+/// `"fluid"` (D3), `"outlined"` (full-edge classic tabs), `"indigo_track"` (D5),
+/// `"floating_light"`, or `"floating_dark"`.
 pub(crate) const TAB_STYLE: &str = "tab_style";
+
+/// `settings.toml`'s key toggling crisp tab borders on (`true`) or off (`false`) across any tab
+/// style (absent follows the active [`TabStyle`]'s default, with [`TabStyle::Outlined`] on).
+pub(crate) const TAB_BORDERS: &str = "tab_borders";
+
+/// `settings.toml`'s key storing an optional custom `#rrggbb` outline color for tab borders
+/// (absent uses the theme-adaptive default high-contrast outline).
+pub(crate) const TAB_OUTLINE_COLOR: &str = "tab_outline_color";
+
+/// `settings.toml`'s key toggling filetype icons on open document tabs (default `true`).
+pub(crate) const TAB_SHOW_FILE_ICONS: &str = "tab_show_file_icons";
 
 /// `settings.toml`'s key for the full-color unsaved-annotation icon on modified tabs:
 /// `"amber_warning"` (U1, default), `"crimson_warning"` (U2), `"gold_pencil"` (U3-A),
@@ -102,6 +116,8 @@ pub(crate) enum TabStyle {
     Elevated,
     /// D3: Fluid browser tabs merging into the toolbar with 12px rounded micro-pipes.
     Fluid,
+    /// Full-edge top-rounded folder tabs with crisp top, left, and right outlines and compact top space.
+    Outlined,
     /// D5: Unified softly recessed capsule track with a distinct soft-indigo active pill.
     IndigoTrack,
     /// Floating Light: crisp white elevated tile on a cool light-mist strip with borderless,
@@ -135,10 +151,11 @@ pub(crate) struct FloatingTabPalette {
 
 impl TabStyle {
     /// All selectable tab styles in display order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Capsules,
         Self::Elevated,
         Self::Fluid,
+        Self::Outlined,
         Self::IndigoTrack,
         Self::FloatingLight,
         Self::FloatingDark,
@@ -149,6 +166,7 @@ impl TabStyle {
         match value.map(str::trim) {
             Some("elevated") => Self::Elevated,
             Some("fluid") => Self::Fluid,
+            Some("outlined") => Self::Outlined,
             Some("indigo_track") => Self::IndigoTrack,
             Some("floating_light") => Self::FloatingLight,
             Some("floating_dark") => Self::FloatingDark,
@@ -162,6 +180,7 @@ impl TabStyle {
             Self::Capsules => None,
             Self::Elevated => Some("elevated"),
             Self::Fluid => Some("fluid"),
+            Self::Outlined => Some("outlined"),
             Self::IndigoTrack => Some("indigo_track"),
             Self::FloatingLight => Some("floating_light"),
             Self::FloatingDark => Some("floating_dark"),
@@ -174,6 +193,7 @@ impl TabStyle {
             Self::Capsules => "settings.tab_style.capsules",
             Self::Elevated => "settings.tab_style.elevated",
             Self::Fluid => "settings.tab_style.fluid",
+            Self::Outlined => "settings.tab_style.outlined",
             Self::IndigoTrack => "settings.tab_style.indigo_track",
             Self::FloatingLight => "settings.tab_style.floating_light",
             Self::FloatingDark => "settings.tab_style.floating_dark",
@@ -316,12 +336,134 @@ pub(crate) fn tab_font_size_px(settings: &crate::settings::Settings) -> f32 {
         }) as f32
 }
 
-/// Returns the title bar height in logical pixels derived from the configured tab height.
+/// Effective tab border override policy configured via `tab_borders`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TabBorderMode {
+    /// Follow the active [`TabStyle`]'s built-in border behavior (all edges shown on [`TabStyle::Outlined`]).
+    #[default]
+    StyleDefault,
+    /// Show crisp borders around every tab (active and inactive) regardless of tab style.
+    ShowAll,
+    /// Hide borders around tabs regardless of tab style.
+    HideAll,
+}
+
+impl TabBorderMode {
+    /// Reads the configured [`TabBorderMode`] from `settings`.
+    #[must_use]
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        match settings.flag(TAB_BORDERS) {
+            Some(true) => Self::ShowAll,
+            Some(false) => Self::HideAll,
+            None => Self::StyleDefault,
+        }
+    }
+}
+
+/// Returns whether the Settings "Tab borders" switch should show as enabled for `settings`.
+#[must_use]
+pub(crate) fn tab_borders_enabled(settings: &crate::settings::Settings) -> bool {
+    match TabBorderMode::from_settings(settings) {
+        TabBorderMode::ShowAll => true,
+        TabBorderMode::HideAll => false,
+        TabBorderMode::StyleDefault => {
+            TabStyle::parse(settings.text(TAB_STYLE)) == TabStyle::Outlined
+        }
+    }
+}
+
+/// Returns whether filetype icons are shown on open document tabs (default `true`).
+#[must_use]
+pub(crate) fn show_tab_file_icons(settings: &crate::settings::Settings) -> bool {
+    settings.flag(TAB_SHOW_FILE_ICONS).unwrap_or(true)
+}
+
+/// Parses an optional `#rrggbb` hex string into an [`Hsla`] tab outline color.
+#[must_use]
+pub(crate) fn parse_tab_outline_color(raw: Option<&str>) -> Option<Hsla> {
+    let trimmed = raw?.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let normalized = format!("#{hex}");
+    Hsla::parse_hex(&normalized).ok()
+}
+
+/// Reads the optional user-selected custom tab outline color from `settings`.
+#[must_use]
+pub(crate) fn tab_outline_color(settings: &crate::settings::Settings) -> Option<Hsla> {
+    parse_tab_outline_color(settings.text(TAB_OUTLINE_COLOR))
+}
+
+/// Reads the optional custom tab outline color as a normalized lowercase `#rrggbb` string.
+#[must_use]
+pub(crate) fn tab_outline_color_hex(settings: &crate::settings::Settings) -> Option<String> {
+    let raw = settings.text(TAB_OUTLINE_COLOR)?.trim();
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
+/// Resolves `(active_border, inactive_border)` for outlined/bordered tabs, applying `custom` when
+/// set or falling back to crisp theme-adaptive Light/Dark charcoal and silver strokes.
+#[must_use]
+pub(crate) fn resolved_tab_outline_colors(custom: Option<Hsla>) -> (AdaptiveColor, AdaptiveColor) {
+    match custom {
+        Some(color) => {
+            let active = AdaptiveColor {
+                light: color,
+                dark: color,
+            };
+            let inactive = AdaptiveColor {
+                light: color.alpha(0.82),
+                dark: color.alpha(0.82),
+            };
+            (active, inactive)
+        }
+        None => (
+            AdaptiveColor {
+                light: Hsla::from(rgb(0x1E_2228)),
+                dark: Hsla::from(rgb(0xA8_B3C4)),
+            },
+            AdaptiveColor {
+                light: Hsla::from(rgb(0x2E_343E)).alpha(0.86),
+                dark: Hsla::from(rgb(0x80_8A9C)).alpha(0.84),
+            },
+        ),
+    }
+}
+
+/// Default vertical headroom above/around tabs in logical pixels (`12 px`).
+const DEFAULT_TITLE_BAR_HEADROOM_PX: f32 = 12.0;
+
+/// Top gap above [`TabStyle::Outlined`] tabs (`60%` less than `Fluid`'s `8.0 px` top gap).
+pub(crate) const OUTLINED_TOP_GAP_PX: f32 = 3.2;
+
+/// Title-bar headroom for [`TabStyle::Outlined`] (`3.2 px` top space plus `1.0 px` bottom hairline).
+const OUTLINED_TITLE_BAR_HEADROOM_PX: f32 = OUTLINED_TOP_GAP_PX + 1.0;
+
+/// Returns the title bar height in logical pixels derived from the configured tab height and style.
 ///
-/// Always keeps at least `40 px` (Windows caption button height) and gives `12 px` of vertical
-/// breathing room over the tab height so taller user-chosen tabs never clip.
+/// Always keeps at least `40 px` (Windows caption button height). Standard styles add `12 px` of
+/// vertical breathing room; [`TabStyle::Outlined`] reduces top space by `60%` (`3.2 px` above tabs).
 pub(crate) fn title_bar_height_px(settings: &crate::settings::Settings) -> f32 {
-    (tab_height_px(settings) + 12.0).max(40.0)
+    let headroom = if TabStyle::parse(settings.text(TAB_STYLE)) == TabStyle::Outlined {
+        OUTLINED_TITLE_BAR_HEADROOM_PX
+    } else {
+        DEFAULT_TITLE_BAR_HEADROOM_PX
+    };
+    (tab_height_px(settings) + headroom).max(40.0)
+}
+
+/// Computes the rendered height of an [`TabStyle::Outlined`] tab inside a title bar of `title_bar_h`
+/// so the empty gap above the tab stays tightly trimmed at [`OUTLINED_TOP_GAP_PX`] (`3.2 px`).
+#[must_use]
+pub(crate) fn outlined_tab_height_px(tab_h: f32, title_bar_h: f32) -> f32 {
+    let max_h = (title_bar_h - 1.0 - OUTLINED_TOP_GAP_PX).max(MIN_TAB_HEIGHT_PX as f32);
+    (tab_h + 1.8).min(max_h)
 }
 
 /// The window's tabs, and the view each switch brings back.
@@ -1651,6 +1793,7 @@ mod tests {
         assert_eq!(TabStyle::parse(Some("capsules")), TabStyle::Capsules);
         assert_eq!(TabStyle::parse(Some("elevated")), TabStyle::Elevated);
         assert_eq!(TabStyle::parse(Some("fluid")), TabStyle::Fluid);
+        assert_eq!(TabStyle::parse(Some("outlined")), TabStyle::Outlined);
         assert_eq!(TabStyle::parse(Some("indigo_track")), TabStyle::IndigoTrack);
         assert_eq!(
             TabStyle::parse(Some("floating_light")),
@@ -1707,6 +1850,65 @@ mod tests {
         settings.set_number(TAB_HEIGHT_PX, Some(42.0));
         assert!((tab_height_px(&settings) - 42.0).abs() < f32::EPSILON);
         assert!((title_bar_height_px(&settings) - 54.0).abs() < f32::EPSILON);
+
+        // Outlined tabs reduce top space by 60% (3.2 px above the tab vs Fluid's 8.0 px).
+        let mut outlined = Settings::default();
+        outlined.set_text(TAB_STYLE, TabStyle::Outlined.setting_value());
+        let bar_h = title_bar_height_px(&outlined);
+        let tab_h = outlined_tab_height_px(tab_height_px(&outlined), bar_h);
+        assert!((bar_h - 40.0).abs() < f32::EPSILON);
+        assert!(((bar_h - 1.0 - tab_h) - OUTLINED_TOP_GAP_PX).abs() < 0.01);
+
+        outlined.set_number(TAB_HEIGHT_PX, Some(42.0));
+        let tall_bar_h = title_bar_height_px(&outlined);
+        let tall_tab_h = outlined_tab_height_px(tab_height_px(&outlined), tall_bar_h);
+        assert!(((tall_bar_h - 1.0 - tall_tab_h) - OUTLINED_TOP_GAP_PX).abs() < 0.01);
+    }
+
+    #[test]
+    fn tab_borders_and_file_icons_defaults_and_overrides() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            TabBorderMode::from_settings(&settings),
+            TabBorderMode::StyleDefault
+        );
+        assert!(!tab_borders_enabled(&settings));
+        assert!(show_tab_file_icons(&settings));
+
+        // Selecting Outlined turns borders on by default when tab_borders is unset.
+        settings.set_text(TAB_STYLE, TabStyle::Outlined.setting_value());
+        assert!(tab_borders_enabled(&settings));
+
+        // Explicit flag overrides apply across any style.
+        settings.set_flag(TAB_BORDERS, Some(false));
+        assert_eq!(
+            TabBorderMode::from_settings(&settings),
+            TabBorderMode::HideAll
+        );
+        assert!(!tab_borders_enabled(&settings));
+
+        settings.set_text(TAB_STYLE, None);
+        settings.set_flag(TAB_BORDERS, Some(true));
+        assert_eq!(
+            TabBorderMode::from_settings(&settings),
+            TabBorderMode::ShowAll
+        );
+        assert!(tab_borders_enabled(&settings));
+
+        settings.set_flag(TAB_SHOW_FILE_ICONS, Some(false));
+        assert!(!show_tab_file_icons(&settings));
+
+        // Custom tab outline color parses valid 6-digit hex, normalizes case, and rejects junk.
+        assert_eq!(tab_outline_color(&settings), None);
+        assert_eq!(tab_outline_color_hex(&settings), None);
+        settings.set_text(TAB_OUTLINE_COLOR, Some("#2D6AE0"));
+        assert!(tab_outline_color(&settings).is_some());
+        assert_eq!(tab_outline_color_hex(&settings).as_deref(), Some("#2d6ae0"));
+        let (active, inactive) = resolved_tab_outline_colors(tab_outline_color(&settings));
+        assert!((active.light.a - 1.0).abs() < f32::EPSILON);
+        assert!((inactive.light.a - 0.82).abs() < 0.01);
+        assert_eq!(parse_tab_outline_color(Some("not-a-color")), None);
+        assert_eq!(parse_tab_outline_color(Some("#123")), None);
     }
 
     #[test]

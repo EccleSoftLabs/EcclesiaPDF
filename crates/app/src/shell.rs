@@ -2668,7 +2668,7 @@ fn window_bar(
 }
 
 /// Sleek `24 x 21 DIP` top-right keycap dropdown trigger opening the searchable workspace-grouped
-/// tab list, styled live from [`app_menu::TitleBarKeycapStyle`] (Options A, B, and C).
+/// tab list, styled live from [`app_menu::TitleBarKeycapStyle`] and [`app_menu::WindowCaptionColors`].
 fn tab_list_button(
     run: impl Fn(CommandId) + Copy + 'static,
     live: settings::Live,
@@ -2678,10 +2678,21 @@ fn tab_list_button(
             app_menu::TitleBarKeycapStyle::parse(s.text(app_menu::TITLE_BAR_KEYCAP_STYLE))
         })
     };
+    let caption_colors = move || {
+        live.read(|s| app_menu::WindowCaptionColors::parse(s.text(app_menu::WINDOW_CAPTION_COLORS)))
+    };
+    let chevron_style = move || {
+        if caption_colors() == app_menu::WindowCaptionColors::PureLinework {
+            app_menu::TitleBarKeycapStyle::BoldPrecision
+        } else {
+            keycap_style()
+        }
+    };
     let palette = move || {
         let style = keycap_style();
+        let colors = caption_colors();
         let tab_style = live.read(|s| tabs::TabStyle::parse(s.text(tabs::TAB_STYLE)));
-        app_menu::title_bar_keycap_colors(style, tab_style)
+        app_menu::title_bar_keycap_colors(style, tab_style, colors)
     };
     view().window_drag(false).flex_shrink(0.0).child(
         button()
@@ -2694,7 +2705,12 @@ fn tab_list_button(
             .on_press(move || run(CommandId::TabList))
             .w(px(24.0))
             .h(px(21.0))
-            .rounded(move || px(keycap_style().corner_radius()))
+            .rounded(move || {
+                px(app_menu::title_bar_keycap_radius(
+                    keycap_style(),
+                    caption_colors(),
+                ))
+            })
             .border_1()
             .border_color(move || palette().border)
             .bg(move || palette().bg)
@@ -2707,7 +2723,12 @@ fn tab_list_button(
             .active(move |s| s.bg(move || palette().active_bg))
             .focus_visible(|s| s.border_2().border_color(move || theme().ring))
             .child(when(
-                move || keycap_style() == app_menu::TitleBarKeycapStyle::AtelierKeycap,
+                move || {
+                    let colors = caption_colors();
+                    colors == app_menu::WindowCaptionColors::FrostedTinted
+                        || (!colors.is_colored_linework()
+                            && keycap_style() == app_menu::TitleBarKeycapStyle::AtelierKeycap)
+                },
                 move || {
                     view()
                         .absolute()
@@ -2719,10 +2740,9 @@ fn tab_list_button(
                         .accessibility_elements_hidden(true)
                 },
             ))
-            .child(app_menu::tab_list_chevron_for(
-                keycap_style,
-                move || palette().ink,
-            )),
+            .child(app_menu::tab_list_chevron_for(chevron_style, move || {
+                palette().ink
+            })),
     )
 }
 
@@ -2893,23 +2913,37 @@ fn left_icon_rail(
                                 .hover(|s| s.bg(move || theme().sidebar_accent))
                                 .active(|s| s.opacity(0.75))
                                 .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-                                .child(app_menu::shell_icon(
-                                    panel.rail_icon(),
-                                    icon_px,
-                                    move || {
-                                        if active() {
+                                .child({
+                                    let panel_icon = panel.rail_icon();
+                                    let active_jewel =
+                                        crate::toolbar_icons::semantic_shell_icon_color(
+                                            panel_icon,
+                                            crate::toolbar_icons::IconColorState::Normal,
+                                        );
+                                    let rest_jewel =
+                                        crate::toolbar_icons::semantic_shell_icon_color(
+                                            panel_icon,
+                                            crate::toolbar_icons::IconColorState::Subtle,
+                                        );
+                                    app_menu::shell_icon(panel_icon, icon_px, move || {
+                                        if crate::toolbar_icons::active_color_mode(live)
+                                            .is_luminous()
+                                        {
+                                            if active() { active_jewel } else { rest_jewel }
+                                        } else if active() {
                                             theme().sidebar_foreground
                                         } else {
                                             theme().muted_foreground
                                         }
-                                    },
-                                )),
+                                    })
+                                }),
                         )),
                 );
             }
 
             rail.child(view().flex_1())
                 .child(rail_quick_button(
+                    live,
                     ShellIcon::RailLibrary,
                     CommandId::OpenLibrary,
                     icon_px,
@@ -2917,6 +2951,7 @@ fn left_icon_rail(
                     run,
                 ))
                 .child(rail_quick_button(
+                    live,
                     ShellIcon::RailSettings,
                     CommandId::OpenSettings,
                     icon_px,
@@ -2930,12 +2965,17 @@ fn left_icon_rail(
 
 /// Bottom quick-action icon button on the left icon rail (Library, Settings).
 fn rail_quick_button(
+    live: settings::Live,
     icon: ShellIcon,
     command_id: CommandId,
     icon_px: f32,
     btn_side: f32,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
+    let jewel = crate::toolbar_icons::semantic_shell_icon_color(
+        icon,
+        crate::toolbar_icons::IconColorState::Subtle,
+    );
     crate::toolbar_icons::with_right_tooltip(
         commands::label_with_shortcut(command_id),
         button()
@@ -2950,7 +2990,11 @@ fn rail_quick_button(
             .active(|s| s.opacity(0.75))
             .focus_visible(|s| s.border_1().border_color(move || theme().ring))
             .child(app_menu::shell_icon(icon, icon_px, move || {
-                theme().muted_foreground
+                if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                    jewel
+                } else {
+                    theme().muted_foreground
+                }
             })),
     )
 }
