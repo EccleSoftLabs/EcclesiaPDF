@@ -1456,7 +1456,7 @@ fn card_row(
         .child(
             view()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(200.0))
                 .gap(px(2.0))
                 .child(
                     text(move || t!(label))
@@ -1470,7 +1470,13 @@ fn card_row(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(view().flex_shrink_0().child(control))
+        .child(
+            view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .items_end()
+                .child(control),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,7 +1817,7 @@ fn appearance_cards(
             "settings.pro_tools_icon_pack_hint",
             ProToolIconPack::ALL
                 .into_iter()
-                .fold(segmented(), |bar, choice| {
+                .fold(segmented().max_w(px(400.0)), |bar, choice| {
                     bar.child(segment(
                         choice.label_key(),
                         move || live.read(ProToolIconPack::from_settings) == choice,
@@ -3627,13 +3633,15 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
             RowItem::new(
                 "settings.tab_style",
                 "settings.tab_style_hint",
-                TabStyle::ALL.into_iter().fold(segmented(), |bar, style| {
-                    bar.child(segment(
-                        style.label_key(),
-                        move || tab_style() == style,
-                        move || choose_style(style),
-                    ))
-                }),
+                TabStyle::ALL
+                    .into_iter()
+                    .fold(segmented().max_w(px(400.0)), |bar, style| {
+                        bar.child(segment(
+                            style.label_key(),
+                            move || tab_style() == style,
+                            move || choose_style(style),
+                        ))
+                    }),
             ),
             RowItem::new(
                 "settings.tab_borders",
@@ -8155,7 +8163,7 @@ fn window_caption_colors_selector(live: Live) -> impl IntoElement {
     let current = move || live.read(|s| WindowCaptionColors::parse(s.text(WINDOW_CAPTION_COLORS)));
     WindowCaptionColors::ALL
         .into_iter()
-        .fold(segmented(), |bar, choice| {
+        .fold(segmented().max_w(px(400.0)), |bar, choice| {
             bar.child(segment(
                 choice.label_key(),
                 move || current() == choice,
