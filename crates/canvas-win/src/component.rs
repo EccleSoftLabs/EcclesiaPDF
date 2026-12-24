@@ -177,6 +177,11 @@ impl NativeComponent for PageCanvas {
                         let samples = pen_samples_from_event(event, sx, sy, true);
                         canvas.pen_moved(&samples);
                     } else {
+                        if canvas.is_laser_drawing() && !event.history.is_empty() {
+                            for sample in &event.history {
+                                canvas.mouse_moved_f32(Some((sample.x * sx, sample.y * sy)));
+                            }
+                        }
                         canvas.mouse_moved_f32(Some((px_xf, px_yf)));
                     }
                     return true;
@@ -189,6 +194,11 @@ impl NativeComponent for PageCanvas {
                         }
                         canvas.pen_up();
                     } else {
+                        if canvas.is_laser_drawing() && !event.history.is_empty() {
+                            for sample in &event.history {
+                                canvas.mouse_moved_f32(Some((sample.x * sx, sample.y * sy)));
+                            }
+                        }
                         let _ = canvas.mouse_up_f32(px_xf, px_yf);
                     }
                     return true;
@@ -280,6 +290,7 @@ impl NativeComponent for PageCanvas {
             CanvasCursor::ResizeNs => NshCursor::RowResize,
             CanvasCursor::ResizeNwse => NshCursor::NwseResize,
             CanvasCursor::ResizeNesw => NshCursor::NeswResize,
+            CanvasCursor::Hidden => NshCursor::None,
         })
     }
 }

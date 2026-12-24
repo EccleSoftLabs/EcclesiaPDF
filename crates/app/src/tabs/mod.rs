@@ -35,7 +35,7 @@ pub(crate) use groups::{GroupColor, GroupId};
 pub(crate) use list::tab_list;
 pub(crate) use model::{Closed, Cycle, Step, TabId, Tabs};
 pub(crate) use properties::properties_dialog;
-pub(crate) use strip::{home_icon_src, pin_mark_sized, tab_strip, unsaved_icon_src};
+pub(crate) use strip::{home_button, home_icon_src, pin_mark_sized, tab_strip, unsaved_icon_src};
 
 /// `settings.toml`'s key for the order Ctrl+Tab goes through the tabs in: `"recent"` (the default) or `"strip"`.
 pub(crate) const TAB_CYCLE_ORDER: &str = "tab_cycle_order";
@@ -436,34 +436,38 @@ pub(crate) fn resolved_tab_outline_colors(custom: Option<Hsla>) -> (AdaptiveColo
     }
 }
 
-/// Default vertical headroom above/around tabs in logical pixels (`12 px`).
-const DEFAULT_TITLE_BAR_HEADROOM_PX: f32 = 12.0;
+/// Exact space above every tab in logical pixels (`2.0 pt` at 96 DPI = `2.67 px`).
+pub(crate) const TAB_TOP_GAP_PX: f32 = 2.0 * 96.0 / 72.0;
 
-/// Top gap above [`TabStyle::Outlined`] tabs (`60%` less than `Fluid`'s `8.0 px` top gap).
-pub(crate) const OUTLINED_TOP_GAP_PX: f32 = 3.2;
+/// Exact space below every tab above the title bar's 1 px bottom hairline (`1.3 pt` at 96 DPI = `1.73 px`).
+pub(crate) const TAB_BOTTOM_GAP_PX: f32 = 1.3 * 96.0 / 72.0;
 
-/// Title-bar headroom for [`TabStyle::Outlined`] (`3.2 px` top space plus `1.0 px` bottom hairline).
-const OUTLINED_TITLE_BAR_HEADROOM_PX: f32 = OUTLINED_TOP_GAP_PX + 1.0;
+/// Bottom hairline border thickness of the title bar in logical pixels (`border_b_1`).
+const TITLE_BAR_BOTTOM_BORDER_PX: f32 = 1.0;
 
-/// Returns the title bar height in logical pixels derived from the configured tab height and style.
+/// Minimum title-bar height in logical pixels so Windows 11's 32 px caption buttons never clip.
+const MIN_TITLE_BAR_HEIGHT_PX: f32 = 32.0;
+
+/// Uniform title-bar vertical headroom across all tab styles (`2.0 pt` top + `1.3 pt` bottom +
+/// `1.0 px` bottom hairline = `5.4 px`).
+const TITLE_BAR_HEADROOM_PX: f32 = TAB_TOP_GAP_PX + TAB_BOTTOM_GAP_PX + TITLE_BAR_BOTTOM_BORDER_PX;
+
+/// Returns the title bar height in logical pixels derived from the configured tab height.
 ///
-/// Always keeps at least `40 px` (Windows caption button height). Standard styles add `12 px` of
-/// vertical breathing room; [`TabStyle::Outlined`] reduces top space by `60%` (`3.2 px` above tabs).
+/// Every tab style shares a tight `2.0 pt` (`2.67 px`) gap above tabs and `1.3 pt` (`1.73 px`) gap
+/// below tabs above the `1 px` bottom border, reducing the default title bar height from `46 px`
+/// to `39.4 px` while keeping at least `32 px` for Windows caption controls.
 pub(crate) fn title_bar_height_px(settings: &crate::settings::Settings) -> f32 {
-    let headroom = if TabStyle::parse(settings.text(TAB_STYLE)) == TabStyle::Outlined {
-        OUTLINED_TITLE_BAR_HEADROOM_PX
-    } else {
-        DEFAULT_TITLE_BAR_HEADROOM_PX
-    };
-    (tab_height_px(settings) + headroom).max(40.0)
+    (tab_height_px(settings) + TITLE_BAR_HEADROOM_PX).max(MIN_TITLE_BAR_HEIGHT_PX)
 }
 
-/// Computes the rendered height of an [`TabStyle::Outlined`] tab inside a title bar of `title_bar_h`
-/// so the empty gap above the tab stays tightly trimmed at [`OUTLINED_TOP_GAP_PX`] (`3.2 px`).
+/// Computes the rendered height of a tab inside a title bar of height `title_bar_h` so the space
+/// above the tab stays exactly [`TAB_TOP_GAP_PX`] (`2.0 pt`) and the space below stays exactly
+/// [`TAB_BOTTOM_GAP_PX`] (`1.3 pt`) across all tab styles.
 #[must_use]
-pub(crate) fn outlined_tab_height_px(tab_h: f32, title_bar_h: f32) -> f32 {
-    let max_h = (title_bar_h - 1.0 - OUTLINED_TOP_GAP_PX).max(MIN_TAB_HEIGHT_PX as f32);
-    (tab_h + 1.8).min(max_h)
+pub(crate) fn rendered_tab_height_px(title_bar_h: f32) -> f32 {
+    (title_bar_h - TITLE_BAR_BOTTOM_BORDER_PX - TAB_TOP_GAP_PX - TAB_BOTTOM_GAP_PX)
+        .max(MIN_TAB_HEIGHT_PX as f32)
 }
 
 /// The window's tabs, and the view each switch brings back.
@@ -1837,32 +1841,35 @@ mod tests {
     fn tab_height_defaults_to_34_px_clamps_and_scales_title_bar() {
         let mut settings = Settings::default();
         assert!((tab_height_px(&settings) - 34.0).abs() < f32::EPSILON);
-        assert!((title_bar_height_px(&settings) - 46.0).abs() < f32::EPSILON);
+        assert!((title_bar_height_px(&settings) - 39.4).abs() < 0.01);
+        assert!((rendered_tab_height_px(title_bar_height_px(&settings)) - 34.0).abs() < 0.01);
 
         settings.set_number(TAB_HEIGHT_PX, Some(10.0));
         assert!((tab_height_px(&settings) - MIN_TAB_HEIGHT_PX as f32).abs() < f32::EPSILON);
-        assert!((title_bar_height_px(&settings) - 40.0).abs() < f32::EPSILON);
+        assert!((title_bar_height_px(&settings) - MIN_TITLE_BAR_HEIGHT_PX).abs() < 0.01);
 
         settings.set_number(TAB_HEIGHT_PX, Some(100.0));
         assert!((tab_height_px(&settings) - MAX_TAB_HEIGHT_PX as f32).abs() < f32::EPSILON);
-        assert!((title_bar_height_px(&settings) - 68.0).abs() < f32::EPSILON);
+        assert!((title_bar_height_px(&settings) - 61.4).abs() < 0.01);
 
         settings.set_number(TAB_HEIGHT_PX, Some(42.0));
         assert!((tab_height_px(&settings) - 42.0).abs() < f32::EPSILON);
-        assert!((title_bar_height_px(&settings) - 54.0).abs() < f32::EPSILON);
+        assert!((title_bar_height_px(&settings) - 47.4).abs() < 0.01);
 
-        // Outlined tabs reduce top space by 60% (3.2 px above the tab vs Fluid's 8.0 px).
-        let mut outlined = Settings::default();
-        outlined.set_text(TAB_STYLE, TabStyle::Outlined.setting_value());
-        let bar_h = title_bar_height_px(&outlined);
-        let tab_h = outlined_tab_height_px(tab_height_px(&outlined), bar_h);
-        assert!((bar_h - 40.0).abs() < f32::EPSILON);
-        assert!(((bar_h - 1.0 - tab_h) - OUTLINED_TOP_GAP_PX).abs() < 0.01);
-
-        outlined.set_number(TAB_HEIGHT_PX, Some(42.0));
-        let tall_bar_h = title_bar_height_px(&outlined);
-        let tall_tab_h = outlined_tab_height_px(tab_height_px(&outlined), tall_bar_h);
-        assert!(((tall_bar_h - 1.0 - tall_tab_h) - OUTLINED_TOP_GAP_PX).abs() < 0.01);
+        // Every tab style preserves exact 2.0 pt (2.67 px) top gap and 1.3 pt (1.73 px) bottom gap.
+        for style in TabStyle::ALL {
+            let mut styled = Settings::default();
+            styled.set_text(TAB_STYLE, style.setting_value());
+            let bar_h = title_bar_height_px(&styled);
+            let tab_h = rendered_tab_height_px(bar_h);
+            assert!(
+                ((bar_h - TITLE_BAR_BOTTOM_BORDER_PX - tab_h)
+                    - (TAB_TOP_GAP_PX + TAB_BOTTOM_GAP_PX))
+                    .abs()
+                    < 0.01,
+                "style {style:?} must keep exact 2.0 pt top + 1.3 pt bottom vertical spacing"
+            );
+        }
     }
 
     #[test]

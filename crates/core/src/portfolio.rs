@@ -408,7 +408,11 @@ pub(crate) fn alloc_embedded_file_objects(
         ef_dict.insert("Subtype".into(), PdfVal::Name(mime.trim().to_owned()));
     }
     ef_dict.insert("Params".into(), PdfVal::Dict(params));
-    let ef_stream = make_stream(ef_dict, bytes, StreamEncoding::Flate(Compression::default()))?;
+    let ef_stream = make_stream(
+        ef_dict,
+        bytes,
+        StreamEncoding::Flate(Compression::default()),
+    )?;
     extra.insert(ef_id, ef_stream);
 
     let spec_id = *next_id;
@@ -675,10 +679,8 @@ mod tests {
     #[test]
     fn staged_combine_merges_mixed_files_with_ranges_and_bookmarks() {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
-        let tmp = std::env::temp_dir().join(format!(
-            "ecclesia-combine-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("ecclesia-combine-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp");
         let out_pdf = tmp.join("combined.pdf");
 
@@ -724,10 +726,8 @@ mod tests {
     #[test]
     fn pdf_portfolio_create_list_extract_and_remove_round_trip() {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
-        let tmp = std::env::temp_dir().join(format!(
-            "ecclesia-portfolio-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("ecclesia-portfolio-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp");
 
         let zlib_entry =
@@ -767,7 +767,11 @@ mod tests {
 
         let listed = list_portfolio_items(&portfolio_path).expect("list");
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|i| i.name == "brief.txt" && i.description == "Project summary"));
+        assert!(
+            listed
+                .iter()
+                .any(|i| i.name == "brief.txt" && i.description == "Project summary")
+        );
 
         let extracted_path = tmp.join("extracted_brief.txt");
         extract_portfolio_item(&portfolio_path, "brief.txt", &extracted_path).expect("extract");

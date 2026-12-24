@@ -80,9 +80,13 @@ fn the_palette_lists_every_command_and_runs_one() {
     app.press_key("mod+k").expect("Ctrl+K");
     app.wait_for("role:dialog[Command palette]")
         .expect("the palette opens");
-    for label in ["Command palette", "Toggle sidebar", "Toggle inspector"] {
+    for label in ["Toggle sidebar", "Toggle inspector"] {
         assert!(app.screen().shows(label), "{label} is in the palette");
     }
+    assert!(
+        !app.screen().shows("Command palette"),
+        "Command palette must not list itself while open"
+    );
     // The title bar shows the same placeholder, so look inside the dialog.
     app.type_text("role:dialog >> text:Type a command", "inspector")
         .expect("typing filters");

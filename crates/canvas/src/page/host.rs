@@ -7,6 +7,7 @@ use std::fmt;
 use ecclesia_mupdf::Pixmap;
 use nsh_core::JsonValue;
 
+pub use ecclesia_features::present::LaserMode;
 pub use ecclesia_ink::pens::InkEffect;
 
 use crate::Rect;
@@ -26,6 +27,36 @@ pub struct WetInkSpan {
     pub ctrl: Option<(f32, f32)>,
     /// Ending point `(x, y, width)` in canvas device pixels.
     pub end: InkPixel,
+}
+
+/// Visual styling for a unified optical laser stroke passed to [`Host::draw_laser_stroke`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserStrokeStyle {
+    /// Stroke rendering mode (`Solid`, `Hollow`, or `Dot`).
+    pub mode: LaserMode,
+    /// Laser RGB color packed as `0xRRGGBB`.
+    pub rgb: u32,
+    /// Constant stroke opacity (`0.0..=1.0`).
+    pub alpha: f32,
+    /// Outer stroke diameter in canvas device pixels.
+    pub diameter_px: f32,
+    /// Rim thickness in canvas device pixels for [`LaserMode::Hollow`].
+    pub hollow_rim_px: f32,
+}
+
+/// Optical parameters for rendering the live laser cursor via [`Host::draw_laser_cursor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserCursorStyle {
+    /// Cursor center `(x, y)` in canvas device pixels.
+    pub center: (f32, f32),
+    /// Active laser rendering mode (`Solid`, `Hollow`, or `Dot`).
+    pub mode: LaserMode,
+    /// Laser RGB color packed as `0xRRGGBB`.
+    pub rgb: u32,
+    /// Core radius in canvas device pixels (`diameter / 2`).
+    pub core_radius_px: f32,
+    /// Outer halo glow radius in canvas device pixels (`>= 3 * core_radius_px`).
+    pub glow_radius_px: f32,
 }
 
 /// How a highlight or the reading ruler's band lies over the pages.
@@ -304,6 +335,79 @@ pub trait Host {
         Ok(())
     }
 
+    /// Fills an antialiased circle centered at `center` (`(cx, cy)` in canvas device pixels) with
+    /// `radius` pixels in `rgb` at `alpha` opacity (`0.0..=1.0`).
+    ///
+    /// Hosts that do not override this method treat it as a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn fill_circle(
+        &mut self,
+        _center: (f32, f32),
+        _radius: f32,
+        _rgb: u32,
+        _alpha: f32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Strokes an antialiased circle outline centered at `center` (`(cx, cy)` in canvas device
+    /// pixels) with `radius` and stroke `width` pixels in `rgb` at `alpha` opacity (`0.0..=1.0`).
+    ///
+    /// Hosts that do not override this method treat it as a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn stroke_circle(
+        &mut self,
+        _center: (f32, f32),
+        _radius: f32,
+        _width: f32,
+        _rgb: u32,
+        _alpha: f32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Strokes an antialiased line segment from `from` to `to` (in canvas device pixels) with
+    /// stroke `width` pixels and round caps in `rgb` at `alpha` opacity (`0.0..=1.0`).
+    ///
+    /// Hosts that do not override this method treat it as a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn stroke_segment(
+        &mut self,
+        _from: (f32, f32),
+        _to: (f32, f32),
+        _width: f32,
+        _rgb: u32,
+        _alpha: f32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Fills an antialiased closed polygon through `points` (in canvas device pixels) in `rgb` at
+    /// `alpha` opacity (`0.0..=1.0`).
+    ///
+    /// Hosts that do not override this method treat it as a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn fill_polygon(
+        &mut self,
+        _points: &[(f32, f32)],
+        _rgb: u32,
+        _alpha: f32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Draws single-line antialiased text inside `rect` at `font_size` device pixels in `rgb` with
     /// `alpha` opacity (`0.0..=1.0`), horizontally aligned according to `align`.
     ///
@@ -481,6 +585,126 @@ pub trait Host {
     /// Clip creation failed.
     fn push_circle_clip(&mut self, _cx: f32, _cy: f32, _radius: f32) -> Result<bool, Self::Error> {
         Ok(false)
+    }
+
+    /// Draws an optical laser pointer stroke through `points` (canvas device pixels) in a single
+    /// unified pass according to `style`.
+    ///
+    /// Hosts with native GPU path-widening and geometry subtraction (such as Direct2D on Windows)
+    /// override this to render crisp hollow subtracted beams and single-pass translucent solid
+    /// strokes; other hosts fall back to existing polyline and rounded-stroke primitives.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn draw_laser_stroke(
+        &mut self,
+        points: &[(f32, f32)],
+        style: LaserStrokeStyle,
+    ) -> Result<(), Self::Error> {
+        let alpha = style.alpha.clamp(0.0, 1.0);
+        if points.is_empty()
+            || alpha <= 0.0
+            || !style.diameter_px.is_finite()
+            || style.diameter_px <= 0.0
+        {
+            return Ok(());
+        }
+        match style.mode {
+            LaserMode::Dot => {
+                if let Some(&(x, y)) = points.last()
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    self.polyline_alpha(&[(x, y, style.diameter_px)], style.rgb, alpha)?;
+                }
+            }
+            LaserMode::Solid => {
+                let ink: Vec<InkPixel> = points
+                    .iter()
+                    .copied()
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .map(|(x, y)| (x, y, style.diameter_px))
+                    .collect();
+                if !ink.is_empty() {
+                    self.polyline_alpha(&ink, style.rgb, alpha)?;
+                }
+            }
+            LaserMode::Hollow => {
+                let finite: Vec<(f32, f32)> = points
+                    .iter()
+                    .copied()
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .collect();
+                if finite.is_empty() {
+                    return Ok(());
+                }
+                let rim = style.hollow_rim_px.max(0.5);
+                if finite.len() == 1 {
+                    let (x, y) = finite[0];
+                    let r = (style.diameter_px * 0.5).max(0.5);
+                    let rect = Rect::new(x - r, y - r, 2.0 * r, 2.0 * r);
+                    self.stroke_rounded_rect(&rect, r, rim, style.rgb)?;
+                } else {
+                    let ink: Vec<InkPixel> = finite.into_iter().map(|(x, y)| (x, y, rim)).collect();
+                    self.polyline_alpha(&ink, style.rgb, alpha)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws the live optical radial-glow laser cursor described by `style`.
+    ///
+    /// Hosts with native radial gradient brushes override this for smooth quadratic optical halo
+    /// falloff; other hosts fall back to layered antialiased circle primitives.
+    ///
+    /// # Errors
+    ///
+    /// Drawing failed.
+    fn draw_laser_cursor(&mut self, style: LaserCursorStyle) -> Result<(), Self::Error> {
+        let (cx, cy) = style.center;
+        if !(cx.is_finite()
+            && cy.is_finite()
+            && style.core_radius_px.is_finite()
+            && style.core_radius_px > 0.0
+            && style.glow_radius_px.is_finite()
+            && style.glow_radius_px > 0.0)
+        {
+            return Ok(());
+        }
+        let core_r = style.core_radius_px;
+        let glow_r = style.glow_radius_px.max(core_r * 1.5);
+        match style.mode {
+            LaserMode::Hollow => {
+                let ring_w = (core_r * 0.45).max(1.25);
+                let ring_r = (core_r - ring_w * 0.5).max(0.75);
+                let mid_glow_r = core_r + (glow_r - core_r) * 0.45;
+                self.stroke_circle(
+                    style.center,
+                    mid_glow_r,
+                    (glow_r - core_r) * 0.65,
+                    style.rgb,
+                    0.18,
+                )?;
+                self.stroke_circle(style.center, ring_r, ring_w, style.rgb, 0.95)?;
+                self.stroke_circle(
+                    style.center,
+                    ring_r,
+                    (ring_w * 0.26).clamp(0.5, 1.4),
+                    0xff_ffff,
+                    0.65,
+                )?;
+            }
+            LaserMode::Solid | LaserMode::Dot => {
+                let mid_glow_r = core_r + (glow_r - core_r) * 0.45;
+                self.fill_circle(style.center, glow_r, style.rgb, 0.16)?;
+                self.fill_circle(style.center, mid_glow_r, style.rgb, 0.34)?;
+                self.fill_circle(style.center, core_r, style.rgb, 0.96)?;
+                self.fill_circle(style.center, (core_r * 0.42).max(1.0), 0xff_ffff, 0.95)?;
+            }
+        }
+        Ok(())
     }
 
     /// Pops the most recent clip mask pushed by [`Host::push_circle_clip`].

@@ -7,18 +7,21 @@
 //! The page canvas is a window of its own over the app's, so nothing of the app's can lie on it: the edge bands take
 //! room from the grid while a drag lasts instead of lying over the pages.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ecclesia_features::split::Follow;
+use ecclesia_mupdf::PagePoint;
 use nsh_base::{
-    MenuItemElement, ResizeHandleContext, ResizeHandleState, button, h_resizable, menu, menu_item,
-    menu_separator, resizable_panel, theme, v_resizable,
+    MenuItemElement, ResizeHandleContext, ResizeHandleState, button, h_resizable, input, menu,
+    menu_item, menu_separator, resizable_panel, theme, v_resizable,
 };
 use nsh_core::JsonValue;
 use nsh_core::geometry::Points;
 use nsh_core::prelude::*;
 
 use super::{Pane, PaneAction, Panes, Shared, Side};
+use crate::bookmarks::field;
 use crate::commands::{self, CommandId};
 use crate::shell::{empty_message, primary_button};
 use crate::tabs::TabState;
@@ -46,6 +49,7 @@ pub(crate) fn pane_grid(
     _dialog_open: impl Fn() -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
+    provide_context(panes);
     let dragging = move || shared.file_drag.is_on();
     let inset = move || px(if dragging() { EDGE } else { 0.0 });
     let rows = v_resizable()
@@ -87,7 +91,7 @@ fn grid_row(
         )
 }
 
-/// The cell `cell`: its pane while it has one.
+/// The cell `cell`: mounts its pane subtree only while open so closed split cells stay lazy at startup.
 fn grid_cell(
     panes: Panes,
     cell: usize,
@@ -98,7 +102,10 @@ fn grid_cell(
         .visible(move || panes.is_open(cell))
         .size(move || panes.column_size(cell))
         .min_size(px(MIN_PANE))
-        .child(pane_view(panes, panes.slots()[cell], shared, run))
+        .child(when(
+            move || panes.is_open(cell),
+            move || pane_view(panes, panes.slots()[cell], shared, run),
+        ))
 }
 
 /// What a divider shows (its line is the group's `handle_class`), and its double-click: two presses close together
@@ -594,33 +601,53 @@ fn page_canvas(
     let cell = pane.cell;
     let full_screen = shared.full_screen;
     let hidden = move || showing_home() || !panes.is_open(cell);
-    pages_view(pane, shared, hidden, move |event: &NativeEvent| {
-        match &*event.name {
-            // A file opening in a pane beside the active one leaves the keyboard where it is.
-            // Defer one tick so focus lands after the opening click's button/canvas blur settles.
-            "pages" if untracked(|| panes.active_cell()) == cell => {
-                focus_pages_deferred(pane.focus);
-            }
-            // V.8: while synced, the pane the reader moves leads the others.
-            "view" => panes.on_view(cell, &event.data),
-            // V.9: Ctrl+click or middle-click on a link shows where it goes in the other pane.
-            "openElsewhere" => {
-                if let Some(place) = super::Place::from_json(&event.data) {
-                    panes.open_elsewhere(cell, place);
+    pages_view_inner(
+        Some(panes),
+        pane,
+        shared,
+        hidden,
+        move |event: &NativeEvent| {
+            match &*event.name {
+                // A file opening in a pane beside the active one leaves the keyboard where it is.
+                // Defer one tick so focus lands after the opening click's button/canvas blur settles.
+                "pages" if untracked(|| panes.active_cell()) == cell => {
+                    if !untracked(|| pane.is_locked()) {
+                        focus_pages_deferred(pane.focus);
+                    }
                 }
+                // V.8: while synced, the pane the reader moves leads the others.
+                "view" => panes.on_view(cell, &event.data),
+                // V.9: Ctrl+click or middle-click on a link shows where it goes in the other pane.
+                "openElsewhere" => {
+                    if let Some(place) = super::Place::from_json(&event.data) {
+                        panes.open_elsewhere(cell, place);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        full_screen.on_canvas_event(event);
-    })
+            full_screen.on_canvas_event(event);
+        },
+    )
 }
 
 /// A pane's pages: the platform's page canvas (plan D5), showing the pane's shown tab's file, in the grid or in a
 /// popped-out window (V.11). It is a window of its own, drawn over the app, so it hides while `hidden` says (a dialog
-/// is open). It draws the theme's page area behind the pages itself. The view around it holds the keyboard focus for
-/// it: a Tab stop, focused when a press lands on the pages. `on_event` hears each of the canvas's events before the
-/// pane's parts do.
+/// is open) or while the active PDF requires a password unlock. It draws the theme's page area behind the pages itself.
+/// The view around it holds the keyboard focus for it: a Tab stop, focused when a press lands on the pages. `on_event`
+/// hears each of the canvas's events before the pane's parts do.
 pub(crate) fn pages_view(
+    pane: Pane,
+    shared: Shared,
+    hidden: impl Fn() -> bool + Copy + 'static,
+    on_event: impl Fn(&NativeEvent) + 'static,
+) -> impl IntoElement {
+    pages_view_inner(use_context::<Panes>(), pane, shared, hidden, on_event)
+}
+
+/// Shared implementation of [`pages_view`] accepting an optional owning [`Panes`] grid handle so
+/// unlocking a password-protected PDF clears lock state and refreshes every matching split pane.
+fn pages_view_inner(
+    panes: Option<Panes>,
     pane: Pane,
     shared: Shared,
     hidden: impl Fn() -> bool + Copy + 'static,
@@ -648,7 +675,8 @@ pub(crate) fn pages_view(
         let name = tabs.shown_name().unwrap_or_default();
         t!("document.canvas", name = name)
     };
-    let canvas = build_page_canvas(pane, reading, hidden, on_event, label);
+    let canvas_hidden = move || hidden() || pane.is_locked();
+    let canvas = build_page_canvas(pane, reading, canvas_hidden, on_event, label);
     let canvas_host = view()
         .flex_1()
         .size_full()
@@ -656,6 +684,7 @@ pub(crate) fn pages_view(
         .overflow_hidden()
         .relative()
         .child(canvas)
+        .child(redaction_preview_overlay(pane, tools))
         .child(crate::forms_overlay::forms_overlay(pane, tools, modes))
         .child(crate::annotate::callout::comment_margin_icons_overlay(
             annotate,
@@ -666,7 +695,11 @@ pub(crate) fn pages_view(
         .child(crate::url_hover::url_hover_popup_overlay(
             link_state, study.live,
         ))
-        .child(crate::present_ui::present_overlays(present, canvas_ref));
+        .child(crate::present_ui::present_overlays(present, canvas_ref))
+        .child(when(
+            move || pane.is_locked() && !hidden() && tabs.has_shown(),
+            move || locked_pdf_card(panes, pane),
+        ));
     let pages = view()
         .flex_1()
         .min_w(px(0.0))
@@ -686,6 +719,332 @@ pub(crate) fn pages_view(
         .style_when(move || hidden() || !tabs.has_shown(), |s| s.hidden())
         .child(pages)
         .child(crate::annotate::margin::margin_column(annotate))
+}
+
+/// Centered inline unlock card displayed in the page area when the active PDF requires a password.
+#[inline(never)]
+fn locked_pdf_card(panes: Option<Panes>, pane: Pane) -> impl IntoElement {
+    let password = signal(String::new());
+    let revealed = signal(false);
+    let error_msg = signal(Option::<String>::None);
+    let busy = signal(false);
+
+    // Clear sensitive input and stale errors if the pane switches directly between locked PDFs.
+    let prev_path = stored(untracked(|| pane.tabs.shown_path()));
+    effect(move || {
+        let current = pane.tabs.shown_path();
+        if prev_path.with(|prev| *prev != current) {
+            prev_path.replace(current);
+            password.set(String::new());
+            revealed.set(false);
+            error_msg.set(None);
+            busy.set(false);
+        }
+    });
+    cleanup(move || {
+        let _ = password.try_set(String::new());
+        let _ = revealed.try_set(false);
+    });
+
+    let submit = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let pw = password.get_untracked();
+        if pw.is_empty() {
+            error_msg.set(Some(t!("document.locked.empty_password")));
+            return;
+        }
+        let Some(shown_path) = untracked(|| pane.tabs.shown_path()) else {
+            return;
+        };
+        let resolved = crate::expdf::resolve_open_path(&shown_path);
+        busy.set(true);
+        error_msg.set(None);
+        let resolved_for_worker = resolved.clone();
+        spawn(async move {
+            let result = blocking(move || -> ecclesia_core::document::Result<bool> {
+                let doc = ecclesia_core::shared::registry().open(&resolved_for_worker)?;
+                doc.unlock(&pw)
+            })
+            .await;
+            let _ = busy.try_set(false);
+            match result {
+                Ok(Ok(true)) => {
+                    let _ = password.try_set(String::new());
+                    let _ = revealed.try_set(false);
+                    let _ = error_msg.try_set(None);
+                    if let Some(panes) = panes {
+                        panes.clear_locked_for_path(&resolved);
+                        for slot in panes.slots() {
+                            let matches =
+                                untracked(|| slot.tabs.shown_path()).is_some_and(|tab_path| {
+                                    super::paths_match(&tab_path, &resolved)
+                                        || super::paths_match(
+                                            &crate::expdf::resolve_open_path_cached(&tab_path),
+                                            &resolved,
+                                        )
+                                });
+                            if matches {
+                                slot.canvas.command("unlocked", JsonValue::Null);
+                            }
+                        }
+                        if pane.cell == super::POPPED {
+                            let _ = pane.locked_path.try_set(None);
+                            pane.canvas.command("unlocked", JsonValue::Null);
+                        }
+                    } else {
+                        let _ = pane.locked_path.try_set(None);
+                        pane.canvas.command("unlocked", JsonValue::Null);
+                    }
+                    pane.editing.redraw();
+                }
+                Ok(Ok(false)) => {
+                    let _ = error_msg.try_set(Some(t!("document.locked.wrong_password")));
+                }
+                Ok(Err(err)) => {
+                    let _ = error_msg.try_set(Some(err.to_string()));
+                }
+                Err(err) => {
+                    let _ = error_msg.try_set(Some(err.to_string()));
+                }
+            }
+        });
+    };
+
+    let doc_name = move || pane.tabs.shown_name().unwrap_or_default();
+
+    let password_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            view().flex_1().min_w(px(0.0)).child(field(
+                input()
+                    .value(move || password.get())
+                    .on_change(move |value: &str| {
+                        password.set(value.to_owned());
+                        if error_msg.with_untracked(Option::is_some) {
+                            error_msg.set(None);
+                        }
+                    })
+                    .on_submit(move |_: &str| submit())
+                    .placeholder(t!("document.locked.placeholder"))
+                    .label(t!("document.locked.password_label"))
+                    .masked(move || !revealed.get())
+                    .auto_focus(true)
+                    .auto_correct(false)
+                    .auto_capitalize(AutoCapitalize::None),
+            )),
+        )
+        .child(
+            button()
+                .accessibility_label(t!("document.locked.toggle_visibility"))
+                .on_press(move || revealed.update(|shown| *shown = !*shown))
+                .h(px(34.0))
+                .px_3()
+                .flex_shrink_0()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+                .items_center()
+                .justify_center()
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    text(move || {
+                        if revealed.get() {
+                            t!("document.locked.hide")
+                        } else {
+                            t!("document.locked.show")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().secondary_foreground),
+                ),
+        );
+
+    let unlock_button = button()
+        .accessibility_label(t!("document.locked.unlock"))
+        .disabled(move || busy.get())
+        .busy(move || busy.get())
+        .style_when(move || busy.get(), |s| s.opacity(0.5))
+        .on_press(submit)
+        .w_full()
+        .h(px(36.0))
+        .px_4()
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!("document.locked.unlock"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        );
+
+    let card_view = view()
+        .w_full()
+        .max_w(px(380.0))
+        .p_6()
+        .gap_4()
+        .rounded(px(12.0))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .shadow_md()
+        .child(
+            view()
+                .gap_1()
+                .child(
+                    text(move || t!("document.locked.title"))
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || t!("document.locked.hint", name = doc_name()))
+                        .text_size(px(13.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(password_row)
+        .child(when(
+            move || error_msg.with(Option::is_some),
+            move || {
+                text(move || error_msg.get().unwrap_or_default())
+                    .text_size(px(12.0))
+                    .text_color(move || theme().destructive)
+            },
+        ))
+        .child(unlock_button);
+
+    view()
+        .absolute()
+        .inset_0()
+        .bg(move || theme().background)
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(card_view)
+}
+
+/// Non-interactive on-page preview boxes for staged redaction marks before permanent application.
+fn redaction_preview_overlay(
+    pane: Pane,
+    tools: Option<crate::shell::CanvasTools>,
+) -> impl IntoElement {
+    /// Redaction preview border color (`#DC2626`).
+    const REDACT_BORDER_HEX: u32 = 0xDC_2626;
+    /// Translucent 18% red fill opacity for staged redaction previews.
+    const REDACT_FILL_ALPHA: f32 = 0.18;
+    /// Minimum projected dimension in logical DIPs before painting a preview box.
+    const MIN_BOX_EXTENT_PX: f32 = 2.0;
+
+    dynamic(move || {
+        let Some(tools) = tools else {
+            return view().into_element();
+        };
+        if pane.is_locked() {
+            return view().into_element();
+        }
+        let Some(path) = pane.tabs.shown_path() else {
+            return view().into_element();
+        };
+        let marks = tools.pro_pdf.active_redact_marks_for(&path);
+        if marks.is_empty() {
+            return view().into_element();
+        }
+        let maps = pane.annotate.page_maps_snapshot();
+        if maps.is_empty() {
+            return view().into_element();
+        }
+
+        let border_color = Hsla::from(rgb(REDACT_BORDER_HEX));
+        let mut fill_color = border_color;
+        fill_color.a = REDACT_FILL_ALPHA;
+
+        let mut layer = view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::None);
+        let mut any_visible = false;
+
+        for mark in &marks {
+            let Some(&(_, to_screen, _, _)) = maps.iter().find(|(page, ..)| *page == mark.page)
+            else {
+                continue;
+            };
+            let corners = [
+                to_screen.apply(PagePoint {
+                    x: mark.rect.x0,
+                    y: mark.rect.y0,
+                }),
+                to_screen.apply(PagePoint {
+                    x: mark.rect.x1,
+                    y: mark.rect.y0,
+                }),
+                to_screen.apply(PagePoint {
+                    x: mark.rect.x0,
+                    y: mark.rect.y1,
+                }),
+                to_screen.apply(PagePoint {
+                    x: mark.rect.x1,
+                    y: mark.rect.y1,
+                }),
+            ];
+            let Some(min_x) = corners.iter().map(|p| p.0).reduce(f32::min) else {
+                continue;
+            };
+            let Some(max_x) = corners.iter().map(|p| p.0).reduce(f32::max) else {
+                continue;
+            };
+            let Some(min_y) = corners.iter().map(|p| p.1).reduce(f32::min) else {
+                continue;
+            };
+            let Some(max_y) = corners.iter().map(|p| p.1).reduce(f32::max) else {
+                continue;
+            };
+            let w = max_x - min_x;
+            let h = max_y - min_y;
+            if !min_x.is_finite()
+                || !min_y.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || w < MIN_BOX_EXTENT_PX
+                || h < MIN_BOX_EXTENT_PX
+            {
+                continue;
+            }
+            any_visible = true;
+            layer = layer.child(
+                view()
+                    .absolute()
+                    .left(px(min_x))
+                    .top(px(min_y))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(2.0))
+                    .bg(fill_color)
+                    .border_1()
+                    .border_color(border_color)
+                    .pointer_events(PointerEvents::None),
+            );
+        }
+
+        if !any_visible {
+            return view().into_element();
+        }
+        layer.into_element()
+    })
 }
 
 /// Applies reading-aid and document-appearance props to a [`NativeView`], split out to keep
@@ -743,20 +1102,25 @@ fn apply_reading_canvas_props(
 fn apply_annotate_canvas_props(
     canvas: NativeView,
     pane: Pane,
+    live: crate::settings::Live,
     hidden: impl Fn() -> bool + Copy + 'static,
 ) -> NativeView {
     let Pane {
         annotate,
         snapshot,
-        study,
         tabs,
         ..
     } = pane;
     canvas
         .prop("annotationColors", move || annotate.colors_prop())
-        .prop("dictionaryOverlay", move || study.dictionary_overlay_prop())
         .prop("drawing", move || annotate.drawing_prop())
         .prop("pen", move || annotate.pen_prop())
+        .prop("penPointer", move || {
+            crate::settings_window::pen_pointer_prop(live)
+        })
+        .prop("laserConfig", move || {
+            crate::settings_window::laser_config_prop(live)
+        })
         .prop("eraser", move || annotate.eraser_prop())
         .prop("lasso", move || annotate.lasso_prop())
         .prop("blockSelect", move || annotate.block_select_prop())
@@ -875,11 +1239,30 @@ fn build_page_canvas(
     let canvas_ref = canvas;
     let el = native(crate::PAGE_CANVAS).element_ref(&canvas);
     let el = apply_reading_canvas_props(el, pane, reading, label);
-    let el = apply_annotate_canvas_props(el, pane, hidden);
+    let el = apply_annotate_canvas_props(el, pane, reading.live(), hidden);
     let el = apply_mode_and_present_canvas_props(el, pane, modes, tools);
     el.label(move || SharedString::from(label()))
         .on_native_event(move |event: &NativeEvent| {
             match &*event.name {
+                "passwordRequired" => {
+                    let locked = event
+                        .data
+                        .get("locked")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    if locked {
+                        let path = event
+                            .data
+                            .get("path")
+                            .and_then(JsonValue::as_str)
+                            .filter(|p| !p.is_empty())
+                            .map(PathBuf::from)
+                            .or_else(|| untracked(|| tabs.shown_path()));
+                        pane.locked_path.set(path);
+                    } else {
+                        pane.locked_path.set(None);
+                    }
+                }
                 "press" => {
                     // Blur the Find bar's TextInput immediately (hosted native items on Windows do
                     // not auto-blur TextInput), then focus `pages` both synchronously (so

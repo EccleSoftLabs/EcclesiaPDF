@@ -186,7 +186,9 @@ const ANNOTATE_TOGGLE_IDS: &[&str] = &[
 ];
 
 /// Exact ordered `test_id` inventory of the Write toolbar (`default_words(Mode::Write)`).
-/// The Favourite Pens bar (4 saved pens + Save Pen `+`) renders immediately before these items.
+/// The Atelier Studio Favourite Pens rack (Eraser, 7 default pens + 7 Customize pen badges,
+/// Laser pointer, Add pen or tool, Panning hand, Ruler, Shapes, Automatic shapes, Ink to text,
+/// and Ink to math) renders immediately before these items.
 const WRITE_TOOLBAR_IDS: &[&str] = &[
     "ink.eraser_stroke",
     "ink.eraser_area",
@@ -231,8 +233,8 @@ const WRITE_TOOLBAR_IDS: &[&str] = &[
     "edit.redo",
 ];
 
-/// Mutually exclusive pointer tools on the Write toolbar (excluding the 4 Favourite Pens, which
-/// share the same mutual-exclusion group and are discovered from the favourites bar).
+/// Mutually exclusive pointer tools on the Write toolbar (excluding the 7 Atelier Favourite Pens
+/// and the studio Laser pointer, which share the same mutual-exclusion group in `favorites_bar`).
 const WRITE_POINTER_TOOLS: &[&str] = &[
     "ink.eraser_stroke",
     "ink.eraser_area",
@@ -241,6 +243,13 @@ const WRITE_POINTER_TOOLS: &[&str] = &[
     "ink.tape",
     "ink.eyedropper",
 ];
+
+/// Non-`test_id` buttons inside `role:toolbar[Mode and tools]` on the Write toolbar:
+/// 1 (`All Tools`) + 1 (`Eraser`) + 7 default Favourite Pens + 7 (`Customize pen` chevrons)
+/// + 1 (`Laser pointer`) + 1 (`Laser pointer options` chevron) + 1 (`Add pen or tool`)
+/// + 1 (`Panning hand`) + 1 (`Ruler`) + 1 (`Shapes`) + 1 (`Automatic shapes`)
+/// + 1 (`Ink to text`) + 1 (`Ink to math`).
+const WRITE_EXTRA_NON_TESTID_BUTTONS: usize = 25;
 
 /// Mutually exclusive drawing-guide toggles on the Write toolbar.
 const WRITE_GUIDE_TOOLS: &[&str] = &["ink.ruler", "ink.protractor", "ink.compass"];
@@ -259,12 +268,12 @@ const WRITE_TOGGLE_IDS: &[&str] = &[
     "ink.eyedropper",
 ];
 
-/// Starts the headless app in a wide viewport (`2600 x 900`) so every icon on Read, Annotate,
+/// Starts the headless app in a wide viewport (`2800 x 900`) so every icon on Read, Annotate,
 /// and Write renders in view without clipping, opens `tests/corpus/zlib-manual.pdf`, and starts
 /// cleanly in Read mode.
 fn open_sample_doc() -> Headless {
     let mut config = EngineConfig::new(ecclesia_app::root());
-    config.viewport = size(px(2600.0), px(900.0));
+    config.viewport = size(px(2800.0), px(900.0));
     let mut app = Headless::start(config).expect("app starts");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
     app.on_pick_paths(vec![file]).expect("open dialog answers");
@@ -323,6 +332,13 @@ fn label_pressed(app: &Headless, label: &str) -> Option<Checked> {
         .pressed
 }
 
+fn label_selected(app: &Headless, label: &str) -> bool {
+    let sel = format!("label:{label}");
+    app.screen()
+        .selected(&sel)
+        .unwrap_or_else(|e| panic!("read selected state for `{label}` ({sel}): {e}"))
+}
+
 fn assert_tool_pressed(app: &Headless, id: &str, expected: bool, context: &str) {
     let want = if expected {
         Checked::True
@@ -351,6 +367,23 @@ fn assert_label_pressed(app: &Headless, label: &str, expected: bool, context: &s
     );
 }
 
+fn assert_label_selected(app: &Headless, label: &str, expected: bool, context: &str) {
+    let got = label_selected(app, label);
+    assert_eq!(
+        got, expected,
+        "toolbar button `{label}` expected selected={expected} ({context}), got {got}"
+    );
+}
+
+/// Snapshot of a rendered button's accessibility properties inside `role:toolbar[Mode and tools]`.
+#[derive(Debug, Clone)]
+struct ToolbarButtonInfo {
+    label: Option<String>,
+    selected: bool,
+    pressed: Option<Checked>,
+    disabled: bool,
+}
+
 /// Collects every non-hidden descendant `test_id` inside `role:toolbar[Mode and tools]` in
 /// layout tree order.
 fn rendered_toolbar_test_ids(app: &Headless) -> Vec<String> {
@@ -374,9 +407,9 @@ fn rendered_toolbar_test_ids(app: &Headless) -> Vec<String> {
     ids
 }
 
-/// Collects `(accessibility_label, pressed, disabled)` for every button inside
-/// `role:toolbar[Mode and tools]` in left-to-right tree order.
-fn collect_toolbar_buttons(app: &Headless) -> Vec<(Option<String>, Option<Checked>, bool)> {
+/// Collects accessibility metadata for every button inside `role:toolbar[Mode and tools]` in
+/// left-to-right tree order.
+fn collect_toolbar_buttons(app: &Headless) -> Vec<ToolbarButtonInfo> {
     let root = app
         .screen()
         .accessibility(Some(MODE_TOOLBAR_SELECTOR))
@@ -386,7 +419,12 @@ fn collect_toolbar_buttons(app: &Headless) -> Vec<(Option<String>, Option<Checke
     let mut stack = vec![&root];
     while let Some(node) = stack.pop() {
         if node.role == Some(AccessibilityRole::Button) {
-            out.push((node.label.clone(), node.pressed, node.disabled));
+            out.push(ToolbarButtonInfo {
+                label: node.label.clone(),
+                selected: node.selected,
+                pressed: node.pressed,
+                disabled: node.disabled,
+            });
         }
         for child in node.children.iter().rev() {
             stack.push(child);
@@ -399,6 +437,7 @@ fn collect_toolbar_buttons(app: &Headless) -> Vec<(Option<String>, Option<Checke
 /// - Exact ordered list of rendered `test_id`s matches `expected_ids` (no skipped or extra icons).
 /// - Every ID in `expected_toggles` is rendered as an enabled toggle (`pressed: Some(...)`).
 /// - Every other ID in `expected_ids` is rendered as an enabled non-toggle (`pressed: None`).
+/// - The intentional `All Tools` hub button renders enabled inside `mode_bar`.
 /// - The total number of rendered buttons inside `role:toolbar[Mode and tools]` equals
 ///   `6 (mode switcher) + extra_non_testid_buttons + expected_ids.len()`.
 fn assert_toolbar_inventory(
@@ -448,6 +487,12 @@ fn assert_toolbar_inventory(
     }
 
     let buttons = collect_toolbar_buttons(app);
+    assert!(
+        buttons
+            .iter()
+            .any(|b| b.label.as_deref() == Some("All Tools") && !b.disabled && b.pressed.is_none()),
+        "{mode} toolbar should include the enabled non-toggle `All Tools` button"
+    );
     let expected_button_count = MODE_NAMES.len() + extra_non_testid_buttons + expected_ids.len();
     assert_eq!(
         buttons.len(),
@@ -458,21 +503,23 @@ fn assert_toolbar_inventory(
     );
 }
 
-/// Discovers the 4 default Favourite Pen labels rendered at the start of the Write toolbar and
-/// verifies the Save Pen `+` button immediately after them.
+/// Discovers the 7 default Atelier Studio Favourite Pen labels rendered at the start of the Write
+/// toolbar (including the Cosmic Nebula effect pen), their 7 `"Customize pen"` sub-buttons, and
+/// all surrounding Atelier Studio controls (`Eraser`, `Laser pointer`, `Add pen or tool`,
+/// `Panning hand`, `Ruler`, `Shapes`, `Automatic shapes`, `Ink to text`, `Ink to math`).
 fn discover_favorite_pen_labels(app: &Headless) -> Vec<String> {
     let buttons = collect_toolbar_buttons(app);
     let labels: Vec<String> = buttons
         .iter()
-        .filter_map(|(label, pressed, disabled)| {
-            let label = label.as_deref()?;
-            if pressed.is_some()
+        .filter_map(|info| {
+            let label = info.label.as_deref()?;
+            if info.pressed.is_none()
                 && !MODE_NAMES.contains(&label)
-                && label.contains(", #")
+                && label.contains(", ")
                 && label.ends_with(" pt")
             {
                 assert!(
-                    !*disabled,
+                    !info.disabled,
                     "favourite pen `{label}` should be enabled on Write toolbar"
                 );
                 Some(label.to_owned())
@@ -483,8 +530,8 @@ fn discover_favorite_pen_labels(app: &Headless) -> Vec<String> {
         .collect();
     assert_eq!(
         labels.len(),
-        4,
-        "expected 4 default Favourite Pens on Write toolbar, found: {labels:?}"
+        7,
+        "expected 7 default Atelier Favourite Pens on Write toolbar, found: {labels:?}"
     );
     assert!(
         labels[0].starts_with("Fountain pen, #"),
@@ -493,32 +540,103 @@ fn discover_favorite_pen_labels(app: &Headless) -> Vec<String> {
     );
     assert!(
         labels[1].starts_with("Ballpoint pen, #"),
-        "pen 1 should be Ballpoint pen, got `{}`",
+        "pen 1 should be Sapphire Ballpoint pen, got `{}`",
         labels[1]
     );
     assert!(
-        labels[2].starts_with("Pencil, #"),
-        "pen 2 should be Pencil, got `{}`",
+        labels[2].starts_with("Ballpoint pen, #"),
+        "pen 2 should be Crimson Ballpoint pen, got `{}`",
         labels[2]
     );
     assert!(
-        labels[3].starts_with("Highlighter pen, #"),
-        "pen 3 should be Highlighter pen, got `{}`",
+        labels[3].starts_with("Ballpoint pen, Cosmic Nebula,"),
+        "pen 3 should be Cosmic Nebula effect Ballpoint pen, got `{}`",
         labels[3]
     );
+    assert!(
+        labels[4].starts_with("Highlighter pen, #"),
+        "pen 4 should be Highlighter pen, got `{}`",
+        labels[4]
+    );
+    assert!(
+        labels[5].starts_with("Brush, #"),
+        "pen 5 should be Brush, got `{}`",
+        labels[5]
+    );
+    assert!(
+        labels[6].starts_with("Pencil, #"),
+        "pen 6 should be Pencil, got `{}`",
+        labels[6]
+    );
 
-    // Save pen to favourites (`+`) is the 5th control in the favourites bar (non-toggle).
+    // Each of the 7 Atelier pen slots carries an enabled `"Customize pen"` chevron sub-button.
+    let customize_count = buttons
+        .iter()
+        .filter(|b| {
+            b.label.as_deref() == Some("Customize pen") && b.pressed.is_none() && !b.disabled
+        })
+        .count();
     assert_eq!(
-        label_pressed(app, "Save pen to favourites"),
-        None,
-        "Save pen to favourites should be a non-toggle button"
+        customize_count, 7,
+        "expected 7 enabled `Customize pen` sub-buttons on Write toolbar, found {customize_count}"
+    );
+
+    // Atelier studio toggles (`pressed: Some(..)`)
+    for studio_toggle in ["Eraser", "Panning hand", "Ruler", "Automatic shapes"] {
+        assert!(
+            label_pressed(app, studio_toggle).is_some(),
+            "Atelier studio toggle `{studio_toggle}` should report pressed=Some(..)"
+        );
+        assert!(
+            app.screen()
+                .enabled(&format!("label:{studio_toggle}"))
+                .unwrap_or_else(|e| panic!("valid `{studio_toggle}` selector: {e}")),
+            "Atelier studio toggle `{studio_toggle}` should be enabled"
+        );
+    }
+
+    // Atelier studio Laser pointer slot (uses `selected`, matching the 7 pen slots, paired with
+    // its `Laser pointer options` chevron sub-button).
+    assert!(
+        app.screen()
+            .enabled("label:Laser pointer")
+            .expect("valid `Laser pointer` selector"),
+        "Atelier studio `Laser pointer` should be enabled"
     );
     assert!(
         app.screen()
-            .enabled("label:Save pen to favourites")
-            .expect("valid Save pen selector"),
-        "Save pen to favourites should be enabled"
+            .enabled("label:Laser pointer options")
+            .expect("valid `Laser pointer options` selector"),
+        "Atelier studio `Laser pointer options` chevron should be enabled"
     );
+
+    // Atelier studio non-toggle popover triggers & action buttons (`pressed: None`)
+    for studio_button in ["Add pen or tool", "Shapes", "Ink to text", "Ink to math"] {
+        assert_eq!(
+            label_pressed(app, studio_button),
+            None,
+            "Atelier studio button `{studio_button}` should be a non-toggle button"
+        );
+        assert!(
+            app.screen()
+                .enabled(&format!("label:{studio_button}"))
+                .unwrap_or_else(|e| panic!("valid `{studio_button}` selector: {e}")),
+            "Atelier studio button `{studio_button}` should be enabled"
+        );
+    }
+
+    // Sanity-check that the collected AccessibilityNode `selected` flag agrees with `Screen::selected`.
+    for pen in &labels {
+        let node = buttons
+            .iter()
+            .find(|b| b.label.as_deref() == Some(pen.as_str()))
+            .unwrap_or_else(|| panic!("pen `{pen}` missing from collected toolbar buttons"));
+        assert_eq!(
+            node.selected,
+            label_selected(app, pen),
+            "accessibility tree `selected` disagreed with `Screen::selected` for `{pen}`"
+        );
+    }
 
     labels
 }
@@ -553,11 +671,11 @@ fn active_favorite_pen_index(app: &Headless, fav_pens: &[String]) -> Option<usiz
     let active: Vec<usize> = fav_pens
         .iter()
         .enumerate()
-        .filter_map(|(idx, pen)| (label_pressed(app, pen) == Some(Checked::True)).then_some(idx))
+        .filter_map(|(idx, pen)| label_selected(app, pen).then_some(idx))
         .collect();
     assert!(
         active.len() <= 1,
-        "at most one favourite pen may be pressed at once, got indices {active:?}"
+        "at most one favourite pen may be selected at once, got indices {active:?}"
     );
     active.into_iter().next()
 }
@@ -566,15 +684,30 @@ fn assert_only_write_pointer_active(
     app: &Headless,
     fav_pens: &[String],
     active_pen: Option<usize>,
+    active_studio_tool: Option<&str>,
     active_tool: Option<&str>,
     context: &str,
 ) {
     for (idx, pen) in fav_pens.iter().enumerate() {
-        assert_label_pressed(app, pen, active_pen == Some(idx), context);
+        assert_label_selected(app, pen, active_pen == Some(idx), context);
     }
     for &id in WRITE_POINTER_TOOLS {
         assert_tool_pressed(app, id, active_tool == Some(id), context);
     }
+    let eraser_active = matches!(
+        active_tool,
+        Some("ink.eraser_stroke" | "ink.eraser_area" | "ink.eraser_highlighter")
+    );
+    assert_label_pressed(app, "Eraser", eraser_active, context);
+    assert_label_selected(
+        app,
+        "Laser pointer",
+        active_studio_tool == Some("Laser pointer"),
+        context,
+    );
+    let any_pointer_active =
+        active_pen.is_some() || active_studio_tool.is_some() || active_tool.is_some();
+    assert_label_pressed(app, "Panning hand", !any_pointer_active, context);
 }
 
 #[test]
@@ -582,8 +715,8 @@ fn read_toolbar_every_icon_toggles_and_unselects() {
     let _guard = test_guard();
     let mut app = open_sample_doc();
 
-    // Exhaustive inventory: every single Read toolbar icon (toggles + non-toggles) is accounted for.
-    assert_toolbar_inventory(&app, "Read", READ_TOOLBAR_IDS, READ_TOGGLE_IDS, 0);
+    // Exhaustive inventory: every single Read toolbar icon (toggles + non-toggles) plus `All Tools`.
+    assert_toolbar_inventory(&app, "Read", READ_TOOLBAR_IDS, READ_TOGGLE_IDS, 1);
 
     // 1. Continuous scroll starts ON (true): 1st click -> OFF, 2nd click -> ON.
     assert_tool_pressed(
@@ -717,13 +850,13 @@ fn annotate_toolbar_every_tool_toggles_off_and_mutually_excludes() {
     let mut app = open_sample_doc();
     switch_mode(&mut app, "Annotate", "markup.highlight");
 
-    // Exhaustive inventory: all 47 Annotate toolbar icons accounted for (25 toggles + 22 non-toggles).
+    // Exhaustive inventory: all 47 Annotate toolbar icons (25 toggles + 22 non-toggles) plus `All Tools`.
     assert_toolbar_inventory(
         &app,
         "Annotate",
         ANNOTATE_TOOLBAR_IDS,
         ANNOTATE_TOGGLE_IDS,
-        0,
+        1,
     );
 
     // 1. Every single Annotate pointer tool turns pressed on 1st click and unselects on 2nd click.
@@ -807,8 +940,14 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
     let mut app = open_sample_doc();
     switch_mode(&mut app, "Write", "ink.eraser_stroke");
 
-    // Exhaustive inventory: 4 Favourite Pens + 1 Save Pen button + all 41 Write command buttons.
-    assert_toolbar_inventory(&app, "Write", WRITE_TOOLBAR_IDS, WRITE_TOGGLE_IDS, 5);
+    // Exhaustive inventory: All Tools + Atelier Studio rack (23 buttons) + all 41 Write commands.
+    assert_toolbar_inventory(
+        &app,
+        "Write",
+        WRITE_TOOLBAR_IDS,
+        WRITE_TOGGLE_IDS,
+        WRITE_EXTRA_NON_TESTID_BUTTONS,
+    );
     let fav_pens = discover_favorite_pen_labels(&app);
 
     // Entering Write mode from Read arms the chosen favourite pen (no other Write pointer tool active).
@@ -819,14 +958,24 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
         &fav_pens,
         Some(initial_pen),
         None,
+        None,
         "entering Write mode",
     );
 
-    // Clicking the already-armed Favourite Pen cleanly disarms it (zero tools active).
-    press_label(&mut app, &fav_pens[initial_pen]);
-    assert_only_write_pointer_active(&app, &fav_pens, None, None, "disarm initial favourite pen");
+    // Pressing `Panning hand` cleanly disarms the active pen (zero pointer tools active).
+    press_label(&mut app, "Panning hand");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        None,
+        None,
+        "disarm initial favourite pen via Panning hand",
+    );
 
-    // 1. Every single Favourite Pen (all 4) turns pressed on 1st click and unselects on 2nd click.
+    // 1. Every single default Favourite Pen (all 7, including Cosmic Nebula) arms cleanly on 1st
+    //    click, opens its inline Customize Pen popover on 2nd click while staying selected (closed
+    //    by Escape), and disarms cleanly via `Panning hand`.
     for (idx, pen) in fav_pens.iter().enumerate() {
         press_label(&mut app, pen);
         assert_only_write_pointer_active(
@@ -834,26 +983,94 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
             &fav_pens,
             Some(idx),
             None,
+            None,
             &format!("1st click favourite pen {idx} (`{pen}`)"),
         );
 
-        press_label(&mut app, pen);
+        if idx == 0 || idx == 3 {
+            press_label(&mut app, pen);
+            app.wait_for("label:Reset pen rack").unwrap_or_else(|e| {
+                panic!("2nd click on active pen {idx} opens Customize popover: {e}")
+            });
+            assert_only_write_pointer_active(
+                &app,
+                &fav_pens,
+                Some(idx),
+                None,
+                None,
+                &format!("Customize popover open keeps pen {idx} selected"),
+            );
+            app.press_key("escape")
+                .unwrap_or_else(|e| panic!("Escape closes Customize popover for pen {idx}: {e}"));
+            app.wait_for_gone("label:Reset pen rack", DIALOG_WAIT)
+                .unwrap_or_else(|e| panic!("Customize popover closes for pen {idx}: {e}"));
+            app.settle();
+            assert_only_write_pointer_active(
+                &app,
+                &fav_pens,
+                Some(idx),
+                None,
+                None,
+                &format!("closing Customize popover keeps pen {idx} selected"),
+            );
+        }
+
+        press_label(&mut app, "Panning hand");
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
             None,
             None,
-            &format!("2nd click favourite pen {idx} (`{pen}`)"),
+            None,
+            &format!("Panning hand disarms favourite pen {idx} (`{pen}`)"),
         );
     }
 
-    // 2. Every Write pointer tool (3 Erasers, Lasso, Tape, Eyedropper) selects on 1st click and
+    // 2. Atelier Studio Eraser and Optical Laser pointer toggles select and cleanly toggle off.
+    press_label(&mut app, "Eraser");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        None,
+        Some("ink.eraser_stroke"),
+        "1st click studio Eraser",
+    );
+    press_label(&mut app, "Eraser");
+    assert_only_write_pointer_active(&app, &fav_pens, None, None, None, "2nd click studio Eraser");
+
+    press_label(&mut app, "Laser pointer");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        Some("Laser pointer"),
+        None,
+        "1st click studio Laser pointer",
+    );
+    // 2nd click on the active Laser pointer slot opens its options popover (matching pen slots),
+    // where "Turn off" deactivates the laser cleanly.
+    press_label(&mut app, "Laser pointer");
+    app.wait_for("label:Turn off")
+        .expect("2nd click on active Laser pointer opens options popover");
+    press_label(&mut app, "Turn off");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        None,
+        None,
+        "Turn off inside Laser pointer popover",
+    );
+
+    // 3. Every Write pointer tool (3 Erasers, Lasso, Tape, Eyedropper) selects on 1st click and
     //    cleanly unselects on 2nd click WITHOUT silently re-arming any Favourite Pen.
     for &id in WRITE_POINTER_TOOLS {
         press_tool(&mut app, id);
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
+            None,
             None,
             Some(id),
             &format!("1st click Write tool `{id}`"),
@@ -865,12 +1082,14 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
             &fav_pens,
             None,
             None,
+            None,
             &format!("2nd click Write tool `{id}` (must not re-arm pen)"),
         );
     }
 
-    // 3. Full mutual-exclusion chain across ALL 4 Favourite Pens and ALL 6 Write pointer tools:
-    //    Pen 0 -> Pen 1 -> Pen 2 -> Pen 3 -> Eraser Stroke -> Eraser Area -> Eraser Highlighter
+    // 4. Full mutual-exclusion chain across ALL 7 Favourite Pens, Laser pointer, and ALL 6 Write
+    //    pointer tools:
+    //    Pen 0 .. Pen 6 -> Laser pointer -> Eraser Stroke -> Eraser Area -> Eraser Highlighter
     //    -> Lasso -> Tape -> Eyedropper -> Pen 0.
     for (idx, pen) in fav_pens.iter().enumerate() {
         press_label(&mut app, pen);
@@ -879,14 +1098,25 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
             &fav_pens,
             Some(idx),
             None,
+            None,
             &format!("chain select favourite pen {idx}"),
         );
     }
+    press_label(&mut app, "Laser pointer");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        Some("Laser pointer"),
+        None,
+        "chain select Laser pointer after pen 6",
+    );
     for &id in WRITE_POINTER_TOOLS {
         press_tool(&mut app, id);
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
+            None,
             None,
             Some(id),
             &format!("chain select Write tool `{id}`"),
@@ -899,14 +1129,22 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
         &fav_pens,
         Some(0),
         None,
+        None,
         "eyedropper -> favourite pen 0",
     );
-    // Disarm Pen 0 so zero pointer tools remain active.
-    press_label(&mut app, &fav_pens[0]);
-    assert_only_write_pointer_active(&app, &fav_pens, None, None, "disarm pen 0 after chain");
+    // Disarm Pen 0 via Panning hand so zero pointer tools remain active.
+    press_label(&mut app, "Panning hand");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        None,
+        None,
+        "disarm pen 0 via Panning hand after chain",
+    );
 
-    // 4. Drawing Guides (Ruler, Protractor, Compass): each toggles on/off and mutually excludes
-    //    the other guides.
+    // 5. Drawing Guides (Ruler, Protractor, Compass): each toggles on/off, mutually excludes
+    //    the other guides, and keeps the Atelier studio `Ruler` toggle synchronized.
     for &guide in WRITE_GUIDE_TOOLS {
         assert_tool_pressed(&app, guide, false, &format!("guide `{guide}` initial"));
         press_tool(&mut app, guide);
@@ -918,8 +1156,15 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
                 &format!("1st click guide `{guide}`"),
             );
         }
+        assert_label_pressed(
+            &app,
+            "Ruler",
+            guide == "ink.ruler",
+            &format!("studio Ruler synced with `{guide}`"),
+        );
         press_tool(&mut app, guide);
         assert_tool_pressed(&app, guide, false, &format!("2nd click guide `{guide}`"));
+        assert_label_pressed(&app, "Ruler", false, "studio Ruler off after 2nd click");
     }
     // Mutual exclusion chain across all 3 guides without clicking off in between.
     for &guide in WRITE_GUIDE_TOOLS {
@@ -932,13 +1177,36 @@ fn write_toolbar_every_tool_including_pens_and_erasers_toggles_off_and_mutually_
                 &format!("chain guide `{guide}`"),
             );
         }
+        assert_label_pressed(
+            &app,
+            "Ruler",
+            guide == "ink.ruler",
+            &format!("studio Ruler synced in chain `{guide}`"),
+        );
     }
     press_tool(&mut app, "ink.compass");
     for &guide in WRITE_GUIDE_TOOLS {
         assert_tool_pressed(&app, guide, false, "all guides off after 2nd click");
     }
+    assert_label_pressed(&app, "Ruler", false, "studio Ruler off after compass off");
 
-    // 5. Zoom writing pad (orthogonal overlay): 1st click ON, 2nd click OFF.
+    // 6. Orthogonal studio & overlay toggles: Automatic shapes and Zoom writing pad.
+    let initial_auto = label_pressed(&app, "Automatic shapes") == Some(Checked::True);
+    press_label(&mut app, "Automatic shapes");
+    assert_label_pressed(
+        &app,
+        "Automatic shapes",
+        !initial_auto,
+        "Automatic shapes 1st click",
+    );
+    press_label(&mut app, "Automatic shapes");
+    assert_label_pressed(
+        &app,
+        "Automatic shapes",
+        initial_auto,
+        "Automatic shapes 2nd click restores default",
+    );
+
     assert_tool_pressed(&app, "ink.zoom_pad", false, "zoom_pad initial");
     press_tool(&mut app, "ink.zoom_pad");
     assert_tool_pressed(&app, "ink.zoom_pad", true, "zoom_pad 1st click");
@@ -988,7 +1256,7 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
     app.settle();
     assert_only_annotate_pointer_active(&app, None, "Measure after Escape");
 
-    // Write: Favourite Pens, Erasers, Lasso, Tape, and Eyedropper all clear on Escape.
+    // Write: Favourite Pens, Laser pointer, Erasers, Lasso, Tape, and Eyedropper clear on Escape.
     switch_mode(&mut app, "Write", "ink.eraser_stroke");
     let fav_pens = discover_favorite_pen_labels(&app);
     // Initial armed pen clears on Escape.
@@ -999,6 +1267,7 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
         &fav_pens,
         Some(initial_pen),
         None,
+        None,
         "Write initial pen before Escape",
     );
     app.press_key("escape").expect("Escape clears armed pen");
@@ -1008,15 +1277,55 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
         &fav_pens,
         None,
         None,
+        None,
         "Write initial pen after Escape",
     );
 
-    // Another Favourite Pen (Pencil, index 2) clears on Escape.
-    press_label(&mut app, &fav_pens[2]);
-    assert_only_write_pointer_active(&app, &fav_pens, Some(2), None, "Write pen 2 before Escape");
-    app.press_key("escape").expect("Escape clears armed pen 2");
+    // Cosmic Nebula effect pen (index 3) and Pencil (index 6) clear cleanly on Escape.
+    for pen_idx in [3, 6] {
+        press_label(&mut app, &fav_pens[pen_idx]);
+        assert_only_write_pointer_active(
+            &app,
+            &fav_pens,
+            Some(pen_idx),
+            None,
+            None,
+            &format!("Write pen {pen_idx} before Escape"),
+        );
+        app.press_key("escape")
+            .unwrap_or_else(|e| panic!("Escape clears armed pen {pen_idx}: {e}"));
+        app.settle();
+        assert_only_write_pointer_active(
+            &app,
+            &fav_pens,
+            None,
+            None,
+            None,
+            &format!("Write pen {pen_idx} after Escape"),
+        );
+    }
+
+    // Studio Optical Laser pointer clears on Escape.
+    press_label(&mut app, "Laser pointer");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        Some("Laser pointer"),
+        None,
+        "Write Laser pointer before Escape",
+    );
+    app.press_key("escape")
+        .expect("Escape clears Write Laser pointer");
     app.settle();
-    assert_only_write_pointer_active(&app, &fav_pens, None, None, "Write pen 2 after Escape");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        None,
+        None,
+        "Write Laser pointer after Escape",
+    );
 
     // Every Write pointer tool clears on Escape with zero pen re-arm leak.
     for &id in WRITE_POINTER_TOOLS {
@@ -1024,6 +1333,7 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
+            None,
             None,
             Some(id),
             &format!("`{id}` before Escape"),
@@ -1034,6 +1344,7 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
+            None,
             None,
             None,
             &format!("`{id}` after Escape"),
@@ -1089,9 +1400,27 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
     switch_mode(&mut app, "Annotate", "markup.highlight");
     assert_only_annotate_pointer_active(&app, None, "underline leaked across Ctrl+Shift+M");
 
-    // Write pointer tools (Erasers, Lasso, Tape, Eyedropper) -> switch to Read -> back to Write
-    // => previous Write pointer tool is OFF (zero leak).
+    // Write pointer tools (Laser pointer, Erasers, Lasso, Tape, Eyedropper) -> switch to Read
+    // -> back to Write => previous Write pointer tool is OFF (zero leak).
     switch_mode(&mut app, "Write", "ink.eraser_stroke");
+    press_label(&mut app, "Laser pointer");
+    assert_only_write_pointer_active(
+        &app,
+        &fav_pens,
+        None,
+        Some("Laser pointer"),
+        None,
+        "Write Laser pointer before mode switch",
+    );
+    switch_mode(&mut app, "Read", "view.zoom_in");
+    switch_mode(&mut app, "Write", "ink.eraser_stroke");
+    assert_label_selected(
+        &app,
+        "Laser pointer",
+        false,
+        "Write Laser pointer leaked across mode switch",
+    );
+
     for &id in &[
         "ink.eraser_stroke",
         "ink.lasso",
@@ -1102,6 +1431,7 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
         assert_only_write_pointer_active(
             &app,
             &fav_pens,
+            None,
             None,
             Some(id),
             &format!("Write `{id}` before mode switch"),
@@ -1124,7 +1454,9 @@ fn escape_and_mode_switch_clear_active_pointer_tools() {
     }
 
     // Restore default chosen pen (index 0) and Read mode so process-global settings remain clean.
-    press_label(&mut app, &fav_pens[0]);
-    press_label(&mut app, &fav_pens[0]);
+    if active_favorite_pen_index(&app, &fav_pens) != Some(0) {
+        press_label(&mut app, &fav_pens[0]);
+    }
+    press_label(&mut app, "Panning hand");
     switch_mode(&mut app, "Read", "view.zoom_in");
 }

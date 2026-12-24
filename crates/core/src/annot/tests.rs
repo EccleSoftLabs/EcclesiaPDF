@@ -833,7 +833,10 @@ fn typewriter_text_keeps_its_style_through_save_and_reopen() {
     doc.save_pdf(&scratch.0).expect("save");
     let bytes = std::fs::read(&scratch.0).expect("read");
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    assert!(has(b"/IT/FreeTextTypeWriter"), "the standard PDF FreeTextTypeWriter intent");
+    assert!(
+        has(b"/IT/FreeTextTypeWriter"),
+        "the standard PDF FreeTextTypeWriter intent"
+    );
     assert!(has(b"/Cour 14 Tf"), "the font and size in /DA");
     assert!(has(b"/Q 1"), "centred");
     let reopened = Document::open_pdf(&scratch.0).expect("reopen");

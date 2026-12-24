@@ -6,12 +6,7 @@ all-features = true
 [advisories]
 # Fail on known vulnerabilities and unmaintained or yanked crates.
 yanked = "deny"
-# Unmaintained, not vulnerable, and only reachable through NSH. Remove these when an NSH update
-# drops them.
-ignore = [
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; via nsh-core" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; via nsh-core and nsh-base" },
-]
+ignore = []
 
 [licenses]
 # Licenses compatible with AGPL-3.0-only.

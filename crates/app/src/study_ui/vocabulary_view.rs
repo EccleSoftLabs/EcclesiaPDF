@@ -418,9 +418,8 @@ impl VocabUi {
                     .collect()
             });
             if cards.is_empty() {
-                self.status_note.set(
-                    "Add or install vocabulary words before exporting Anki .apkg.".to_owned(),
-                );
+                self.status_note
+                    .set("Add or install vocabulary words before exporting Anki .apkg.".to_owned());
                 return;
             }
             let count = cards.len();
@@ -581,7 +580,7 @@ fn build_header_bar(ui: VocabUi, active_tab: VocabTab, total_due: usize) -> View
         );
 
     let start_btn = pill_button(
-        "Start FSRS Review".to_owned(),
+        t!("study.vocab.start_review"),
         12.0,
         PillTone::Primary,
         move || ui.start_practice_in_deck(String::new(), VocabActivity::Flashcards),
@@ -973,8 +972,10 @@ fn build_library_tab(
                     ui.add_def.set(String::new());
                     ui.add_ctx.set(String::new());
                     ui.add_open.set(false);
-                    ui.status_note
-                        .set(format!("Added \"{}\" to vocabulary library.", w_text.trim()));
+                    ui.status_note.set(format!(
+                        "Added \"{}\" to vocabulary library.",
+                        w_text.trim()
+                    ));
                     ui.bump();
                 }
                 Err(err) => {
@@ -1200,7 +1201,12 @@ fn build_library_tab(
             .max_h(px(300.0)),
     };
 
-    let mut rail_footer = view().flex_row().flex_wrap().items_center().justify_between().gap_1();
+    let mut rail_footer = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_1();
     if can_undo {
         rail_footer = rail_footer.child(pill_button(
             "Undo Delete".to_owned(),
@@ -1218,7 +1224,7 @@ fn build_library_tab(
         ));
     }
     rail_footer = rail_footer.child(pill_button(
-        "Import Enhanced JSON".to_owned(),
+        t!("study.vocab.import_word_list"),
         10.5,
         PillTone::Outline,
         move || ui.import_enhanced_dialog(),
@@ -1276,7 +1282,7 @@ fn build_library_tab(
                         move || ui.add_open.set(true),
                     ))
                     .child(pill_button(
-                        "Import Enhanced JSON".to_owned(),
+                        t!("study.vocab.import_word_list"),
                         12.0,
                         PillTone::Outline,
                         move || ui.import_enhanced_dialog(),
@@ -1285,24 +1291,17 @@ fn build_library_tab(
     };
 
     let right_scroll = match host {
-        VocabularyHost::StandaloneWindow => view()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .child(
-                crate::scroll_bar::popup_scroll(inspector_content)
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0)),
-            ),
-        VocabularyHost::ModalFallback => view()
-            .flex_1()
-            .min_w(px(0.0))
-            .child(
-                crate::scroll_bar::popup_scroll(inspector_content)
-                    .w_full()
-                    .max_h(px(460.0)),
-            ),
+        VocabularyHost::StandaloneWindow => view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
+            crate::scroll_bar::popup_scroll(inspector_content)
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0)),
+        ),
+        VocabularyHost::ModalFallback => view().flex_1().min_w(px(0.0)).child(
+            crate::scroll_bar::popup_scroll(inspector_content)
+                .w_full()
+                .max_h(px(460.0)),
+        ),
     };
 
     let mut layout = view()
@@ -1334,16 +1333,11 @@ fn build_inspector_pane(
     let cur_fam = resolved_familiarity(ui.state, word);
 
     // 1. Hero Card
-    let mut title_row = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            styled_text(word.word.clone(), typo, typo.headword_size())
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().popover_foreground),
-        );
+    let mut title_row = view().flex_row().flex_wrap().items_center().gap_2().child(
+        styled_text(word.word.clone(), typo, typo.headword_size())
+            .font_weight(FontWeight::BOLD)
+            .text_color(move || theme().popover_foreground),
+    );
     if !word.rich.hyphenation.is_empty() {
         title_row = title_row.child(
             text(word.rich.hyphenation.clone())
@@ -1536,12 +1530,17 @@ fn build_inspector_pane(
 
     // 1-5 Mastery Sync Bar
     let mastery_bar = (1_u8..=5).fold(
-        view().flex_row().flex_wrap().items_center().gap(px(5.0)).child(
-            text("PDF Mastery Sync:")
-                .text_size(px(11.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().muted_foreground),
-        ),
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text("PDF Mastery Sync:")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || theme().muted_foreground),
+            ),
         |row, lvl| {
             let lbl = mastery_label(lvl);
             let tone = semantic_tone(PillTone::Mastery(lvl, cur_fam == lvl), color_coding);
@@ -1598,7 +1597,11 @@ fn build_inspector_pane(
         )
         .child(mastery_bar);
 
-    let mut col = view().w_full().min_w(px(0.0)).gap(px(10.0)).child(hero_card);
+    let mut col = view()
+        .w_full()
+        .min_w(px(0.0))
+        .gap(px(10.0))
+        .child(hero_card);
 
     // 2. Memory Mnemonic (amber card)
     if !word.rich.mnemonic.is_empty() {
@@ -1618,16 +1621,11 @@ fn build_inspector_pane(
                 } else {
                     theme().background
                 })
-                .child(
-                    view()
-                        .w(px(4.0))
-                        .flex_shrink(0.0)
-                        .bg(if color_coding {
-                            adaptive(0xD97706, 0xF59E0B)
-                        } else {
-                            theme().primary
-                        }),
-                )
+                .child(view().w(px(4.0)).flex_shrink(0.0).bg(if color_coding {
+                    adaptive(0xD97706, 0xF59E0B)
+                } else {
+                    theme().primary
+                }))
                 .child(
                     view()
                         .flex_1()
@@ -1654,19 +1652,21 @@ fn build_inspector_pane(
 
     // 3. Everyday -> GRE Word Upgrade (violet card)
     if !word.rich.triggers.is_empty() {
-        let triggers_list = word.rich.triggers.iter().take(4).fold(
-            view().gap(px(4.0)),
-            |tcol, trig| {
-                tcol.child(
-                    text(format!(
-                        "Replace \"{}\" -> {} (+{:.2} lexical precision)",
-                        trig.everyday, word.word, trig.gap
-                    ))
-                    .text_size(px(typo.meta_size()))
-                    .text_color(move || theme().foreground),
-                )
-            },
-        );
+        let triggers_list =
+            word.rich
+                .triggers
+                .iter()
+                .take(4)
+                .fold(view().gap(px(4.0)), |tcol, trig| {
+                    tcol.child(
+                        text(format!(
+                            "Replace \"{}\" -> {} (+{:.2} lexical precision)",
+                            trig.everyday, word.word, trig.gap
+                        ))
+                        .text_size(px(typo.meta_size()))
+                        .text_color(move || theme().foreground),
+                    )
+                });
         col = col.child(
             view()
                 .p(px(11.0))
@@ -1712,10 +1712,13 @@ fn build_inspector_pane(
         );
     if !word.rich.etymology.is_empty() {
         def_header = def_header.child(
-            text(format!("Origin: {}", truncate_chars(&word.rich.etymology, 96)))
-                .text_size(px(11.0))
-                .italic()
-                .text_color(move || theme().muted_foreground),
+            text(format!(
+                "Origin: {}",
+                truncate_chars(&word.rich.etymology, 96)
+            ))
+            .text_size(px(11.0))
+            .italic()
+            .text_color(move || theme().muted_foreground),
         );
     }
 
@@ -1754,16 +1757,21 @@ fn build_inspector_pane(
 
     if !word.rich.synonyms.is_empty() {
         let syn_row = word.rich.synonyms.iter().take(12).fold(
-            view().flex_row().flex_wrap().items_center().gap(px(5.0)).child(
-                text("Synonyms:")
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if color_coding {
-                        adaptive(0x047857, 0x34D399)
-                    } else {
-                        theme().primary
-                    }),
-            ),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text("Synonyms:")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if color_coding {
+                            adaptive(0x047857, 0x34D399)
+                        } else {
+                            theme().primary
+                        }),
+                ),
             |row, syn| {
                 let jump = syn.clone();
                 row.child(pill_button(
@@ -1783,16 +1791,21 @@ fn build_inspector_pane(
 
     if !word.rich.antonyms.is_empty() {
         let ant_row = word.rich.antonyms.iter().take(10).fold(
-            view().flex_row().flex_wrap().items_center().gap(px(5.0)).child(
-                text("Antonyms:")
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if color_coding {
-                        adaptive(0xBE123C, 0xFDA4AF)
-                    } else {
-                        theme().destructive
-                    }),
-            ),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text("Antonyms:")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if color_coding {
+                            adaptive(0xBE123C, 0xFDA4AF)
+                        } else {
+                            theme().destructive
+                        }),
+                ),
             |row, ant| {
                 let jump = ant.clone();
                 row.child(pill_button(
@@ -1812,16 +1825,21 @@ fn build_inspector_pane(
 
     if !word.rich.word_family.is_empty() {
         let fam_row = word.rich.word_family.iter().take(10).fold(
-            view().flex_row().flex_wrap().items_center().gap(px(5.0)).child(
-                text("Word Family:")
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if color_coding {
-                        adaptive(0x4338CA, 0xA5B4FC)
-                    } else {
-                        theme().muted_foreground
-                    }),
-            ),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text("Word Family:")
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if color_coding {
+                            adaptive(0x4338CA, 0xA5B4FC)
+                        } else {
+                            theme().muted_foreground
+                        }),
+                ),
             |row, derived| {
                 let jump = derived.clone();
                 row.child(pill_button(
@@ -1859,7 +1877,11 @@ fn build_inspector_pane(
         let src_label = if word.source_path.is_empty() {
             "Reading Context".to_owned()
         } else if word.page > 0 {
-            format!("{} | Page {}", file_name_label(&word.source_path), word.page)
+            format!(
+                "{} | Page {}",
+                file_name_label(&word.source_path),
+                word.page
+            )
         } else {
             file_name_label(&word.source_path)
         };
@@ -1896,9 +1918,13 @@ fn build_inspector_pane(
             );
         if !word.context.is_empty() {
             ctx_box = ctx_box.child(
-                styled_text(format!("\"{}\"", word.context.trim()), typo, typo.meta_size())
-                    .italic()
-                    .text_color(move || theme().muted_foreground),
+                styled_text(
+                    format!("\"{}\"", word.context.trim()),
+                    typo,
+                    typo.meta_size(),
+                )
+                .italic()
+                .text_color(move || theme().muted_foreground),
             );
         }
         col = col.child(ctx_box);
@@ -1917,10 +1943,9 @@ fn build_inspector_pane(
         "New".to_owned()
     };
     let difficulty_lbl = if word.srs.difficulty > 0.0 {
-        let elapsed_days = word
-            .srs
-            .last_review
-            .map_or(0.0, |prev| ((now - prev).max(0) as f64) / (SECONDS_PER_DAY as f64));
+        let elapsed_days = word.srs.last_review.map_or(0.0, |prev| {
+            ((now - prev).max(0) as f64) / (SECONDS_PER_DAY as f64)
+        });
         let ret = (FsrsScheduler::retrievability(elapsed_days, word.srs.stability) * 100.0).round();
         format!("{:.1}/10 ({:.0}% R)", word.srs.difficulty, ret)
     } else {
@@ -2034,10 +2059,13 @@ fn build_practice_tab(
         .items_center()
         .gap(px(6.0))
         .child(
-            text(format!("Session: {done_count} reviewed | {} in queue", queue.len()))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
+            text(format!(
+                "Session: {done_count} reviewed | {} in queue",
+                queue.len()
+            ))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground),
         )
         .child(pill_button(
             if ahead {
@@ -2103,23 +2131,13 @@ fn build_practice_tab(
         .child(controls);
 
     let stage = match (act, current_word) {
-        (VocabActivity::MatchPairs, _) => {
-            build_match_pairs_stage(ui, &deck_id, typo, color_coding)
-        }
+        (VocabActivity::MatchPairs, _) => build_match_pairs_stage(ui, &deck_id, typo, color_coding),
         (_, None) => build_practice_empty_stage(ui, &deck_id, color_coding),
-        (VocabActivity::Flashcards, Some(current)) => build_flashcard_stage(
-            ui,
-            &current,
-            &decks,
-            used_fallback,
-            typo,
-            color_coding,
-            now,
-        ),
+        (VocabActivity::Flashcards, Some(current)) => {
+            build_flashcard_stage(ui, &current, &decks, used_fallback, typo, color_coding, now)
+        }
         (
-            VocabActivity::MeaningChoice
-            | VocabActivity::WordChoice
-            | VocabActivity::ActiveUpgrade,
+            VocabActivity::MeaningChoice | VocabActivity::WordChoice | VocabActivity::ActiveUpgrade,
             Some(current),
         ) => build_choice_stage(ui, act, &current, used_fallback, typo, color_coding),
         (VocabActivity::Spelling | VocabActivity::WordScramble, Some(current)) => {
@@ -2127,7 +2145,12 @@ fn build_practice_tab(
         }
     };
 
-    let content = view().w_full().min_w(px(0.0)).gap_3().child(top_bar).child(stage);
+    let content = view()
+        .w_full()
+        .min_w(px(0.0))
+        .gap_3()
+        .child(top_bar)
+        .child(stage);
     match host {
         VocabularyHost::StandaloneWindow => view()
             .flex_1()
@@ -2140,10 +2163,11 @@ fn build_practice_tab(
                     .w_full()
                     .min_h(px(0.0)),
             ),
-        VocabularyHost::ModalFallback => view()
-            .w_full()
-            .min_w(px(0.0))
-            .child(crate::scroll_bar::popup_scroll(content).w_full().max_h(px(470.0))),
+        VocabularyHost::ModalFallback => view().w_full().min_w(px(0.0)).child(
+            crate::scroll_bar::popup_scroll(content)
+                .w_full()
+                .max_h(px(470.0)),
+        ),
     }
 }
 
@@ -2334,15 +2358,15 @@ fn build_flashcard_stage(
                 )),
         );
 
-    let mut prompt_block = view()
-        .items_center()
-        .py(px(12.0))
-        .gap_2()
-        .child(
-            styled_text(word.word.clone(), typo, (typo.headword_size() + 4.0).min(36.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().popover_foreground),
-        );
+    let mut prompt_block = view().items_center().py(px(12.0)).gap_2().child(
+        styled_text(
+            word.word.clone(),
+            typo,
+            (typo.headword_size() + 4.0).min(36.0),
+        )
+        .font_weight(FontWeight::BOLD)
+        .text_color(move || theme().popover_foreground),
+    );
 
     if !word.rich.part_of_speech.is_empty() {
         prompt_block = prompt_block.child(
@@ -2398,7 +2422,10 @@ fn build_flashcard_stage(
         } else if let Some(syn) = word.rich.synonyms.first() {
             format!("Synonym hint: {syn}")
         } else if !word.context.is_empty() {
-            format!("Context: {}", mask_word_in_sentence(&word.context, &word.word))
+            format!(
+                "Context: {}",
+                mask_word_in_sentence(&word.context, &word.word)
+            )
         } else {
             "No mnemonic stored for this word.".to_owned()
         };
@@ -2440,20 +2467,18 @@ fn build_flashcard_stage(
         .child(prompt_block);
 
     if !revealed {
-        stage = stage.child(
-            view().flex_row().justify_center().child(pill_button(
-                "Reveal Answer".to_owned(),
-                13.0,
-                PillTone::Primary,
-                move || {
-                    ui.pin_practice_word(&pin_reveal, used_fallback);
-                    if auto_speak {
-                        ui.state.speak_vocabulary_word(&speak_on_reveal, false);
-                    }
-                    ui.card_revealed.set(true);
-                },
-            )),
-        );
+        stage = stage.child(view().flex_row().justify_center().child(pill_button(
+            "Reveal Answer".to_owned(),
+            13.0,
+            PillTone::Primary,
+            move || {
+                ui.pin_practice_word(&pin_reveal, used_fallback);
+                if auto_speak {
+                    ui.state.speak_vocabulary_word(&speak_on_reveal, false);
+                }
+                ui.card_revealed.set(true);
+            },
+        )));
     } else {
         let mut answer_box = view()
             .p(px(14.0))
@@ -2554,11 +2579,7 @@ fn build_flashcard_stage(
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(fg_col),
                                 )
-                                .child(
-                                    text(ivl)
-                                        .text_size(px(11.0))
-                                        .text_color(fg_col),
-                                ),
+                                .child(text(ivl).text_size(px(11.0)).text_color(fg_col)),
                         ),
                 )
             },
@@ -2627,11 +2648,13 @@ fn build_choice_stage(
             text(kicker)
                 .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(if activity == VocabActivity::ActiveUpgrade && color_coding {
-                    adaptive(0x7E22CE, 0xD8B4FE)
-                } else {
-                    theme().muted_foreground
-                }),
+                .text_color(
+                    if activity == VocabActivity::ActiveUpgrade && color_coding {
+                        adaptive(0x7E22CE, 0xD8B4FE)
+                    } else {
+                        theme().muted_foreground
+                    },
+                ),
         );
     if activity == VocabActivity::MeaningChoice || picked.is_some() {
         header = header.child(pill_button(
@@ -2742,98 +2765,110 @@ fn build_choice_stage(
     }
 
     let letters = ['A', 'B', 'C', 'D'];
-    let choices_col = question.choices.iter().enumerate().fold(
-        view().gap(px(7.0)),
-        |col, (idx, choice_text)| {
-            let letter = letters.get(idx).copied().unwrap_or('?');
-            let is_correct = correct_idx == Some(idx);
-            let is_picked = picked == Some(idx);
-            let answered = picked.is_some();
+    let choices_col =
+        question
+            .choices
+            .iter()
+            .enumerate()
+            .fold(view().gap(px(7.0)), |col, (idx, choice_text)| {
+                let letter = letters.get(idx).copied().unwrap_or('?');
+                let is_correct = correct_idx == Some(idx);
+                let is_picked = picked == Some(idx);
+                let answered = picked.is_some();
 
-            let (bg_col, border_col, fg_col, suffix) = if answered && is_correct {
-                if color_coding {
-                    (
-                        adaptive(0xECFDF5, 0x064E3B),
-                        adaptive(0x10B981, 0x34D399),
-                        adaptive(0x047857, 0xA7F3D0),
-                        "Correct",
-                    )
+                let (bg_col, border_col, fg_col, suffix) = if answered && is_correct {
+                    if color_coding {
+                        (
+                            adaptive(0xECFDF5, 0x064E3B),
+                            adaptive(0x10B981, 0x34D399),
+                            adaptive(0x047857, 0xA7F3D0),
+                            "Correct",
+                        )
+                    } else {
+                        (
+                            theme().accent,
+                            theme().primary,
+                            theme().accent_foreground,
+                            "Correct",
+                        )
+                    }
+                } else if answered && is_picked && !is_correct {
+                    if color_coding {
+                        (
+                            adaptive(0xFFF1F2, 0x4C0519),
+                            adaptive(0xF43F5E, 0xFB7185),
+                            adaptive(0xBE123C, 0xFECDD3),
+                            "Incorrect",
+                        )
+                    } else {
+                        (
+                            theme().background,
+                            theme().border,
+                            theme().muted_foreground,
+                            "Incorrect",
+                        )
+                    }
                 } else {
-                    (theme().accent, theme().primary, theme().accent_foreground, "Correct")
-                }
-            } else if answered && is_picked && !is_correct {
-                if color_coding {
-                    (
-                        adaptive(0xFFF1F2, 0x4C0519),
-                        adaptive(0xF43F5E, 0xFB7185),
-                        adaptive(0xBE123C, 0xFECDD3),
-                        "Incorrect",
-                    )
-                } else {
-                    (theme().background, theme().border, theme().muted_foreground, "Incorrect")
-                }
-            } else {
-                (theme().background, theme().border, theme().foreground, "")
-            };
+                    (theme().background, theme().border, theme().foreground, "")
+                };
 
-            let w_id = word.id.clone();
-            let w_txt = word.word.clone();
+                let w_id = word.id.clone();
+                let w_txt = word.word.clone();
 
-            col.child(
-                button()
-                    .on_press(move || {
-                        if untracked(|| ui.selected_choice.get()).is_some() {
-                            return;
-                        }
-                        ui.pin_practice_word(&w_id, used_fallback);
-                        ui.selected_choice.set(Some(idx));
-                        if auto_speak {
-                            ui.state.speak_vocabulary_word(&w_txt, false);
-                        }
-                        let rating = if is_correct {
-                            Rating::Good
-                        } else {
-                            Rating::Again
-                        };
-                        ui.record_review(&w_id, &w_txt, rating, now_secs());
-                    })
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(border_col)
-                    .bg(bg_col)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                text(format!("({letter})  {choice_text}"))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_size(px(typo.font_size))
-                                    .font_weight(if answered && is_correct {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(fg_col),
-                            )
-                            .child(
-                                text(suffix)
-                                    .flex_shrink(0.0)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg_col),
-                            ),
-                    ),
-            )
-        },
-    );
+                col.child(
+                    button()
+                        .on_press(move || {
+                            if untracked(|| ui.selected_choice.get()).is_some() {
+                                return;
+                            }
+                            ui.pin_practice_word(&w_id, used_fallback);
+                            ui.selected_choice.set(Some(idx));
+                            if auto_speak {
+                                ui.state.speak_vocabulary_word(&w_txt, false);
+                            }
+                            let rating = if is_correct {
+                                Rating::Good
+                            } else {
+                                Rating::Again
+                            };
+                            ui.record_review(&w_id, &w_txt, rating, now_secs());
+                        })
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(bg_col)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .w_full()
+                                .child(
+                                    text(format!("({letter})  {choice_text}"))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(typo.font_size))
+                                        .font_weight(if answered && is_correct {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(fg_col),
+                                )
+                                .child(
+                                    text(suffix)
+                                        .flex_shrink(0.0)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(fg_col),
+                                ),
+                        ),
+                )
+            });
 
     stage = stage.child(choices_col);
 
@@ -2882,14 +2917,15 @@ fn build_choice_stage(
             );
         }
         fb = fb.child(
-            view().flex_row().justify_end().child(
-                view().flex_shrink(0.0).child(pill_button(
+            view()
+                .flex_row()
+                .justify_end()
+                .child(view().flex_shrink(0.0).child(pill_button(
                     "Next Question".to_owned(),
                     12.0,
                     PillTone::Primary,
                     move || ui.advance_practice_card(used_fallback),
-                )),
-            ),
+                ))),
         );
         stage = stage.child(fb);
     }
@@ -3010,41 +3046,41 @@ fn build_typed_stage(
             .prompt
             .split_once("\n\n")
             .unwrap_or((question.prompt.as_str(), word.definition.as_str()));
-        let tiles = scrambled.chars().fold(
-            view().flex_row().flex_wrap().gap(px(6.0)),
-            |row, ch| {
-                row.child(
-                    view()
-                        .min_w(px(30.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(if color_coding {
-                            adaptive(0xC7D2FE, 0x6366F1)
-                        } else {
-                            theme().border
-                        })
-                        .bg(if color_coding {
-                            adaptive(0xEEF2FF, 0x1E1B4B)
-                        } else {
-                            theme().background
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text(ch.to_uppercase().to_string())
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if color_coding {
-                                    adaptive(0x4338CA, 0xC7D2FE)
-                                } else {
-                                    theme().foreground
-                                }),
-                        ),
-                )
-            },
-        );
+        let tiles =
+            scrambled
+                .chars()
+                .fold(view().flex_row().flex_wrap().gap(px(6.0)), |row, ch| {
+                    row.child(
+                        view()
+                            .min_w(px(30.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(if color_coding {
+                                adaptive(0xC7D2FE, 0x6366F1)
+                            } else {
+                                theme().border
+                            })
+                            .bg(if color_coding {
+                                adaptive(0xEEF2FF, 0x1E1B4B)
+                            } else {
+                                theme().background
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(ch.to_uppercase().to_string())
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if color_coding {
+                                        adaptive(0x4338CA, 0xC7D2FE)
+                                    } else {
+                                        theme().foreground
+                                    }),
+                            ),
+                    )
+                });
         stage = stage.child(tiles).child(
             styled_text(def_part.to_owned(), typo, typo.font_size)
                 .text_color(move || theme().foreground),
@@ -3076,14 +3112,16 @@ fn build_typed_stage(
                     theme().accent
                 })
                 .child(
-                    text(format!("Starts with '{first_ch}' ({char_count} letters){respell}"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if color_coding {
-                            adaptive(0x0369A1, 0x7DD3FC)
-                        } else {
-                            theme().accent_foreground
-                        }),
+                    text(format!(
+                        "Starts with '{first_ch}' ({char_count} letters){respell}"
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if color_coding {
+                        adaptive(0x0369A1, 0x7DD3FC)
+                    } else {
+                        theme().accent_foreground
+                    }),
                 ),
         );
     }
@@ -3283,8 +3321,7 @@ fn build_match_pairs_stage(
         |col, (idx, pair)| {
             let matched = done.contains(&idx);
             let selected = sel_left == Some(idx);
-            let (bg_col, border_col, fg_col) =
-                match_tile_palette(matched, selected, color_coding);
+            let (bg_col, border_col, fg_col) = match_tile_palette(matched, selected, color_coding);
             let pairs_c = pairs_for_left.clone();
 
             col.child(
@@ -3339,8 +3376,7 @@ fn build_match_pairs_stage(
             };
             let matched = done.contains(&def_idx);
             let selected = sel_right == Some(def_idx);
-            let (bg_col, border_col, fg_col) =
-                match_tile_palette(matched, selected, color_coding);
+            let (bg_col, border_col, fg_col) = match_tile_palette(matched, selected, color_coding);
             let pairs_c = pairs_for_right.clone();
 
             col.child(
@@ -3629,12 +3665,14 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
 
     // 11 Built-in Study Deck Cards
     let decks_grid = summaries.into_iter().fold(
-        view().w_full().min_w(px(0.0)).flex_row().flex_wrap().gap(px(10.0)),
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(10.0)),
         |grid, summary| {
-            let stats = ui
-                .state
-                .vocabulary
-                .with(|v| v.deck_stats(summary.id, now));
+            let stats = ui.state.vocabulary.with(|v| v.deck_stats(summary.id, now));
             let denom = summary.word_count.max(stats.total).max(1) as f32;
             let mastered_frac = (stats.mastered as f32 / denom).clamp(0.0, 1.0);
             let learning_frac =
@@ -3745,7 +3783,9 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
                         "Install All".to_owned(),
                         10.5,
                         PillTone::Outline,
-                        move || ui.install_study_deck_batch(id_all, name_all, InstallBatchMode::All),
+                        move || {
+                            ui.install_study_deck_batch(id_all, name_all, InstallBatchMode::All)
+                        },
                     ));
             }
 
@@ -3755,10 +3795,7 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
                     stats.mastered, stats.learning, stats.new_count, stats.due
                 )
             } else if summary.available {
-                format!(
-                    "Ready offline | {} upgrade triggers",
-                    summary.trigger_count
-                )
+                format!("Ready offline | {} upgrade triggers", summary.trigger_count)
             } else {
                 summary.description.to_owned()
             };
@@ -3818,7 +3855,12 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
 
     if !custom_decks.is_empty() {
         let custom_grid = custom_decks.into_iter().fold(
-            view().w_full().min_w(px(0.0)).flex_row().flex_wrap().gap(px(10.0)),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0)),
             |grid, (deck, stats)| {
                 let id_prac = deck.id.clone();
                 let id_lib = deck.id.clone();
@@ -3887,8 +3929,9 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
                                     move || {
                                         if ui.state.vocabulary.with(|v| v.remove_deck(&id_del)) {
                                             ui.state.persist_vocabulary();
-                                            ui.status_note
-                                                .set(format!("Deleted custom deck \"{name_del}\"."));
+                                            ui.status_note.set(format!(
+                                                "Deleted custom deck \"{name_del}\"."
+                                            ));
                                             ui.bump();
                                         }
                                     },
@@ -3919,10 +3962,11 @@ fn build_decks_tab(ui: VocabUi, host: VocabularyHost, color_coding: bool, now: i
                     .w_full()
                     .min_h(px(0.0)),
             ),
-        VocabularyHost::ModalFallback => view()
-            .w_full()
-            .min_w(px(0.0))
-            .child(crate::scroll_bar::popup_scroll(content).w_full().max_h(px(470.0))),
+        VocabularyHost::ModalFallback => view().w_full().min_w(px(0.0)).child(
+            crate::scroll_bar::popup_scroll(content)
+                .w_full()
+                .max_h(px(470.0)),
+        ),
     }
 }
 
@@ -3985,11 +4029,7 @@ fn cached_question(
 }
 
 /// Retrieves or generates and caches a [`MatchPairsBoard`] for `(deck_id, nonce)`.
-fn cached_match_board(
-    ui: VocabUi,
-    deck_id: &str,
-    nonce: u64,
-) -> Result<MatchPairsBoard, String> {
+fn cached_match_board(ui: VocabUi, deck_id: &str, nonce: u64) -> Result<MatchPairsBoard, String> {
     if let Some(cached) = ui.match_board.with(|slot| {
         slot.as_ref().and_then(|(c_deck, c_nonce, board)| {
             (c_deck == deck_id && *c_nonce == nonce).then(|| board.clone())
@@ -4198,30 +4238,15 @@ fn mastery_palette(level: u8, active: bool) -> (AdaptiveColor, AdaptiveColor, Ad
 fn pos_badge_colors(pos: &str) -> (AdaptiveColor, AdaptiveColor) {
     let low = pos.trim().to_ascii_lowercase();
     if low.starts_with("noun") || low == "n" || low == "n." {
-        (
-            adaptive(0xDBEAFE, 0x1E3A8A),
-            adaptive(0x1D4ED8, 0xBFDBFE),
-        )
+        (adaptive(0xDBEAFE, 0x1E3A8A), adaptive(0x1D4ED8, 0xBFDBFE))
     } else if low.starts_with("verb") || low == "v" || low == "v." {
-        (
-            adaptive(0xF3E8FF, 0x4C1D95),
-            adaptive(0x7E22CE, 0xDDD6FE),
-        )
+        (adaptive(0xF3E8FF, 0x4C1D95), adaptive(0x7E22CE, 0xDDD6FE))
     } else if low.starts_with("adj") {
-        (
-            adaptive(0xFEF3C7, 0x78350F),
-            adaptive(0xB45309, 0xFDE68A),
-        )
+        (adaptive(0xFEF3C7, 0x78350F), adaptive(0xB45309, 0xFDE68A))
     } else if low.starts_with("adv") {
-        (
-            adaptive(0xCCFBF1, 0x134E4A),
-            adaptive(0x0F766E, 0x99F6E4),
-        )
+        (adaptive(0xCCFBF1, 0x134E4A), adaptive(0x0F766E, 0x99F6E4))
     } else {
-        (
-            adaptive(0xF1F5F9, 0x1E293B),
-            adaptive(0x475569, 0xCBD5E1),
-        )
+        (adaptive(0xF1F5F9, 0x1E293B), adaptive(0x475569, 0xCBD5E1))
     }
 }
 
@@ -4480,7 +4505,8 @@ fn mask_word_in_sentence(sentence: &str, word: &str) -> String {
 /// Reads a vocabulary JSON/GZ import file up to `MAX_VOCAB_BYTES`, rejecting oversized files
 /// before allocating unbounded memory.
 fn read_bounded_vocab_file(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    let file =
+        File::open(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
     let mut bytes = Vec::new();
     let max_bytes = u64::try_from(MAX_VOCAB_BYTES).unwrap_or(64 * 1024 * 1024);
     file.take(max_bytes.saturating_add(1))
@@ -4535,7 +4561,10 @@ fn deck_display_name(decks: &[VocabularyDeck], deck_id: &str) -> String {
 fn vocab_word_to_flashcard(word: &VocabularyWord, now: i64) -> Flashcard {
     let mut back_parts = Vec::new();
     if !word.rich.part_of_speech.is_empty() {
-        back_parts.push(format!("({}) {}", word.rich.part_of_speech, word.definition));
+        back_parts.push(format!(
+            "({}) {}",
+            word.rich.part_of_speech, word.definition
+        ));
     } else {
         back_parts.push(word.definition.clone());
     }
@@ -4608,9 +4637,15 @@ mod tests {
     fn relative_due_and_masking_behave_cleanly() {
         let now = 1_700_000_000;
         assert_eq!(format_due_relative(now, now), "Due now");
-        assert_eq!(format_due_relative(now - 2 * SECONDS_PER_DAY, now), "Overdue 2d");
+        assert_eq!(
+            format_due_relative(now - 2 * SECONDS_PER_DAY, now),
+            "Overdue 2d"
+        );
         assert_eq!(format_due_relative(now + SECONDS_PER_DAY, now), "Tomorrow");
-        assert_eq!(format_due_relative(now + 5 * SECONDS_PER_DAY, now), "In 5 days");
+        assert_eq!(
+            format_due_relative(now + 5 * SECONDS_PER_DAY, now),
+            "In 5 days"
+        );
         assert!(format_due_relative(i64::MIN, 0).starts_with("Overdue "));
         assert!(format_due_relative(i64::MAX, 0).starts_with("In "));
 
@@ -4632,7 +4667,10 @@ mod tests {
         );
         assert_eq!(truncate_chars("short", 10), "short");
         assert_eq!(truncate_chars("abcdefghijkl", 8), "abcde...");
-        assert_eq!(file_name_label(r"C:\docs\Linear_Stability.pdf"), "Linear_Stability.pdf");
+        assert_eq!(
+            file_name_label(r"C:\docs\Linear_Stability.pdf"),
+            "Linear_Stability.pdf"
+        );
     }
 
     #[test]
@@ -4661,8 +4699,14 @@ mod tests {
         };
         let card = vocab_word_to_flashcard(&word, 2_000);
         assert_eq!(card.front, "aberrant");
-        assert!(card.back.contains("(adjective) Departing from an accepted standard."));
-        assert!(card.back.contains("Mnemonic: Ab (away) + errant (wandering)."));
+        assert!(
+            card.back
+                .contains("(adjective) Departing from an accepted standard.")
+        );
+        assert!(
+            card.back
+                .contains("Mnemonic: Ab (away) + errant (wandering).")
+        );
         assert!(card.back.contains("Example: An aberrant result."));
         assert!(card.tags.contains(&"high-yield".to_owned()));
         assert_eq!(card.source.as_ref().map(|s| s.page), Some(3));

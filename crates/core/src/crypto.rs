@@ -1,14 +1,15 @@
-//! PDF permissions enforcement, password/RC4/AES-256 security descriptors, and document
+//! PDF permissions enforcement, password/AES-256 security descriptors, and document
 //! sanitization (plan O.19).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use sha2::{Digest, Sha256};
+use ecclesia_mupdf::{decrypt_pdf_bytes, encrypt_pdf_bytes_aes256};
 
-use crate::page_ops::pdf_doc::{
-    ParsedPdf, PdfDocError, PdfVal, RawPdfWriter, rewrite_clean, serialize_val,
-};
+use crate::page_ops::pdf_doc::{ParsedPdf, PdfDocError, PdfVal, find_last_subslice, rewrite_clean};
+
+/// Maximum UTF-8 byte length permitted by ISO 32000-2 for AES-256 Revision 6 passwords.
+const MAX_AES256_PASSWORD_BYTES: usize = 127;
 
 /// Result alias for security and sanitization operations.
 pub type Result<T> = std::result::Result<T, PdfCryptoError>;
@@ -28,6 +29,10 @@ pub enum PdfCryptoError {
     NotEncrypted,
     /// Requested action is forbidden by the document's `/P` permission flags.
     PermissionDenied(DocumentAction),
+    /// Requested encryption algorithm is disabled for writing new files.
+    UnsupportedAlgorithm(&'static str),
+    /// Security policy parameters are invalid (for example, empty or overlong passwords).
+    InvalidPolicy(String),
 }
 
 impl fmt::Display for PdfCryptoError {
@@ -40,6 +45,10 @@ impl fmt::Display for PdfCryptoError {
             Self::PermissionDenied(action) => {
                 write!(f, "document permissions disallow {action}")
             }
+            Self::UnsupportedAlgorithm(reason) => {
+                write!(f, "unsupported encryption algorithm: {reason}")
+            }
+            Self::InvalidPolicy(reason) => write!(f, "invalid security policy: {reason}"),
         }
     }
 }
@@ -265,7 +274,7 @@ pub fn enforce_permission(permissions: PdfPermissions, action: DocumentAction) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum EncryptionAlgorithm {
-    /// RC4 128-bit (`/V 2 /R 3`).
+    /// RC4 128-bit (`/V 2 /R 3`); supported for inspection/decryption only, disabled for writing.
     Rc4_128,
     /// AES 256-bit (`/V 5 /R 6`, ISO 32000-2).
     #[default]
@@ -317,15 +326,15 @@ pub struct EncryptionDescriptor {
 
 /// Inspects a PDF's `/Encrypt` dictionary without decrypting streams (plan O.19).
 ///
+/// Supports both indirect `/Encrypt` references and direct `/Encrypt` dictionaries embedded in a
+/// traditional trailer or cross-reference stream.
+///
 /// # Errors
 ///
 /// Returns [`PdfCryptoError::Pdf`] if the PDF cannot be parsed.
 pub fn inspect_encryption(pdf_bytes: &[u8]) -> Result<Option<EncryptionDescriptor>> {
     let doc = ParsedPdf::parse(pdf_bytes)?;
-    let Some(enc_id) = doc.encrypt_id else {
-        return Ok(None);
-    };
-    let Some(dict) = doc.get_dict(enc_id) else {
+    let Some(dict) = find_encrypt_dict(pdf_bytes, &doc) else {
         return Ok(None);
     };
     let version = dict.get("V").and_then(PdfVal::as_i64).unwrap_or(0);
@@ -355,149 +364,101 @@ pub fn inspect_encryption(pdf_bytes: &[u8]) -> Result<Option<EncryptionDescripto
     }))
 }
 
-/// Encrypts `pdf_bytes` with Standard Security Handler (`/V 2 /R 3` RC4-128 or `/V 5 /R 6` AES-256)
+/// Encrypts `pdf_bytes` with MuPDF's ISO 32000-2 AES-256 Revision 6 Standard Security Handler
 /// (plan O.19).
+///
+/// When `policy.owner_password` is empty and `policy.user_password` is non-empty,
+/// `policy.user_password` is used for both user and owner credentials.
 ///
 /// # Errors
 ///
-/// Returns [`PdfCryptoError::AlreadyEncrypted`] if already encrypted, or [`PdfCryptoError::Pdf`] on
-/// parse errors.
+/// Returns [`PdfCryptoError::UnsupportedAlgorithm`] for deprecated algorithms such as RC4-128,
+/// [`PdfCryptoError::InvalidPolicy`] when both passwords are empty or a password exceeds 127 UTF-8
+/// bytes or contains a NUL byte, [`PdfCryptoError::AlreadyEncrypted`] if already encrypted, or
+/// [`PdfCryptoError::Pdf`] on parse or write errors.
 pub fn encrypt_pdf(pdf_bytes: &[u8], policy: &SecurityPolicy) -> Result<Vec<u8>> {
-    let doc = ParsedPdf::parse(pdf_bytes)?;
-    if doc.encrypt_id.is_some() {
-        return Err(PdfCryptoError::AlreadyEncrypted);
+    match policy.algorithm {
+        EncryptionAlgorithm::Rc4_128 => {
+            return Err(PdfCryptoError::UnsupportedAlgorithm(
+                "RC4-128 is deprecated and disabled for new files; use AES-256",
+            ));
+        }
+        EncryptionAlgorithm::Aes256 => {}
     }
 
-    let file_id: [u8; 16] = Sha256::digest(pdf_bytes)[..16]
-        .try_into()
-        .expect("16 bytes");
-    let p_int = policy.permissions.to_pdf_p();
+    if policy.user_password.is_empty() && policy.owner_password.is_empty() {
+        return Err(PdfCryptoError::InvalidPolicy(
+            "at least one of user_password or owner_password must be non-empty".to_owned(),
+        ));
+    }
+    if policy.user_password.len() > MAX_AES256_PASSWORD_BYTES
+        || policy.owner_password.len() > MAX_AES256_PASSWORD_BYTES
+    {
+        return Err(PdfCryptoError::InvalidPolicy(
+            "PDF AES-256 passwords must be at most 127 UTF-8 bytes".to_owned(),
+        ));
+    }
+    if policy.user_password.contains('\0') || policy.owner_password.contains('\0') {
+        return Err(PdfCryptoError::InvalidPolicy(
+            "PDF passwords must not contain NUL bytes".to_owned(),
+        ));
+    }
+
     let owner_pw = if policy.owner_password.is_empty() {
         policy.user_password.as_str()
     } else {
         policy.owner_password.as_str()
     };
 
-    let mut writer = RawPdfWriter::new();
-    let enc_id = doc.next_obj_id();
-
-    let (enc_dict, key, algo) = match policy.algorithm {
-        EncryptionAlgorithm::Rc4_128 => {
-            let (o_val, u_val, key) = derive_rc4_128_keys(
-                policy.user_password.as_bytes(),
-                owner_pw.as_bytes(),
-                p_int,
-                &file_id,
-            );
-            let mut d = BTreeMap::new();
-            d.insert("Filter".into(), PdfVal::Name("Standard".into()));
-            d.insert("V".into(), PdfVal::Int(2));
-            d.insert("R".into(), PdfVal::Int(3));
-            d.insert("Length".into(), PdfVal::Int(128));
-            d.insert("P".into(), PdfVal::Int(i64::from(p_int)));
-            d.insert("O".into(), PdfVal::HexStr(o_val.to_vec()));
-            d.insert("U".into(), PdfVal::HexStr(u_val.to_vec()));
-            (d, key.to_vec(), EncryptionAlgorithm::Rc4_128)
+    encrypt_pdf_bytes_aes256(
+        pdf_bytes,
+        &policy.user_password,
+        owner_pw,
+        policy.permissions.to_pdf_p(),
+    )
+    .map_err(|err| {
+        if err.message() == "already encrypted" {
+            PdfCryptoError::AlreadyEncrypted
+        } else {
+            PdfCryptoError::Pdf(PdfDocError::InvalidPdf(err.message().to_owned()))
         }
-        EncryptionAlgorithm::Aes256 => {
-            let file_key: [u8; 32] =
-                Sha256::digest([b"ExPdfAes256".as_slice(), &file_id, owner_pw.as_bytes()].concat())
-                    .into();
-            let entries = build_aes256_entries(
-                policy.user_password.as_bytes(),
-                owner_pw.as_bytes(),
-                p_int,
-                &file_key,
-                policy.encrypt_metadata == MetadataEncryption::Encrypted,
-            );
-            let mut cf_entry = BTreeMap::new();
-            cf_entry.insert("AuthEvent".into(), PdfVal::Name("DocOpen".into()));
-            cf_entry.insert("CFM".into(), PdfVal::Name("AESV3".into()));
-            cf_entry.insert("Length".into(), PdfVal::Int(32));
-            let mut cf = BTreeMap::new();
-            cf.insert("StdCF".into(), PdfVal::Dict(cf_entry));
-
-            let mut d = BTreeMap::new();
-            d.insert("Filter".into(), PdfVal::Name("Standard".into()));
-            d.insert("V".into(), PdfVal::Int(5));
-            d.insert("R".into(), PdfVal::Int(6));
-            d.insert("Length".into(), PdfVal::Int(256));
-            d.insert("CF".into(), PdfVal::Dict(cf));
-            d.insert("StmF".into(), PdfVal::Name("StdCF".into()));
-            d.insert("StrF".into(), PdfVal::Name("StdCF".into()));
-            d.insert("P".into(), PdfVal::Int(i64::from(p_int)));
-            d.insert("O".into(), PdfVal::HexStr(entries.o_val.to_vec()));
-            d.insert("U".into(), PdfVal::HexStr(entries.u_val.to_vec()));
-            d.insert("OE".into(), PdfVal::HexStr(entries.oe_val.to_vec()));
-            d.insert("UE".into(), PdfVal::HexStr(entries.ue_val.to_vec()));
-            d.insert("Perms".into(), PdfVal::HexStr(entries.perms_val.to_vec()));
-            if policy.encrypt_metadata == MetadataEncryption::Plaintext {
-                d.insert("EncryptMetadata".into(), PdfVal::Bool(false));
-            }
-            (d, file_key.to_vec(), EncryptionAlgorithm::Aes256)
-        }
-    };
-
-    for id in doc.object_ids() {
-        let Some(val) = doc.resolve_obj(id) else {
-            continue;
-        };
-        let is_meta_stm = matches!(
-            &val,
-            PdfVal::Stream { dict, .. }
-                if matches!(dict.get("Type").and_then(PdfVal::as_name), Some("XRef" | "ObjStm"))
-        );
-        if is_meta_stm {
-            continue;
-        }
-        let encrypted_val = encrypt_pdf_val(&val, id, 0, &key, algo, policy.encrypt_metadata);
-        writer.set(id, serialize_val(&encrypted_val));
-    }
-    writer.set(enc_id, serialize_val(&PdfVal::Dict(enc_dict)));
-    Ok(writer.finish_with_encrypt(doc.root_id, doc.info_id, Some(enc_id), Some(file_id)))
+    })
 }
 
 /// Removes encryption from `pdf_bytes` when `password` matches the user or owner password
 /// (plan O.19).
 ///
+/// Delegates to MuPDF for all standard PDF security handlers (R2 through R6), and falls back to a
+/// read-only rescue decoder strictly for pre-Release-55 legacy EcclesiaPDF AES-256 files when
+/// MuPDF reports a password mismatch.
+///
 /// # Errors
 ///
-/// Returns [`PdfCryptoError::NotEncrypted`] if not encrypted or [`PdfCryptoError::WrongPassword`]
-/// if `password` is invalid.
+/// Returns [`PdfCryptoError::NotEncrypted`] if not encrypted, [`PdfCryptoError::WrongPassword`]
+/// if `password` is invalid, or [`PdfCryptoError::Pdf`] on malformed PDF input.
 pub fn decrypt_pdf(pdf_bytes: &[u8], password: &str) -> Result<Vec<u8>> {
-    let doc = ParsedPdf::parse(pdf_bytes)?;
-    let enc_id = doc.encrypt_id.ok_or(PdfCryptoError::NotEncrypted)?;
-    let enc_dict = doc
-        .get_dict(enc_id)
-        .ok_or_else(|| PdfDocError::InvalidPdf("Encrypt dictionary missing".into()))?;
-    let desc = inspect_encryption(pdf_bytes)?.ok_or(PdfCryptoError::NotEncrypted)?;
-
-    let file_id = extract_trailer_id(pdf_bytes).unwrap_or([0u8; 16]);
-    let key = match desc.algorithm {
-        EncryptionAlgorithm::Rc4_128 => {
-            authenticate_rc4_128(&enc_dict, password.as_bytes(), &file_id)?.to_vec()
+    if password.contains('\0') {
+        if inspect_encryption(pdf_bytes)?.is_none() {
+            return Err(PdfCryptoError::NotEncrypted);
         }
-        EncryptionAlgorithm::Aes256 => {
-            authenticate_aes256(&enc_dict, password.as_bytes())?.to_vec()
-        }
-    };
-
-    let mut overrides = BTreeMap::new();
-    let mut dropped = BTreeSet::new();
-    dropped.insert(enc_id);
-
-    for id in doc.object_ids() {
-        if id == enc_id {
-            continue;
-        }
-        let Some(val) = doc.resolve_obj(id) else {
-            continue;
-        };
-        let decrypted = decrypt_pdf_val(&val, id, 0, &key, desc.algorithm, desc.metadata_encrypted);
-        overrides.insert(id, decrypted);
+        return Err(PdfCryptoError::WrongPassword);
     }
 
-    Ok(rewrite_clean(&doc, &overrides, &BTreeMap::new(), &dropped))
+    match decrypt_pdf_bytes(pdf_bytes, password) {
+        Ok(plain) => Ok(plain),
+        Err(err) if err.message() == "not encrypted" => Err(PdfCryptoError::NotEncrypted),
+        Err(err) if err.message() == "wrong password" => {
+            if let Ok(Some(rescued)) =
+                legacy_decrypt::decrypt_legacy_ecclesia_aes256(pdf_bytes, password)
+            {
+                return Ok(rescued);
+            }
+            Err(PdfCryptoError::WrongPassword)
+        }
+        Err(err) => Err(PdfCryptoError::Pdf(PdfDocError::InvalidPdf(
+            err.message().to_owned(),
+        ))),
+    }
 }
 
 /// Options for [`sanitize_pdf`] (plan O.19).
@@ -634,709 +595,727 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
 }
 
 // ---------------------------------------------------------------------------
-// RC4-128 & AES-256-CBC pure-Rust cryptographic primitives
+// Direct and indirect /Encrypt trailer inspection
 // ---------------------------------------------------------------------------
 
-const PDF_PADDING: [u8; 32] = [
-    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
-    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
-];
-
-fn pad_password(pw: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let n = pw.len().min(32);
-    out[..n].copy_from_slice(&pw[..n]);
-    if n < 32 {
-        out[n..].copy_from_slice(&PDF_PADDING[..32 - n]);
-    }
-    out
-}
-
-fn derive_rc4_128_keys(
-    user_pw: &[u8],
-    owner_pw: &[u8],
-    p_int: i32,
-    file_id: &[u8; 16],
-) -> ([u8; 32], [u8; 32], [u8; 16]) {
-    let mut owner_key = md5(&pad_password(owner_pw));
-    for _ in 0..50 {
-        owner_key = md5(&owner_key);
-    }
-    let mut o_entry = pad_password(user_pw);
-    for round in 0..20u8 {
-        let rk: [u8; 16] = owner_key.map(|b| b ^ round);
-        o_entry = rc4_apply_fixed(&rk, &o_entry);
+/// Resolves the `/Encrypt` dictionary from `doc` when indirect, or from the PDF trailer / XRef
+/// stream dictionary when embedded directly (as MuPDF writes).
+fn find_encrypt_dict(pdf_bytes: &[u8], doc: &ParsedPdf) -> Option<BTreeMap<String, PdfVal>> {
+    if let Some(enc_id) = doc.encrypt_id {
+        return doc.get_dict(enc_id);
     }
 
-    let enc_key = compute_rc4_128_enc_key(user_pw, &o_entry, p_int, file_id);
-    let mut u_hash_in = Vec::with_capacity(48);
-    u_hash_in.extend_from_slice(&PDF_PADDING);
-    u_hash_in.extend_from_slice(file_id);
-    let mut u_digest = md5(&u_hash_in);
-    for round in 0..20u8 {
-        let rk: [u8; 16] = enc_key.map(|b| b ^ round);
-        u_digest = rc4_apply_fixed(&rk, &u_digest);
-    }
-    let mut u_entry = [0u8; 32];
-    u_entry[..16].copy_from_slice(&u_digest);
-    (o_entry, u_entry, enc_key)
-}
+    let startxref_pos = find_last_subslice(pdf_bytes, b"startxref")?;
+    let mut cur = TrailerReader::new(pdf_bytes, startxref_pos + b"startxref".len());
+    cur.skip_ws();
+    let mut next_xref = cur.read_int().and_then(|v| usize::try_from(v).ok());
 
-fn compute_rc4_128_enc_key(
-    user_pw: &[u8],
-    o_entry: &[u8; 32],
-    p_int: i32,
-    file_id: &[u8; 16],
-) -> [u8; 16] {
-    let mut buf = Vec::with_capacity(84);
-    buf.extend_from_slice(&pad_password(user_pw));
-    buf.extend_from_slice(o_entry);
-    buf.extend_from_slice(&p_int.to_le_bytes());
-    buf.extend_from_slice(file_id);
-    let mut digest = md5(&buf);
-    for _ in 0..50 {
-        digest = md5(&digest);
-    }
-    digest
-}
-
-fn authenticate_rc4_128(
-    enc_dict: &BTreeMap<String, PdfVal>,
-    password: &[u8],
-    file_id: &[u8; 16],
-) -> Result<[u8; 16]> {
-    let o_bytes = enc_dict
-        .get("O")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /O in /Encrypt".into()))?;
-    let u_bytes = enc_dict
-        .get("U")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /U in /Encrypt".into()))?;
-    if o_bytes.len() < 32 || u_bytes.len() < 16 {
-        return Err(PdfCryptoError::WrongPassword);
-    }
-    let mut o_arr = [0u8; 32];
-    o_arr.copy_from_slice(&o_bytes[..32]);
-    let p_int = enc_dict.get("P").and_then(PdfVal::as_i64).unwrap_or(-1) as i32;
-
-    let check_user = |candidate_pw: &[u8]| -> Option<[u8; 16]> {
-        let key = compute_rc4_128_enc_key(candidate_pw, &o_arr, p_int, file_id);
-        let mut u_hash_in = Vec::with_capacity(48);
-        u_hash_in.extend_from_slice(&PDF_PADDING);
-        u_hash_in.extend_from_slice(file_id);
-        let mut d = md5(&u_hash_in);
-        for round in 0..20u8 {
-            let rk: [u8; 16] = key.map(|b| b ^ round);
-            d = rc4_apply_fixed(&rk, &d);
+    for _ in 0..128 {
+        let offset = next_xref?;
+        if offset >= pdf_bytes.len() {
+            return None;
         }
-        (d == u_bytes[..16]).then_some(key)
-    };
+        let mut c = TrailerReader::new(pdf_bytes, offset);
+        c.skip_ws();
+        let trailer = if c.starts_with(b"xref") {
+            c.pos += 4;
+            skip_xref_sections(&mut c);
+            c.skip_ws();
+            if !c.starts_with(b"trailer") {
+                return None;
+            }
+            c.pos += 7;
+            c.skip_ws();
+            match c.parse_val(0)? {
+                PdfVal::Dict(d) => d,
+                _ => return None,
+            }
+        } else {
+            let _obj_num = c.read_int()?;
+            c.skip_ws();
+            let _gen_num = c.read_int()?;
+            c.skip_ws();
+            if !c.starts_with(b"obj") {
+                return None;
+            }
+            c.pos += 3;
+            c.skip_ws();
+            match c.parse_val(0)? {
+                PdfVal::Dict(d) if d.get("Type").and_then(PdfVal::as_name) == Some("XRef") => d,
+                _ => return None,
+            }
+        };
 
-    if let Some(key) = check_user(password) {
-        return Ok(key);
-    }
-
-    // Try owner password recovery.
-    let mut owner_key = md5(&pad_password(password));
-    for _ in 0..50 {
-        owner_key = md5(&owner_key);
-    }
-    let mut recovered_user = o_arr;
-    for round in (0..20u8).rev() {
-        let rk: [u8; 16] = owner_key.map(|b| b ^ round);
-        recovered_user = rc4_apply_fixed(&rk, &recovered_user);
-    }
-    check_user(&recovered_user).ok_or(PdfCryptoError::WrongPassword)
-}
-
-struct Aes256Entries {
-    u_val: [u8; 48],
-    ue_val: [u8; 32],
-    o_val: [u8; 48],
-    oe_val: [u8; 32],
-    perms_val: [u8; 16],
-}
-
-fn build_aes256_entries(
-    user_pw: &[u8],
-    owner_pw: &[u8],
-    p_int: i32,
-    file_key: &[u8; 32],
-    encrypt_metadata: bool,
-) -> Aes256Entries {
-    let u_val_salt: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-    let u_key_salt: [u8; 8] = [0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01];
-    let u_hash = sha256_iterated(user_pw, &u_val_salt, &[]);
-    let mut u_entry = [0u8; 48];
-    u_entry[..32].copy_from_slice(&u_hash);
-    u_entry[32..40].copy_from_slice(&u_val_salt);
-    u_entry[40..48].copy_from_slice(&u_key_salt);
-
-    let ue_key = sha256_iterated(user_pw, &u_key_salt, &[]);
-    let ue_entry = aes256_cbc_encrypt_no_pad(&ue_key, &[0u8; 16], file_key);
-    let mut ue_arr = [0u8; 32];
-    ue_arr.copy_from_slice(&ue_entry[..32]);
-
-    let o_val_salt: [u8; 8] = [0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98];
-    let o_key_salt: [u8; 8] = [0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F, 0x10];
-    let o_hash = sha256_iterated(owner_pw, &o_val_salt, &u_entry);
-    let mut o_entry = [0u8; 48];
-    o_entry[..32].copy_from_slice(&o_hash);
-    o_entry[32..40].copy_from_slice(&o_val_salt);
-    o_entry[40..48].copy_from_slice(&o_key_salt);
-
-    let oe_key = sha256_iterated(owner_pw, &o_key_salt, &u_entry);
-    let oe_entry = aes256_cbc_encrypt_no_pad(&oe_key, &[0u8; 16], file_key);
-    let mut oe_arr = [0u8; 32];
-    oe_arr.copy_from_slice(&oe_entry[..32]);
-
-    let mut perms_plain = [0u8; 16];
-    let p_bytes = (p_int as u32).to_le_bytes();
-    perms_plain[..4].copy_from_slice(&p_bytes);
-    perms_plain[4..8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-    perms_plain[8] = if encrypt_metadata { b'T' } else { b'F' };
-    perms_plain[9..12].copy_from_slice(b"adb");
-    let perms_enc = aes256_ecb_encrypt_block(file_key, &perms_plain);
-
-    Aes256Entries {
-        u_val: u_entry,
-        ue_val: ue_arr,
-        o_val: o_entry,
-        oe_val: oe_arr,
-        perms_val: perms_enc,
-    }
-}
-
-fn authenticate_aes256(enc_dict: &BTreeMap<String, PdfVal>, password: &[u8]) -> Result<[u8; 32]> {
-    let u = enc_dict
-        .get("U")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /U".into()))?;
-    let ue = enc_dict
-        .get("UE")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /UE".into()))?;
-    let o = enc_dict
-        .get("O")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /O".into()))?;
-    let oe = enc_dict
-        .get("OE")
-        .and_then(PdfVal::as_bytes)
-        .ok_or_else(|| PdfDocError::InvalidPdf("missing /OE".into()))?;
-    if u.len() < 48 || ue.len() < 32 || o.len() < 48 || oe.len() < 32 {
-        return Err(PdfCryptoError::WrongPassword);
-    }
-
-    let u_check = sha256_iterated(password, &u[32..40], &[]);
-    if u_check == u[..32] {
-        let key = sha256_iterated(password, &u[40..48], &[]);
-        let fk = aes256_cbc_decrypt_no_pad(&key, &[0u8; 16], &ue[..32]);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&fk[..32]);
-        return Ok(out);
-    }
-
-    let o_check = sha256_iterated(password, &o[32..40], &u[..48]);
-    if o_check == o[..32] {
-        let key = sha256_iterated(password, &o[40..48], &u[..48]);
-        let fk = aes256_cbc_decrypt_no_pad(&key, &[0u8; 16], &oe[..32]);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&fk[..32]);
-        return Ok(out);
-    }
-
-    Err(PdfCryptoError::WrongPassword)
-}
-
-fn sha256_iterated(password: &[u8], salt: &[u8], u_bytes: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(password.len() + salt.len() + u_bytes.len());
-    input.extend_from_slice(password);
-    input.extend_from_slice(salt);
-    input.extend_from_slice(u_bytes);
-    Sha256::digest(&input).into()
-}
-
-fn obj_rc4_key(file_key: &[u8], obj_id: u32, gen_num: u16) -> [u8; 16] {
-    let mut buf = Vec::with_capacity(file_key.len() + 5);
-    buf.extend_from_slice(file_key);
-    buf.extend_from_slice(&obj_id.to_le_bytes()[..3]);
-    buf.extend_from_slice(&gen_num.to_le_bytes());
-    md5(&buf)
-}
-
-fn encrypt_pdf_val(
-    val: &PdfVal,
-    obj_id: u32,
-    gen_num: u16,
-    key: &[u8],
-    algo: EncryptionAlgorithm,
-    meta_mode: MetadataEncryption,
-) -> PdfVal {
-    match val {
-        PdfVal::Str(bytes) => {
-            let enc = encrypt_bytes(bytes, obj_id, gen_num, key, algo);
-            PdfVal::HexStr(enc)
+        if let Some(enc_val) = trailer.get("Encrypt") {
+            return match enc_val {
+                PdfVal::Dict(d) => Some(d.clone()),
+                PdfVal::Ref(id, _) => doc.get_dict(*id),
+                _ => None,
+            };
         }
-        PdfVal::HexStr(bytes) => {
-            let enc = encrypt_bytes(bytes, obj_id, gen_num, key, algo);
-            PdfVal::HexStr(enc)
+
+        next_xref = trailer
+            .get("Prev")
+            .and_then(PdfVal::as_i64)
+            .and_then(|p| usize::try_from(p).ok());
+    }
+    None
+}
+
+fn skip_xref_sections(c: &mut TrailerReader<'_>) {
+    const MAX_ENTRIES: usize = 1_000_000;
+    let mut visited = 0usize;
+    loop {
+        c.skip_ws();
+        if c.starts_with(b"trailer") || c.is_eof() {
+            break;
         }
-        PdfVal::Array(arr) => PdfVal::Array(
-            arr.iter()
-                .map(|v| encrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode))
-                .collect(),
-        ),
-        PdfVal::Dict(d) => PdfVal::Dict(
-            d.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        encrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode),
-                    )
-                })
-                .collect(),
-        ),
-        PdfVal::Stream { dict, data } => {
-            let skip_meta = meta_mode == MetadataEncryption::Plaintext
-                && dict.get("Type").and_then(PdfVal::as_name) == Some("Metadata");
-            let new_data = if skip_meta {
-                data.clone()
+        if c.read_int().is_none() {
+            break;
+        }
+        c.skip_ws();
+        let Some(count) = c.read_int().and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        for _ in 0..count {
+            visited += 1;
+            if visited > MAX_ENTRIES || c.is_eof() {
+                return;
+            }
+            c.skip_ws();
+            if c.read_int().is_none() {
+                return;
+            }
+            c.skip_ws();
+            let _gen = c.read_int();
+            c.skip_ws();
+            let _flag = c.next_byte();
+        }
+    }
+}
+
+struct TrailerReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TrailerReader<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self { data, pos }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn starts_with(&self, pat: &[u8]) -> bool {
+        self.data
+            .get(self.pos..)
+            .is_some_and(|s| s.starts_with(pat))
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if is_pdf_ws(b) {
+                self.pos += 1;
+            } else if b == b'%' {
+                while let Some(cb) = self.next_byte() {
+                    if cb == b'\n' || cb == b'\r' {
+                        break;
+                    }
+                }
             } else {
-                encrypt_bytes(data, obj_id, gen_num, key, algo)
-            };
-            let mut new_dict = BTreeMap::new();
-            for (k, v) in dict {
-                new_dict.insert(
-                    k.clone(),
-                    encrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode),
-                );
-            }
-            new_dict.insert("Length".into(), PdfVal::Int(new_data.len() as i64));
-            PdfVal::Stream {
-                dict: new_dict,
-                data: new_data,
+                break;
             }
         }
-        other => other.clone(),
     }
-}
 
-fn decrypt_pdf_val(
-    val: &PdfVal,
-    obj_id: u32,
-    gen_num: u16,
-    key: &[u8],
-    algo: EncryptionAlgorithm,
-    meta_mode: MetadataEncryption,
-) -> PdfVal {
-    match val {
-        PdfVal::Str(bytes) | PdfVal::HexStr(bytes) => {
-            let dec = decrypt_bytes(bytes, obj_id, gen_num, key, algo);
-            PdfVal::Str(dec)
+    fn read_int(&mut self) -> Option<i64> {
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
         }
-        PdfVal::Array(arr) => PdfVal::Array(
-            arr.iter()
-                .map(|v| decrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode))
-                .collect(),
-        ),
-        PdfVal::Dict(d) => PdfVal::Dict(
-            d.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        decrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode),
-                    )
-                })
-                .collect(),
-        ),
-        PdfVal::Stream { dict, data } => {
-            let skip_meta = meta_mode == MetadataEncryption::Plaintext
-                && dict.get("Type").and_then(PdfVal::as_name) == Some("Metadata");
-            let new_data = if skip_meta {
-                data.clone()
+        let digit_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
             } else {
-                decrypt_bytes(data, obj_id, gen_num, key, algo)
-            };
-            let mut new_dict = BTreeMap::new();
-            for (k, v) in dict {
-                new_dict.insert(
-                    k.clone(),
-                    decrypt_pdf_val(v, obj_id, gen_num, key, algo, meta_mode),
-                );
-            }
-            new_dict.insert("Length".into(), PdfVal::Int(new_data.len() as i64));
-            PdfVal::Stream {
-                dict: new_dict,
-                data: new_data,
+                break;
             }
         }
-        other => other.clone(),
+        if self.pos == digit_start {
+            self.pos = start;
+            return None;
+        }
+        std::str::from_utf8(self.data.get(start..self.pos)?)
+            .ok()?
+            .parse::<i64>()
+            .ok()
     }
-}
 
-fn encrypt_bytes(
-    data: &[u8],
-    obj_id: u32,
-    gen_num: u16,
-    key: &[u8],
-    algo: EncryptionAlgorithm,
-) -> Vec<u8> {
-    match algo {
-        EncryptionAlgorithm::Rc4_128 => {
-            let ok = obj_rc4_key(key, obj_id, gen_num);
-            rc4_apply(&ok, data)
+    fn parse_val(&mut self, depth: usize) -> Option<PdfVal> {
+        if depth > 32 {
+            return None;
         }
-        EncryptionAlgorithm::Aes256 => {
-            let iv: [u8; 16] = Sha256::digest(
-                [&obj_id.to_le_bytes()[..], &gen_num.to_le_bytes(), b"ExIV"].concat(),
-            )[..16]
-                .try_into()
-                .expect("16 bytes");
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&key[..32]);
-            let mut out = iv.to_vec();
-            out.extend_from_slice(&aes256_cbc_encrypt_pkcs7(&k, &iv, data));
-            out
-        }
-    }
-}
-
-fn decrypt_bytes(
-    data: &[u8],
-    obj_id: u32,
-    gen_num: u16,
-    key: &[u8],
-    algo: EncryptionAlgorithm,
-) -> Vec<u8> {
-    match algo {
-        EncryptionAlgorithm::Rc4_128 => {
-            let ok = obj_rc4_key(key, obj_id, gen_num);
-            rc4_apply(&ok, data)
-        }
-        EncryptionAlgorithm::Aes256 => {
-            if data.len() < 16 {
-                return data.to_vec();
+        self.skip_ws();
+        let b = self.peek()?;
+        match b {
+            b'<' if self.starts_with(b"<<") => {
+                self.pos += 2;
+                let mut map = BTreeMap::new();
+                loop {
+                    self.skip_ws();
+                    if self.starts_with(b">>") {
+                        self.pos += 2;
+                        break;
+                    }
+                    if self.is_eof() {
+                        break;
+                    }
+                    let PdfVal::Name(key) = self.parse_val(depth + 1)? else {
+                        break;
+                    };
+                    let val = self.parse_val(depth + 1)?;
+                    map.insert(key, val);
+                }
+                Some(PdfVal::Dict(map))
             }
-            let mut iv = [0u8; 16];
-            iv.copy_from_slice(&data[..16]);
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&key[..32]);
-            aes256_cbc_decrypt_pkcs7(&k, &iv, &data[16..])
-        }
-    }
-}
-
-fn extract_trailer_id(data: &[u8]) -> Option<[u8; 16]> {
-    let pos = crate::page_ops::pdf_doc::find_last_subslice(data, b"/ID")?;
-    let slice = &data[pos..];
-    let lt = slice.iter().position(|&b| b == b'<')?;
-    let gt = slice[lt + 1..].iter().position(|&b| b == b'>')?;
-    let hex_bytes = &slice[lt + 1..lt + 1 + gt];
-    if hex_bytes.len() < 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, pair) in hex_bytes[..32].as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(pair).ok()?;
-        out[i] = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(out)
-}
-
-fn rc4_apply_fixed<const N: usize>(key: &[u8], data: &[u8; N]) -> [u8; N] {
-    let v = rc4_apply(key, data);
-    let mut out = [0u8; N];
-    out.copy_from_slice(&v);
-    out
-}
-
-fn rc4_apply(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut s = [0u8; 256];
-    for (i, slot) in s.iter_mut().enumerate() {
-        *slot = i as u8;
-    }
-    let mut j: u8 = 0;
-    for i in 0..256 {
-        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
-        s.swap(i, usize::from(j));
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let (mut i, mut j) = (0u8, 0u8);
-    for &b in data {
-        i = i.wrapping_add(1);
-        j = j.wrapping_add(s[usize::from(i)]);
-        s.swap(usize::from(i), usize::from(j));
-        let k = s[usize::from(s[usize::from(i)].wrapping_add(s[usize::from(j)]))];
-        out.push(b ^ k);
-    }
-    out
-}
-
-/// Minimal RFC 1321 MD5 for PDF RC4-128 key derivation.
-fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    let (mut a0, mut b0, mut c0, mut d0) = (
-        0x6745_2301_u32,
-        0xefcd_ab89_u32,
-        0x98ba_dcfe_u32,
-        0x1032_5476_u32,
-    );
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut m = [0u32; 16];
-        for (i, w) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            m[i] = u32::from_le_bytes(*w);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let temp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(S[i]),
-            );
-            a = temp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
-}
-
-// Minimal FIPS 197 AES-256 (ECB/CBC) in pure Rust.
-const AES_SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-const AES_INV_SBOX: [u8; 256] = [
-    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
-    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
-    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
-    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
-    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
-    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
-    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
-    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
-    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
-    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
-    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
-    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
-    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
-    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
-    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
-    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
-];
-
-fn aes256_expand_key(key: &[u8; 32]) -> [[u8; 16]; 15] {
-    const RCON: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
-    let mut w = [[0u8; 4]; 60];
-    for i in 0..8 {
-        w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
-    }
-    for i in 8..60 {
-        let mut temp = w[i - 1];
-        if i % 8 == 0 {
-            temp = [
-                AES_SBOX[usize::from(temp[1])] ^ RCON[i / 8 - 1],
-                AES_SBOX[usize::from(temp[2])],
-                AES_SBOX[usize::from(temp[3])],
-                AES_SBOX[usize::from(temp[0])],
-            ];
-        } else if i % 8 == 4 {
-            temp = temp.map(|b| AES_SBOX[usize::from(b)]);
-        }
-        for c in 0..4 {
-            w[i][c] = w[i - 8][c] ^ temp[c];
-        }
-    }
-    let mut rkeys = [[0u8; 16]; 15];
-    for r in 0..15 {
-        for c in 0..4 {
-            rkeys[r][4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
-        }
-    }
-    rkeys
-}
-
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut res = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            res ^= a;
-        }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1B;
-        }
-        b >>= 1;
-    }
-    res
-}
-
-fn aes256_ecb_encrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
-    let rk = aes256_expand_key(key);
-    let mut s = *block;
-    for (sb, rb) in s.iter_mut().zip(&rk[0]) {
-        *sb ^= rb;
-    }
-    for (round, round_key) in rk.iter().enumerate().skip(1) {
-        for b in &mut s {
-            *b = AES_SBOX[usize::from(*b)];
-        }
-        s = [
-            s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
-            s[1], s[6], s[11],
-        ];
-        if round < 14 {
-            for col in s.as_chunks_mut::<4>().0 {
-                let (a0, a1, a2, a3) = (col[0], col[1], col[2], col[3]);
-                col[0] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
-                col[1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
-                col[2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
-                col[3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+            b'<' => {
+                self.pos += 1;
+                let mut hex = Vec::new();
+                while let Some(ch) = self.next_byte() {
+                    if ch == b'>' {
+                        break;
+                    }
+                    if ch.is_ascii_hexdigit() {
+                        hex.push(ch);
+                    }
+                }
+                if !hex.len().is_multiple_of(2) {
+                    hex.push(b'0');
+                }
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_chunks::<2>().0 {
+                    if let Ok(s) = std::str::from_utf8(pair)
+                        && let Ok(byte) = u8::from_str_radix(s, 16)
+                    {
+                        bytes.push(byte);
+                    }
+                }
+                Some(PdfVal::HexStr(bytes))
             }
-        }
-        for (sb, rb) in s.iter_mut().zip(round_key) {
-            *sb ^= rb;
-        }
-    }
-    s
-}
-
-fn aes256_ecb_decrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
-    let rk = aes256_expand_key(key);
-    let mut s = *block;
-    for (sb, rb) in s.iter_mut().zip(&rk[14]) {
-        *sb ^= rb;
-    }
-    for round in (0..14).rev() {
-        s = [
-            s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
-            s[9], s[6], s[3],
-        ];
-        for b in &mut s {
-            *b = AES_INV_SBOX[usize::from(*b)];
-        }
-        for (sb, rb) in s.iter_mut().zip(&rk[round]) {
-            *sb ^= rb;
-        }
-        if round > 0 {
-            for col in s.as_chunks_mut::<4>().0 {
-                let (a0, a1, a2, a3) = (col[0], col[1], col[2], col[3]);
-                col[0] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
-                col[1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
-                col[2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
-                col[3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if self.is_eof() {
+                        break;
+                    }
+                    items.push(self.parse_val(depth + 1)?);
+                }
+                Some(PdfVal::Array(items))
+            }
+            b'(' => {
+                self.pos += 1;
+                let mut bytes = Vec::new();
+                let mut parens = 1usize;
+                while let Some(ch) = self.next_byte() {
+                    match ch {
+                        b'\\' => {
+                            let Some(esc) = self.next_byte() else {
+                                break;
+                            };
+                            match esc {
+                                b'n' => bytes.push(b'\n'),
+                                b'r' => bytes.push(b'\r'),
+                                b't' => bytes.push(b'\t'),
+                                b'b' => bytes.push(0x08),
+                                b'f' => bytes.push(0x0C),
+                                b'(' | b')' | b'\\' => bytes.push(esc),
+                                b'\r' => {
+                                    if self.peek() == Some(b'\n') {
+                                        self.pos += 1;
+                                    }
+                                }
+                                b'\n' => {}
+                                b'0'..=b'7' => {
+                                    let mut val = esc - b'0';
+                                    for _ in 0..2 {
+                                        if let Some(d @ b'0'..=b'7') = self.peek() {
+                                            self.pos += 1;
+                                            val = val.wrapping_mul(8).wrapping_add(d - b'0');
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    bytes.push(val);
+                                }
+                                other => bytes.push(other),
+                            }
+                        }
+                        b'(' => {
+                            parens += 1;
+                            bytes.push(b'(');
+                        }
+                        b')' => {
+                            parens -= 1;
+                            if parens == 0 {
+                                break;
+                            }
+                            bytes.push(b')');
+                        }
+                        other => bytes.push(other),
+                    }
+                }
+                Some(PdfVal::Str(bytes))
+            }
+            b'/' => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if is_pdf_ws(ch) || is_pdf_delim(ch) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let raw = String::from_utf8_lossy(self.data.get(start..self.pos)?);
+                Some(PdfVal::Name(decode_pdf_name(&raw)))
+            }
+            b'+' | b'-' | b'.' | b'0'..=b'9' => {
+                let start = self.pos;
+                let mut is_real = false;
+                if matches!(b, b'+' | b'-') {
+                    self.pos += 1;
+                }
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_digit() {
+                        self.pos += 1;
+                    } else if ch == b'.' {
+                        is_real = true;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let token = std::str::from_utf8(self.data.get(start..self.pos)?).ok()?;
+                if is_real {
+                    Some(PdfVal::Real(token.parse::<f64>().ok()?))
+                } else {
+                    let n = token.parse::<i64>().ok()?;
+                    let saved = self.pos;
+                    self.skip_ws();
+                    if let Some(generation) = self.read_int().and_then(|g| u16::try_from(g).ok()) {
+                        self.skip_ws();
+                        if self.peek() == Some(b'R')
+                            && self
+                                .data
+                                .get(self.pos + 1)
+                                .is_none_or(|&c| is_pdf_ws(c) || is_pdf_delim(c))
+                            && let Ok(obj_id) = u32::try_from(n)
+                        {
+                            self.pos += 1;
+                            return Some(PdfVal::Ref(obj_id, generation));
+                        }
+                    }
+                    self.pos = saved;
+                    Some(PdfVal::Int(n))
+                }
+            }
+            _ => {
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if is_pdf_ws(ch) || is_pdf_delim(ch) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                match self.data.get(start..self.pos)? {
+                    b"true" => Some(PdfVal::Bool(true)),
+                    b"false" => Some(PdfVal::Bool(false)),
+                    b"null" => Some(PdfVal::Null),
+                    _ => None,
+                }
             }
         }
     }
-    s
 }
 
-fn aes256_cbc_encrypt_no_pad(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut prev = *iv;
-    for chunk in data.as_chunks::<16>().0 {
-        let mut blk = [0u8; 16];
-        for i in 0..16 {
-            blk[i] = chunk[i] ^ prev[i];
-        }
-        let enc = aes256_ecb_encrypt_block(key, &blk);
-        out.extend_from_slice(&enc);
-        prev = enc;
+fn decode_pdf_name(raw: &str) -> String {
+    if !raw.contains('#') {
+        return raw.to_owned();
     }
-    out
-}
-
-fn aes256_cbc_decrypt_no_pad(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut prev = *iv;
-    for chunk in data.as_chunks::<16>().0 {
-        let blk = *chunk;
-        let dec = aes256_ecb_decrypt_block(key, &blk);
-        for i in 0..16 {
-            out.push(dec[i] ^ prev[i]);
-        }
-        prev = blk;
-    }
-    out
-}
-
-fn aes256_cbc_encrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let pad = 16 - (data.len() % 16);
-    let mut buf = Vec::with_capacity(data.len() + pad);
-    buf.extend_from_slice(data);
-    buf.resize(data.len() + pad, pad as u8);
-    aes256_cbc_encrypt_no_pad(key, iv, &buf)
-}
-
-fn aes256_cbc_decrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut dec = aes256_cbc_decrypt_no_pad(key, iv, data);
-    if let Some(&pad) = dec.last() {
-        let p = usize::from(pad);
-        if (1..=16).contains(&p) && dec.len() >= p && dec[dec.len() - p..].iter().all(|&b| b == pad)
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && let Some(hex_slice) = bytes.get(i + 1..i + 3)
+            && let Ok(s) = std::str::from_utf8(hex_slice)
+            && let Ok(val) = u8::from_str_radix(s, 16)
         {
-            dec.truncate(dec.len() - p);
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ')
+}
+
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Read-only rescue decoder for pre-Release-55 legacy EcclesiaPDF AES-256 files
+// ---------------------------------------------------------------------------
+
+mod legacy_decrypt {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use sha2::{Digest, Sha256};
+
+    use super::{MetadataEncryption, PdfCryptoError, Result};
+    use crate::page_ops::pdf_doc::{ParsedPdf, PdfVal, rewrite_clean};
+
+    /// Hardcoded `/U` validation and key salts emitted by pre-Release-55 EcclesiaPDF AES-256.
+    const LEGACY_U_SALTS: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x01,
+    ];
+
+    /// Hardcoded `/O` validation and key salts emitted by pre-Release-55 EcclesiaPDF AES-256.
+    const LEGACY_O_SALTS: [u8; 16] = [
+        0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
+        0x10,
+    ];
+
+    const AES_SBOX: [u8; 256] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4,
+        0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71,
+        0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2,
+        0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6,
+        0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb,
+        0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf, 0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45,
+        0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
+        0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44,
+        0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a,
+        0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49,
+        0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d,
+        0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08, 0xba, 0x78, 0x25,
+        0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e,
+        0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1,
+        0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+        0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb,
+        0x16,
+    ];
+
+    const AES_INV_SBOX: [u8; 256] = [
+        0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7,
+        0xfb, 0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde,
+        0xe9, 0xcb, 0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42,
+        0xfa, 0xc3, 0x4e, 0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49,
+        0x6d, 0x8b, 0xd1, 0x25, 0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c,
+        0xcc, 0x5d, 0x65, 0xb6, 0x92, 0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15,
+        0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84, 0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7,
+        0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06, 0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02,
+        0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b, 0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc,
+        0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73, 0x96, 0xac, 0x74, 0x22, 0xe7, 0xad,
+        0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e, 0x47, 0xf1, 0x1a, 0x71, 0x1d,
+        0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b, 0xfc, 0x56, 0x3e, 0x4b,
+        0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4, 0x1f, 0xdd, 0xa8,
+        0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f, 0x60, 0x51,
+        0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef, 0xa0,
+        0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+        0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c,
+        0x7d,
+    ];
+
+    /// Attempts to decrypt a pre-Release-55 legacy EcclesiaPDF `/V 5 /R 6` PDF identified by its
+    /// hardcoded salts. Returns `Ok(None)` when `pdf_bytes` does not carry the legacy fingerprint.
+    pub(super) fn decrypt_legacy_ecclesia_aes256(
+        pdf_bytes: &[u8],
+        password: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let doc = ParsedPdf::parse(pdf_bytes)?;
+        let Some(enc_id) = doc.encrypt_id else {
+            return Ok(None);
+        };
+        let Some(enc_dict) = doc.get_dict(enc_id) else {
+            return Ok(None);
+        };
+
+        let version = enc_dict.get("V").and_then(PdfVal::as_i64).unwrap_or(0);
+        let revision = enc_dict.get("R").and_then(PdfVal::as_i64).unwrap_or(0);
+        if version != 5 || revision != 6 {
+            return Ok(None);
+        }
+
+        let Some(u) = enc_dict.get("U").and_then(PdfVal::as_bytes) else {
+            return Ok(None);
+        };
+        let Some(ue) = enc_dict.get("UE").and_then(PdfVal::as_bytes) else {
+            return Ok(None);
+        };
+        let Some(o) = enc_dict.get("O").and_then(PdfVal::as_bytes) else {
+            return Ok(None);
+        };
+        let Some(oe) = enc_dict.get("OE").and_then(PdfVal::as_bytes) else {
+            return Ok(None);
+        };
+        if u.len() < 48 || ue.len() < 32 || o.len() < 48 || oe.len() < 32 {
+            return Ok(None);
+        }
+        if u[32..48] != LEGACY_U_SALTS || o[32..48] != LEGACY_O_SALTS {
+            return Ok(None);
+        }
+
+        let key = authenticate_legacy_aes256(u, ue, o, oe, password.as_bytes())?;
+        let meta_mode = match enc_dict.get("EncryptMetadata") {
+            Some(PdfVal::Bool(false)) => MetadataEncryption::Plaintext,
+            _ => MetadataEncryption::Encrypted,
+        };
+
+        let mut overrides = BTreeMap::new();
+        let mut dropped = BTreeSet::new();
+        dropped.insert(enc_id);
+
+        for id in doc.object_ids() {
+            if id == enc_id {
+                continue;
+            }
+            let Some(val) = doc.resolve_obj(id) else {
+                continue;
+            };
+            overrides.insert(id, decrypt_pdf_val_aes256(&val, &key, meta_mode));
+        }
+
+        Ok(Some(rewrite_clean(
+            &doc,
+            &overrides,
+            &BTreeMap::new(),
+            &dropped,
+        )))
+    }
+
+    fn authenticate_legacy_aes256(
+        u: &[u8],
+        ue: &[u8],
+        o: &[u8],
+        oe: &[u8],
+        password: &[u8],
+    ) -> Result<[u8; 32]> {
+        if !password.is_empty() {
+            let u_check = sha256_single(password, &u[32..40], &[]);
+            if u_check == u[..32] {
+                let key = sha256_single(password, &u[40..48], &[]);
+                let fk = aes256_cbc_decrypt_no_pad(&key, &[0u8; 16], &ue[..32]);
+                if let Ok(out) = <[u8; 32]>::try_from(fk) {
+                    return Ok(out);
+                }
+            }
+        }
+
+        let o_check = sha256_single(password, &o[32..40], &u[..48]);
+        if o_check == o[..32] {
+            let key = sha256_single(password, &o[40..48], &u[..48]);
+            let fk = aes256_cbc_decrypt_no_pad(&key, &[0u8; 16], &oe[..32]);
+            if let Ok(out) = <[u8; 32]>::try_from(fk) {
+                return Ok(out);
+            }
+        }
+
+        Err(PdfCryptoError::WrongPassword)
+    }
+
+    fn sha256_single(password: &[u8], salt: &[u8], u_bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(password);
+        hasher.update(salt);
+        hasher.update(u_bytes);
+        hasher.finalize().into()
+    }
+
+    fn decrypt_pdf_val_aes256(
+        val: &PdfVal,
+        key: &[u8; 32],
+        meta_mode: MetadataEncryption,
+    ) -> PdfVal {
+        match val {
+            PdfVal::Str(bytes) | PdfVal::HexStr(bytes) => {
+                PdfVal::Str(decrypt_aes256_bytes(bytes, key))
+            }
+            PdfVal::Array(arr) => PdfVal::Array(
+                arr.iter()
+                    .map(|v| decrypt_pdf_val_aes256(v, key, meta_mode))
+                    .collect(),
+            ),
+            PdfVal::Dict(d) => PdfVal::Dict(
+                d.iter()
+                    .map(|(k, v)| (k.clone(), decrypt_pdf_val_aes256(v, key, meta_mode)))
+                    .collect(),
+            ),
+            PdfVal::Stream { dict, data } => {
+                let skip_meta = meta_mode == MetadataEncryption::Plaintext
+                    && dict.get("Type").and_then(PdfVal::as_name) == Some("Metadata");
+                let new_data = if skip_meta {
+                    data.clone()
+                } else {
+                    decrypt_aes256_bytes(data, key)
+                };
+                let mut new_dict = BTreeMap::new();
+                for (k, v) in dict {
+                    new_dict.insert(k.clone(), decrypt_pdf_val_aes256(v, key, meta_mode));
+                }
+                new_dict.insert("Length".into(), PdfVal::Int(new_data.len() as i64));
+                PdfVal::Stream {
+                    dict: new_dict,
+                    data: new_data,
+                }
+            }
+            other => other.clone(),
         }
     }
-    dec
+
+    fn decrypt_aes256_bytes(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
+        let Some(iv_slice) = data.get(..16) else {
+            return data.to_vec();
+        };
+        let Ok(iv) = <[u8; 16]>::try_from(iv_slice) else {
+            return data.to_vec();
+        };
+        aes256_cbc_decrypt_pkcs7(key, &iv, &data[16..])
+    }
+
+    fn aes256_expand_key(key: &[u8; 32]) -> [[u8; 16]; 15] {
+        const RCON: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
+        let mut w = [[0u8; 4]; 60];
+        for (slot, chunk) in w.iter_mut().zip(key.as_chunks::<4>().0) {
+            *slot = *chunk;
+        }
+        for i in 8..60 {
+            let mut temp = w[i - 1];
+            if i.is_multiple_of(8) {
+                temp = [
+                    AES_SBOX[usize::from(temp[1])] ^ RCON[i / 8 - 1],
+                    AES_SBOX[usize::from(temp[2])],
+                    AES_SBOX[usize::from(temp[3])],
+                    AES_SBOX[usize::from(temp[0])],
+                ];
+            } else if i % 8 == 4 {
+                temp = temp.map(|b| AES_SBOX[usize::from(b)]);
+            }
+            let prev = w[i - 8];
+            for (dst, (&p, &t)) in w[i].iter_mut().zip(prev.iter().zip(&temp)) {
+                *dst = p ^ t;
+            }
+        }
+        let mut rkeys = [[0u8; 16]; 15];
+        for (r, rk) in rkeys.iter_mut().enumerate() {
+            for c in 0..4 {
+                rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
+            }
+        }
+        rkeys
+    }
+
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut res = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                res ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1B;
+            }
+            b >>= 1;
+        }
+        res
+    }
+
+    fn aes256_ecb_decrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
+        let rk = aes256_expand_key(key);
+        let mut s = *block;
+        for (sb, rb) in s.iter_mut().zip(&rk[14]) {
+            *sb ^= rb;
+        }
+        for round in (0..14).rev() {
+            s = [
+                s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12],
+                s[9], s[6], s[3],
+            ];
+            for b in &mut s {
+                *b = AES_INV_SBOX[usize::from(*b)];
+            }
+            for (sb, rb) in s.iter_mut().zip(&rk[round]) {
+                *sb ^= rb;
+            }
+            if round > 0 {
+                for col in s.as_chunks_mut::<4>().0 {
+                    let (a0, a1, a2, a3) = (col[0], col[1], col[2], col[3]);
+                    col[0] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                    col[1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                    col[2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                    col[3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+                }
+            }
+        }
+        s
+    }
+
+    fn aes256_cbc_decrypt_no_pad(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut prev = *iv;
+        for chunk in data.as_chunks::<16>().0 {
+            let blk = *chunk;
+            let dec = aes256_ecb_decrypt_block(key, &blk);
+            for (&d, &p) in dec.iter().zip(&prev) {
+                out.push(d ^ p);
+            }
+            prev = blk;
+        }
+        out
+    }
+
+    fn aes256_cbc_decrypt_pkcs7(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+        let mut dec = aes256_cbc_decrypt_no_pad(key, iv, data);
+        if let Some(&pad) = dec.last() {
+            let p = usize::from(pad);
+            if (1..=16).contains(&p)
+                && dec.len() >= p
+                && dec[dec.len() - p..].iter().all(|&b| b == pad)
+            {
+                dec.truncate(dec.len() - p);
+            }
+        }
+        dec
+    }
 }
 
 #[cfg(test)]
@@ -1345,6 +1324,18 @@ mod tests {
 
     use super::*;
     use crate::notebook::pdf_ops::{PdfBuilder, PdfPageInput};
+
+    fn sample_plain_pdf() -> Vec<u8> {
+        let mut b = PdfBuilder::new();
+        b.enable_standard_fonts();
+        b.add_page(PdfPageInput {
+            width: 612.0,
+            height: 792.0,
+            content: "BT /F1 14 Tf 72 720 Td (Confidential Payload) Tj ET".into(),
+            crop_box: None,
+        });
+        b.build().expect("plain sample pdf")
+    }
 
     #[test]
     fn permissions_encode_decode_and_enforce() {
@@ -1357,49 +1348,216 @@ mod tests {
     }
 
     #[test]
-    fn aes256_and_rc4_encrypt_decrypt_round_trip() {
-        let mut b = PdfBuilder::new();
-        b.enable_standard_fonts();
-        b.add_page(PdfPageInput {
-            width: 612.0,
-            height: 792.0,
-            content: "BT /F1 14 Tf 72 720 Td (Confidential Payload) Tj ET".into(),
-            crop_box: None,
-        });
-        let plain = b.build().expect("plain");
+    fn aes256_r6_encrypt_decrypt_round_trip_and_document_auth() {
+        let plain = sample_plain_pdf();
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "open-user".into(),
+            owner_password: "master-owner".into(),
+            permissions: PdfPermissions::read_only(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let enc = encrypt_pdf(&plain, &policy).expect("encrypt AES-256 R6");
+        let desc = inspect_encryption(&enc)
+            .expect("inspect encrypted")
+            .expect("encryption descriptor present");
+        assert_eq!(desc.algorithm, EncryptionAlgorithm::Aes256);
+        assert_eq!(desc.version, 5);
+        assert_eq!(desc.revision, 6);
+        assert_eq!(desc.key_bits, 256);
+        assert_eq!(desc.permissions, PdfPermissions::read_only());
 
-        for algo in [EncryptionAlgorithm::Aes256, EncryptionAlgorithm::Rc4_128] {
-            let policy = SecurityPolicy {
-                algorithm: algo,
-                user_password: "open-user".into(),
-                owner_password: "master-owner".into(),
-                permissions: PdfPermissions::read_only(),
-                encrypt_metadata: MetadataEncryption::Encrypted,
-            };
-            let enc = encrypt_pdf(&plain, &policy).expect("encrypt");
-            let desc = inspect_encryption(&enc)
-                .expect("inspect")
-                .expect("encrypted");
-            assert_eq!(desc.algorithm, algo);
-            assert_eq!(desc.permissions, PdfPermissions::read_only());
+        // MuPDF Document password query and authentication hooks.
+        let mut locked = Document::from_bytes(&enc, "application/pdf").expect("open encrypted pdf");
+        assert!(locked.needs_password(), "encrypted PDF must need password");
+        assert!(
+            !locked.authenticate_password("wrong"),
+            "wrong password must fail authentication"
+        );
+        assert!(locked.needs_password());
+        assert!(
+            locked.authenticate_password("open-user"),
+            "user password must authenticate"
+        );
+        assert!(
+            !locked.needs_password(),
+            "authenticated document must report needs_password() == false"
+        );
+        let auth_text = locked
+            .load_page(0)
+            .expect("load unlocked page 0")
+            .text(None)
+            .expect("stext")
+            .text()
+            .expect("text");
+        assert!(
+            auth_text.contains("Confidential Payload"),
+            "expected payload after authentication, got {auth_text}"
+        );
 
-            assert!(matches!(
-                decrypt_pdf(&enc, "wrong"),
-                Err(PdfCryptoError::WrongPassword)
-            ));
-            let dec = decrypt_pdf(&enc, "master-owner").expect("decrypt owner");
-            assert!(inspect_encryption(&dec).expect("inspect2").is_none());
+        // Decryption rejects wrong passwords and accepts owner or user password.
+        assert!(matches!(
+            decrypt_pdf(&enc, "wrong"),
+            Err(PdfCryptoError::WrongPassword)
+        ));
+        let dec = decrypt_pdf(&enc, "master-owner").expect("decrypt owner");
+        assert!(
+            inspect_encryption(&dec)
+                .expect("inspect decrypted")
+                .is_none()
+        );
 
-            let doc = Document::from_bytes(&dec, "application/pdf").expect("mupdf opens decrypted");
-            let text = doc
-                .load_page(0)
-                .expect("p0")
-                .text(None)
-                .expect("s")
-                .text()
-                .expect("t");
-            assert!(text.contains("Confidential Payload"), "got {text}");
-        }
+        let doc = Document::from_bytes(&dec, "application/pdf").expect("mupdf opens decrypted");
+        assert!(!doc.needs_password());
+        let text = doc
+            .load_page(0)
+            .expect("p0")
+            .text(None)
+            .expect("s")
+            .text()
+            .expect("t");
+        assert!(text.contains("Confidential Payload"), "got {text}");
+
+        let dec_user = decrypt_pdf(&enc, "open-user").expect("decrypt user");
+        assert!(
+            inspect_encryption(&dec_user)
+                .expect("inspect user dec")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn encrypt_pdf_produces_non_deterministic_ciphertext() {
+        let plain = sample_plain_pdf();
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "same-user".into(),
+            owner_password: "same-owner".into(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let first = encrypt_pdf(&plain, &policy).expect("first encrypt");
+        let second = encrypt_pdf(&plain, &policy).expect("second encrypt");
+        assert_ne!(
+            first, second,
+            "encrypting the same PDF twice must produce distinct ciphertext"
+        );
+        assert!(decrypt_pdf(&first, "same-owner").is_ok());
+        assert!(decrypt_pdf(&second, "same-owner").is_ok());
+    }
+
+    #[test]
+    fn empty_owner_password_never_falls_back_to_literal_owner() {
+        let plain = sample_plain_pdf();
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "user-only-secret".into(),
+            owner_password: String::new(),
+            permissions: PdfPermissions::read_only(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let enc = encrypt_pdf(&plain, &policy).expect("encrypt with user password only");
+        assert!(matches!(
+            decrypt_pdf(&enc, "owner"),
+            Err(PdfCryptoError::WrongPassword)
+        ));
+        assert!(matches!(
+            decrypt_pdf(&enc, ""),
+            Err(PdfCryptoError::WrongPassword)
+        ));
+
+        let mut locked = Document::from_bytes(&enc, "application/pdf").expect("open locked");
+        assert!(locked.needs_password());
+        assert!(!locked.authenticate_password("owner"));
+        assert!(locked.authenticate_password("user-only-secret"));
+
+        let dec = decrypt_pdf(&enc, "user-only-secret").expect("user password decrypts");
+        assert!(inspect_encryption(&dec).expect("inspect").is_none());
+    }
+
+    #[test]
+    fn permission_only_owner_lock_requires_owner_password_to_decrypt() {
+        let plain = sample_plain_pdf();
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: String::new(),
+            owner_password: "owner-lock-only".into(),
+            permissions: PdfPermissions::read_only(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let enc = encrypt_pdf(&plain, &policy).expect("encrypt permission-only");
+
+        let opened = Document::from_bytes(&enc, "application/pdf").expect("open permission-only");
+        assert!(
+            !opened.needs_password(),
+            "empty user password must open without prompting"
+        );
+
+        assert!(matches!(
+            decrypt_pdf(&enc, ""),
+            Err(PdfCryptoError::WrongPassword)
+        ));
+        let dec = decrypt_pdf(&enc, "owner-lock-only").expect("owner password decrypts");
+        assert!(inspect_encryption(&dec).expect("inspect").is_none());
+    }
+
+    #[test]
+    fn encrypt_pdf_rejects_rc4_empty_overlong_and_already_encrypted() {
+        let plain = sample_plain_pdf();
+
+        let rc4_policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Rc4_128,
+            user_password: "user".into(),
+            owner_password: "owner-pw".into(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        assert!(matches!(
+            encrypt_pdf(&plain, &rc4_policy),
+            Err(PdfCryptoError::UnsupportedAlgorithm(_))
+        ));
+
+        let empty_policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: String::new(),
+            owner_password: String::new(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        assert!(matches!(
+            encrypt_pdf(&plain, &empty_policy),
+            Err(PdfCryptoError::InvalidPolicy(_))
+        ));
+
+        let overlong_policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "a".repeat(128),
+            owner_password: "ok".into(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        assert!(matches!(
+            encrypt_pdf(&plain, &overlong_policy),
+            Err(PdfCryptoError::InvalidPolicy(_))
+        ));
+
+        assert!(matches!(
+            decrypt_pdf(&plain, "anything"),
+            Err(PdfCryptoError::NotEncrypted)
+        ));
+
+        let valid_policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "secret".into(),
+            owner_password: "master".into(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let enc = encrypt_pdf(&plain, &valid_policy).expect("encrypt once");
+        assert!(matches!(
+            encrypt_pdf(&enc, &valid_policy),
+            Err(PdfCryptoError::AlreadyEncrypted)
+        ));
     }
 
     #[test]

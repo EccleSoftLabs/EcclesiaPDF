@@ -164,7 +164,10 @@ pub(super) fn label_box(
     } else {
         (page.y1 - pad_y - box_h).max(page.y0)
     };
-    Some((Rect::new(page.x0 + pad_x, y0, box_w, box_h), position.align()))
+    Some((
+        Rect::new(page.x0 + pad_x, y0, box_w, box_h),
+        position.align(),
+    ))
 }
 
 /// Picks `(rgb, alpha)` ink contrast-matched to `paper_rgb`.
@@ -229,13 +232,22 @@ mod tests {
 
     #[test]
     fn formats_slash_and_of_styles() {
-        assert_eq!(format_page_number(1, 240, EbookNumberFormat::Slash), "1/240");
-        assert_eq!(format_page_number(18, 320, EbookNumberFormat::Of), "18 of 320");
+        assert_eq!(
+            format_page_number(1, 240, EbookNumberFormat::Slash),
+            "1/240"
+        );
+        assert_eq!(
+            format_page_number(18, 320, EbookNumberFormat::Of),
+            "18 of 320"
+        );
     }
 
     #[test]
     fn parses_all_positions_and_formats_from_json() {
-        assert_eq!(EbookPageNumberConfig::from_json(None), EbookPageNumberConfig::default());
+        assert_eq!(
+            EbookPageNumberConfig::from_json(None),
+            EbookPageNumberConfig::default()
+        );
         assert_eq!(
             EbookPageNumberConfig::from_json(Some(&JsonValue::Null)).position,
             EbookNumberPosition::Off

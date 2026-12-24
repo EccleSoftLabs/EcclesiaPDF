@@ -646,13 +646,15 @@ impl GeospatialCalibration {
     /// Converts a PDF page point into calibrated WGS-84 latitude/longitude degrees.
     #[must_use]
     pub fn page_to_geo(&self, pt: PagePoint) -> GeoCoord {
-        let tx = f64::from(pt.x - self.tie_a_page.x)
-            / f64::from(self.tie_b_page.x - self.tie_a_page.x);
-        let ty = f64::from(pt.y - self.tie_a_page.y)
-            / f64::from(self.tie_b_page.y - self.tie_a_page.y);
+        let tx =
+            f64::from(pt.x - self.tie_a_page.x) / f64::from(self.tie_b_page.x - self.tie_a_page.x);
+        let ty =
+            f64::from(pt.y - self.tie_a_page.y) / f64::from(self.tie_b_page.y - self.tie_a_page.y);
         GeoCoord {
-            lon_deg: self.tie_a_geo.lon_deg + tx * (self.tie_b_geo.lon_deg - self.tie_a_geo.lon_deg),
-            lat_deg: self.tie_a_geo.lat_deg + ty * (self.tie_b_geo.lat_deg - self.tie_a_geo.lat_deg),
+            lon_deg: self.tie_a_geo.lon_deg
+                + tx * (self.tie_b_geo.lon_deg - self.tie_a_geo.lon_deg),
+            lat_deg: self.tie_a_geo.lat_deg
+                + ty * (self.tie_b_geo.lat_deg - self.tie_a_geo.lat_deg),
         }
     }
 
@@ -672,10 +674,10 @@ impl GeospatialCalibration {
             (coord.lat_deg - self.tie_a_geo.lat_deg) / dlat
         };
         PagePoint {
-            x: (f64::from(self.tie_a_page.x) + tx * f64::from(self.tie_b_page.x - self.tie_a_page.x))
-                as f32,
-            y: (f64::from(self.tie_a_page.y) + ty * f64::from(self.tie_b_page.y - self.tie_a_page.y))
-                as f32,
+            x: (f64::from(self.tie_a_page.x)
+                + tx * f64::from(self.tie_b_page.x - self.tie_a_page.x)) as f32,
+            y: (f64::from(self.tie_a_page.y)
+                + ty * f64::from(self.tie_b_page.y - self.tie_a_page.y)) as f32,
         }
     }
 
@@ -799,6 +801,9 @@ mod tests {
         assert!((mid.lon_deg - (-73.5)).abs() < 1e-6);
         let back = geo.geo_to_page(mid);
         assert!((back.x - 50.0).abs() < 0.01 && (back.y - 50.0).abs() < 0.01);
-        assert!(geo.distance_meters(PagePoint { x: 0.0, y: 0.0 }, PagePoint { x: 0.0, y: 100.0 }) > 100_000.0);
+        assert!(
+            geo.distance_meters(PagePoint { x: 0.0, y: 0.0 }, PagePoint { x: 0.0, y: 100.0 })
+                > 100_000.0
+        );
     }
 }

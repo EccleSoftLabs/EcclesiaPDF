@@ -1,8 +1,9 @@
 //! Phase 7 Forms filling, validation, export/import, autofill profiles, flattening, and
 //! digital signature verification/signing/LTV UI (`O.11`–`O.16`, `O.20`).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -19,29 +20,45 @@ use ecclesia_features::forms::{
     import_xfdf,
 };
 use ecclesia_features::signing::{
-    EditGuardDecision, LtvRevocationEvidence, OnlineTimestampConsent, SignaturePanelModel,
-    SigningWorkflow, TimestampConfig, evaluate_edit_guard, extract_signed_revision,
+    EditGuardDecision, OnlineTimestampConsent, SignaturePanelModel, SigningWorkflow,
+    TimestampConfig, evaluate_edit_guard, extract_signed_revision,
 };
-use ecclesia_mupdf::{PagePoint, PageRect};
+use ecclesia_mupdf::{Document, PageBox, PagePoint, PageRect};
 use ed25519_dalek::SigningKey;
-use nsh_base::{button, input, theme};
+use nsh_base::{button, input, switch, theme, toggle};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
 use crate::bookmarks::field;
 use crate::editing::show_message;
-use crate::forms_overlay::{apply_updated_pdf_bytes_live, commit_form_to_live_pdf};
+use crate::forms_overlay::{
+    SigBadgeState, apply_updated_pdf_bytes_live, commit_form_to_live_pdf, verify_signature_badges,
+};
 use crate::list_dialog::{card, list_dialog};
 use crate::panes::{Pane, Panes};
 use crate::settings::{self, Live, write_atomically};
-use crate::settings_window::{segment_owned, segmented};
+use crate::settings_window::{SWITCH_THUMB, SWITCH_TRACK, segment_owned, segmented};
 use crate::workspaces::Workspaces;
 
 /// `settings.toml` key authorizing remote RFC 3161 TSA timestamping (`O.14` / `O.20`).
 pub(crate) const TSA_REMOTE_CONSENT: &str = "tsa_remote_consent";
 /// `settings.toml` key storing an optional remote TSA URL (`O.14` / `O.20`).
 pub(crate) const TSA_REMOTE_URL: &str = "tsa_remote_url";
+
+/// Domain-separation entropy bound to DPAPI-protected local Ed25519 signing seeds.
+const SIGNING_KEY_DPAPI_ENTROPY: &[u8] = b"EcclesiaPDF.SigningKey.v1";
+/// DPAPI-protected Ed25519 signing seed filename inside [`signing_dir`].
+const PROTECTED_KEY_FILE: &str = "default-ed25519.dpapi";
+/// Legacy plaintext Ed25519 signing seed filename rotated or migrated on load.
+const LEGACY_KEY_FILE: &str = "default-ed25519.key";
+/// Historical insecure hardcoded key seed that must never be reused.
+const LEGACY_INSECURE_SEED: [u8; 32] = [0x42u8; 32];
+
+/// Default dimensions and page-edge margin (points) for free-placed visible signature stamps.
+const STAMP_WIDTH_PT: f32 = 200.0;
+const STAMP_HEIGHT_PT: f32 = 56.0;
+const STAMP_MARGIN_PT: f32 = 36.0;
 
 /// Logical dimensions of the interactive handwritten signature drawing pad inside the signing modal.
 const SIGN_PAD_W: f32 = 340.0;
@@ -51,7 +68,6 @@ const SIGN_PAD_H: f32 = 88.0;
 const SIGN_PAPER_INK: u32 = 0x0F_172A;
 const SIGN_PAPER_MUTED: u32 = 0x47_5569;
 const SIGN_AMBER_BORDER: u32 = 0xD9_7706;
-const SIGN_GREEN_BORDER: u32 = 0x16_A34A;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -91,6 +107,95 @@ pub(crate) enum SignatureStyle {
     Handwritten,
 }
 
+/// Corner preset for placing a free-positioned visible signature stamp on the chosen page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SignPlacementPreset {
+    /// Bottom-right corner of the target page (default).
+    #[default]
+    BottomRight,
+    /// Bottom-left corner of the target page.
+    BottomLeft,
+    /// Top-right corner of the target page.
+    TopRight,
+    /// Top-left corner of the target page.
+    TopLeft,
+}
+
+impl SignPlacementPreset {
+    const ALL: [Self; 4] = [
+        Self::BottomRight,
+        Self::BottomLeft,
+        Self::TopRight,
+        Self::TopLeft,
+    ];
+
+    const fn label_key(self) -> &'static str {
+        match self {
+            Self::BottomRight => "sign.placement.bottom_right",
+            Self::BottomLeft => "sign.placement.bottom_left",
+            Self::TopRight => "sign.placement.top_right",
+            Self::TopLeft => "sign.placement.top_left",
+        }
+    }
+
+    #[must_use]
+    fn rect_for_page_size(self, page_w: f32, page_h: f32) -> PageRect {
+        let w = if page_w.is_finite() && page_w > 1.0 {
+            page_w
+        } else {
+            612.0
+        };
+        let h = if page_h.is_finite() && page_h > 1.0 {
+            page_h
+        } else {
+            792.0
+        };
+        let margin_x = STAMP_MARGIN_PT.min((w * 0.1).max(4.0));
+        let margin_y = STAMP_MARGIN_PT.min((h * 0.1).max(4.0));
+        let stamp_w = STAMP_WIDTH_PT.min((w - 2.0 * margin_x).max(20.0));
+        let stamp_h = STAMP_HEIGHT_PT.min((h - 2.0 * margin_y).max(16.0));
+        let (x0, y0) = match self {
+            Self::BottomRight => (
+                (w - margin_x - stamp_w).max(margin_x),
+                (h - margin_y - stamp_h).max(margin_y),
+            ),
+            Self::BottomLeft => (margin_x, (h - margin_y - stamp_h).max(margin_y)),
+            Self::TopRight => ((w - margin_x - stamp_w).max(margin_x), margin_y),
+            Self::TopLeft => (margin_x, margin_y),
+        };
+        PageRect {
+            x0,
+            y0,
+            x1: x0 + stamp_w,
+            y1: y0 + stamp_h,
+        }
+    }
+}
+
+/// Visual emphasis for signing footer action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignButtonTone {
+    Primary,
+    Secondary,
+}
+
+/// Notice returned when loading or migrating the local DPAPI-protected Ed25519 signing seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigningKeyNotice {
+    None,
+    ReplacedInsecureLegacyKey,
+}
+
+struct LoadedSigningKey {
+    seed: [u8; 32],
+    notice: SigningKeyNotice,
+}
+
+struct SignExecutionResult {
+    bytes: Vec<u8>,
+    notice: SigningKeyNotice,
+}
+
 /// Pre-targeted PDF signature form field (e.g. clicked directly on the page or in Forms Fill tab).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SignTarget {
@@ -105,6 +210,7 @@ pub(crate) struct SignTarget {
 struct FormsSignInner {
     forms_tab: Signal<FormsTab>,
     form_session: Stored<Option<FormSession>>,
+    form_sig_badges: Stored<HashMap<String, SigBadgeState>>,
     form_rev: Signal<u64>,
     field_value_draft: Signal<String>,
     profile_name_draft: Signal<String>,
@@ -114,6 +220,9 @@ struct FormsSignInner {
     sig_rev: Signal<u64>,
     sign_target: Signal<Option<SignTarget>>,
     available_sig_fields: Stored<Vec<SignTarget>>,
+    sign_page: Signal<usize>,
+    sign_page_count: Signal<usize>,
+    sign_placement: Signal<SignPlacementPreset>,
     sign_style: Signal<SignatureStyle>,
     drawn_strokes: Stored<Vec<Vec<PagePoint>>>,
     drawing_active: Signal<bool>,
@@ -131,6 +240,7 @@ impl FormsSignInner {
         Self {
             forms_tab: signal(FormsTab::Fill),
             form_session: stored(None),
+            form_sig_badges: stored(HashMap::new()),
             form_rev: signal(0),
             field_value_draft: signal(String::new()),
             profile_name_draft: signal("Default Profile".to_owned()),
@@ -140,11 +250,14 @@ impl FormsSignInner {
             sig_rev: signal(0),
             sign_target: signal(None),
             available_sig_fields: stored(Vec::new()),
+            sign_page: signal(0),
+            sign_page_count: signal(1),
+            sign_placement: signal(SignPlacementPreset::BottomRight),
             sign_style: signal(SignatureStyle::Typed),
             drawn_strokes: stored(Vec::new()),
             drawing_active: signal(false),
             draw_rev: signal(0),
-            signer_name: signal("Document Signer".to_owned()),
+            signer_name: signal(String::new()),
             sign_reason: signal("Approved".to_owned()),
             sign_location: signal(String::new()),
             pades_level: signal(PadesLevel::B),
@@ -194,8 +307,8 @@ impl FormsSignUiState {
 
     /// Updates whether an on-page AcroForm widget is currently capturing keyboard input.
     pub(crate) fn set_inline_editing(self, editing: bool) {
-        if untracked(|| self.inline_editing.get()) != editing {
-            self.inline_editing.set(editing);
+        if untracked(|| self.inline_editing.try_get()).is_some_and(|cur| cur != editing) {
+            let _ = self.inline_editing.try_set(editing);
         }
     }
 
@@ -209,6 +322,15 @@ impl FormsSignUiState {
         let bytes = std::fs::read(&resolved).unwrap_or_default();
         match AcroForm::from_pdf_bytes(&bytes) {
             Ok(form) => {
+                let has_signed_signature = form
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f.kind, FieldKind::Signature { signed: true, .. }));
+                let badges = if has_signed_signature {
+                    verify_signature_badges(&bytes)
+                } else {
+                    HashMap::new()
+                };
                 let session = FormSession::new(form);
                 let active_val = session
                     .active_field()
@@ -216,10 +338,12 @@ impl FormsSignUiState {
                     .map(field_value_display)
                     .unwrap_or_default();
                 inner.field_value_draft.set(active_val);
+                inner.form_sig_badges.with(|slot| *slot = badges);
                 inner.form_session.with(|slot| *slot = Some(session));
                 inner.forms_status.set(String::new());
             }
             Err(err) => {
+                inner.form_sig_badges.with(HashMap::clear);
                 inner.form_session.with(|slot| *slot = None);
                 inner.forms_status.set(err.to_string());
             }
@@ -274,12 +398,20 @@ impl FormsSignUiState {
 
     /// Opens the Digital Signatures inspector and signing wizard (`O.14`–`O.16`, `O.20`).
     pub(crate) fn open_signatures(self, panes: Panes) {
-        let Some(path) = panes.active().tabs.shown_path() else {
+        let pane = panes.active();
+        let Some(path) = pane.tabs.shown_path() else {
             return;
         };
         let resolved = crate::expdf::resolve_open_path(&path);
         let inner = self.ensure_initialized();
+        let current_page = untracked(|| pane.pages.current());
+        let total_pages = untracked(|| pane.pages.count()).max(1);
+        inner
+            .sign_page
+            .set(current_page.min(total_pages.saturating_sub(1)));
+        inner.sign_page_count.set(total_pages);
         refresh_signatures_state(inner, &resolved);
+        check_signing_key_on_open(inner);
         // Auto-select the first unsigned visible signature form field when present.
         let default_target = inner
             .available_sig_fields
@@ -304,7 +436,11 @@ impl FormsSignUiState {
         };
         let resolved = crate::expdf::resolve_open_path(&path);
         let inner = self.ensure_initialized();
+        let total_pages = untracked(|| pane.pages.count()).max(1);
+        inner.sign_page.set(page.min(total_pages.saturating_sub(1)));
+        inner.sign_page_count.set(total_pages);
         refresh_signatures_state(inner, &resolved);
+        check_signing_key_on_open(inner);
         inner.sign_target.set(Some(SignTarget {
             field_name,
             page,
@@ -361,7 +497,7 @@ fn collect_signature_targets(bytes: &[u8]) -> Vec<SignTarget> {
     targets
 }
 
-fn refresh_signatures_state(inner: FormsSignInner, resolved: &std::path::Path) {
+fn refresh_signatures_state(inner: FormsSignInner, resolved: &Path) {
     let bytes = std::fs::read(resolved).unwrap_or_default();
     let store = TrustStore::new();
     match SignaturePanelModel::inspect(&bytes, &store) {
@@ -374,9 +510,27 @@ fn refresh_signatures_state(inner: FormsSignInner, resolved: &std::path::Path) {
             inner.sig_status.set(err.to_string());
         }
     }
+    let badges = verify_signature_badges(&bytes);
+    inner.form_sig_badges.with(|slot| *slot = badges);
     let sig_fields = collect_signature_targets(&bytes);
     inner.available_sig_fields.with(|slot| *slot = sig_fields);
     inner.sig_rev.update(|r| *r = r.wrapping_add(1));
+}
+
+fn check_signing_key_on_open(inner: FormsSignInner) {
+    let dir = signing_dir();
+    if !dir.join(LEGACY_KEY_FILE).exists() {
+        return;
+    }
+    match load_or_create_signing_key_in(&dir) {
+        Ok(loaded) if loaded.notice == SigningKeyNotice::ReplacedInsecureLegacyKey => {
+            inner.sig_status.set(t!("sign.legacy_key_replaced"));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            inner.sig_status.set(err);
+        }
+    }
 }
 
 fn field_value_display(field: &FormField) -> String {
@@ -814,14 +968,21 @@ fn forms_fill_body(ui: FormsSignUiState, state: FormsSignInner, panes: Panes) ->
                     ),
                     |w| (w.page, w.rect),
                 );
-                let border_hex = if signed {
-                    SIGN_GREEN_BORDER
-                } else {
-                    SIGN_AMBER_BORDER
-                };
-                let status_line = if signed {
+                let badge_state = signed.then(|| {
+                    state
+                        .form_sig_badges
+                        .with(|m| m.get(&fname).copied())
+                        .unwrap_or(SigBadgeState::UnverifiedIdentity)
+                });
+                let border_hex = badge_state.map_or(SIGN_AMBER_BORDER, SigBadgeState::border_hex);
+                let status_line = if let Some(bstate) = badge_state {
                     let who = signer_name.as_deref().unwrap_or("Signer");
-                    t!("forms.sig.signed_tooltip", name = who)
+                    let badge_txt = t!(bstate.label_key());
+                    t!(
+                        "forms.sig.signed_status_tooltip",
+                        name = who,
+                        status = badge_txt
+                    )
                 } else {
                     t!("forms.sig.unsigned_tooltip", field = fname.clone())
                 };
@@ -830,6 +991,27 @@ fn forms_fill_body(ui: FormsSignUiState, state: FormsSignInner, panes: Panes) ->
                 } else {
                     t!("forms.sig.sign_field")
                 };
+                let mut title_row = view().flex_row().flex_wrap().items_center().gap_2().child(
+                    text(format!("✍ {fname}"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                );
+                if let Some(bstate) = badge_state {
+                    title_row = title_row.child(
+                        view()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(Hsla::from(rgb(bstate.badge_bg_hex())))
+                            .child(
+                                text(t!(bstate.label_key()))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Hsla::from(rgb(bstate.badge_fg_hex()))),
+                            ),
+                    );
+                }
                 view()
                     .p(px(10.0))
                     .rounded(px(8.0))
@@ -841,20 +1023,11 @@ fn forms_fill_body(ui: FormsSignUiState, state: FormsSignInner, panes: Panes) ->
                     .justify_between()
                     .gap_2()
                     .child(
-                        view()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                text(format!("✍ {fname}"))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(status_line)
-                                    .text_size(px(11.5))
-                                    .text_color(move || theme().muted_foreground),
-                            ),
+                        view().flex_1().gap_1().child(title_row).child(
+                            text(status_line)
+                                .text_size(px(11.5))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                     )
                     .child(pill_button(btn_label, true, move || {
                         ui.open_sign_field(panes.active(), fname.clone(), page, rect, signed);
@@ -1274,6 +1447,9 @@ struct SignExecutionParams {
     reason: String,
     location: String,
     visible: bool,
+    page: usize,
+    placement: SignPlacementPreset,
+    pades_level: PadesLevel,
     style: SignatureStyle,
     strokes: Vec<Vec<PagePoint>>,
     target: Option<SignTarget>,
@@ -1281,30 +1457,194 @@ struct SignExecutionParams {
     tsa_url: String,
 }
 
-fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String> {
-    let dir = signing_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let now = now_secs();
-    let seed: [u8; 32] = {
-        let key_path = dir.join("default-ed25519.key");
-        if let Ok(raw) = std::fs::read(&key_path)
-            && raw.len() == 32
+fn generate_random_seed() -> Result<[u8; 32], String> {
+    let mut seed = [0u8; 32];
+    for _ in 0..4 {
+        ecclesia_platform::secret_store::fill_random(&mut seed)?;
+        if seed != [0u8; 32] && seed != LEGACY_INSECURE_SEED {
+            return Ok(seed);
+        }
+    }
+    Err("OS CSPRNG returned an unusable signing key seed".to_owned())
+}
+
+fn generate_cert_serial() -> Result<u64, String> {
+    let mut raw = [0u8; 8];
+    ecclesia_platform::secret_store::fill_random(&mut raw)?;
+    // Mask off bit 63 for a strictly positive 63-bit ASN.1 INTEGER serial.
+    Ok((u64::from_be_bytes(raw) & 0x7FFF_FFFF_FFFF_FFFF).max(1))
+}
+
+fn remove_legacy_key_file(legacy_path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(legacy_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Could not delete legacy plaintext signing key: {err}"
+        )),
+    }
+}
+
+fn write_protected_seed(dpapi_path: &Path, seed: &[u8; 32]) -> Result<(), String> {
+    let protected =
+        ecclesia_platform::secret_store::protect_secret(seed, SIGNING_KEY_DPAPI_ENTROPY)?;
+    write_atomically(dpapi_path, protected)
+        .map_err(|err| format!("Could not save OS-protected signing key: {err}"))
+}
+
+fn load_protected_seed(dpapi_path: &Path) -> Result<[u8; 32], String> {
+    let blob = std::fs::read(dpapi_path)
+        .map_err(|err| format!("Could not read OS-protected signing key: {err}"))?;
+    let plain =
+        ecclesia_platform::secret_store::unprotect_secret(&blob, SIGNING_KEY_DPAPI_ENTROPY)?;
+    if plain.len() != 32 {
+        return Err("OS-protected signing key has unexpected length".to_owned());
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&plain);
+    Ok(seed)
+}
+
+fn load_or_create_signing_key_in(dir: &Path) -> Result<LoadedSigningKey, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("Could not create signing key directory: {err}"))?;
+    let dpapi_path = dir.join(PROTECTED_KEY_FILE);
+    let legacy_path = dir.join(LEGACY_KEY_FILE);
+
+    if legacy_path.exists() {
+        let legacy_bytes = std::fs::read(&legacy_path)
+            .map_err(|err| format!("Could not read legacy signing key: {err}"))?;
+        if legacy_bytes.as_slice() == LEGACY_INSECURE_SEED {
+            let fresh_seed = generate_random_seed()?;
+            write_protected_seed(&dpapi_path, &fresh_seed)?;
+            remove_legacy_key_file(&legacy_path)?;
+            return Ok(LoadedSigningKey {
+                seed: fresh_seed,
+                notice: SigningKeyNotice::ReplacedInsecureLegacyKey,
+            });
+        }
+        if legacy_bytes.len() == 32 {
+            if dpapi_path.exists() {
+                let existing = load_protected_seed(&dpapi_path)?;
+                remove_legacy_key_file(&legacy_path)?;
+                if existing == LEGACY_INSECURE_SEED {
+                    let fresh_seed = generate_random_seed()?;
+                    write_protected_seed(&dpapi_path, &fresh_seed)?;
+                    return Ok(LoadedSigningKey {
+                        seed: fresh_seed,
+                        notice: SigningKeyNotice::ReplacedInsecureLegacyKey,
+                    });
+                }
+                return Ok(LoadedSigningKey {
+                    seed: existing,
+                    notice: SigningKeyNotice::None,
+                });
+            }
+            let mut migrated = [0u8; 32];
+            migrated.copy_from_slice(&legacy_bytes);
+            write_protected_seed(&dpapi_path, &migrated)?;
+            remove_legacy_key_file(&legacy_path)?;
+            return Ok(LoadedSigningKey {
+                seed: migrated,
+                notice: SigningKeyNotice::None,
+            });
+        }
+        // Corrupt plaintext key file: remove it before falling through.
+        remove_legacy_key_file(&legacy_path)?;
+    }
+
+    if dpapi_path.exists() {
+        let existing = load_protected_seed(&dpapi_path)?;
+        if existing == LEGACY_INSECURE_SEED {
+            let fresh_seed = generate_random_seed()?;
+            write_protected_seed(&dpapi_path, &fresh_seed)?;
+            return Ok(LoadedSigningKey {
+                seed: fresh_seed,
+                notice: SigningKeyNotice::ReplacedInsecureLegacyKey,
+            });
+        }
+        return Ok(LoadedSigningKey {
+            seed: existing,
+            notice: SigningKeyNotice::None,
+        });
+    }
+
+    let fresh_seed = generate_random_seed()?;
+    write_protected_seed(&dpapi_path, &fresh_seed)?;
+    Ok(LoadedSigningKey {
+        seed: fresh_seed,
+        notice: SigningKeyNotice::None,
+    })
+}
+
+fn resolve_free_stamp_placement(
+    pdf_bytes: &[u8],
+    requested_page: usize,
+    placement: SignPlacementPreset,
+) -> (usize, PageRect) {
+    if let Ok(doc) = Document::from_bytes(pdf_bytes, "application/pdf") {
+        let count = doc.page_count().unwrap_or(1).max(1);
+        let page = requested_page.min(count.saturating_sub(1));
+        if let Ok(box_rect) = doc
+            .page_box(page, PageBox::Crop)
+            .or_else(|_| doc.page_box(page, PageBox::Media))
         {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&raw);
-            arr
-        } else {
-            let arr = [0x42u8; 32];
-            let _ = write_atomically(&key_path, arr);
-            arr
+            return (
+                page,
+                placement.rect_for_page_size(box_rect.width(), box_rect.height()),
+            );
+        }
+        return (page, placement.rect_for_page_size(612.0, 792.0));
+    }
+    (requested_page, placement.rect_for_page_size(612.0, 792.0))
+}
+
+fn execute_signing_bytes(params: SignExecutionParams) -> Result<SignExecutionResult, String> {
+    let dir = signing_dir();
+    execute_signing_bytes_in(params, &dir)
+}
+
+fn execute_signing_bytes_in(
+    params: SignExecutionParams,
+    key_dir: &Path,
+) -> Result<SignExecutionResult, String> {
+    let signer_name = params.signer.trim().to_owned();
+    if signer_name.is_empty() {
+        return Err("Signer name is required before signing.".to_owned());
+    }
+
+    let timestamp = match params.pades_level {
+        PadesLevel::None | PadesLevel::B => TimestampConfig::None,
+        PadesLevel::T => {
+            let url = params.tsa_url.trim();
+            if url.is_empty() {
+                return Err(
+                    "PAdES B-T requires a configured remote TSA URL in Settings > Advanced > AI & Pro."
+                        .to_owned(),
+                );
+            }
+            if params.tsa_consent != OnlineTimestampConsent::Allowed {
+                return Err(
+                    "PAdES B-T requires enabling remote TSA consent in Settings > Advanced > AI & Pro."
+                        .to_owned(),
+                );
+            }
+            TimestampConfig::Remote {
+                url: url.to_owned(),
+                consent: params.tsa_consent,
+            }
+        }
+        PadesLevel::LT | PadesLevel::LTA => {
+            return Err(
+                "PAdES B-LT and B-LTA require a configured OCSP/CRL revocation source.".to_owned(),
+            );
         }
     };
-    let key = SigningKey::from_bytes(&seed);
-    let signer_name = if params.signer.trim().is_empty() {
-        "Document Signer".to_owned()
-    } else {
-        params.signer.trim().to_owned()
-    };
+
+    let loaded_key = load_or_create_signing_key_in(key_dir)?;
+    let key = SigningKey::from_bytes(&loaded_key.seed);
+    let serial = generate_cert_serial()?;
+    let now = now_secs();
     let cert = X509Certificate::issue_ed25519(
         &DistinguishedName {
             common_name: signer_name.clone(),
@@ -1319,22 +1659,23 @@ fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String>
             not_after: now.saturating_add(365 * 24 * 3600),
         },
         CertRole::EndEntity,
-        1,
+        serial,
     )
     .map_err(|e| e.to_string())?;
 
+    let reason_trimmed = params.reason.trim().to_owned();
+    let location_trimmed = params.location.trim().to_owned();
+
     let (field_name, page, rect) = match &params.target {
         Some(t) => (t.field_name.clone(), t.page, t.rect),
-        None => (
-            format!("Sig_{now}"),
-            0,
-            PageRect {
-                x0: 40.0,
-                y0: 40.0,
-                x1: 240.0,
-                y1: 96.0,
-            },
-        ),
+        None => {
+            let (resolved_page, resolved_rect) = if params.visible {
+                resolve_free_stamp_placement(&params.bytes, params.page, params.placement)
+            } else {
+                (0, PageRect::default())
+            };
+            (format!("Sig_{now}"), resolved_page, resolved_rect)
+        }
     };
 
     let appearance = if params.visible {
@@ -1350,10 +1691,10 @@ fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String>
                 font_name: "Helv".to_owned(),
             },
         };
-        let caption_text = if params.reason.trim().is_empty() {
+        let caption_text = if reason_trimmed.is_empty() {
             Some(format!("Signed by {signer_name}"))
         } else {
-            Some(format!("{} | {}", signer_name, params.reason.trim()))
+            Some(format!("{signer_name} | {reason_trimmed}"))
         };
         SignatureAppearance::Visible(VisibleAppearance {
             page,
@@ -1365,31 +1706,24 @@ fn execute_signing_bytes(params: SignExecutionParams) -> Result<Vec<u8>, String>
         SignatureAppearance::Invisible
     };
 
-    let tsa_cfg = if !params.tsa_url.trim().is_empty()
-        && params.tsa_consent == OnlineTimestampConsent::Allowed
-    {
-        TimestampConfig::Remote {
-            url: params.tsa_url,
-            consent: params.tsa_consent,
-        }
-    } else {
-        TimestampConfig::None
-    };
-
     let wf = SigningWorkflow {
         signer_cert: &cert,
         chain_certs: &[],
         signing_key: &key,
         field_name,
-        reason: (!params.reason.trim().is_empty()).then_some(params.reason),
-        location: (!params.location.trim().is_empty()).then_some(params.location),
+        reason: (!reason_trimmed.is_empty()).then_some(reason_trimmed),
+        location: (!location_trimmed.is_empty()).then_some(location_trimmed),
         signing_time: now,
         appearance,
         certification: Some(DocMdpPermission::FormFillAndSign),
-        timestamp: tsa_cfg,
-        ltv_revocation: Some(LtvRevocationEvidence::default()),
+        timestamp,
+        ltv_revocation: None,
     };
-    wf.execute(&params.bytes).map_err(|e| e.to_string())
+    let signed_bytes = wf.execute(&params.bytes).map_err(|e| e.to_string())?;
+    Ok(SignExecutionResult {
+        bytes: signed_bytes,
+        notice: loaded_key.notice,
+    })
 }
 
 fn collect_sign_params(state: FormsSignInner, live: Live, bytes: Vec<u8>) -> SignExecutionParams {
@@ -1405,12 +1739,75 @@ fn collect_sign_params(state: FormsSignInner, live: Live, bytes: Vec<u8>) -> Sig
         reason: state.sign_reason.get_untracked(),
         location: state.sign_location.get_untracked(),
         visible: state.sign_visible.get_untracked(),
+        page: state.sign_page.get_untracked(),
+        placement: state.sign_placement.get_untracked(),
+        pades_level: state.pades_level.get_untracked(),
         style: state.sign_style.get_untracked(),
         strokes: state.drawn_strokes.with(|v| v.clone()),
         target: state.sign_target.get_untracked(),
         tsa_consent,
         tsa_url,
     }
+}
+
+fn sign_action_button(
+    label: String,
+    tone: SignButtonTone,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let a11y = label.clone();
+    button()
+        .accessibility_label(a11y)
+        .disabled(disabled)
+        .on_press(on_press)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || match tone {
+            SignButtonTone::Primary => theme().primary,
+            SignButtonTone::Secondary => theme().secondary,
+        })
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || match tone {
+                    SignButtonTone::Primary => theme().primary_foreground,
+                    SignButtonTone::Secondary => theme().secondary_foreground,
+                }),
+        )
+}
+
+fn disabled_pades_segment(label: String, tooltip_text: String) -> impl IntoElement {
+    view()
+        .tooltip(crate::toolbar_icons::placed_tooltip(
+            tooltip_text,
+            Placement::Top,
+        ))
+        .child(
+            toggle()
+                .pressed(false)
+                .disabled(true)
+                .accessibility_label(label.clone())
+                .h(px(28.0))
+                .px_3()
+                .rounded(px(6.0))
+                .items_center()
+                .justify_center()
+                .disabled_style(|s| s.opacity(0.45))
+                .child(
+                    text(label)
+                        .text_size(px(13.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
 }
 
 fn signatures_dialog(
@@ -1424,6 +1821,10 @@ fn signatures_dialog(
     let state = state.ensure_initialized();
 
     let sign_in_place = move || {
+        if state.signer_name.get_untracked().trim().is_empty() {
+            state.sig_status.set(t!("sign.signer_required"));
+            return;
+        }
         let pane = panes.active();
         let Some(path) = pane.tabs.shown_path() else {
             return;
@@ -1444,14 +1845,20 @@ fn signatures_dialog(
         spawn(async move {
             let res = blocking(move || execute_signing_bytes(params)).await;
             match res {
-                Ok(Ok(signed_bytes)) => {
-                    match apply_updated_pdf_bytes_live(pane, &resolved, &signed_bytes) {
+                Ok(Ok(outcome)) => {
+                    match apply_updated_pdf_bytes_live(pane, &resolved, &outcome.bytes) {
                         Ok(()) => {
                             refresh_signatures_state(state, &resolved);
                             state.sign_target.set(None);
-                            state
-                                .sig_status
-                                .set(t!("sign.signed_ok", path = resolved.to_string_lossy()));
+                            if outcome.notice == SigningKeyNotice::ReplacedInsecureLegacyKey {
+                                let warn_msg = t!("sign.legacy_key_replaced");
+                                state.sig_status.set(warn_msg.clone());
+                                show_message(t!("sign.title"), warn_msg);
+                            } else {
+                                state
+                                    .sig_status
+                                    .set(t!("sign.signed_ok", path = resolved.to_string_lossy()));
+                            }
                             ui.signatures_open.set(false);
                         }
                         Err(err) => state.sig_status.set(err),
@@ -1464,6 +1871,10 @@ fn signatures_dialog(
     };
 
     let sign_save_copy = move || {
+        if state.signer_name.get_untracked().trim().is_empty() {
+            state.sig_status.set(t!("sign.signer_required"));
+            return;
+        }
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
@@ -1489,16 +1900,22 @@ fn signatures_dialog(
             };
             let params = collect_sign_params(state, live, bytes);
             let res = blocking(move || {
-                let signed = execute_signing_bytes(params)?;
-                write_atomically(&dest, &signed).map_err(|e| e.to_string())?;
-                Ok::<_, String>(dest)
+                let outcome = execute_signing_bytes(params)?;
+                write_atomically(&dest, outcome.bytes).map_err(|e| e.to_string())?;
+                Ok::<_, String>((dest, outcome.notice))
             })
             .await;
             match res {
-                Ok(Ok(dest)) => {
-                    state
-                        .sig_status
-                        .set(t!("sign.signed_ok", path = dest.to_string_lossy()));
+                Ok(Ok((dest, notice))) => {
+                    if notice == SigningKeyNotice::ReplacedInsecureLegacyKey {
+                        let warn_msg = t!("sign.legacy_key_replaced");
+                        state.sig_status.set(warn_msg.clone());
+                        show_message(t!("sign.title"), warn_msg);
+                    } else {
+                        state
+                            .sig_status
+                            .set(t!("sign.signed_ok", path = dest.to_string_lossy()));
+                    }
                     workspaces.open_paths(vec![dest]);
                 }
                 Ok(Err(err)) => state.sig_status.set(err),
@@ -1511,6 +1928,7 @@ fn signatures_dialog(
         let _rev = state.sig_rev.get();
         let active_target = state.sign_target.get();
         let available = state.available_sig_fields.with(|v| v.clone());
+        let badges = state.form_sig_badges.with(|m| m.clone());
         if active_target.is_none() && available.is_empty() {
             return view().into_element();
         }
@@ -1552,7 +1970,16 @@ fn signatures_dialog(
                     .as_ref()
                     .is_some_and(|t| t.field_name == item.field_name);
                 let label = if item.already_signed {
-                    format!("✓ {} (p.{})", item.field_name, item.page + 1)
+                    let prefix = match badges
+                        .get(&item.field_name)
+                        .copied()
+                        .unwrap_or(SigBadgeState::UnverifiedIdentity)
+                    {
+                        SigBadgeState::Trusted => "✓",
+                        SigBadgeState::UnverifiedIdentity => "!",
+                        SigBadgeState::ModifiedAfterSigning => "⚠",
+                    };
+                    format!("{prefix} {} (p.{})", item.field_name, item.page + 1)
                 } else {
                     format!("✍ {} (p.{})", item.field_name, item.page + 1)
                 };
@@ -1571,6 +1998,100 @@ fn signatures_dialog(
     let visual_signature_section = when(
         move || state.sign_visible.get(),
         move || {
+            let placement_row = when(
+                move || state.sign_target.with(Option::is_none),
+                move || {
+                    let step_page = move |delta: isize| {
+                        let max_idx = state.sign_page_count.get_untracked().saturating_sub(1);
+                        state.sign_page.update(|p| {
+                            *p = p.saturating_add_signed(delta).min(max_idx);
+                        });
+                    };
+                    let page_controls = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            text(t!("sign.placement.page_label"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(t!("sign.placement.prev_page"))
+                                .disabled(move || state.sign_page.get() == 0)
+                                .on_press(move || step_page(-1))
+                                .w(px(24.0))
+                                .h(px(26.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().secondary)
+                                .items_center()
+                                .justify_center()
+                                .disabled_style(|s| s.opacity(0.4))
+                                .child(
+                                    text("−")
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().secondary_foreground),
+                                ),
+                        )
+                        .child(
+                            text(move || {
+                                format!(
+                                    "{} / {}",
+                                    state.sign_page.get() + 1,
+                                    state.sign_page_count.get().max(1)
+                                )
+                            })
+                            .px_2()
+                            .text_size(px(12.0))
+                            .tabular_nums()
+                            .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(t!("sign.placement.next_page"))
+                                .disabled(move || {
+                                    state.sign_page.get() + 1 >= state.sign_page_count.get().max(1)
+                                })
+                                .on_press(move || step_page(1))
+                                .w(px(24.0))
+                                .h(px(26.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().secondary)
+                                .items_center()
+                                .justify_center()
+                                .disabled_style(|s| s.opacity(0.4))
+                                .child(
+                                    text("+")
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().secondary_foreground),
+                                ),
+                        );
+                    let corner_bar =
+                        SignPlacementPreset::ALL
+                            .into_iter()
+                            .fold(segmented(), |bar, preset| {
+                                bar.child(segment_owned(
+                                    t!(preset.label_key()),
+                                    move || state.sign_placement.get() == preset,
+                                    move || state.sign_placement.set(preset),
+                                ))
+                            });
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(page_controls)
+                        .child(corner_bar)
+                },
+            );
+
             let style_tabs = segmented()
                 .child(segment_owned(
                     t!("sign.style.typed"),
@@ -1601,7 +2122,7 @@ fn signatures_dialog(
                             text(move || {
                                 let name = state.signer_name.get();
                                 if name.trim().is_empty() {
-                                    "Document Signer".to_owned()
+                                    t!("sign.signer_placeholder")
                                 } else {
                                     name
                                 }
@@ -1609,7 +2130,13 @@ fn signatures_dialog(
                             .text_size(px(18.0))
                             .italic()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Hsla::from(rgb(SIGN_PAPER_INK))),
+                            .text_color(move || {
+                                if state.signer_name.get().trim().is_empty() {
+                                    Hsla::from(rgb(SIGN_PAPER_MUTED))
+                                } else {
+                                    Hsla::from(rgb(SIGN_PAPER_INK))
+                                }
+                            }),
                         )
                         .child(
                             text(move || {
@@ -1719,42 +2246,29 @@ fn signatures_dialog(
 
             view()
                 .gap_2()
+                .child(placement_row)
                 .child(style_tabs)
                 .child(typed_preview)
                 .child(draw_pad)
         },
     );
 
-    let visible_toggle_btn = button()
-        .accessibility_label(move || {
-            let label = if state.sign_visible.get() {
-                t!("sign.visible_on")
-            } else {
-                t!("sign.visible_off")
-            };
-            Some(SharedString::from(label))
-        })
-        .on_press(move || state.sign_visible.update(|v| *v = !*v))
-        .h(px(30.0))
-        .px_3()
-        .rounded(px(6.0))
+    let visible_stamp_switch = view()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(move || theme().secondary)
-        .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.75))
-        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .gap_2()
         .child(
-            text(move || {
-                if state.sign_visible.get() {
-                    t!("sign.visible_on")
-                } else {
-                    t!("sign.visible_off")
-                }
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().secondary_foreground),
+            switch()
+                .checked(move || state.sign_visible.get())
+                .accessibility_label(t!("sign.visible_stamp"))
+                .on_change(move |checked: &bool| state.sign_visible.set(*checked))
+                .track_class(SWITCH_TRACK)
+                .thumb_class(SWITCH_THUMB),
+        )
+        .child(
+            text(t!("sign.visible_stamp"))
+                .text_size(px(12.5))
+                .text_color(move || theme().foreground),
         );
 
     let scrollable_content = crate::scroll_bar::popup_scroll(
@@ -1776,28 +2290,54 @@ fn signatures_dialog(
                     }
                     let mut list = view().gap_2();
                     for (idx, sig) in panel.signatures.into_iter().enumerate() {
-                        let field_name = sig.field_name.clone();
-                        let status_txt = format!(
-                            "{} | {:?} ({:?})",
-                            sig.signer_name, sig.trust_status, panel.pades.achieved_level
+                        let badge_state = SigBadgeState::from_summary(&sig);
+                        let signer_and_level = format!(
+                            "{}: {} ({:?})",
+                            sig.field_name, sig.signer_name, panel.pades.achieved_level
                         );
-                        let issuer = sig.issuer_name.clone();
+                        let issuer = sig.issuer_name;
                         list = list.child(
                             view()
                                 .p_2()
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(move || theme().border)
+                                .border_color(Hsla::from(rgb(badge_state.border_hex())))
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .child(
                                     view()
+                                        .flex_1()
                                         .gap_1()
                                         .child(
-                                            text(format!("{field_name}: {status_txt}"))
-                                                .text_size(px(12.0))
-                                                .text_color(move || theme().foreground),
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    text(signer_and_level)
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(Hsla::from(rgb(
+                                                            badge_state.badge_bg_hex()
+                                                        )))
+                                                        .child(
+                                                            text(t!(badge_state.label_key()))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Hsla::from(rgb(
+                                                                    badge_state.badge_fg_hex(),
+                                                                ))),
+                                                        ),
+                                                ),
                                         )
                                         .child(status_caption(move || issuer.clone())),
                                 )
@@ -1831,6 +2371,10 @@ fn signatures_dialog(
                         t!("sign.signer_placeholder"),
                         t!("sign.signer_label"),
                     ))
+                    .child(when(
+                        move || state.signer_name.get().trim().is_empty(),
+                        move || status_caption(move || t!("sign.signer_required")),
+                    ))
                     .child(labeled_field(
                         move || state.sign_reason.get(),
                         move |v| state.sign_reason.set(v),
@@ -1845,26 +2389,45 @@ fn signatures_dialog(
                     ))
                     .child(visual_signature_section)
                     .child(
-                        segmented()
-                            .child(segment_owned(
-                                t!("sign.pades.bb"),
-                                move || state.pades_level.get() == PadesLevel::B,
-                                move || state.pades_level.set(PadesLevel::B),
-                            ))
-                            .child(segment_owned(
-                                t!("sign.pades.bt"),
-                                move || state.pades_level.get() == PadesLevel::T,
-                                move || state.pades_level.set(PadesLevel::T),
-                            ))
-                            .child(segment_owned(
-                                t!("sign.pades.blt"),
-                                move || state.pades_level.get() == PadesLevel::LT,
-                                move || state.pades_level.set(PadesLevel::LT),
-                            ))
-                            .child(segment_owned(
-                                t!("sign.pades.blta"),
-                                move || state.pades_level.get() == PadesLevel::LTA,
-                                move || state.pades_level.set(PadesLevel::LTA),
+                        view()
+                            .gap_1()
+                            .child(
+                                segmented()
+                                    .child(segment_owned(
+                                        t!("sign.pades.bb"),
+                                        move || state.pades_level.get() == PadesLevel::B,
+                                        move || state.pades_level.set(PadesLevel::B),
+                                    ))
+                                    .child(segment_owned(
+                                        t!("sign.pades.bt"),
+                                        move || state.pades_level.get() == PadesLevel::T,
+                                        move || state.pades_level.set(PadesLevel::T),
+                                    ))
+                                    .child(disabled_pades_segment(
+                                        t!("sign.pades.blt"),
+                                        t!("sign.pades.revocation_required"),
+                                    ))
+                                    .child(disabled_pades_segment(
+                                        t!("sign.pades.blta"),
+                                        t!("sign.pades.revocation_required"),
+                                    )),
+                            )
+                            .child(status_caption(move || t!("sign.pades.revocation_note")))
+                            .child(when(
+                                move || {
+                                    state.pades_level.get() == PadesLevel::T
+                                        && live.read(|s| {
+                                            s.text(TSA_REMOTE_URL)
+                                                .map(str::trim)
+                                                .is_none_or(str::is_empty)
+                                                || !s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)
+                                        })
+                                },
+                                move || {
+                                    text(t!("sign.pades.tsa_required_note"))
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().destructive)
+                                },
                             )),
                     ),
             ),
@@ -1872,19 +2435,39 @@ fn signatures_dialog(
     .flex_auto()
     .min_h(px(0.0));
 
+    let signer_empty = move || state.signer_name.get().trim().is_empty();
+
     let footer = view()
         .flex_shrink_0()
         .flex_row()
         .flex_wrap()
-        .justify_end()
+        .items_center()
+        .justify_between()
         .gap_2()
         .pt(px(8.0))
         .border_t_1()
         .border_t_color(move || theme().border)
-        .child(visible_toggle_btn)
-        .child(pill_button(t!("sign.apply_button"), false, sign_save_copy))
-        .child(pill_button(t!("sign.apply_in_place"), true, sign_in_place))
-        .child(pill_button(t!("action.close"), false, close));
+        .child(visible_stamp_switch)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(pill_button(t!("action.close"), false, close))
+                .child(sign_action_button(
+                    t!("sign.apply_current"),
+                    SignButtonTone::Secondary,
+                    signer_empty,
+                    sign_in_place,
+                ))
+                .child(sign_action_button(
+                    t!("sign.apply_button"),
+                    SignButtonTone::Primary,
+                    signer_empty,
+                    sign_save_copy,
+                )),
+        );
 
     let body = card(
         view()
@@ -1984,5 +2567,204 @@ mod tests {
             88.0,
         );
         assert!(stroke_uri.len() > empty_uri.len());
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_signing_dir(label: &str) -> (PathBuf, TempDirGuard) {
+        let mut suffix = [0u8; 8];
+        ecclesia_platform::secret_store::fill_random(&mut suffix).expect("CSPRNG suffix");
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-sign-test-{label}-{}-{hex}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TempDirGuard(dir.clone());
+        (dir, guard)
+    }
+
+    fn minimal_two_page_pdf() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut push_obj = |id: u32, body: &str| {
+            offsets.push((id, out.len()));
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+        push_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>");
+        push_obj(4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] >>");
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for (_, off) in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn cert_serial_is_positive_63_bit_and_non_repeating() {
+        let s1 = generate_cert_serial().expect("first serial");
+        let s2 = generate_cert_serial().expect("second serial");
+        assert!((1..=0x7FFF_FFFF_FFFF_FFFF).contains(&s1));
+        assert!((1..=0x7FFF_FFFF_FFFF_FFFF).contains(&s2));
+        assert_ne!(s1, s2, "two random X.509 serials must not collide");
+    }
+
+    #[test]
+    fn execute_signing_validates_signer_name_and_pades_requirements() {
+        let (dir, _guard) = temp_signing_dir("validation");
+        let base =
+            |signer: &str, pades_level: PadesLevel, url: &str, consent| SignExecutionParams {
+                bytes: minimal_two_page_pdf(),
+                signer: signer.to_owned(),
+                reason: "Review".to_owned(),
+                location: String::new(),
+                visible: true,
+                page: 0,
+                placement: SignPlacementPreset::BottomRight,
+                pades_level,
+                style: SignatureStyle::Typed,
+                strokes: Vec::new(),
+                target: None,
+                tsa_consent: consent,
+                tsa_url: url.to_owned(),
+            };
+
+        assert!(
+            execute_signing_bytes_in(
+                base("   ", PadesLevel::B, "", OnlineTimestampConsent::Denied),
+                &dir
+            )
+            .is_err(),
+            "empty signer name must be rejected"
+        );
+        assert!(
+            execute_signing_bytes_in(
+                base(
+                    "Ada Lovelace",
+                    PadesLevel::T,
+                    "",
+                    OnlineTimestampConsent::Allowed
+                ),
+                &dir
+            )
+            .is_err(),
+            "PAdES B-T without TSA URL must return an error"
+        );
+        assert!(
+            execute_signing_bytes_in(
+                base(
+                    "Ada Lovelace",
+                    PadesLevel::T,
+                    "https://tsa.example.invalid",
+                    OnlineTimestampConsent::Denied
+                ),
+                &dir
+            )
+            .is_err(),
+            "PAdES B-T without remote TSA consent must return an error"
+        );
+        assert!(
+            execute_signing_bytes_in(
+                base(
+                    "Ada Lovelace",
+                    PadesLevel::LT,
+                    "https://tsa.example.invalid",
+                    OnlineTimestampConsent::Allowed
+                ),
+                &dir
+            )
+            .is_err(),
+            "PAdES B-LT without revocation source must return an error"
+        );
+        assert!(
+            execute_signing_bytes_in(
+                base(
+                    "Ada Lovelace",
+                    PadesLevel::LTA,
+                    "https://tsa.example.invalid",
+                    OnlineTimestampConsent::Allowed
+                ),
+                &dir
+            )
+            .is_err(),
+            "PAdES B-LTA without revocation source must return an error"
+        );
+    }
+
+    #[test]
+    fn placement_presets_respect_actual_page_dimensions() {
+        let pdf = minimal_two_page_pdf();
+        // Page 1 (0-indexed) is landscape 842 x 595 pt.
+        let (p_br, br) = resolve_free_stamp_placement(&pdf, 1, SignPlacementPreset::BottomRight);
+        let (p_tl, tl) = resolve_free_stamp_placement(&pdf, 1, SignPlacementPreset::TopLeft);
+        let (p_bl, bl) = resolve_free_stamp_placement(&pdf, 1, SignPlacementPreset::BottomLeft);
+        let (p_tr, tr) = resolve_free_stamp_placement(&pdf, 1, SignPlacementPreset::TopRight);
+        assert_eq!((p_br, p_tl, p_bl, p_tr), (1, 1, 1, 1));
+        assert!(br.x0 > bl.x0 && br.y0 > tr.y0);
+        assert!(tl.x0 < tr.x0 && tl.y0 < bl.y0);
+        assert!(br.x1 <= 842.0 && br.y1 <= 595.0);
+        assert!(
+            br.x0 > 600.0,
+            "landscape bottom-right uses actual 842pt width"
+        );
+
+        // Out-of-range page index clamps safely to the last page.
+        let (clamped, _) = resolve_free_stamp_placement(&pdf, 99, SignPlacementPreset::BottomRight);
+        assert_eq!(clamped, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn signing_key_uses_dpapi_rotates_insecure_0x42_and_migrates_custom_legacy_key() {
+        // 1. Fresh directory creates DPAPI-protected CSPRNG seed, never plaintext .key or 0x42.
+        let (fresh_dir, _g1) = temp_signing_dir("fresh");
+        let first = load_or_create_signing_key_in(&fresh_dir).expect("create fresh key");
+        assert_eq!(first.notice, SigningKeyNotice::None);
+        assert_ne!(first.seed, LEGACY_INSECURE_SEED);
+        assert_ne!(first.seed, [0u8; 32]);
+        assert!(fresh_dir.join(PROTECTED_KEY_FILE).is_file());
+        assert!(!fresh_dir.join(LEGACY_KEY_FILE).exists());
+        let reloaded = load_or_create_signing_key_in(&fresh_dir).expect("reload dpapi key");
+        assert_eq!(reloaded.seed, first.seed);
+        assert_eq!(reloaded.notice, SigningKeyNotice::None);
+
+        // 2. Legacy hardcoded [0x42; 32] file is NEVER used: replaced, deleted, and flagged.
+        let (insecure_dir, _g2) = temp_signing_dir("insecure");
+        std::fs::create_dir_all(&insecure_dir).expect("mkdir");
+        std::fs::write(insecure_dir.join(LEGACY_KEY_FILE), LEGACY_INSECURE_SEED)
+            .expect("write legacy 0x42");
+        let rotated = load_or_create_signing_key_in(&insecure_dir).expect("rotate insecure key");
+        assert_eq!(rotated.notice, SigningKeyNotice::ReplacedInsecureLegacyKey);
+        assert_ne!(rotated.seed, LEGACY_INSECURE_SEED);
+        assert!(insecure_dir.join(PROTECTED_KEY_FILE).is_file());
+        assert!(!insecure_dir.join(LEGACY_KEY_FILE).exists());
+
+        // 3. Legacy non-0x42 32-byte key is migrated verbatim into DPAPI and plaintext deleted.
+        let (custom_dir, _g3) = temp_signing_dir("custom");
+        std::fs::create_dir_all(&custom_dir).expect("mkdir");
+        let custom_seed = [0x19u8; 32];
+        std::fs::write(custom_dir.join(LEGACY_KEY_FILE), custom_seed).expect("write custom key");
+        let migrated = load_or_create_signing_key_in(&custom_dir).expect("migrate custom key");
+        assert_eq!(migrated.notice, SigningKeyNotice::None);
+        assert_eq!(migrated.seed, custom_seed);
+        assert!(custom_dir.join(PROTECTED_KEY_FILE).is_file());
+        assert!(!custom_dir.join(LEGACY_KEY_FILE).exists());
+        let after_migrate =
+            load_or_create_signing_key_in(&custom_dir).expect("reload migrated key");
+        assert_eq!(after_migrate.seed, custom_seed);
     }
 }

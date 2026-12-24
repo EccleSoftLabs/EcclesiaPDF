@@ -976,11 +976,6 @@ impl RawPdfWriter {
         id
     }
 
-    pub(crate) fn set(&mut self, id: u32, body: Vec<u8>) {
-        self.next_id = self.next_id.max(id + 1);
-        self.objects.insert(id, body);
-    }
-
     pub(crate) fn set_val(&mut self, id: u32, val: &PdfVal) {
         self.next_id = self.next_id.max(id + 1);
         self.objects.insert(id, serialize_val(val));

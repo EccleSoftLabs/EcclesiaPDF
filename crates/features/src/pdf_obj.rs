@@ -358,7 +358,9 @@ impl PdfStore {
                 .and_then(PdfVal::as_dict)
                 .cloned()
                 .unwrap_or_default();
-            fonts.entry("Helv".into()).or_insert(PdfVal::Ref(helv_id, 0));
+            fonts
+                .entry("Helv".into())
+                .or_insert(PdfVal::Ref(helv_id, 0));
             res.insert("Font".into(), PdfVal::Dict(fonts));
             page_dict.insert("Resources".into(), PdfVal::Dict(res));
         }
@@ -538,8 +540,7 @@ pub(crate) fn flate_compress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data)
         .map_err(|e| format!("flate write error: {e}"))?;
-    enc.finish()
-        .map_err(|e| format!("flate finish error: {e}"))
+    enc.finish().map_err(|e| format!("flate finish error: {e}"))
 }
 
 pub(crate) fn escape_pdf_literal(s: &str) -> String {

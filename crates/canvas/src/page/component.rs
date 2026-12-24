@@ -17,11 +17,11 @@ use ecclesia_ink::pens::{DEFAULT_SIZE, InkEffect, Pen, PenKind};
 use ecclesia_mupdf::{PagePoint, ReflowStyle};
 use nsh_core::JsonValue;
 
+use super::host::Host;
+use super::saved::SavedView;
 use crate::canvas::{
     DEFAULT_HOVER_DELAY, DEFAULT_HOVER_MAX_WIDTH_PCT, NoteMode, PageCanvas, ZoomChange,
 };
-use super::host::Host;
-use super::saved::SavedView;
 use crate::view::ViewCommand;
 use crate::viewport::{Anchor, Side, ZoomMode};
 
@@ -43,7 +43,11 @@ impl<H: Host> PageCanvas<H> {
     /// drawing tool on (A.8, A.9, A.10), a `shapes::Kind`'s name; anything else: none. `margin`: `true` while the app
     /// shows its margin column (A.11), when the canvas reports where its pages are (`margin` events). `selected`: the
     /// annotations selected (A.13), `{page, items: [{id, bounds, grips, locked}]}`; anything else: none. `pen`: the
-    /// pen strokes draw with (H.2), see `pen`. `eraser`: the eraser the pen uses instead (H.5), an `Eraser`'s
+    /// pen strokes draw with (H.2), see `pen`. `penPointer`: writing-mode GPU pen pointer config,
+    /// `{style, sizePx}` (`"nib_dot_halo"`, `"drafting_reticle"`, `"stylus_nib"`, or `"true_width_ring"`,
+    /// `sizePx` clamped to `6..=32`). `laserConfig`: optical laser pointer config,
+    /// `{mode, color, widthPx, disappearAfterSecs}` (`"solid"`, `"hollow"`, or `"dot"`, `#rrggbb` color,
+    /// `widthPx` clamped to `0.1..=32.0`, `disappearAfterSecs` clamped to `0.1..=120.0`). `eraser`: the eraser the pen uses instead (H.5), an `Eraser`'s
     /// name; anything else: the pen draws. Erasing sends `erase` (`{page, eraser, radius, points}`, page points).
     /// `lasso`: `true` while the lasso is on (H.6): a drag on a page draws a loop (`annotLasso`).
     /// `blockSelect`: `true` while rectangular block selection mode is on: plain left-drag selects
@@ -59,7 +63,6 @@ impl<H: Host> PageCanvas<H> {
         let text = value.and_then(JsonValue::as_str);
         match name {
             "readingRuler" => self.set_ruler_style(value.map_or_else(Style::default, ruler_style)),
-            "dictionaryOverlay" => self.set_dict_overlay(value),
             "focusScope" => self.set_focus_scope(text.and_then(Scope::parse).unwrap_or_default()),
             "autoScrollSpeed" => {
                 if let Some(speed) = value.and_then(JsonValue::as_f64) {
@@ -112,7 +115,10 @@ impl<H: Host> PageCanvas<H> {
             "annotationColors" => {
                 self.set_annotation_colors(value.map(Colors::from_json).unwrap_or_default())
             }
-            "drawing" => self.set_drawing(text.and_then(Kind::parse)),
+            "drawing" => {
+                self.set_drawing(text.and_then(Kind::parse));
+                self.clear_pen_hover_if_disarmed();
+            }
             "snapToGrid" => {
                 self.set_snap_to_grid(value.and_then(JsonValue::as_bool).unwrap_or(false))
             }
@@ -120,29 +126,58 @@ impl<H: Host> PageCanvas<H> {
                 self.set_auto_shapes(value.and_then(JsonValue::as_bool).unwrap_or(true))
             }
             "pen" => self.set_pen(value.map_or_else(Pen::default, pen)),
-            "eraser" => self.set_eraser(text.and_then(Eraser::from_name)),
-            "lasso" => self.set_lasso(value.and_then(JsonValue::as_bool).unwrap_or(false)),
+            "penPointer" => {
+                self.set_pen_pointer(super::pen_pointer::PenPointerConfig::from_json(value));
+            }
+            "eraser" => {
+                self.set_eraser(text.and_then(Eraser::from_name));
+                self.clear_pen_hover_if_disarmed();
+            }
+            "lasso" => {
+                self.set_lasso(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                self.clear_pen_hover_if_disarmed();
+            }
             "blockSelect" => {
-                self.set_block_select(value.and_then(JsonValue::as_bool).unwrap_or(false))
+                self.set_block_select(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                self.clear_pen_hover_if_disarmed();
             }
             "fingerDraws" => {
                 self.set_finger_draws(value.and_then(JsonValue::as_bool).unwrap_or(false))
             }
-            "snapshot" => self.set_snapshot(value.and_then(JsonValue::as_bool).unwrap_or(false)),
+            "snapshot" => {
+                self.set_snapshot(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                self.clear_pen_hover_if_disarmed();
+            }
             "writeMode" => self.set_write_mode(value.and_then(JsonValue::as_bool).unwrap_or(false)),
-            "placing" => self.set_placing(match value {
-                Some(JsonValue::Bool(on)) => *on,
-                Some(JsonValue::String(s)) => !s.is_empty(),
-                _ => false,
-            }),
+            "placing" => {
+                self.set_placing(match value {
+                    Some(JsonValue::Bool(on)) => *on,
+                    Some(JsonValue::String(s)) => !s.is_empty(),
+                    _ => false,
+                });
+                self.clear_pen_hover_if_disarmed();
+            }
             "stickyMarkup" => self.set_sticky_markup(text),
             "measureMode" => {
-                self.set_measure_mode(value.and_then(JsonValue::as_bool).unwrap_or(false))
+                self.set_measure_mode(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                self.clear_pen_hover_if_disarmed();
             }
-            "presentTool" => self.set_present_tool(text),
-            "presentBlank" => self.set_present_blank(text),
+            "presentTool" => {
+                self.set_present_tool(text);
+                self.clear_pen_hover_if_disarmed();
+            }
+            "laserConfig" => {
+                self.set_laser_config(super::laser::LaserConfig::from_json(value));
+            }
+            "presentBlank" => {
+                self.set_present_blank(text);
+                self.clear_pen_hover_if_disarmed();
+            }
             "presentCurtain" => self.set_present_curtain(text),
-            "presentWhiteboard" => self.set_present_whiteboard(text),
+            "presentWhiteboard" => {
+                self.set_present_whiteboard(text);
+                self.clear_pen_hover_if_disarmed();
+            }
             "presentCad" => {
                 self.set_present_cad(value.and_then(JsonValue::as_bool).unwrap_or(false))
             }
@@ -195,10 +230,12 @@ impl<H: Host> PageCanvas<H> {
     /// `toggleRuler`, `toggleFocus`, `lineDown`, `lineUp`, `toggleAutoScroll`, `autoScrollPause` (without
     /// auto-scroll: a screen down), `autoScrollFaster`, `autoScrollSlower`, `leaveModes`. Find (F.1): `find`
     /// (`{id, text, matchCase, wholeWord, matchMarks}`; blank text clears it), `findNext`, `findPrevious`,
-    /// `findShow` (`{page, nth}`), `findClear`.
+    /// `findShow` (`{page, nth}`), `findClear`, `reload`, and `unlocked` (reloads layout and pages
+    /// after an encrypted PDF is unlocked in place).
     ///
     /// Events: `pages` (`{count, labels}`, labels `null` when the pages go by number) when a document opens or
-    /// closes, `page` (`{index}`) when the reader's page changes, `copy` (`{text}`) with the selected text,
+    /// closes, `passwordRequired` (`{locked, path?}`) when an encrypted PDF needs or no longer needs a password,
+    /// `page` (`{index}`) when the reader's page changes, `copy` (`{text}`) with the selected text,
     /// `autoScrollSpeed` (`{speed}`) when the reader changes it, `edge` (`{at}`) when the mouse reaches or
     /// leaves the canvas's top edge, `press` when the reader presses on the pages, `view` (the place, zoom,
     /// layout and rotation; see the `saved` module) when the view settles somewhere new, and `readerPlace`
@@ -284,6 +321,7 @@ impl<H: Host> PageCanvas<H> {
                 },
             },
             "reload" => canvas.reload(),
+            "unlocked" => canvas.unlocked(),
             "clearSlideInk" => canvas.clear_slide_ink(),
             "clearWhiteboard" => canvas.clear_whiteboard(),
             _ => match ViewCommand::parse(name) {

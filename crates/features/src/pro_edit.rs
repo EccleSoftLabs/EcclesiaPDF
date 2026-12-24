@@ -210,10 +210,7 @@ pub struct ImageTransformOutcome {
 ///
 /// Returns [`ProEditError`] if the file cannot be read, MuPDF cannot open the PDF, or `page`
 /// is out of range.
-pub fn inspect_editable_page(
-    pdf_path: impl AsRef<Path>,
-    page: usize,
-) -> Result<EditablePageModel> {
+pub fn inspect_editable_page(pdf_path: impl AsRef<Path>, page: usize) -> Result<EditablePageModel> {
     let pdf_bytes = fs::read(pdf_path.as_ref()).map_err(|e| ProEditError::Io(e.to_string()))?;
     inspect_editable_page_bytes(&pdf_bytes, page)
 }
@@ -391,12 +388,15 @@ pub fn apply_text_block_edit(
     let default_style = TextStyleOverride::default();
     let style = style_override.unwrap_or(&default_style);
 
-    let box_rect = style.box_rect.or_else(|| matched.map(|m| m.bbox)).unwrap_or(PageRect {
-        x0: 72.0,
-        y0: 72.0,
-        x1: (model.page_width_pt - 72.0).max(144.0),
-        y1: 180.0,
-    });
+    let box_rect = style
+        .box_rect
+        .or_else(|| matched.map(|m| m.bbox))
+        .unwrap_or(PageRect {
+            x0: 72.0,
+            y0: 72.0,
+            x1: (model.page_width_pt - 72.0).max(144.0),
+            y1: 180.0,
+        });
     let font_name = style
         .font_name
         .clone()
@@ -644,8 +644,9 @@ fn decode_extracted_to_rgb8(
             Ok((w, h, rgb))
         }
         ImageStreamFormat::Jpeg | ImageStreamFormat::Other => {
-            let doc = Document::from_bytes(&extracted.bytes, "image.jpg")
-                .map_err(|e| ProEditError::Document(format!("could not decode image stream: {e}")))?;
+            let doc = Document::from_bytes(&extracted.bytes, "image.jpg").map_err(|e| {
+                ProEditError::Document(format!("could not decode image stream: {e}"))
+            })?;
             let page = doc
                 .load_page(0)
                 .map_err(|e| ProEditError::Document(e.to_string()))?;
@@ -669,7 +670,9 @@ fn decode_extracted_to_rgb8(
             }
             Ok((pw, ph, rgb))
         }
-        _ => Err(ProEditError::Edit("unsupported image stream format".to_owned())),
+        _ => Err(ProEditError::Edit(
+            "unsupported image stream format".to_owned(),
+        )),
     }
 }
 
@@ -725,7 +728,12 @@ fn crop_rgb8(
     cw: u32,
     ch: u32,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    if cw == 0 || ch == 0 || x >= w || y >= h || x.saturating_add(cw) > w || y.saturating_add(ch) > h
+    if cw == 0
+        || ch == 0
+        || x >= w
+        || y >= h
+        || x.saturating_add(cw) > w
+        || y.saturating_add(ch) > h
     {
         return Err(ProEditError::InvalidArgument(format!(
             "crop rect ({x},{y} {cw}x{ch}) exceeds image bounds ({w}x{h})"
@@ -757,10 +765,7 @@ mod tests {
     use ecclesia_core::notebook::pdf_ops::{PdfBuilder, PdfPageInput};
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "ecclesia_pro_edit_{}_{name}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("ecclesia_pro_edit_{}_{name}", std::process::id()))
     }
 
     #[test]
@@ -856,7 +861,11 @@ mod tests {
             },
         )
         .expect("extract");
-        assert!(ext.extracted_bytes.as_ref().is_some_and(|b| b.starts_with(b"P6\n2 2\n255\n")));
+        assert!(
+            ext.extracted_bytes
+                .as_ref()
+                .is_some_and(|b| b.starts_with(b"P6\n2 2\n255\n"))
+        );
 
         let _ = fs::remove_file(&in_path);
         let _ = fs::remove_file(&rot_path);

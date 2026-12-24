@@ -674,10 +674,7 @@ pub fn convert_to_standard(
     info_dict.insert("Title".into(), PdfVal::Str(doc_title.as_bytes().to_vec()));
     info_dict.insert("Producer".into(), PdfVal::Str(b"EcclesiaPDF".to_vec()));
     if standard == PdfStandard::PdfX4 {
-        info_dict.insert(
-            "GTS_PDFXVersion".into(),
-            PdfVal::Str(b"PDF/X-4".to_vec()),
-        );
+        info_dict.insert("GTS_PDFXVersion".into(), PdfVal::Str(b"PDF/X-4".to_vec()));
         info_dict.insert("Trapped".into(), PdfVal::Name("False".into()));
     }
     let info_id = if let Some(id) = doc.info_id {
@@ -697,7 +694,10 @@ pub fn convert_to_standard(
     let mut xmp_dict = BTreeMap::new();
     xmp_dict.insert("Type".into(), PdfVal::Name("Metadata".into()));
     xmp_dict.insert("Subtype".into(), PdfVal::Name("XML".into()));
-    extra.insert(xmp_id, make_stream(xmp_dict, &xmp_bytes, StreamEncoding::Raw)?);
+    extra.insert(
+        xmp_id,
+        make_stream(xmp_dict, &xmp_bytes, StreamEncoding::Raw)?,
+    );
     actions_taken.push(match standard {
         PdfStandard::PdfA2b => "Embedded PDF/A-2b XMP identification metadata".into(),
         PdfStandard::PdfX4 => "Embedded PDF/X-4 XMP identification metadata".into(),
@@ -766,7 +766,10 @@ pub fn convert_to_standard(
         .get_dict(doc.root_id)
         .ok_or_else(|| PdfDocError::InvalidPdf("PDF catalog missing".into()))?;
     catalog.insert("Metadata".into(), PdfVal::Ref(xmp_id, 0));
-    catalog.insert("OutputIntents".into(), PdfVal::Array(vec![PdfVal::Ref(oi_id, 0)]));
+    catalog.insert(
+        "OutputIntents".into(),
+        PdfVal::Array(vec![PdfVal::Ref(oi_id, 0)]),
+    );
     if catalog.remove("AA").is_some() {
         actions_taken.push("Stripped disallowed catalog /AA actions".into());
     }
@@ -1526,9 +1529,10 @@ mod tests {
         b.add_page(PdfPageInput {
             width: 400.0,
             height: 400.0,
-            content: "q 0.05 w 10 10 m 100 10 l S 0 w 10 20 m 100 20 l S 1.5 w 10 30 m 100 30 l S Q\n\
+            content:
+                "q 0.05 w 10 10 m 100 10 l S 0 w 10 20 m 100 20 l S 1.5 w 10 30 m 100 30 l S Q\n\
                       BT /F1 12 Tf 20 200 Td (Keep literal 0.05 w untouched) Tj ET"
-                .into(),
+                    .into(),
             crop_box: None,
         });
         let hairline_in = tmp.join("hairline_in.pdf");

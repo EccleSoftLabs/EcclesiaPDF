@@ -266,14 +266,17 @@ impl CustomToolStore {
             CustomToolSet {
                 id: "prepress-archival".to_owned(),
                 name: "Prepress & Archival".to_owned(),
-                description: "Crop page boxes, optimize size, PDF/A & PDF/X standards, and print production.".to_owned(),
+                description:
+                    "Crop page boxes, optimize size, PDF/A & PDF/X standards, and print production."
+                        .to_owned(),
                 tool_ids: vec![7, 24, 25, 29, 30],
             },
             CustomToolSet {
                 id: "research-review".to_owned(),
                 name: "Research & Review".to_owned(),
-                description: "OCR, compare revisions, comments, links, and multi-PDF full-text index."
-                    .to_owned(),
+                description:
+                    "OCR, compare revisions, comments, links, and multi-PDF full-text index."
+                        .to_owned(),
                 tool_ids: vec![16, 27, 26, 6, 33],
             },
         ]
@@ -618,10 +621,7 @@ impl ActionStep {
                     .unwrap_or("CONFIDENTIAL")
                     .to_owned(),
                 opacity: obj.get("opacity").and_then(Value::as_f64).unwrap_or(0.25) as f32,
-                angle_deg: obj
-                    .get("angle_deg")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(45.0) as f32,
+                angle_deg: obj.get("angle_deg").and_then(Value::as_f64).unwrap_or(45.0) as f32,
             }),
             "add_bates" => Ok(Self::AddBates {
                 prefix: obj
@@ -629,10 +629,7 @@ impl ActionStep {
                     .and_then(Value::as_str)
                     .unwrap_or("BATES-")
                     .to_owned(),
-                start_number: obj
-                    .get("start_number")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1),
+                start_number: obj.get("start_number").and_then(Value::as_u64).unwrap_or(1),
                 digits: obj.get("digits").and_then(Value::as_u64).unwrap_or(6) as usize,
             }),
             "apply_background" => {
@@ -670,7 +667,7 @@ impl ActionStep {
                 owner_password: obj
                     .get("owner_password")
                     .and_then(Value::as_str)
-                    .unwrap_or("owner")
+                    .unwrap_or_default()
                     .to_owned(),
             }),
             "sanitize_hidden_info" => Ok(Self::SanitizeHiddenInfo),
@@ -719,7 +716,9 @@ impl ActionPipeline {
             Self {
                 id: "prepare-for-distribution".to_owned(),
                 name: "Prepare for Distribution".to_owned(),
-                description: "Sanitize hidden info, auto-detect URLs, add page numbers, and optimize size.".to_owned(),
+                description:
+                    "Sanitize hidden info, auto-detect URLs, add page numbers, and optimize size."
+                        .to_owned(),
                 steps: vec![
                     ActionStep::SanitizeHiddenInfo,
                     ActionStep::AutoDetectUrls,
@@ -735,8 +734,9 @@ impl ActionPipeline {
             Self {
                 id: "archive-pdfa".to_owned(),
                 name: "Archive to PDF/A-2b".to_owned(),
-                description: "Sanitize scripts, set accessibility tags, and convert to ISO PDF/A-2b."
-                    .to_owned(),
+                description:
+                    "Sanitize scripts, set accessibility tags, and convert to ISO PDF/A-2b."
+                        .to_owned(),
                 steps: vec![
                     ActionStep::SanitizeHiddenInfo,
                     ActionStep::SetAccessibilityMeta {
@@ -750,8 +750,9 @@ impl ActionPipeline {
             Self {
                 id: "legal-bates-stamp".to_owned(),
                 name: "Legal Bates & Confidential".to_owned(),
-                description: "Stamp sequential Bates numbers across files and add a subtle watermark."
-                    .to_owned(),
+                description:
+                    "Stamp sequential Bates numbers across files and add a subtle watermark."
+                        .to_owned(),
                 steps: vec![
                     ActionStep::AddBates {
                         prefix: "PROD-".to_owned(),
@@ -768,8 +769,9 @@ impl ActionPipeline {
             Self {
                 id: "make-accessible-and-export".to_owned(),
                 name: "Make Accessible + Markdown".to_owned(),
-                description: "Autotag document for PDF/UA, optimize, and export companion Markdown."
-                    .to_owned(),
+                description:
+                    "Autotag document for PDF/UA, optimize, and export companion Markdown."
+                        .to_owned(),
                 steps: vec![
                     ActionStep::SetAccessibilityMeta {
                         title: None,
@@ -795,7 +797,10 @@ impl ActionPipeline {
         obj.insert("version".into(), Value::from(1u32));
         obj.insert("id".into(), Value::String(self.id.clone()));
         obj.insert("name".into(), Value::String(self.name.clone()));
-        obj.insert("description".into(), Value::String(self.description.clone()));
+        obj.insert(
+            "description".into(),
+            Value::String(self.description.clone()),
+        );
         obj.insert(
             "steps".into(),
             Value::Array(self.steps.iter().map(ActionStep::to_json_value).collect()),
@@ -1074,23 +1079,40 @@ pub fn run_action_pipeline(
                     user_password,
                     owner_password,
                 } => {
-                    let policy = SecurityPolicy {
-                        algorithm: EncryptionAlgorithm::Aes256,
-                        user_password: user_password.clone(),
-                        owner_password: if owner_password.is_empty() {
-                            "ecclesia-owner".to_owned()
-                        } else {
-                            owner_password.clone()
-                        },
-                        permissions: PdfPermissions::default(),
-                        encrypt_metadata: MetadataEncryption::Encrypted,
-                    };
-                    encrypt_pdf(&current_bytes, &policy)
-                        .map(|b| current_bytes = b)
-                        .map_err(|e| CustomizeToolError::PipelineStep {
+                    if user_password.is_empty() && owner_password.is_empty() {
+                        Err(CustomizeToolError::PipelineStep {
                             step: step.label().to_owned(),
-                            reason: e.to_string(),
+                            reason:
+                                "at least one of user_password or owner_password must be non-empty"
+                                    .to_owned(),
                         })
+                    } else {
+                        let resolved_owner = if owner_password.is_empty() {
+                            generate_random_owner_password().map_err(|reason| {
+                                CustomizeToolError::PipelineStep {
+                                    step: step.label().to_owned(),
+                                    reason,
+                                }
+                            })
+                        } else {
+                            Ok(owner_password.clone())
+                        };
+                        resolved_owner.and_then(|resolved_owner| {
+                            let policy = SecurityPolicy {
+                                algorithm: EncryptionAlgorithm::Aes256,
+                                user_password: user_password.clone(),
+                                owner_password: resolved_owner,
+                                permissions: PdfPermissions::default(),
+                                encrypt_metadata: MetadataEncryption::Encrypted,
+                            };
+                            encrypt_pdf(&current_bytes, &policy)
+                                .map(|b| current_bytes = b)
+                                .map_err(|e| CustomizeToolError::PipelineStep {
+                                    step: step.label().to_owned(),
+                                    reason: e.to_string(),
+                                })
+                        })
+                    }
                 }
                 ActionStep::SanitizeHiddenInfo => {
                     sanitize_pdf(&current_bytes, SanitizeOptions::default())
@@ -1229,6 +1251,33 @@ pub fn run_action_pipeline(
     })
 }
 
+/// Alphabet used for generated CSPRNG owner permissions passwords.
+const OWNER_PASSWORD_ALPHABET: &[u8; 62] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Length of generated CSPRNG owner permissions passwords.
+const GENERATED_OWNER_PASSWORD_LEN: usize = 32;
+
+fn generate_random_owner_password() -> std::result::Result<String, String> {
+    // 248 is the largest multiple of 62 within u8, avoiding modulo bias.
+    const LIMIT: u8 = (u8::MAX / 62) * 62;
+    let mut out = String::with_capacity(GENERATED_OWNER_PASSWORD_LEN);
+    let mut buf = [0u8; 64];
+    while out.len() < GENERATED_OWNER_PASSWORD_LEN {
+        getrandom::fill(&mut buf).map_err(|e| format!("OS CSPRNG failure: {e}"))?;
+        for &byte in &buf {
+            if byte < LIMIT {
+                let idx = usize::from(byte % 62);
+                out.push(char::from(OWNER_PASSWORD_ALPHABET[idx]));
+                if out.len() == GENERATED_OWNER_PASSWORD_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn run_file_based_step<F>(
     bytes: &[u8],
     work_dir: &Path,
@@ -1311,9 +1360,7 @@ struct StoredCatalog {
 
 fn collect_pdf_files(folder: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries = fs::read_dir(folder).map_err(|e| CustomizeToolError::Io(e.to_string()))?;
-    let mut items: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .collect();
+    let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|de| de.path())).collect();
     items.sort();
     for path in items {
         if path.is_dir() {
@@ -1742,8 +1789,8 @@ pub fn search_pdf_catalog_index(
         while let Some(rel) = hay[search_from..].find(&needle_cmp) {
             let start = search_from + rel;
             let end = start + needle_cmp.len();
-            let valid = !whole_word
-                || (is_word_boundary(&hay, start) && is_word_boundary(&hay, end));
+            let valid =
+                !whole_word || (is_word_boundary(&hay, start) && is_word_boundary(&hay, end));
             if valid {
                 match_count += 1;
                 if first_match_byte.is_none() {
@@ -1757,7 +1804,11 @@ pub fn search_pdf_catalog_index(
             // Map byte offset safely onto original page_text (fallback to hay if case folding shifted lengths).
             let snippet = if page_text.len() == hay.len() && page_text.is_char_boundary(first_byte)
             {
-                build_snippet(page_text, first_byte, needle_cmp.len().min(page_text.len() - first_byte))
+                build_snippet(
+                    page_text,
+                    first_byte,
+                    needle_cmp.len().min(page_text.len() - first_byte),
+                )
             } else {
                 build_snippet(&hay, first_byte, needle_cmp.len())
             };
@@ -2081,9 +2132,7 @@ fn decode_js_val(store: &PdfStore, val: &PdfVal) -> Option<String> {
             .and_then(|f| store.resolve(f))
             .is_some_and(|f| match f {
                 PdfVal::Name(n) => n == "FlateDecode",
-                PdfVal::Array(arr) => arr
-                    .iter()
-                    .any(|item| item.as_name() == Some("FlateDecode")),
+                PdfVal::Array(arr) => arr.iter().any(|item| item.as_name() == Some("FlateDecode")),
                 _ => false,
             });
         let raw_bytes = if is_flate {
@@ -2104,8 +2153,8 @@ fn decode_js_val(store: &PdfStore, val: &PdfVal) -> Option<String> {
 
 fn extract_js_action_script(store: &PdfStore, val: &PdfVal) -> Option<String> {
     let dict = store.resolve(val)?.as_dict()?;
-    let is_js = dict.get("S").and_then(PdfVal::as_name) == Some("JavaScript")
-        || dict.contains_key("JS");
+    let is_js =
+        dict.get("S").and_then(PdfVal::as_name) == Some("JavaScript") || dict.contains_key("JS");
     if !is_js {
         return None;
     }
@@ -2654,7 +2703,10 @@ mod tests {
         assert_eq!(inspected.unique_terms, summary.unique_terms);
 
         let hits = search_pdf_catalog_index(&index_path, "zlib", false, true).expect("search");
-        assert!(!hits.is_empty(), "expected matches for 'zlib' in zlib-manual.pdf");
+        assert!(
+            !hits.is_empty(),
+            "expected matches for 'zlib' in zlib-manual.pdf"
+        );
         assert!(hits[0].match_count >= 1);
         assert!(!hits[0].snippet.is_empty());
 
@@ -2676,8 +2728,18 @@ mod tests {
 
         let bad_report = validate_pdf_js_snippet("function broken() { eval('1+1'); ");
         assert!(!bad_report.syntax_ok);
-        assert!(bad_report.issues.iter().any(|i| i.severity == JsIssueSeverity::Error));
-        assert!(bad_report.issues.iter().any(|i| i.severity == JsIssueSeverity::Warning));
+        assert!(
+            bad_report
+                .issues
+                .iter()
+                .any(|i| i.severity == JsIssueSeverity::Error)
+        );
+        assert!(
+            bad_report
+                .issues
+                .iter()
+                .any(|i| i.severity == JsIssueSeverity::Warning)
+        );
 
         let count = upsert_document_script(&src, &step1, "init_hook", "var loaded = true;")
             .expect("upsert script");
@@ -2693,10 +2755,16 @@ mod tests {
 
         let scripts = list_document_scripts(&step2).expect("list scripts");
         assert_eq!(scripts.len(), 2);
-        assert!(scripts.iter().any(|e| e.name == "init_hook" && e.trigger.is_none()));
-        assert!(scripts
-            .iter()
-            .any(|e| e.trigger == Some(DocumentJsTrigger::WillSave)));
+        assert!(
+            scripts
+                .iter()
+                .any(|e| e.name == "init_hook" && e.trigger.is_none())
+        );
+        assert!(
+            scripts
+                .iter()
+                .any(|e| e.trigger == Some(DocumentJsTrigger::WillSave))
+        );
 
         let removed = delete_document_script(&step2, &step3, "init_hook").expect("delete named");
         assert!(removed);
@@ -2708,6 +2776,85 @@ mod tests {
         assert!(stripped >= 2);
         let after_strip = list_document_scripts(&step4).expect("list after strip");
         assert!(after_strip.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_32_encrypt_step_rejects_empty_passwords_and_never_uses_hardcoded_owner() {
+        let dir = temp_dir("tool32_enc");
+        let src = corpus_pdf();
+        assert!(src.exists(), "missing corpus PDF at {}", src.display());
+
+        let parsed = ActionPipeline::from_json(
+            r#"{"name":"Enc","steps":[{"kind":"encrypt_pdf","user_password":"open-only"}]}"#,
+        )
+        .expect("parse encrypt_pdf JSON");
+        assert_eq!(
+            parsed.steps,
+            vec![ActionStep::EncryptPdf {
+                user_password: "open-only".to_owned(),
+                owner_password: String::new(),
+            }]
+        );
+
+        let empty_pipeline = ActionPipeline {
+            id: "empty-pw".to_owned(),
+            name: "Empty Passwords".to_owned(),
+            description: "Should fail cleanly".to_owned(),
+            steps: vec![ActionStep::EncryptPdf {
+                user_password: String::new(),
+                owner_password: String::new(),
+            }],
+        };
+        let empty_report = run_action_pipeline(
+            std::slice::from_ref(&src),
+            &dir.join("out_empty"),
+            &empty_pipeline,
+        )
+        .expect("pipeline executes and records step failure");
+        assert_eq!(empty_report.succeeded_count(), 0);
+        assert_eq!(empty_report.failed_count(), 1);
+        assert!(empty_report.outcomes[0].output_pdf.is_none());
+
+        let user_only_pipeline = ActionPipeline {
+            id: "user-only".to_owned(),
+            name: "User Password Only".to_owned(),
+            description: "Generates random AES-256 owner password".to_owned(),
+            steps: vec![ActionStep::EncryptPdf {
+                user_password: "reader-secret-42".to_owned(),
+                owner_password: String::new(),
+            }],
+        };
+        let report = run_action_pipeline(
+            std::slice::from_ref(&src),
+            &dir.join("out_user_only"),
+            &user_only_pipeline,
+        )
+        .expect("run user-only encrypt pipeline");
+        assert_eq!(report.succeeded_count(), 1);
+        let out_pdf = report.outcomes[0]
+            .output_pdf
+            .as_ref()
+            .expect("encrypted output exists");
+        let bytes = fs::read(out_pdf).expect("read encrypted output");
+        let desc = ecclesia_core::crypto::inspect_encryption(&bytes)
+            .expect("inspect encryption")
+            .expect("output must be encrypted");
+        assert_eq!(desc.algorithm, EncryptionAlgorithm::Aes256);
+        assert_eq!(desc.key_bits, 256);
+        assert!(
+            ecclesia_core::crypto::decrypt_pdf(&bytes, "reader-secret-42").is_ok(),
+            "user password must unlock the PDF"
+        );
+        assert!(
+            ecclesia_core::crypto::decrypt_pdf(&bytes, "ecclesia-owner").is_err(),
+            "hardcoded ecclesia-owner fallback must never unlock the PDF"
+        );
+        assert!(
+            ecclesia_core::crypto::decrypt_pdf(&bytes, "owner").is_err(),
+            "hardcoded owner fallback must never unlock the PDF"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

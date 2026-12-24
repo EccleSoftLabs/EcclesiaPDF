@@ -61,4 +61,75 @@ unsafe extern "C" {
         stop_count: ::core::ffi::c_int,
         sparkles: ::core::ffi::c_int,
     );
+
+    /// Reports whether `doc` requires a non-empty password before its pages can be accessed.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be a valid MuPDF context for the current thread, `doc` must be a live document
+    /// belonging to `ctx`'s context family, `out` must be a valid non-null write pointer, and
+    /// `err` must be null or a valid write pointer.
+    pub fn ex_doc_needs_password(
+        ctx: *mut fz_context,
+        doc: *mut fz_document,
+        out: *mut ::core::ffi::c_int,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+
+    /// Attempts to authenticate `doc` with the NUL-terminated UTF-8 `password`.
+    ///
+    /// Writes MuPDF's authentication bitmask to `out` (0 on failure; bit 0 = no password
+    /// required, bit 1 = user password matched, bit 2 = owner password matched).
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be a valid MuPDF context for the current thread, `doc` must be a live document
+    /// used exclusively on the current thread, `password` must point to a NUL-terminated C string,
+    /// `out` must be a valid non-null write pointer, and `err` must be null or a valid write
+    /// pointer.
+    pub fn ex_doc_authenticate_password(
+        ctx: *mut fz_context,
+        doc: *mut fz_document,
+        password: *const ::core::ffi::c_char,
+        out: *mut ::core::ffi::c_int,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+
+    /// Encrypts an unencrypted PDF in `data[..len]` with MuPDF's ISO 32000-2 AES-256 Revision 6
+    /// writer and stores the output buffer in `out`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be a valid MuPDF context for the current thread, `data` must be valid for `len`
+    /// byte reads when `len > 0`, `upwd_utf8` and `opwd_utf8` must be valid NUL-terminated UTF-8
+    /// C strings, `out` must be a valid non-null write pointer, and `err` must be null or a valid
+    /// write pointer.
+    pub fn ex_pdf_encrypt_bytes(
+        ctx: *mut fz_context,
+        data: *const ::core::ffi::c_uchar,
+        len: usize,
+        upwd_utf8: *const ::core::ffi::c_char,
+        opwd_utf8: *const ::core::ffi::c_char,
+        permissions: ::core::ffi::c_int,
+        out: *mut *mut fz_buffer,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
+
+    /// Decrypts an encrypted PDF in `data[..len]` with `pwd_utf8` and writes an unencrypted copy
+    /// into `out`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be a valid MuPDF context for the current thread, `data` must be valid for `len`
+    /// byte reads when `len > 0`, `pwd_utf8` must be a valid NUL-terminated UTF-8 C string,
+    /// `out` must be a valid non-null write pointer, and `err` must be null or a valid write
+    /// pointer.
+    pub fn ex_pdf_decrypt_bytes(
+        ctx: *mut fz_context,
+        data: *const ::core::ffi::c_uchar,
+        len: usize,
+        pwd_utf8: *const ::core::ffi::c_char,
+        out: *mut *mut fz_buffer,
+        err: *mut ex_error,
+    ) -> ::core::ffi::c_int;
 }

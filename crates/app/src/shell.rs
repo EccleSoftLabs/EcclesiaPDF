@@ -25,13 +25,14 @@ pub(crate) mod library_ui;
 pub(crate) mod page_organizer_ui;
 pub(crate) mod pro_pdf_ui;
 pub(crate) mod reading_extra;
+pub(crate) mod security_ui;
 
 use std::cell::Cell;
 
 use ecclesia_store::workspace::WorkspaceId;
 use ecclesia_store::workspaces::Workspace;
 use nsh_base::dock::{DockAreaLayout, DockLayout};
-use nsh_base::{CommandEntry, HandleEdge, button, command, resize_handle, theme};
+use nsh_base::{CommandEntry, HandleEdge, alert_dialog, button, command, resize_handle, theme};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
     OpenChange, WindowRef, current_window, on_last_window_closed, open_window, quit, set_quit_mode,
@@ -154,10 +155,11 @@ pub(crate) fn left_drawer_max_width(window_width: f32, max_pct: f32) -> f32 {
     (width * frac).max(LEFT_DRAWER_DEFAULT_WIDTH)
 }
 
-/// Live width of `window` in points (subscribes reactively via [`WindowRef::state`]), falling back to
-/// [`MAIN_WINDOW_SIZE`] until the platform reports window bounds.
-fn current_window_width(window: &WindowRef) -> f32 {
-    window
+/// Live width of `window_ref` in points (subscribes reactively via [`WindowRef::state`]),
+/// falling back to the ambient viewport size and then [`MAIN_WINDOW_SIZE`] until bounds arrive.
+#[must_use]
+fn current_window_width(window_ref: &WindowRef) -> f32 {
+    window_ref
         .state()
         .map(|s| {
             if s.content_bounds.size.width.0 > 1.0 {
@@ -167,7 +169,68 @@ fn current_window_width(window: &WindowRef) -> f32 {
             }
         })
         .filter(|w| w.is_finite() && *w > 1.0)
+        .or_else(|| {
+            let surface_w = window().width.0;
+            (surface_w.is_finite() && surface_w > 1.0).then_some(surface_w)
+        })
         .unwrap_or(MAIN_WINDOW_SIZE.0)
+}
+
+/// Window width threshold (in points) below which the title bar tightens gaps and grip space so
+/// open tabs keep comfortable room on narrow (`750 px`) windows.
+const NARROW_TITLE_BAR_WIDTH_PX: f32 = 960.0;
+
+/// Reloads the active tab's document from disk, confirming before discarding unsaved PDF edits.
+pub(crate) fn reload_pdf_document(pane: Pane, owner: Owner) {
+    if pane.markdown.reload_from_disk() {
+        return;
+    }
+    let Some(path) = untracked(|| pane.tabs.shown_path()) else {
+        return;
+    };
+    let resolved = crate::expdf::resolve_open_path(&path);
+    if !pane.editing.has_unsaved_changes(&resolved) {
+        perform_pdf_reload(pane, &resolved);
+        return;
+    }
+    let display_name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let dialog = alert_dialog()
+        .title(t!("reload.unsaved.title", name = display_name))
+        .description(t!("reload.unsaved.detail"))
+        .cancel("cancel", t!("reload.unsaved.cancel"))
+        .destructive("reload", t!("reload.unsaved.confirm"))
+        .close_on_backdrop_press(true)
+        .close_on_escape(true);
+    owner.run(|| {
+        spawn(async move {
+            match dialog.show().await {
+                Ok(result) if result.action.as_deref() == Some("reload") => {
+                    perform_pdf_reload(pane, &resolved);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("reload: cannot show unsaved confirmation dialog: {err}");
+                }
+            }
+        });
+    });
+}
+
+/// Executes an immediate disk reload of `resolved` and refreshes `pane`'s canvas and edit state.
+fn perform_pdf_reload(pane: Pane, resolved: &std::path::Path) {
+    match ecclesia_core::shared::registry().reload(resolved) {
+        Ok(_) => {
+            pane.editing.on_external_reload(resolved);
+            pane.canvas.command("reload", JsonValue::Null);
+        }
+        Err(err) => {
+            log::warn!("reload: cannot reload {}: {err}", resolved.display());
+            pane.canvas.command("reload", JsonValue::Null);
+        }
+    }
 }
 
 /// Minimum right-side title-bar padding reserved on Windows for the native caption buttons (`−`, `□`, `×`).
@@ -471,7 +534,7 @@ pub(crate) fn shell() -> impl IntoElement {
                 }
                 for pane in panes.slots() {
                     crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
-                    pane.editing.save_now();
+                    pane.editing.save_sync();
                 }
                 let remaining = app
                     .open_windows
@@ -557,6 +620,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         theme_choice,
         ..
     } = app;
+    let shell_owner = Owner::current();
     let layout = signal(DockAreaLayout::new(DockLayout::tabs().panel("document")));
     let sidebars = SidebarState {
         left_rail_visible: signal(true),
@@ -744,6 +808,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         let blocked = dialog_open()
             || reading_theme_open.get()
             || pane.find.is_open()
+            || pane.is_locked()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
             || pane.annotate.popup_comment_editing()
@@ -765,6 +830,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(sidebar_focused)
                     && !untracked(|| pane.find.is_open())
+                    && !untracked(|| pane.is_locked())
                     && !untracked(|| zoom_editing.get())
                     && !untracked(|| forms_sign_ui.is_inline_editing())
                     && !untracked(|| pane.annotate.popup_comment_editing())
@@ -783,6 +849,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         let pane = panes.slots()[panes.active_cell()];
         if dialog_open()
             || reading_theme_open.get()
+            || pane.is_locked()
             || zoom_editing.get()
             || forms_sign_ui.is_inline_editing()
             || pane.annotate.popup_comment_editing()
@@ -888,12 +955,16 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 sidebars.right_open.update(|open| *open = !*open);
             }
             CommandId::GoToPage => {
-                if untracked(|| pane.tabs.has_shown() && !pane_showing_markdown(pane)) {
+                if untracked(|| {
+                    pane.tabs.has_shown() && !pane.is_locked() && !pane_showing_markdown(pane)
+                }) {
                     goto_open.set(true);
                 }
             }
             CommandId::CustomZoom => {
-                if untracked(|| pane.tabs.has_shown() && !pane_showing_markdown(pane)) {
+                if untracked(|| {
+                    pane.tabs.has_shown() && !pane.is_locked() && !pane_showing_markdown(pane)
+                }) {
                     custom_zoom_open.set(true);
                 }
             }
@@ -929,22 +1000,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 }
             }
             CommandId::ReloadDocument => {
-                if pane.markdown.reload_from_disk() {
-                    return;
-                }
-                if let Some(path) = untracked(|| pane.tabs.shown_path()) {
-                    let resolved = crate::expdf::resolve_open_path(&path);
-                    match ecclesia_core::shared::registry().reload(&resolved) {
-                        Ok(_) => {
-                            pane.editing.on_external_reload(&resolved);
-                            to_canvas("reload");
-                        }
-                        Err(err) => {
-                            log::warn!("reload: cannot reload {}: {err}", resolved.display());
-                            to_canvas("reload");
-                        }
-                    }
-                }
+                reload_pdf_document(pane, shell_owner);
             }
             CommandId::DocumentProperties => {
                 if untracked(|| pane.tabs.has_shown()) {
@@ -1100,9 +1156,14 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 }
             }
             CommandId::Outline(action) => pane.outline.run(action, pane.canvas),
-            CommandId::Bookmark(action) => pane.bookmarks.run(action, pane.canvas),
+            CommandId::Bookmark(action) => {
+                if matches!(action, BookmarkAction::Add) && untracked(|| pane.is_locked()) {
+                    return;
+                }
+                pane.bookmarks.run(action, pane.canvas);
+            }
             CommandId::Find(FindAction::Open) => {
-                if untracked(|| pane_showing_markdown(pane)) {
+                if untracked(|| pane_showing_markdown(pane) || pane.is_locked()) {
                     return;
                 }
                 if untracked(|| pane.find.is_open()) {
@@ -1112,7 +1173,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 }
             }
             CommandId::Find(action) => {
-                if untracked(|| pane_showing_markdown(pane)) {
+                if untracked(|| pane_showing_markdown(pane) || pane.is_locked()) {
                     return;
                 }
                 pane.find.run(action);
@@ -1252,6 +1313,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 pane.editing.save_now();
             }),
             CommandId::Print => {
+                if untracked(|| pane.is_locked()) {
+                    return;
+                }
                 if let Some(path) = untracked(|| pane.tabs.shown_path()) {
                     if ecclesia_core::markdown_pdf::is_markdown_path(&path) {
                         let name = path
@@ -1404,8 +1468,11 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 };
                 pro_pdf_ui.open_edit_tab(tab, panes);
             }
-            CommandId::CompressPdf | CommandId::SecurityPermissions => {
-                pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::SecurityCompress, panes);
+            CommandId::CompressPdf => {
+                pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::CompressPdf, panes);
+            }
+            CommandId::SecurityPermissions => {
+                pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::ProtectSecurity, panes);
             }
             CommandId::BatesAndHeaders => {
                 pro_pdf_ui.open_dialog(pro_pdf_ui::ProPdfDialog::BatesHeaders, panes);
@@ -1486,7 +1553,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 let md_read = showing_md
                     && untracked(|| pane.markdown.mode())
                         == crate::markdown_view::MarkdownMode::Read;
-                if untracked(|| pane.tabs.has_shown() && !pane.home_open.get())
+                if untracked(|| pane.tabs.has_shown() && !pane.home_open.get() && !pane.is_locked())
                     && (!showing_md || md_read)
                     && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
@@ -1510,6 +1577,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             && !untracked(|| reading_theme_open.get())
                             && !untracked(sidebar_focused)
                             && !untracked(|| pane.find.is_open())
+                            && !untracked(|| pane.is_locked())
                             && !untracked(any_pen_popover_open)
                         {
                             focus.focus();
@@ -1682,6 +1750,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             move || {
                                 let pane = panes.active();
                                 !pane.home_open.get()
+                                    && !pane.is_locked()
                                     && (pane.tabs.has_shown() || pane.pages.count() > 0)
                             },
                             move || full_screen.is_on(),
@@ -1946,7 +2015,9 @@ fn window_shell_dialogs(args: ShellDialogs, run: impl Fn(CommandId) + Copy + 'st
             palette_open,
             move || {
                 let pane = panes.slots()[panes.active_cell()];
-                !pane.home_open.get() && (pane.tabs.has_shown() || pane.pages.count() > 0)
+                !pane.home_open.get()
+                    && !pane.is_locked()
+                    && (pane.tabs.has_shown() || pane.pages.count() > 0)
             },
             run,
         )
@@ -2065,7 +2136,7 @@ fn windows_bridge_element(
                         commands::OsShortcut::Quit => {
                             crate::markdown_view::save_all_drafts_sync();
                             for pane in panes.slots() {
-                                pane.editing.save_now();
+                                pane.editing.save_sync();
                             }
                             quit();
                         }
@@ -2557,6 +2628,8 @@ fn window_bar(
         resize_window.set(attributes);
     });
     let left = window.clone();
+    let gap_window = window.clone();
+    let grip_window = window.clone();
 
     view()
         .w_full()
@@ -2565,7 +2638,11 @@ fn window_bar(
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(4.0))
+        .style_when(
+            move || current_window_width(&gap_window) < NARROW_TITLE_BAR_WIDTH_PX,
+            |s| s.gap(px(2.0)),
+        )
         .overflow_hidden()
         .window_drag(true)
         .pl(move || left.title_bar().left + px(8.0))
@@ -2603,14 +2680,23 @@ fn window_bar(
             view()
                 .window_drag(false)
                 .flex_shrink(0.0)
+                .flex_row()
+                .items_center()
+                .gap(px(1.0))
                 .child(app_menu::app_menu_button(
                     app_menu_open,
                     live,
                     run,
-                    move || panes.active().tabs.has_shown(),
-                )),
+                    move || {
+                        let pane = panes.active();
+                        pane.tabs.has_shown() && !pane.is_locked()
+                    },
+                ))
+                .child(of_active(panes, move |pane| {
+                    tabs::home_button(pane.tabs, pane.home_open)
+                }))
+                .child(workspaces::switcher_button(workspaces, run)),
         )
-        .child(workspaces::switcher_button(workspaces, run))
         // The reading-theme bar needs the room while it is open.
         .child(
             view()
@@ -2663,7 +2749,21 @@ fn window_bar(
             goto::page_button(pane.pages, live, move || run(CommandId::GoToPage))
         })))
         // ~1 cm draggable grip area to the left of the top-right tab-list dropdown (shrinks gracefully on narrow windows).
-        .child(view().w(px(38.0)).min_w(px(16.0)).flex_shrink(1.0).h_full())
+        .child(
+            view()
+                .w(px(38.0))
+                .min_w(move || {
+                    px(
+                        if current_window_width(&grip_window) < NARROW_TITLE_BAR_WIDTH_PX {
+                            4.0
+                        } else {
+                            16.0
+                        },
+                    )
+                })
+                .flex_shrink(1.0)
+                .h_full(),
+        )
         .child(tab_list_button(run, live))
 }
 
@@ -3174,8 +3274,8 @@ fn left_drawer(
     drawer_ref.on_focus_in(move || state.left_drawer_focused.set(true));
     drawer_ref.on_focus_out(move || state.left_drawer_focused.set(false));
     cleanup(move || {
-        state.left_drawer_focused.set(false);
-        state.left_drag_start.set(None);
+        let _ = state.left_drawer_focused.try_set(false);
+        let _ = state.left_drag_start.try_set(None);
     });
 
     view()
@@ -3217,7 +3317,9 @@ fn right_sidebar(
     let sidebar_ref = element_ref();
     sidebar_ref.on_focus_in(move || state.right_sidebar_focused.set(true));
     sidebar_ref.on_focus_out(move || state.right_sidebar_focused.set(false));
-    cleanup(move || state.right_sidebar_focused.set(false));
+    cleanup(move || {
+        let _ = state.right_sidebar_focused.try_set(false);
+    });
     let mut header = view()
         .h(px(36.0))
         .px_2()

@@ -1628,13 +1628,7 @@ pub struct DecodedMrcLayers {
 
 /// Map a top-down `(x, y)` coordinate in a `w x h` image through an `INFO` rotation.
 #[inline]
-fn rotated_coords(
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    rotation: crate::info::Rotation,
-) -> (u32, u32) {
+fn rotated_coords(x: u32, y: u32, w: u32, h: u32, rotation: crate::info::Rotation) -> (u32, u32) {
     use crate::info::Rotation;
     match rotation {
         Rotation::None => (x, y),
@@ -1801,7 +1795,10 @@ fn build_fgbz_foreground(
 ///
 /// Returns [`RenderError::InvalidDimensions`] if the page reports zero width or height, or
 /// propagates IW44, JB2, BZZ, or JPEG decode errors when `permissive` is `false`.
-pub fn decode_mrc_layers(page: &DjVuPage, permissive: bool) -> Result<DecodedMrcLayers, RenderError> {
+pub fn decode_mrc_layers(
+    page: &DjVuPage,
+    permissive: bool,
+) -> Result<DecodedMrcLayers, RenderError> {
     let (width, height) = display_dimensions(page);
     if width == 0 || height == 0 {
         return Err(RenderError::InvalidDimensions { width, height });
@@ -1865,7 +1862,13 @@ pub fn decode_mrc_layers(page: &DjVuPage, permissive: bool) -> Result<DecodedMrc
     let bg_rgb = bg.map(|pm| pixmap_to_gamma_rotated_rgb(&pm, &gamma_lut, rotation));
 
     let fg = if let Some(pal) = fg_palette.as_ref() {
-        build_fgbz_foreground(pal, mask.as_ref(), blit_map.as_deref(), &gamma_lut, rotation)
+        build_fgbz_foreground(
+            pal,
+            mask.as_ref(),
+            blit_map.as_deref(),
+            &gamma_lut,
+            rotation,
+        )
     } else if let Some(fg_pm) = fg44.as_ref() {
         let (fg_w, fg_h, rgb) = pixmap_to_gamma_rotated_rgb(fg_pm, &gamma_lut, rotation);
         DecodedForeground::ImageRgb {
@@ -3402,11 +3405,7 @@ mod tests {
                     ink_count += 1;
                 }
                 let expected = if is_ink { (0, 0, 0) } else { (255, 255, 255) };
-                assert_eq!(
-                    pm.get_rgb(x, y),
-                    expected,
-                    "pixel mismatch at ({x}, {y})"
-                );
+                assert_eq!(pm.get_rgb(x, y), expected, "pixel mismatch at ({x}, {y})");
             }
         }
         assert!(ink_count > 0, "sample mask must contain ink pixels");
@@ -3486,11 +3485,8 @@ mod tests {
 
         // Single-color FGbz: BGR = (10, 40, 180) => RGB = (180, 40, 10)
         let fgbz_single: [u8; 6] = [0x00, 0x00, 0x01, 10, 40, 180];
-        let djvu_single = build_synthetic_djvu(&[
-            (b"INFO", &info),
-            (b"Sjbz", sjbz),
-            (b"FGbz", &fgbz_single),
-        ]);
+        let djvu_single =
+            build_synthetic_djvu(&[(b"INFO", &info), (b"Sjbz", sjbz), (b"FGbz", &fgbz_single)]);
         let doc_single = DjVuDocument::parse(&djvu_single).expect("single FGbz should parse");
         let layers_single = decode_mrc_layers(doc_single.page(0).unwrap(), false)
             .expect("single FGbz decode_mrc_layers must succeed");
@@ -3503,8 +3499,16 @@ mod tests {
         // and INFO rotation alignment.
         let mut pal_multi = FgbzPalette {
             colors: vec![
-                PaletteColor { r: 200, g: 10, b: 10 },
-                PaletteColor { r: 10, g: 10, b: 200 },
+                PaletteColor {
+                    r: 200,
+                    g: 10,
+                    b: 10,
+                },
+                PaletteColor {
+                    r: 10,
+                    g: 10,
+                    b: 200,
+                },
             ],
             indices: vec![],
         };
@@ -3578,9 +3582,9 @@ mod tests {
             for x in 0..16usize {
                 let off = (y * 16 + x) * 3;
                 let color = match (x < 8, y < 4) {
-                    (true, true) => [230, 20, 20],   // top-left: red
-                    (false, true) => [20, 230, 20],  // top-right: green
-                    (true, false) => [20, 20, 230],  // bottom-left: blue
+                    (true, true) => [230, 20, 20],    // top-left: red
+                    (false, true) => [20, 230, 20],   // top-right: green
+                    (true, false) => [20, 20, 230],   // bottom-left: blue
                     (false, false) => [230, 230, 20], // bottom-right: yellow
                 };
                 bg_raw[off..off + 3].copy_from_slice(&color);
@@ -3603,8 +3607,8 @@ mod tests {
             let bilevel_djvu = build_synthetic_djvu(&[(b"INFO", &info), (b"Sjbz", sjbz)]);
             let bilevel_doc = DjVuDocument::parse(&bilevel_djvu).expect("parse must succeed");
             let bilevel_page = bilevel_doc.page(0).unwrap();
-            let layers = decode_mrc_layers(bilevel_page, false)
-                .expect("decode_mrc_layers must succeed");
+            let layers =
+                decode_mrc_layers(bilevel_page, false).expect("decode_mrc_layers must succeed");
             assert_eq!((layers.width, layers.height), (exp_w, exp_h));
             let mask = layers.mask.as_ref().expect("mask must exist");
             assert_eq!((mask.width, mask.height), (exp_w, exp_h));
@@ -3636,8 +3640,7 @@ mod tests {
 
             // Background rotation dimensions + full pixel-by-pixel parity with render_pixmap.
             let bg_info = info_chunk(16, 8, 300, 10, rot_flag);
-            let compound_djvu =
-                build_synthetic_djvu(&[(b"INFO", &bg_info), (b"BGjp", &bgjp)]);
+            let compound_djvu = build_synthetic_djvu(&[(b"INFO", &bg_info), (b"BGjp", &bgjp)]);
             let compound_doc = DjVuDocument::parse(&compound_djvu).expect("parse must succeed");
             let compound_page = compound_doc.page(0).unwrap();
             let bg_layers = decode_mrc_layers(compound_page, false)
@@ -3673,11 +3676,8 @@ mod tests {
         let sjbz = &SAMPLE_BILEVEL_DJVU[42..];
         let info = info_chunk(192, 256, 300, 22, 0);
         let corrupt_bg44: [u8; 4] = [0x00, 0x01, 0xff, 0xff]; // truncated IW44 header
-        let djvu = build_synthetic_djvu(&[
-            (b"INFO", &info),
-            (b"Sjbz", sjbz),
-            (b"BG44", &corrupt_bg44),
-        ]);
+        let djvu =
+            build_synthetic_djvu(&[(b"INFO", &info), (b"Sjbz", sjbz), (b"BG44", &corrupt_bg44)]);
         let doc = DjVuDocument::parse(&djvu).expect("document should parse");
         let page = doc.page(0).unwrap();
 
@@ -3685,8 +3685,8 @@ mod tests {
             decode_mrc_layers(page, false).is_err(),
             "strict mode must fail on corrupt BG44"
         );
-        let layers = decode_mrc_layers(page, true)
-            .expect("permissive mode must tolerate corrupt BG44");
+        let layers =
+            decode_mrc_layers(page, true).expect("permissive mode must tolerate corrupt BG44");
         assert!(layers.mask.is_some());
         assert!(layers.bg_rgb.is_none());
     }

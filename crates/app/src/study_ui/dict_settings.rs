@@ -24,17 +24,11 @@ pub(crate) const DICTIONARY_DOWNLOAD_DIR: &str = "dictionary_download_dir";
 /// `settings.toml` key for the portable directory where `dictionary_bookmarks.json` is stored.
 pub(crate) const DICTIONARY_BOOKMARKS_DIR: &str = "dictionary_bookmarks_dir";
 
-/// `settings.toml` key controlling Word Wise inline reading gloss density.
-pub(crate) const DICTIONARY_WORD_WISE: &str = "dictionary_word_wise";
-
 /// `settings.toml` key controlling whether Synonyms/Antonyms/Related show above the fold.
 pub(crate) const DICTIONARY_SHOW_RELATIONS: &str = "dictionary_show_relations";
 
 /// `settings.toml` key enabling rich semantic color coding inside the Dictionary window.
 pub(crate) const DICTIONARY_COLOR_CODING: &str = "dictionary_color_coding";
-
-/// `settings.toml` key enabling live 1-5 word mastery highlights on the PDF page canvas.
-pub(crate) const DICTIONARY_PDF_HIGHLIGHTS: &str = "dictionary_pdf_highlights";
 
 /// `settings.toml` key holding comma-separated `.edp` pack IDs disabled by the user.
 pub(crate) const DICTIONARY_DISABLED_PACKS: &str = "dictionary_disabled_packs";
@@ -100,55 +94,6 @@ impl DictionaryStyle {
             Self::EditorialMarginalia => "settings.dict_style.editorial",
             Self::LuminaLens => "settings.dict_style.lumina",
             Self::LexiconWorkbench => "settings.dict_style.workbench",
-        }
-    }
-}
-
-/// Inline Word Wise reading-assist density setting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum WordWiseDensity {
-    /// Do not show inline reading glosses.
-    Off,
-    /// Show hints only for rare C2 scholarly words.
-    #[default]
-    RareC2,
-    /// Show hints for C1 and C2 academic vocabulary.
-    AcademicC1,
-    /// Show hints for all indexed scholarly terms.
-    All,
-}
-
-impl WordWiseDensity {
-    /// Parses a persisted `settings.toml` token.
-    #[must_use]
-    pub(crate) fn from_setting(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some("off") => Self::Off,
-            Some("academic_c1") => Self::AcademicC1,
-            Some("all") => Self::All,
-            _ => Self::RareC2,
-        }
-    }
-
-    /// Stable `settings.toml` token (`None` for default `RareC2`).
-    #[must_use]
-    pub(crate) const fn to_setting(self) -> Option<&'static str> {
-        match self {
-            Self::Off => Some("off"),
-            Self::RareC2 => None,
-            Self::AcademicC1 => Some("academic_c1"),
-            Self::All => Some("all"),
-        }
-    }
-
-    /// Wire token sent to the PDF page canvas `dictionaryOverlay` prop.
-    #[must_use]
-    pub(crate) const fn overlay_token(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::RareC2 => "rare_c2",
-            Self::AcademicC1 => "academic_c1",
-            Self::All => "all",
         }
     }
 }
@@ -231,7 +176,10 @@ pub(crate) fn resolved_download_dir(s: &Settings) -> PathBuf {
     }
     // Convenience fallback when running from a local dev checkout containing packed offline packs.
     if let Ok(cwd) = std::env::current_dir() {
-        let dev_packed = cwd.join("Dictionaries").join("packed-edp").join("installed");
+        let dev_packed = cwd
+            .join("Dictionaries")
+            .join("packed-edp")
+            .join("installed");
         if dev_packed.is_dir() {
             return dev_packed;
         }
@@ -270,14 +218,6 @@ pub(crate) fn show_relations_upfront(s: &Settings) -> bool {
 #[must_use]
 pub(crate) fn color_coding_enabled(s: &Settings) -> bool {
     s.value(DICTIONARY_COLOR_CODING)
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(true)
-}
-
-/// Returns whether live 1-5 word mastery highlights are enabled on the PDF canvas (default `true`).
-#[must_use]
-pub(crate) fn pdf_highlights_enabled(s: &Settings) -> bool {
-    s.value(DICTIONARY_PDF_HIGHLIGHTS)
         .and_then(toml::Value::as_bool)
         .unwrap_or(true)
 }

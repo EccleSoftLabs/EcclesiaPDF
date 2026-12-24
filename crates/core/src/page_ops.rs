@@ -19,11 +19,11 @@ use ecclesia_mupdf::{
 };
 use flate2::Compression;
 
+pub use pdf_doc::PdfDocError;
 use pdf_doc::{
     ParsedPdf, PdfVal, StreamEncoding, fmt_f32, make_stream, read_file_bytes, rect_val,
     rewrite_clean, write_file_atomically,
 };
-pub use pdf_doc::PdfDocError;
 
 /// Convenience result alias for page operations.
 pub type Result<T> = std::result::Result<T, PdfDocError>;
@@ -1703,8 +1703,7 @@ mod tests {
     fn page_boxes_crop_margins_scale_replace_and_split_by_size_on_zlib() {
         let corpus_zlib =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-        let tmp =
-            std::env::temp_dir().join(format!("ecclesia-pageops-ext-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("ecclesia-pageops-ext-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp");
 
         let boxes0 = read_page_boxes(&corpus_zlib, 0).expect("read boxes");
@@ -1768,7 +1767,11 @@ mod tests {
 
         let split_dir = tmp.join("split_parts");
         let parts = split_pdf_by_max_bytes(&corpus_zlib, &split_dir, 12_000).expect("split size");
-        assert!(parts.len() >= 2, "expected multiple parts, got {}", parts.len());
+        assert!(
+            parts.len() >= 2,
+            "expected multiple parts, got {}",
+            parts.len()
+        );
         let mut total_pages = 0usize;
         for part in &parts {
             let pdoc = Document::open(part).expect("open part");

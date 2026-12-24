@@ -1,1 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 256 256"><path fill="#ffffff" d="M224 48h-56a40 40 0 0 0-32 16a40 40 0 0 0-32-16H32a16 16 0 0 0-16 16v128a16 16 0 0 0 16 16h72a24 24 0 0 1 24 24a8 8 0 0 0 16 0a24 24 0 0 1 24-24h56a16 16 0 0 0 16-16V64a16 16 0 0 0-16-16M104 192H32V64h72a24 24 0 0 1 24 24v112a39.8 39.8 0 0 0-24-8m120 0h-56a39.8 39.8 0 0 0-24 8V88a24 24 0 0 1 24-24h56Zm-16-88a8 8 0 0 1-8 8h-32a8 8 0 0 1 0-16h32a8 8 0 0 1 8 8m0 32a8 8 0 0 1-8 8h-32a8 8 0 0 1 0-16h32a8 8 0 0 1 8 8m0 32a8 8 0 0 1-8 8h-32a8 8 0 0 1 0-16h32a8 8 0 0 1 8 8"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none">
+  <path d="M2.0 5.4c0-1.1.85-1.9 1.95-1.9h4.9c1.75 0 3.15 1.3 3.15 2.95v13.8c0-1.05-1.05-1.85-2.35-1.85H3.95C2.85 18.4 2.0 17.6 2.0 16.5V5.4Z" stroke="#ffffff" stroke-width="1.95" stroke-linejoin="round"/>
+  <path d="M22.0 5.4c0-1.1-.85-1.9-1.95-1.9h-4.9c-1.75 0-3.15 1.3-3.15 2.95v13.8c0-1.05 1.05-1.85 2.35-1.85h5.7c1.1 0 1.95-.8 1.95-1.9V5.4Z" stroke="#ffffff" stroke-width="1.95" stroke-linejoin="round"/>
+  <line x1="15.0" y1="8.2" x2="18.9" y2="8.2" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/>
+  <line x1="15.0" y1="11.5" x2="18.9" y2="11.5" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/>
+  <line x1="15.0" y1="14.8" x2="17.8" y2="14.8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/>
+</svg>

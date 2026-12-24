@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -26,10 +26,26 @@ use ecclesia_core::signing::{
 };
 use ecclesia_mupdf::PageRect;
 use ed25519_dalek::SigningKey;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::pbkdf2;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
-static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+const DIGITAL_ID_FORMAT_V1: &str = "ecclesia-digital-id-v1";
+const DIGITAL_ID_FORMAT_V2: &str = "ecclesia-digital-id-v2";
+const DIGITAL_ID_KDF_NAME: &str = "pbkdf2-hmac-sha256";
+/// OWASP-recommended PBKDF2-HMAC-SHA256 work factor for password-protected Digital IDs.
+const DIGITAL_ID_KDF_ITERATIONS: u32 = 600_000;
+/// Minimum accepted PBKDF2 iteration floor when unlocking a v2 Digital ID container.
+const DIGITAL_ID_KDF_MIN_ITERATIONS: u32 = 100_000;
+/// Upper bound on PBKDF2 iterations accepted from untrusted container files.
+const DIGITAL_ID_KDF_MAX_ITERATIONS: u32 = 10_000_000;
+const DEFAULT_KDF_ITERATIONS: NonZeroU32 = match NonZeroU32::new(DIGITAL_ID_KDF_ITERATIONS) {
+    Some(n) => n,
+    None => unreachable!(),
+};
 
 /// Error returned by Digital ID, E-Sign envelope, or Security Preset operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +113,9 @@ pub struct DigitalIdSummary {
     pub key_algorithm: String,
     /// Backing file path on disk, when loaded from storage.
     pub file_path: Option<PathBuf>,
+    /// `true` when loaded from a legacy `ecclesia-digital-id-v1` container that should be
+    /// upgraded to v2 via [`upgrade_digital_id_v1_to_v2`].
+    pub legacy_format: bool,
 }
 
 /// Parameters for generating a new self-signed Digital ID via [`create_self_signed_digital_id`].
@@ -148,13 +167,13 @@ impl Default for SelfSignedIdSpec {
 pub enum CertificatePolicyPreset {
     /// AES-256 encryption allowing low-res printing and accessibility while blocking edits/copying.
     ConfidentialInternal,
-    /// AES-256 encryption with read-only permissions and plaintext metadata for indexing.
+    /// AES-256 encryption with read-only permissions and encrypted metadata.
     ReadOnlyDistribution,
     /// Maximum AES-256 lockdown: blocks printing, copying, annotating, and modifying.
     HighSecurityAes256,
     /// Caller-specified cipher, permissions bitmask, and metadata encryption policy.
     Custom {
-        /// Cipher algorithm (`Aes256` or `Rc4_128`).
+        /// Cipher algorithm (`Aes256`; legacy `Rc4_128` is rejected by [`apply_security_preset`]).
         algorithm: EncryptionAlgorithm,
         /// Explicit ISO 32000 `/P` permissions bitmask.
         permissions: PdfPermissions,
@@ -189,7 +208,7 @@ impl CertificatePolicyPreset {
             Self::ReadOnlyDistribution => (
                 EncryptionAlgorithm::Aes256,
                 PdfPermissions::read_only(),
-                MetadataEncryption::Plaintext,
+                MetadataEncryption::Encrypted,
             ),
             Self::HighSecurityAes256 => (
                 EncryptionAlgorithm::Aes256,
@@ -224,9 +243,14 @@ impl CertificatePolicyPreset {
 /// Applies `preset` with `user_password` and `owner_password` to `pdf_path`, writing the
 /// encrypted PDF to `out_path`.
 ///
+/// Enforces [`MetadataEncryption::Encrypted`] (matching MuPDF R6 AES-256), rejects legacy RC4
+/// configurations, and rejects calls where both `user_password` and `owner_password` are empty.
+///
 /// # Errors
 ///
-/// Returns [`CertSignError`] if reading, encrypting, or writing fails.
+/// Returns [`CertSignError::InvalidState`] if both passwords are empty or a non-AES-256 algorithm
+/// is requested, or [`CertSignError::Io`] / [`CertSignError::Crypto`] if reading, encrypting, or
+/// writing fails.
 pub fn apply_security_preset(
     pdf_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
@@ -234,8 +258,19 @@ pub fn apply_security_preset(
     user_password: &str,
     owner_password: &str,
 ) -> Result<()> {
+    if user_password.is_empty() && owner_password.is_empty() {
+        return Err(CertSignError::InvalidState(
+            "at least one of user_password or owner_password must be non-empty".to_owned(),
+        ));
+    }
+    let mut policy = preset.to_security_policy(user_password, owner_password);
+    if policy.algorithm != EncryptionAlgorithm::Aes256 {
+        return Err(CertSignError::InvalidState(
+            "only AES-256 encryption is supported; legacy RC4-128 is rejected".to_owned(),
+        ));
+    }
+    policy.encrypt_metadata = MetadataEncryption::Encrypted;
     let bytes = fs::read(pdf_path.as_ref()).map_err(|e| CertSignError::Io(e.to_string()))?;
-    let policy = preset.to_security_policy(user_password, owner_password);
     let encrypted =
         encrypt_pdf(&bytes, &policy).map_err(|e| CertSignError::Crypto(e.to_string()))?;
     fs::write(out_path.as_ref(), encrypted).map_err(|e| CertSignError::Io(e.to_string()))?;
@@ -243,11 +278,13 @@ pub fn apply_security_preset(
 }
 
 /// Issues a new self-signed Ed25519 X.509 v3 Digital ID and persists it into `store_dir` as a
-/// passphrase-protected `.exid.json` container.
+/// passphrase-protected `ecclesia-digital-id-v2` `.exid.json` container (PBKDF2-HMAC-SHA256
+/// 600,000 iterations + AES-256-GCM).
 ///
 /// # Errors
 ///
-/// Returns [`CertSignError`] if `common_name` is empty, certificate generation fails, or disk I/O fails.
+/// Returns [`CertSignError`] if `common_name` is empty, OS CSPRNG or certificate generation fails,
+/// or disk I/O fails.
 pub fn create_self_signed_digital_id(
     store_dir: impl AsRef<Path>,
     spec: &SelfSignedIdSpec,
@@ -267,10 +304,11 @@ pub fn create_self_signed_digital_id(
         not_after: now + days * 86_400,
     };
 
-    let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let seed = derive_entropy_seed(cn, now, nonce);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut_slice())
+        .map_err(|e| CertSignError::Crypto(format!("OS CSPRNG failure: {e}")))?;
     let signing_key = SigningKey::from_bytes(&seed);
-    let serial = ((now as u64) << 16) ^ (nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let serial = generate_x509_serial()?;
     let dn = DistinguishedName {
         common_name: cn.to_owned(),
         organization: spec.organization.clone().filter(|s| !s.trim().is_empty()),
@@ -284,7 +322,7 @@ pub fn create_self_signed_digital_id(
         &signing_key,
         validity,
         CertRole::EndEntity,
-        serial.max(1),
+        serial,
     )
     .map_err(|e| CertSignError::Crypto(e.to_string()))?;
 
@@ -299,21 +337,22 @@ pub fn create_self_signed_digital_id(
     let id = format!("{slug}-{short_fp}");
     let file_path = store_dir.as_ref().join(format!("{id}.exid.json"));
 
-    let salt = derive_entropy_seed(&fp, now.wrapping_add(7), nonce);
-    let (masked_key, mac_hex) = protect_seed(&seed, &spec.passphrase, &salt);
+    let sealed = protect_seed_v2(&seed, &spec.passphrase, &fp)?;
 
     let payload = json!({
-        "format": "ecclesia-digital-id-v1",
+        "format": DIGITAL_ID_FORMAT_V2,
         "id": id,
         "common_name": cert.subject.common_name,
         "organization": cert.subject.organization,
         "country": cert.subject.country,
         "email": spec.email,
         "key_algorithm": "Ed25519",
+        "kdf": DIGITAL_ID_KDF_NAME,
+        "kdf_iterations": DIGITAL_ID_KDF_ITERATIONS,
         "cert_der_b64": B64.encode(&cert.raw_der),
-        "salt_b64": B64.encode(salt),
-        "key_masked_b64": B64.encode(masked_key),
-        "key_mac": mac_hex,
+        "salt_b64": B64.encode(sealed.salt),
+        "nonce_b64": B64.encode(sealed.nonce),
+        "key_ciphertext_b64": B64.encode(&sealed.ciphertext),
     });
     let json_str =
         serde_json::to_string_pretty(&payload).map_err(|e| CertSignError::Json(e.to_string()))?;
@@ -332,6 +371,110 @@ pub fn create_self_signed_digital_id(
         not_after_unix: cert.not_after,
         key_algorithm: "Ed25519".to_owned(),
         file_path: Some(file_path),
+        legacy_format: false,
+    })
+}
+
+/// Upgrades a legacy `ecclesia-digital-id-v1` `.exid.json` container at `path` in place to
+/// `ecclesia-digital-id-v2` (PBKDF2-HMAC-SHA256 600,000 iterations + AES-256-GCM).
+///
+/// If the container is already in v2 format and unlocks with `passphrase`, returns its
+/// [`DigitalIdSummary`] without rewriting the file.
+///
+/// # Errors
+///
+/// Returns [`CertSignError::WrongPassphrase`] if `passphrase` does not unlock the container,
+/// [`CertSignError::InvalidContainer`] if the file is not a valid `.exid.json` Digital ID, or
+/// [`CertSignError::Io`] / [`CertSignError::Json`] / [`CertSignError::Crypto`] on I/O or
+/// cryptographic failure.
+pub fn upgrade_digital_id_v1_to_v2(
+    path: impl AsRef<Path>,
+    passphrase: &str,
+) -> Result<DigitalIdSummary> {
+    let p = path.as_ref();
+    let bytes = fs::read(p).map_err(|e| CertSignError::Io(e.to_string()))?;
+    let val: Value =
+        serde_json::from_slice(&bytes).map_err(|e| CertSignError::Json(e.to_string()))?;
+    let cert_b64 = val
+        .get("cert_der_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CertSignError::InvalidContainer("missing cert_der_b64".to_owned()))?;
+    let cert_der = B64
+        .decode(cert_b64)
+        .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
+    let cert = X509Certificate::from_der(&cert_der)
+        .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
+
+    let (seed, format) = unlock_exid_seed(&val, &cert, passphrase)?;
+
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("digital-id")
+                .to_owned()
+        });
+    let email = val.get("email").and_then(Value::as_str).map(str::to_owned);
+    let key_algorithm = val
+        .get("key_algorithm")
+        .and_then(Value::as_str)
+        .unwrap_or("Ed25519")
+        .to_owned();
+    let serial_hex = cert.serial_hex();
+    let sha256_fingerprint = format_fingerprint(&cert.sha256_digest());
+
+    if matches!(format, ExidFormat::V1) {
+        let sealed = protect_seed_v2(&seed, passphrase, &sha256_fingerprint)?;
+        let payload = json!({
+            "format": DIGITAL_ID_FORMAT_V2,
+            "id": id,
+            "common_name": cert.subject.common_name,
+            "organization": cert.subject.organization,
+            "country": cert.subject.country,
+            "email": email,
+            "key_algorithm": key_algorithm,
+            "kdf": DIGITAL_ID_KDF_NAME,
+            "kdf_iterations": DIGITAL_ID_KDF_ITERATIONS,
+            "cert_der_b64": B64.encode(&cert.raw_der),
+            "salt_b64": B64.encode(sealed.salt),
+            "nonce_b64": B64.encode(sealed.nonce),
+            "key_ciphertext_b64": B64.encode(&sealed.ciphertext),
+        });
+        let json_str = serde_json::to_string_pretty(&payload)
+            .map_err(|e| CertSignError::Json(e.to_string()))?;
+
+        let rand_tag = os_random_array::<4>()?;
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("digital-id"),
+            to_hex(&rand_tag)
+        );
+        let tmp_path = p.with_file_name(tmp_name);
+        fs::write(&tmp_path, json_str).map_err(|e| CertSignError::Io(e.to_string()))?;
+        if let Err(err) = fs::rename(&tmp_path, p) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CertSignError::Io(err.to_string()));
+        }
+    }
+
+    Ok(DigitalIdSummary {
+        id,
+        common_name: cert.subject.common_name,
+        organization: cert.subject.organization,
+        country: cert.subject.country,
+        email,
+        serial_hex,
+        sha256_fingerprint,
+        not_before_unix: cert.not_before,
+        not_after_unix: cert.not_after,
+        key_algorithm,
+        file_path: Some(p.to_path_buf()),
+        legacy_format: false,
     })
 }
 
@@ -394,6 +537,7 @@ pub fn inspect_pkcs12_summary(
                 not_after_unix: cert.not_after,
                 key_algorithm: "PKCS#12".to_owned(),
                 file_path: Some(p.to_path_buf()),
+                legacy_format: false,
             });
         }
         let fallback_cn = p
@@ -407,12 +551,16 @@ pub fn inspect_pkcs12_summary(
             organization: None,
             country: None,
             email: None,
-            serial_hex: format!("{:02X}{:02X}{:02X}{:02X}", digest[0], digest[1], digest[2], digest[3]),
+            serial_hex: format!(
+                "{:02X}{:02X}{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            ),
             sha256_fingerprint: fp,
             not_before_unix: 0,
             not_after_unix: 0,
             key_algorithm: "PKCS#12 (Encrypted)".to_owned(),
             file_path: Some(p.to_path_buf()),
+            legacy_format: false,
         });
     }
 
@@ -509,39 +657,14 @@ pub fn sign_pdf_with_saved_id(
         .get("cert_der_b64")
         .and_then(Value::as_str)
         .ok_or_else(|| CertSignError::InvalidContainer("missing cert_der_b64".to_owned()))?;
-    let salt_b64 = val
-        .get("salt_b64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CertSignError::InvalidContainer("missing salt_b64".to_owned()))?;
-    let masked_b64 = val
-        .get("key_masked_b64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CertSignError::InvalidContainer("missing key_masked_b64".to_owned()))?;
-    let expected_mac = val
-        .get("key_mac")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CertSignError::InvalidContainer("missing key_mac".to_owned()))?;
-
     let cert_der = B64
         .decode(cert_b64)
         .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
-    let salt_vec = B64
-        .decode(salt_b64)
-        .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
-    let masked_vec = B64
-        .decode(masked_b64)
-        .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
-    let salt: [u8; 32] = salt_vec
-        .try_into()
-        .map_err(|_| CertSignError::InvalidContainer("bad salt length".to_owned()))?;
-    let masked: [u8; 32] = masked_vec
-        .try_into()
-        .map_err(|_| CertSignError::InvalidContainer("bad masked key length".to_owned()))?;
-
-    let seed = unprotect_seed(&masked, &options.passphrase, &salt, expected_mac)?;
-    let signing_key = SigningKey::from_bytes(&seed);
     let cert = X509Certificate::from_der(&cert_der)
         .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
+
+    let (seed, _format) = unlock_exid_seed(&val, &cert, &options.passphrase)?;
+    let signing_key = SigningKey::from_bytes(&seed);
 
     let appearance = match options.visible_box {
         Some((page, rect)) => SignatureAppearance::Visible(VisibleAppearance {
@@ -776,8 +899,8 @@ pub fn create_esign_envelope(
         .unwrap_or("document.pdf")
         .to_owned();
     let now = current_unix_secs();
-    let nonce = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let env_id = format!("exsign-{}-{nonce:04x}", &doc_hash[..8]);
+    let rand_suffix = os_random_array::<4>()?;
+    let env_id = format!("exsign-{}-{}", &doc_hash[..8], to_hex(&rand_suffix));
 
     let title_str = title.into();
     let mut envelope = ESignEnvelope {
@@ -791,7 +914,10 @@ pub fn create_esign_envelope(
         field_slots,
         audit_trail: Vec::new(),
     };
-    let created_detail = format!("Created envelope '{title_str}' for {}", envelope.document_name);
+    let created_detail = format!(
+        "Created envelope '{title_str}' for {}",
+        envelope.document_name
+    );
     append_audit_event(
         &mut envelope,
         now,
@@ -830,7 +956,10 @@ pub fn record_recipient_signature(
                 .get(&slot.id)
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .or(slot.filled_value.as_deref().filter(|s| !s.trim().is_empty()));
+                .or(slot
+                    .filled_value
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()));
             if provided.is_none() {
                 return Err(CertSignError::InvalidState(format!(
                     "required field slot '{}' missing value for recipient '{}'",
@@ -873,7 +1002,10 @@ pub fn record_recipient_signature(
         timestamp_unix,
         signer_display_name,
         "RECIPIENT_SIGNED",
-        &format!("Recipient '{recipient_id}' signed (receipt {})", &receipt_hex[..16]),
+        &format!(
+            "Recipient '{recipient_id}' signed (receipt {})",
+            &receipt_hex[..16]
+        ),
     );
     Ok(())
 }
@@ -1067,7 +1199,9 @@ impl ESignEnvelope {
                 .and_then(Value::as_array)
                 .ok_or_else(|| CertSignError::Json("field slot missing rect".to_owned()))?;
             if r.len() < 4 {
-                return Err(CertSignError::Json("field slot rect needs 4 numbers".to_owned()));
+                return Err(CertSignError::Json(
+                    "field slot rect needs 4 numbers".to_owned(),
+                ));
             }
             field_slots.push(ESignFieldSlot {
                 id: req_str(m, "id")?,
@@ -1138,7 +1272,8 @@ impl ESignEnvelope {
     ///
     /// Returns [`CertSignError`] if reading or parsing fails.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let text = fs::read_to_string(path.as_ref()).map_err(|e| CertSignError::Io(e.to_string()))?;
+        let text =
+            fs::read_to_string(path.as_ref()).map_err(|e| CertSignError::Io(e.to_string()))?;
         Self::from_json(&text)
     }
 }
@@ -1161,29 +1296,14 @@ fn inspect_exid_json(
     let cert_der = B64
         .decode(cert_b64)
         .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
-
-    if let Some(pw) = passphrase
-        && let (Some(salt_b64), Some(masked_b64), Some(mac)) = (
-            val.get("salt_b64").and_then(Value::as_str),
-            val.get("key_masked_b64").and_then(Value::as_str),
-            val.get("key_mac").and_then(Value::as_str),
-        )
-    {
-        let salt: [u8; 32] = B64
-            .decode(salt_b64)
-            .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
-            .try_into()
-            .map_err(|_| CertSignError::InvalidContainer("invalid salt".to_owned()))?;
-        let masked: [u8; 32] = B64
-            .decode(masked_b64)
-            .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
-            .try_into()
-            .map_err(|_| CertSignError::InvalidContainer("invalid masked key".to_owned()))?;
-        let _ = unprotect_seed(&masked, pw, &salt, mac)?;
-    }
-
     let cert = X509Certificate::from_der(&cert_der)
         .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
+
+    let format = detect_exid_format(&val)?;
+    if let Some(pw) = passphrase {
+        let _ = unlock_exid_seed(&val, &cert, pw)?;
+    }
+
     let id = val
         .get("id")
         .and_then(Value::as_str)
@@ -1215,6 +1335,7 @@ fn inspect_exid_json(
         not_after_unix: cert.not_after,
         key_algorithm,
         file_path: Some(path.to_path_buf()),
+        legacy_format: matches!(format, ExidFormat::V1),
     })
 }
 
@@ -1240,6 +1361,7 @@ fn summary_from_x509_der(der: &[u8], path: &Path) -> Result<DigitalIdSummary> {
         not_after_unix: cert.not_after,
         key_algorithm: "X.509".to_owned(),
         file_path: Some(path.to_path_buf()),
+        legacy_format: false,
     })
 }
 
@@ -1267,71 +1389,264 @@ fn scan_embedded_x509(bytes: &[u8]) -> Option<X509Certificate> {
     None
 }
 
-fn protect_seed(seed: &[u8; 32], passphrase: &str, salt: &[u8; 32]) -> ([u8; 32], String) {
-    let mask = derive_passphrase_mask(passphrase, salt);
-    let mut masked = [0u8; 32];
-    for i in 0..32 {
-        masked[i] = seed[i] ^ mask[i];
-    }
-    let mac = compute_key_mac(&masked, &mask, salt);
-    (masked, mac)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExidFormat {
+    V1,
+    V2,
 }
 
-fn unprotect_seed(
+struct SealedKeyV2 {
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+}
+
+fn os_random_array<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf)
+        .map_err(|e| CertSignError::Crypto(format!("OS CSPRNG failure: {e}")))?;
+    Ok(buf)
+}
+
+fn generate_x509_serial() -> Result<u64> {
+    let bytes = os_random_array::<8>()?;
+    // Positive 63-bit RFC 5280 serial number (MSB cleared, guaranteed >= 1).
+    let serial = u64::from_be_bytes(bytes) & 0x7FFF_FFFF_FFFF_FFFF;
+    Ok(if serial == 0 { 1 } else { serial })
+}
+
+fn detect_exid_format(val: &Value) -> Result<ExidFormat> {
+    match val.get("format").and_then(Value::as_str) {
+        Some(DIGITAL_ID_FORMAT_V2) => Ok(ExidFormat::V2),
+        Some(DIGITAL_ID_FORMAT_V1) => Ok(ExidFormat::V1),
+        None if val.get("key_masked_b64").is_some() => Ok(ExidFormat::V1),
+        None => Err(CertSignError::InvalidContainer(
+            "missing digital ID format field".to_owned(),
+        )),
+        Some(other) => Err(CertSignError::InvalidContainer(format!(
+            "unsupported digital ID format: {other}"
+        ))),
+    }
+}
+
+fn unlock_exid_seed(
+    val: &Value,
+    cert: &X509Certificate,
+    passphrase: &str,
+) -> Result<(Zeroizing<[u8; 32]>, ExidFormat)> {
+    let format = detect_exid_format(val)?;
+    match format {
+        ExidFormat::V2 => {
+            let kdf = val
+                .get("kdf")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CertSignError::InvalidContainer("missing kdf".to_owned()))?;
+            if kdf != DIGITAL_ID_KDF_NAME {
+                return Err(CertSignError::InvalidContainer(format!(
+                    "unsupported digital ID KDF: {kdf}"
+                )));
+            }
+            let iter_u64 = val
+                .get("kdf_iterations")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    CertSignError::InvalidContainer("missing kdf_iterations".to_owned())
+                })?;
+            let iter_u32 = u32::try_from(iter_u64).map_err(|_| {
+                CertSignError::InvalidContainer("kdf_iterations out of range".to_owned())
+            })?;
+            if !(DIGITAL_ID_KDF_MIN_ITERATIONS..=DIGITAL_ID_KDF_MAX_ITERATIONS).contains(&iter_u32)
+            {
+                return Err(CertSignError::InvalidContainer(format!(
+                    "kdf_iterations {iter_u32} outside supported range {DIGITAL_ID_KDF_MIN_ITERATIONS}..={DIGITAL_ID_KDF_MAX_ITERATIONS}"
+                )));
+            }
+            let iterations = NonZeroU32::new(iter_u32).ok_or_else(|| {
+                CertSignError::InvalidContainer("kdf_iterations must be non-zero".to_owned())
+            })?;
+
+            let salt_b64 = val
+                .get("salt_b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CertSignError::InvalidContainer("missing salt_b64".to_owned()))?;
+            let nonce_b64 = val
+                .get("nonce_b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CertSignError::InvalidContainer("missing nonce_b64".to_owned()))?;
+            let ct_b64 = val
+                .get("key_ciphertext_b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CertSignError::InvalidContainer("missing key_ciphertext_b64".to_owned())
+                })?;
+
+            let salt: [u8; 32] = B64
+                .decode(salt_b64)
+                .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
+                .try_into()
+                .map_err(|_| CertSignError::InvalidContainer("invalid salt length".to_owned()))?;
+            let nonce: [u8; 12] = B64
+                .decode(nonce_b64)
+                .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
+                .try_into()
+                .map_err(|_| CertSignError::InvalidContainer("invalid nonce length".to_owned()))?;
+            let ciphertext = B64
+                .decode(ct_b64)
+                .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?;
+
+            let fingerprint = format_fingerprint(&cert.sha256_digest());
+            let seed = unprotect_seed_v2(
+                &ciphertext,
+                passphrase,
+                &salt,
+                &nonce,
+                iterations,
+                &fingerprint,
+            )?;
+            Ok((seed, ExidFormat::V2))
+        }
+        ExidFormat::V1 => {
+            let salt_b64 = val
+                .get("salt_b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CertSignError::InvalidContainer("missing salt_b64".to_owned()))?;
+            let masked_b64 = val
+                .get("key_masked_b64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    CertSignError::InvalidContainer("missing key_masked_b64".to_owned())
+                })?;
+            let expected_mac = val
+                .get("key_mac")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CertSignError::InvalidContainer("missing key_mac".to_owned()))?;
+
+            let salt: [u8; 32] = B64
+                .decode(salt_b64)
+                .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
+                .try_into()
+                .map_err(|_| CertSignError::InvalidContainer("invalid salt length".to_owned()))?;
+            let masked: [u8; 32] = B64
+                .decode(masked_b64)
+                .map_err(|e| CertSignError::InvalidContainer(e.to_string()))?
+                .try_into()
+                .map_err(|_| {
+                    CertSignError::InvalidContainer("invalid masked key length".to_owned())
+                })?;
+
+            let seed = unprotect_seed_v1(&masked, passphrase, &salt, expected_mac)?;
+            Ok((seed, ExidFormat::V1))
+        }
+    }
+}
+
+fn derive_kek_v2(passphrase: &str, salt: &[u8; 32], iterations: NonZeroU32) -> Zeroizing<[u8; 32]> {
+    let mut kek = Zeroizing::new([0u8; 32]);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        passphrase.as_bytes(),
+        kek.as_mut_slice(),
+    );
+    kek
+}
+
+fn protect_seed_v2(seed: &[u8; 32], passphrase: &str, fingerprint: &str) -> Result<SealedKeyV2> {
+    let salt = os_random_array::<32>()?;
+    let nonce_bytes = os_random_array::<12>()?;
+    let kek = derive_kek_v2(passphrase, &salt, DEFAULT_KDF_ITERATIONS);
+
+    let unbound = UnboundKey::new(&AES_256_GCM, kek.as_slice())
+        .map_err(|_| CertSignError::Crypto("failed to initialize AES-256-GCM key".to_owned()))?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let aad_str = format!("{DIGITAL_ID_FORMAT_V2}|{fingerprint}");
+
+    let mut in_out = Zeroizing::new(Vec::with_capacity(seed.len() + AES_256_GCM.tag_len()));
+    in_out.extend_from_slice(seed);
+    let buf: &mut Vec<u8> = &mut in_out;
+    key.seal_in_place_append_tag(nonce, Aad::from(aad_str.as_bytes()), buf)
+        .map_err(|_| CertSignError::Crypto("AES-256-GCM encryption failed".to_owned()))?;
+
+    let ciphertext = in_out.to_vec();
+    Ok(SealedKeyV2 {
+        salt,
+        nonce: nonce_bytes,
+        ciphertext,
+    })
+}
+
+fn unprotect_seed_v2(
+    ciphertext: &[u8],
+    passphrase: &str,
+    salt: &[u8; 32],
+    nonce_bytes: &[u8; 12],
+    iterations: NonZeroU32,
+    fingerprint: &str,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let kek = derive_kek_v2(passphrase, salt, iterations);
+    let unbound = UnboundKey::new(&AES_256_GCM, kek.as_slice())
+        .map_err(|_| CertSignError::Crypto("failed to initialize AES-256-GCM key".to_owned()))?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
+    let aad_str = format!("{DIGITAL_ID_FORMAT_V2}|{fingerprint}");
+
+    let mut buf = Zeroizing::new(ciphertext.to_vec());
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(aad_str.as_bytes()), buf.as_mut_slice())
+        .map_err(|_| CertSignError::WrongPassphrase)?;
+    if plaintext.len() != 32 {
+        return Err(CertSignError::InvalidContainer(
+            "decrypted digital ID seed has unexpected length".to_owned(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(plaintext);
+    Ok(seed)
+}
+
+fn unprotect_seed_v1(
     masked: &[u8; 32],
     passphrase: &str,
     salt: &[u8; 32],
     expected_mac: &str,
-) -> Result<[u8; 32]> {
-    let mask = derive_passphrase_mask(passphrase, salt);
-    let actual_mac = compute_key_mac(masked, &mask, salt);
-    if actual_mac != expected_mac {
+) -> Result<Zeroizing<[u8; 32]>> {
+    let mask = derive_passphrase_mask_v1(passphrase, salt);
+    let actual_mac = compute_key_mac_v1(masked, &mask, salt);
+    if !bool::from(actual_mac.as_bytes().ct_eq(expected_mac.as_bytes())) {
         return Err(CertSignError::WrongPassphrase);
     }
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     for i in 0..32 {
         seed[i] = masked[i] ^ mask[i];
     }
     Ok(seed)
 }
 
-fn derive_passphrase_mask(passphrase: &str, salt: &[u8; 32]) -> [u8; 32] {
-    let mut state: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(b"ecclesia-exid-kdf-v1");
-        h.update(salt);
-        h.update(passphrase.as_bytes());
-        h.finalize().into()
-    };
+fn derive_passphrase_mask_v1(passphrase: &str, salt: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut state = Zeroizing::new([0u8; 32]);
+    let mut h = Sha256::new();
+    h.update(b"ecclesia-exid-kdf-v1");
+    h.update(salt);
+    h.update(passphrase.as_bytes());
+    *state = h.finalize().into();
     for _ in 0..256 {
         let mut h = Sha256::new();
-        h.update(state);
+        h.update(state.as_slice());
         h.update(salt);
-        state = h.finalize().into();
+        *state = h.finalize().into();
     }
     state
 }
 
-fn compute_key_mac(masked: &[u8; 32], mask: &[u8; 32], salt: &[u8; 32]) -> String {
+fn compute_key_mac_v1(masked: &[u8; 32], mask: &[u8; 32], salt: &[u8; 32]) -> String {
     let mut h = Sha256::new();
     h.update(b"ecclesia-exid-mac-v1");
     h.update(mask);
     h.update(salt);
     h.update(masked);
     to_hex(&h.finalize())
-}
-
-fn derive_entropy_seed(label: &str, now: i64, nonce: u64) -> [u8; 32] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut h = Sha256::new();
-    h.update(label.as_bytes());
-    h.update(now.to_le_bytes());
-    h.update(nonce.to_le_bytes());
-    h.update(nanos.to_le_bytes());
-    h.update(std::process::id().to_le_bytes());
-    h.finalize().into()
 }
 
 fn current_unix_secs() -> i64 {
@@ -1441,16 +1756,26 @@ mod tests {
     use super::*;
     use ecclesia_core::crypto::inspect_encryption;
     use ecclesia_core::notebook::pdf_ops::{PdfBuilder, PdfPageInput};
+    use ecclesia_core::signing::{TrustStatus, TrustStore, verify_pdf_signatures};
 
     fn temp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "ecclesia_cert_sign_{}_{name}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("ecclesia_cert_sign_{}_{name}", std::process::id()))
+    }
+
+    fn build_sample_pdf() -> Vec<u8> {
+        let mut b = PdfBuilder::new();
+        b.enable_standard_fonts();
+        b.add_page(PdfPageInput {
+            width: 300.0,
+            height: 200.0,
+            content: "BT /F1 12 Tf 20 150 Td (Confidential Memo) Tj ET".into(),
+            crop_box: None,
+        });
+        b.build().expect("pdf")
     }
 
     #[test]
-    fn creates_lists_inspects_digital_id_and_applies_security_preset() {
+    fn creates_lists_inspects_v2_digital_id_and_applies_security_preset() {
         let dir = temp_dir("ids");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -1465,11 +1790,39 @@ mod tests {
         };
         let created = create_self_signed_digital_id(&dir, &spec).expect("create id");
         assert_eq!(created.common_name, "Dr. Katherine Johnson");
+        assert!(!created.legacy_format);
         let id_path = created.file_path.clone().expect("path");
+
+        // Verify persisted container uses v2 PBKDF2-HMAC-SHA256 + AES-256-GCM format.
+        let raw_json: Value =
+            serde_json::from_slice(&fs::read(&id_path).expect("read id")).expect("parse json");
+        assert_eq!(
+            raw_json.get("format").and_then(Value::as_str),
+            Some("ecclesia-digital-id-v2")
+        );
+        assert_eq!(
+            raw_json.get("kdf").and_then(Value::as_str),
+            Some("pbkdf2-hmac-sha256")
+        );
+        assert_eq!(
+            raw_json.get("kdf_iterations").and_then(Value::as_u64),
+            Some(600_000)
+        );
+        assert!(raw_json.get("salt_b64").and_then(Value::as_str).is_some());
+        assert!(raw_json.get("nonce_b64").and_then(Value::as_str).is_some());
+        assert!(
+            raw_json
+                .get("key_ciphertext_b64")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert!(raw_json.get("key_masked_b64").is_none());
+        assert!(raw_json.get("key_mac").is_none());
 
         let listed = list_saved_digital_ids(&dir).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].sha256_fingerprint, created.sha256_fingerprint);
+        assert!(!listed[0].legacy_format);
 
         // Wrong passphrase must fail; correct passphrase must succeed.
         assert_eq!(
@@ -1478,19 +1831,13 @@ mod tests {
         );
         let ok = inspect_pkcs12_summary(&id_path, Some("launch-window-secret")).expect("inspect");
         assert_eq!(ok.common_name, "Dr. Katherine Johnson");
+        assert!(!ok.legacy_format);
 
-        // Security preset AES-256 encryption test.
-        let mut b = PdfBuilder::new();
-        b.enable_standard_fonts();
-        b.add_page(PdfPageInput {
-            width: 300.0,
-            height: 200.0,
-            content: "BT /F1 12 Tf 20 150 Td (Confidential Memo) Tj ET".into(),
-            crop_box: None,
-        });
+        // Security preset AES-256 encryption tests.
         let plain_pdf = dir.join("plain.pdf");
         let enc_pdf = dir.join("enc.pdf");
-        fs::write(&plain_pdf, b.build().expect("pdf")).expect("write");
+        let ro_pdf = dir.join("ro.pdf");
+        fs::write(&plain_pdf, build_sample_pdf()).expect("write");
 
         apply_security_preset(
             &plain_pdf,
@@ -1499,11 +1846,282 @@ mod tests {
             "user123",
             "owner456",
         )
-        .expect("encrypt");
+        .expect("encrypt high security");
         let desc = inspect_encryption(&fs::read(&enc_pdf).expect("read enc"))
             .expect("inspect enc")
             .expect("encrypted");
         assert_eq!(desc.algorithm, EncryptionAlgorithm::Aes256);
+        assert_eq!(desc.metadata_encrypted, MetadataEncryption::Encrypted);
+
+        // ReadOnlyDistribution must also enforce encrypted metadata (matching MuPDF R6).
+        apply_security_preset(
+            &plain_pdf,
+            &ro_pdf,
+            &CertificatePolicyPreset::ReadOnlyDistribution,
+            "",
+            "owner456",
+        )
+        .expect("encrypt read only");
+        let ro_desc = inspect_encryption(&fs::read(&ro_pdf).expect("read ro"))
+            .expect("inspect ro")
+            .expect("encrypted");
+        assert_eq!(ro_desc.algorithm, EncryptionAlgorithm::Aes256);
+        assert_eq!(ro_desc.metadata_encrypted, MetadataEncryption::Encrypted);
+
+        // Reject empty passwords cleanly.
+        assert!(matches!(
+            apply_security_preset(
+                &plain_pdf,
+                dir.join("empty_pw.pdf"),
+                &CertificatePolicyPreset::ConfidentialInternal,
+                "",
+                "",
+            ),
+            Err(CertSignError::InvalidState(_))
+        ));
+
+        // Reject legacy RC4-128 cleanly.
+        assert!(matches!(
+            apply_security_preset(
+                &plain_pdf,
+                dir.join("rc4.pdf"),
+                &CertificatePolicyPreset::Custom {
+                    algorithm: EncryptionAlgorithm::Rc4_128,
+                    permissions: PdfPermissions::read_only(),
+                    encrypt_metadata: MetadataEncryption::Encrypted,
+                },
+                "user123",
+                "owner456",
+            ),
+            Err(CertSignError::InvalidState(_))
+        ));
+
+        // Sign PDF with the v2 Digital ID and confirm signature verifies cleanly.
+        let signed_pdf = dir.join("signed_v2.pdf");
+        sign_pdf_with_saved_id(
+            &plain_pdf,
+            &signed_pdf,
+            &id_path,
+            &SavedIdSignOptions {
+                passphrase: "launch-window-secret".into(),
+                field_name: "SigV2".into(),
+                reason: Some("Verification".into()),
+                location: Some("Lab".into()),
+                visible_box: None,
+            },
+        )
+        .expect("sign pdf with v2 id");
+        let cert_der = B64
+            .decode(
+                raw_json
+                    .get("cert_der_b64")
+                    .and_then(Value::as_str)
+                    .expect("cert b64"),
+            )
+            .expect("decode cert");
+        let cert = X509Certificate::from_der(&cert_der).expect("parse cert");
+        let sigs = verify_pdf_signatures(
+            &fs::read(&signed_pdf).expect("read signed"),
+            &TrustStore::with_anchors([cert]),
+        )
+        .expect("verify sigs");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].trust_status, TrustStatus::Trusted);
+        assert_eq!(sigs[0].signer.common_name, "Dr. Katherine Johnson");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digital_id_keys_and_serials_are_unique_and_non_deterministic() {
+        let dir = temp_dir("unique");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let spec = SelfSignedIdSpec {
+            common_name: "Grace Hopper".into(),
+            organization: Some("Compiler Lab".into()),
+            country: Some("US".into()),
+            email: None,
+            passphrase: "cobol-secret-passphrase".into(),
+            validity_days: 365,
+        };
+        let first = create_self_signed_digital_id(&dir, &spec).expect("first id");
+        let second = create_self_signed_digital_id(&dir, &spec).expect("second id");
+
+        assert_ne!(
+            first.sha256_fingerprint, second.sha256_fingerprint,
+            "two generated Digital IDs must have distinct OS-CSPRNG keys"
+        );
+        assert_ne!(
+            first.serial_hex, second.serial_hex,
+            "two generated Digital IDs must have distinct random X.509 serials"
+        );
+        assert_ne!(first.file_path, second.file_path);
+
+        // Tampering with AAD (swapping cert_der_b64 across v2 containers) must fail decryption.
+        let mut first_json: Value = serde_json::from_slice(
+            &fs::read(first.file_path.as_ref().expect("first path")).expect("read first"),
+        )
+        .expect("parse first");
+        let second_json: Value = serde_json::from_slice(
+            &fs::read(second.file_path.as_ref().expect("second path")).expect("read second"),
+        )
+        .expect("parse second");
+        first_json["cert_der_b64"] = second_json["cert_der_b64"].clone();
+        let tampered_path = dir.join("tampered-aad.exid.json");
+        fs::write(
+            &tampered_path,
+            serde_json::to_string_pretty(&first_json).expect("serialize"),
+        )
+        .expect("write tampered");
+        assert_eq!(
+            inspect_pkcs12_summary(&tampered_path, Some("cobol-secret-passphrase")),
+            Err(CertSignError::WrongPassphrase)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_legacy_v1_digital_id_to_v2_and_preserves_signing_key() {
+        let dir = temp_dir("v1_upgrade");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Build a legacy v1 container fixture using the historical v1 mask + MAC format.
+        let seed = [0x42u8; 32];
+        let salt = [0x19u8; 32];
+        let passphrase = "legacy-v1-passphrase";
+        let signing_key = SigningKey::from_bytes(&seed);
+        let dn = DistinguishedName {
+            common_name: "Margaret Hamilton".into(),
+            organization: Some("Apollo Guidance".into()),
+            country: Some("US".into()),
+        };
+        let now = current_unix_secs();
+        let cert = X509Certificate::issue_ed25519(
+            &dn,
+            &signing_key.verifying_key(),
+            None,
+            &signing_key,
+            CertValidity {
+                not_before: now,
+                not_after: now + 365 * 86_400,
+            },
+            CertRole::EndEntity,
+            0x0123_4567_89AB_CDEF,
+        )
+        .expect("issue cert");
+        let expected_fp = format_fingerprint(&cert.sha256_digest());
+
+        let mask = derive_passphrase_mask_v1(passphrase, &salt);
+        let mut masked = [0u8; 32];
+        for i in 0..32 {
+            masked[i] = seed[i] ^ mask[i];
+        }
+        let mac_hex = compute_key_mac_v1(&masked, &mask, &salt);
+
+        let v1_path = dir.join("legacy-margaret.exid.json");
+        let v1_payload = json!({
+            "format": "ecclesia-digital-id-v1",
+            "id": "legacy-margaret",
+            "common_name": cert.subject.common_name,
+            "organization": cert.subject.organization,
+            "country": cert.subject.country,
+            "email": "mh@example.org",
+            "key_algorithm": "Ed25519",
+            "cert_der_b64": B64.encode(&cert.raw_der),
+            "salt_b64": B64.encode(salt),
+            "key_masked_b64": B64.encode(masked),
+            "key_mac": mac_hex,
+        });
+        fs::write(
+            &v1_path,
+            serde_json::to_string_pretty(&v1_payload).expect("json"),
+        )
+        .expect("write v1");
+
+        // Legacy inspection flags `legacy_format == true` and validates passphrase.
+        let summary_v1 = inspect_pkcs12_summary(&v1_path, None).expect("inspect v1");
+        assert!(summary_v1.legacy_format);
+        assert_eq!(summary_v1.sha256_fingerprint, expected_fp);
+        assert_eq!(
+            inspect_pkcs12_summary(&v1_path, Some("wrong")),
+            Err(CertSignError::WrongPassphrase)
+        );
+        let unlocked_v1 = inspect_pkcs12_summary(&v1_path, Some(passphrase)).expect("unlock v1");
+        assert!(unlocked_v1.legacy_format);
+
+        // Wrong passphrase must fail upgrade without mutating the v1 file.
+        assert_eq!(
+            upgrade_digital_id_v1_to_v2(&v1_path, "wrong"),
+            Err(CertSignError::WrongPassphrase)
+        );
+        let still_v1 = inspect_pkcs12_summary(&v1_path, None).expect("still v1");
+        assert!(still_v1.legacy_format);
+
+        // Upgrade in place to v2.
+        let upgraded = upgrade_digital_id_v1_to_v2(&v1_path, passphrase).expect("upgrade");
+        assert!(!upgraded.legacy_format);
+        assert_eq!(upgraded.sha256_fingerprint, expected_fp);
+        assert_eq!(upgraded.common_name, "Margaret Hamilton");
+
+        let upgraded_json: Value =
+            serde_json::from_slice(&fs::read(&v1_path).expect("read upgraded")).expect("parse");
+        assert_eq!(
+            upgraded_json.get("format").and_then(Value::as_str),
+            Some("ecclesia-digital-id-v2")
+        );
+        assert_eq!(
+            upgraded_json.get("kdf").and_then(Value::as_str),
+            Some("pbkdf2-hmac-sha256")
+        );
+        assert_eq!(
+            upgraded_json.get("kdf_iterations").and_then(Value::as_u64),
+            Some(600_000)
+        );
+        assert!(upgraded_json.get("key_masked_b64").is_none());
+        assert!(upgraded_json.get("key_mac").is_none());
+
+        // Inspecting and signing with the upgraded v2 container preserves the exact keypair.
+        assert_eq!(
+            inspect_pkcs12_summary(&v1_path, Some("wrong")),
+            Err(CertSignError::WrongPassphrase)
+        );
+        let inspected_v2 =
+            inspect_pkcs12_summary(&v1_path, Some(passphrase)).expect("inspect upgraded");
+        assert!(!inspected_v2.legacy_format);
+
+        let plain_pdf = dir.join("plain.pdf");
+        let signed_pdf = dir.join("signed_upgraded.pdf");
+        fs::write(&plain_pdf, build_sample_pdf()).expect("write pdf");
+        sign_pdf_with_saved_id(
+            &plain_pdf,
+            &signed_pdf,
+            &v1_path,
+            &SavedIdSignOptions {
+                passphrase: passphrase.into(),
+                field_name: "UpgradedSig".into(),
+                reason: Some("Post-upgrade check".into()),
+                location: None,
+                visible_box: None,
+            },
+        )
+        .expect("sign with upgraded v2 id");
+        let sigs = verify_pdf_signatures(
+            &fs::read(&signed_pdf).expect("read signed"),
+            &TrustStore::with_anchors([cert]),
+        )
+        .expect("verify sigs");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].trust_status, TrustStatus::Trusted);
+
+        // Calling upgrade a second time on an already-v2 file is idempotent.
+        let idempotent =
+            upgrade_digital_id_v1_to_v2(&v1_path, passphrase).expect("idempotent upgrade");
+        assert!(!idempotent.legacy_format);
+        assert_eq!(idempotent.sha256_fingerprint, expected_fp);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1542,9 +2160,14 @@ mod tests {
             filled_value: None,
         }];
 
-        let mut env =
-            create_esign_envelope(&pdf_path, "NDA Agreement", "Please review", recipients, slots)
-                .expect("create envelope");
+        let mut env = create_esign_envelope(
+            &pdf_path,
+            "NDA Agreement",
+            "Please review",
+            recipients,
+            slots,
+        )
+        .expect("create envelope");
 
         let mut vals = BTreeMap::new();
         vals.insert("sig1".into(), "Alan Turing".into());

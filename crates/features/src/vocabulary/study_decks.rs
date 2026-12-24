@@ -193,10 +193,7 @@ pub fn scan_study_decks_dir(dir: &Path) -> Vec<StudyDeckSummary> {
 /// size limits are exceeded; returns [`VocabError::Io`] if the pack file cannot be read or
 /// decompressed.
 pub fn load_study_deck_pack(dir: &Path, deck_id: &str) -> Result<Vec<StudyWordEntry>, VocabError> {
-    if deck_id.is_empty()
-        || deck_id.len() > 128
-        || deck_id.contains(['/', '\\', '.', '\0'])
-    {
+    if deck_id.is_empty() || deck_id.len() > 128 || deck_id.contains(['/', '\\', '.', '\0']) {
         return Err(VocabError::Invalid(format!("invalid deck id: {deck_id}")));
     }
 
@@ -281,7 +278,10 @@ fn parse_study_deck_value(val: &Value) -> Result<Vec<StudyWordEntry>, VocabError
 
 /// Extracts a [`VocabRichMeta`] record from a single study deck word JSON object.
 pub(super) fn parse_rich_meta(item: &Value) -> VocabRichMeta {
-    let senses = item.get("senses").and_then(Value::as_array).map(Vec::as_slice);
+    let senses = item
+        .get("senses")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
     let first_sense = senses.and_then(|arr| arr.first());
 
     let part_of_speech = extract_pos(item, first_sense);
@@ -412,11 +412,7 @@ fn extract_primary_definition(senses: Option<&[Value]>) -> String {
 
 fn extract_pos(item: &Value, first_sense: Option<&Value>) -> String {
     if let Some(pos_val) = item.get("pos") {
-        if let Some(s) = pos_val
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(s) = pos_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return s.to_owned();
         }
         if let Some(arr) = pos_val.as_array() {
@@ -698,7 +694,10 @@ mod tests {
 
         let aberrant = &entries[0];
         assert_eq!(aberrant.word, "aberrant");
-        assert_eq!(aberrant.definition, "Straying from the right or normal way.");
+        assert_eq!(
+            aberrant.definition,
+            "Straying from the right or normal way."
+        );
         assert_eq!(aberrant.rich.part_of_speech, "adjective, noun");
         assert_eq!(aberrant.rich.ipa_us, "/əˈbɛɹ.ənt/");
         assert_eq!(aberrant.rich.ipa_uk, "/əˈbɛr.ənt/");
@@ -763,7 +762,12 @@ mod tests {
         // TopHighYield(2) picks laconic (overlap 6) and aberrant (overlap 5).
         let mut lib = VocabularyLibrary::new();
         let r1 = lib
-            .install_study_deck(&dir, "b333", InstallBatchMode::TopHighYield(2), 1_700_000_000)
+            .install_study_deck(
+                &dir,
+                "b333",
+                InstallBatchMode::TopHighYield(2),
+                1_700_000_000,
+            )
             .expect("top 2");
         assert_eq!(
             r1,
@@ -937,7 +941,10 @@ mod tests {
         write_temp_pack(&pack_dir, "b333", sample_pack_json());
 
         // Direct pack directory.
-        assert_eq!(study_decks_dir_from(Some(&pack_dir)), Some(pack_dir.clone()));
+        assert_eq!(
+            study_decks_dir_from(Some(&pack_dir)),
+            Some(pack_dir.clone())
+        );
         // Parent directory containing study-decks/.
         assert_eq!(study_decks_dir_from(Some(&root)), Some(pack_dir.clone()));
         // Sibling dictionary directory whose parent contains study-decks/.

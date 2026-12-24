@@ -245,18 +245,23 @@ fn inspect_pdf_pages(pdf_bytes: &[u8]) -> Vec<OrganizerPageMeta> {
     } else {
         None
     };
-    let first_dim = doc.page_box(0, PageBox::Crop).ok().map_or((612.0, 792.0), |r| {
-        ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
-    });
+    let first_dim = doc
+        .page_box(0, PageBox::Crop)
+        .ok()
+        .map_or((612.0, 792.0), |r| {
+            ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
+        });
     let probe = count.min(MAX_EAGER_BOXES);
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let (w, h) = if idx == 0 {
             first_dim
         } else if idx < probe {
-            doc.page_box(idx, PageBox::Crop).ok().map_or(first_dim, |r| {
-                ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
-            })
+            doc.page_box(idx, PageBox::Crop)
+                .ok()
+                .map_or(first_dim, |r| {
+                    ((r.x1 - r.x0).abs().max(1.0), (r.y1 - r.y0).abs().max(1.0))
+                })
         } else {
             first_dim
         };
@@ -303,24 +308,60 @@ enum OrgIcon {
 impl OrgIcon {
     fn svg(self) -> &'static str {
         match self {
-            Self::RotateLeft => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##,
-            Self::RotateRight => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>"##,
-            Self::InsertBlank => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>"##,
-            Self::InsertFile => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="M9 15l3 3 3-3"/></svg>"##,
-            Self::Extract => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 12v6"/><path d="M9 15l3-3 3 3"/></svg>"##,
-            Self::Split => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><line x1="12" y1="2" x2="12" y2="22" stroke-dasharray="2 2"/></svg>"##,
-            Self::Merge => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8" height="10" rx="1.5"/><rect x="13" y="10" width="8" height="10" rx="1.5"/><path d="M11 9h4a2 2 0 0 1 2 2v1"/></svg>"##,
-            Self::Duplicate => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"##,
-            Self::Crop => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>"##,
-            Self::Uncrop => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"##,
-            Self::Labels => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>"##,
-            Self::Undo => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>"##,
-            Self::Redo => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>"##,
-            Self::MoveEarlier => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"##,
-            Self::MoveLater => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"##,
-            Self::ZoomIn => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>"##,
-            Self::ZoomOut => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>"##,
-            Self::OrganizeBadge => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="8" rx="1.2"/><rect x="14" y="3" width="7" height="8" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/></svg>"##,
+            Self::RotateLeft => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##
+            }
+            Self::RotateRight => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>"##
+            }
+            Self::InsertBlank => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>"##
+            }
+            Self::InsertFile => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="M9 15l3 3 3-3"/></svg>"##
+            }
+            Self::Extract => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M12 12v6"/><path d="M9 15l3-3 3 3"/></svg>"##
+            }
+            Self::Split => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><line x1="12" y1="2" x2="12" y2="22" stroke-dasharray="2 2"/></svg>"##
+            }
+            Self::Merge => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8" height="10" rx="1.5"/><rect x="13" y="10" width="8" height="10" rx="1.5"/><path d="M11 9h4a2 2 0 0 1 2 2v1"/></svg>"##
+            }
+            Self::Duplicate => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"##
+            }
+            Self::Crop => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>"##
+            }
+            Self::Uncrop => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"##
+            }
+            Self::Labels => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>"##
+            }
+            Self::Undo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>"##
+            }
+            Self::Redo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>"##
+            }
+            Self::MoveEarlier => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"##
+            }
+            Self::MoveLater => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"##
+            }
+            Self::ZoomIn => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>"##
+            }
+            Self::ZoomOut => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>"##
+            }
+            Self::OrganizeBadge => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="8" rx="1.2"/><rect x="14" y="3" width="7" height="8" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/></svg>"##
+            }
         }
     }
 
@@ -530,9 +571,10 @@ impl OrganizerUiState {
 
     /// Re-reads page metadata after an organizer mutation, clamping selection cleanly.
     fn sync_after_mutation(self, next_selection: Option<BTreeSet<usize>>) {
-        let meta = self
-            .organizer
-            .with(|opt| opt.as_ref().map_or_else(Vec::new, |o| inspect_pdf_pages(o.bytes())));
+        let meta = self.organizer.with(|opt| {
+            opt.as_ref()
+                .map_or_else(Vec::new, |o| inspect_pdf_pages(o.bytes()))
+        });
         let count = meta.len();
         self.page_meta.set(meta);
         let mut sel = next_selection.unwrap_or_else(|| self.selected.get_untracked());
@@ -664,8 +706,7 @@ impl OrganizerUiState {
     }
 
     fn thumb_file(self, rev: u64, page: usize) -> Option<SharedString> {
-        self.thumbs_ready
-            .with(|map| map.get(&(rev, page)).cloned())
+        self.thumbs_ready.with(|map| map.get(&(rev, page)).cloned())
     }
 
     fn can_undo(self) -> bool {
@@ -681,7 +722,8 @@ impl OrganizerUiState {
     }
 
     fn selected_vec(self) -> Vec<usize> {
-        self.selected.with_untracked(|s| s.iter().copied().collect())
+        self.selected
+            .with_untracked(|s| s.iter().copied().collect())
     }
 
     fn execute_command(
@@ -691,11 +733,9 @@ impl OrganizerUiState {
         next_selection: Option<BTreeSet<usize>>,
         success_status: Option<String>,
     ) {
-        let result = self.organizer.with(|opt| {
-            opt.as_mut()
-                .map(|org| org.execute(label, cmd))
-                .transpose()
-        });
+        let result = self
+            .organizer
+            .with(|opt| opt.as_mut().map(|org| org.execute(label, cmd)).transpose());
         match result {
             Ok(Some(())) => {
                 self.status.set(success_status.unwrap_or_default());
@@ -789,12 +829,7 @@ impl OrganizerUiState {
         if pages.is_empty() {
             return;
         }
-        self.execute_command(
-            "rotate",
-            PageCommand::Rotate { pages, delta },
-            None,
-            None,
-        );
+        self.execute_command("rotate", PageCommand::Rotate { pages, delta }, None, None);
     }
 
     fn move_single_earlier(self, idx: usize) {
@@ -850,17 +885,14 @@ impl OrganizerUiState {
         if new_count > 0 {
             next_sel.insert(first_del.min(new_count - 1));
         }
-        self.execute_command(
-            "delete",
-            PageCommand::Delete(pages),
-            Some(next_sel),
-            None,
-        );
+        self.execute_command("delete", PageCommand::Delete(pages), Some(next_sel), None);
     }
 
     fn insert_blank_after_selection(self) {
         let count = self.page_meta.with_untracked(Vec::len);
-        let last_sel = self.selected.with_untracked(|s| s.iter().next_back().copied());
+        let last_sel = self
+            .selected
+            .with_untracked(|s| s.iter().next_back().copied());
         let at_index = last_sel.map_or(count, |p| (p + 1).min(count));
         let (w, h) = self.page_meta.with_untracked(|meta| {
             let ref_idx = last_sel.unwrap_or_else(|| count.saturating_sub(1));
@@ -983,8 +1015,7 @@ pub(crate) fn organizer_workspace(
                         Ok(Some(())) => {
                             let next_sel: BTreeSet<usize> =
                                 (at_index..at_index + added.max(1)).collect();
-                            org.status
-                                .set(t!("pro.org.inserted_done", count = added));
+                            org.status.set(t!("pro.org.inserted_done", count = added));
                             org.sync_after_mutation(Some(next_sel));
                         }
                         Ok(None) => {}
@@ -1018,10 +1049,9 @@ pub(crate) fn organizer_workspace(
                 return;
             };
             let count = pages.len();
-            let res = blocking(move || {
-                extract_pages(&current_bytes, &pages).map_err(|e| e.to_string())
-            })
-            .await;
+            let res =
+                blocking(move || extract_pages(&current_bytes, &pages).map_err(|e| e.to_string()))
+                    .await;
             match res {
                 Ok(Ok(out)) => {
                     if write_atomically(&dest, &out).is_ok() {
@@ -1066,8 +1096,8 @@ pub(crate) fn organizer_workspace(
                 return;
             };
             let res = blocking(move || {
-                let parts = split_pdf(&bytes, &SplitStrategy::EveryN(chunk))
-                    .map_err(|e| e.to_string())?;
+                let parts =
+                    split_pdf(&bytes, &SplitStrategy::EveryN(chunk)).map_err(|e| e.to_string())?;
                 for (idx, part) in parts.iter().enumerate() {
                     let dest = out_dir.join(format!("{}-{}.pdf", part.label, idx + 1));
                     write_atomically(&dest, &part.bytes).map_err(|e| e.to_string())?;
@@ -1213,9 +1243,7 @@ pub(crate) fn organizer_workspace(
         .bg(move || theme().background)
         .overflow_hidden()
         .on_mouse_up(move |_: &MouseEvent| {
-            if org.drag_pages.get_untracked().is_some()
-                || org.drag_origin.with(|o| o.is_some())
-            {
+            if org.drag_pages.get_untracked().is_some() || org.drag_origin.with(|o| o.is_some()) {
                 org.clear_drag();
             }
         })
@@ -1280,7 +1308,9 @@ fn header_bar(
                         .items_center()
                         .justify_center()
                         .bg(organizer_accent_blue)
-                        .child(org_icon(OrgIcon::OrganizeBadge, 15.0, move || white().into())),
+                        .child(org_icon(OrgIcon::OrganizeBadge, 15.0, move || {
+                            white().into()
+                        })),
                 )
                 .child(
                     text(move || t!("pro.org.title"))
@@ -1389,7 +1419,10 @@ fn header_bar(
                                 .hover(|s| s.bg(move || theme().accent))
                                 .child(
                                     text(move || {
-                                        format!("{}%", (org.thumb_scale.get() * 100.0).round() as i32)
+                                        format!(
+                                            "{}%",
+                                            (org.thumb_scale.get() * 100.0).round() as i32
+                                        )
                                     })
                                     .text_size(px(12.0))
                                     .tabular_nums()
@@ -1407,9 +1440,7 @@ fn header_bar(
                                 .justify_center()
                                 .rounded_r(px(5.0))
                                 .hover(|s| s.bg(move || theme().accent))
-                                .child(org_icon(OrgIcon::ZoomIn, 13.0, move || {
-                                    theme().foreground
-                                })),
+                                .child(org_icon(OrgIcon::ZoomIn, 13.0, move || theme().foreground)),
                         ),
                 )
                 .child(header_divider())
@@ -1597,7 +1628,9 @@ fn left_tools_rail(
                     t!("pro.org.rotate_ccw"),
                     has_selection,
                     false,
-                    move || org.rotate_pages(org.selected_vec(), PageRotationDelta::CounterClockwise90),
+                    move || {
+                        org.rotate_pages(org.selected_vec(), PageRotationDelta::CounterClockwise90)
+                    },
                 ))
                 .child(rail_action_row(
                     OrgIcon::RotateRight,
@@ -1750,10 +1783,26 @@ fn left_tools_rail(
                             view()
                                 .flex_row()
                                 .gap_1()
-                                .child(label_style_chip("1,2,3", PageLabelStyle::Decimal, org.page_label_style))
-                                .child(label_style_chip("I,II", PageLabelStyle::UpperRoman, org.page_label_style))
-                                .child(label_style_chip("i,ii", PageLabelStyle::LowerRoman, org.page_label_style))
-                                .child(label_style_chip("A,B", PageLabelStyle::UpperAlpha, org.page_label_style)),
+                                .child(label_style_chip(
+                                    "1,2,3",
+                                    PageLabelStyle::Decimal,
+                                    org.page_label_style,
+                                ))
+                                .child(label_style_chip(
+                                    "I,II",
+                                    PageLabelStyle::UpperRoman,
+                                    org.page_label_style,
+                                ))
+                                .child(label_style_chip(
+                                    "i,ii",
+                                    PageLabelStyle::LowerRoman,
+                                    org.page_label_style,
+                                ))
+                                .child(label_style_chip(
+                                    "A,B",
+                                    PageLabelStyle::UpperAlpha,
+                                    org.page_label_style,
+                                )),
                         )
                         .child(
                             button()
@@ -1927,17 +1976,13 @@ fn rail_action_row(
                 theme().sidebar_foreground
             }
         }))
-        .child(
-            text(label)
-                .text_size(px(12.5))
-                .text_color(move || {
-                    if destructive {
-                        danger_red().into()
-                    } else {
-                        theme().sidebar_foreground
-                    }
-                }),
-        )
+        .child(text(label).text_size(px(12.5)).text_color(move || {
+            if destructive {
+                danger_red().into()
+            } else {
+                theme().sidebar_foreground
+            }
+        }))
 }
 
 fn rail_trash_row(
@@ -1964,21 +2009,19 @@ fn rail_trash_row(
         .child(shell_icon(ShellIcon::Trash, 15.0, move || {
             danger_red().into()
         }))
-        .child(
-            text(label)
-                .text_size(px(12.5))
-                .text_color(danger_red),
-        )
+        .child(text(label).text_size(px(12.5)).text_color(danger_red))
 }
 
 /// Main scrollable thumbnail grid canvas with live column reflow, `Ctrl+Scroll` zoom,
 /// multi-selection, and drag-and-drop page reordering.
 fn thumbnail_workspace_canvas(org: OrganizerUiState) -> impl IntoElement {
-    let cols_sig = signal(compute_grid_metrics(
-        org.canvas_width.get_untracked(),
-        org.thumb_scale.get_untracked(),
-    )
-    .cols);
+    let cols_sig = signal(
+        compute_grid_metrics(
+            org.canvas_width.get_untracked(),
+            org.thumb_scale.get_untracked(),
+        )
+        .cols,
+    );
     effect(move || {
         let w = org.canvas_width.get();
         let s = org.thumb_scale.get();
@@ -2055,51 +2098,43 @@ fn thumbnail_workspace_canvas(org: OrganizerUiState) -> impl IntoElement {
         .child(when(
             move || org.page_meta.with(Vec::is_empty),
             move || {
-                view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .p_6()
-                    .child(
-                        text(move || t!("pro.org.empty"))
-                            .text_size(px(14.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
+                view().flex_1().items_center().justify_center().p_6().child(
+                    text(move || t!("pro.org.empty"))
+                        .text_size(px(14.0))
+                        .text_color(move || theme().muted_foreground),
+                )
             },
         ))
         .child(when(
             move || org.page_meta.with(|m| !m.is_empty()),
             move || {
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(dynamic(move || {
-                        let cols = cols_sig.get();
-                        untracked(move || {
-                            list(
-                                move || org.page_meta.with(Vec::len).div_ceil(cols),
-                                move |at: Position| organizer_grid_row(at, cols, org),
-                            )
-                            .on_viewable_items_change(move |items: &ViewableItems| {
-                                let count = org.page_meta.with_untracked(Vec::len);
-                                if count == 0 {
-                                    return;
-                                }
-                                let rows = items.indices();
-                                let first = (*rows.start()).saturating_mul(cols).min(count - 1);
-                                let last = (*rows.end())
-                                    .saturating_add(1)
-                                    .saturating_mul(cols)
-                                    .saturating_sub(1)
-                                    .min(count - 1);
-                                org.request_thumbs(first..=last);
-                            })
-                            .label(t!("pro.org.title"))
-                            .py_5()
-                            .flex_1()
-                            .into_element()
+                view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+                    let cols = cols_sig.get();
+                    untracked(move || {
+                        list(
+                            move || org.page_meta.with(Vec::len).div_ceil(cols),
+                            move |at: Position| organizer_grid_row(at, cols, org),
+                        )
+                        .on_viewable_items_change(move |items: &ViewableItems| {
+                            let count = org.page_meta.with_untracked(Vec::len);
+                            if count == 0 {
+                                return;
+                            }
+                            let rows = items.indices();
+                            let first = (*rows.start()).saturating_mul(cols).min(count - 1);
+                            let last = (*rows.end())
+                                .saturating_add(1)
+                                .saturating_mul(cols)
+                                .saturating_sub(1)
+                                .min(count - 1);
+                            org.request_thumbs(first..=last);
                         })
-                    }))
+                        .label(t!("pro.org.title"))
+                        .py_5()
+                        .flex_1()
+                        .into_element()
+                    })
+                }))
             },
         ))
 }

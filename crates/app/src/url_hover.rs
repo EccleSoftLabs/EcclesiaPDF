@@ -159,13 +159,8 @@ pub(crate) enum UrlColorPart {
 
 impl UrlColorPart {
     /// All 5 customizable URL parts in display order.
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Https,
-        Self::Http,
-        Self::Host,
-        Self::Path,
-        Self::Query,
-    ];
+    pub(crate) const ALL: [Self; 5] =
+        [Self::Https, Self::Http, Self::Host, Self::Path, Self::Query];
 
     /// `settings.toml` key storing an optional `#RRGGBB` override for this part.
     #[must_use]
@@ -195,21 +190,11 @@ impl UrlColorPart {
     #[must_use]
     pub(crate) const fn presets(self) -> &'static [u32] {
         match self {
-            Self::Https => &[
-                0x059669, 0x16A34A, 0x0D9488, 0x15803D, 0x0284C7, 0x10B981,
-            ],
-            Self::Http => &[
-                0xDC2626, 0xE11D48, 0xEA580C, 0xD97706, 0xB91C1C, 0xF43F5E,
-            ],
-            Self::Host => &[
-                0x0369A1, 0x0F766E, 0x3730A3, 0x2563EB, 0x7C3AED, 0x0F172A,
-            ],
-            Self::Path => &[
-                0x1E293B, 0x334155, 0x475569, 0x0F766E, 0x1D4ED8, 0x6B21A8,
-            ],
-            Self::Query => &[
-                0x0284C7, 0xB45309, 0x7E22CE, 0x059669, 0xBE123C, 0x4F46E5,
-            ],
+            Self::Https => &[0x059669, 0x16A34A, 0x0D9488, 0x15803D, 0x0284C7, 0x10B981],
+            Self::Http => &[0xDC2626, 0xE11D48, 0xEA580C, 0xD97706, 0xB91C1C, 0xF43F5E],
+            Self::Host => &[0x0369A1, 0x0F766E, 0x3730A3, 0x2563EB, 0x7C3AED, 0x0F172A],
+            Self::Path => &[0x1E293B, 0x334155, 0x475569, 0x0F766E, 0x1D4ED8, 0x6B21A8],
+            Self::Query => &[0x0284C7, 0xB45309, 0x7E22CE, 0x059669, 0xBE123C, 0x4F46E5],
         }
     }
 }
@@ -286,37 +271,37 @@ impl ResolvedUrlColors {
             .and_then(parse_hex_rgb)
             .map_or_else(|| adaptive(0x1E293B, 0xE2E8F0), adaptive_from_custom);
 
-        let (query_fg, query_bg) = match settings.text(URL_HOVER_COLOR_QUERY).and_then(parse_hex_rgb)
-        {
-            Some(custom) => {
-                let fg = adaptive_from_custom(custom);
-                let bg = AdaptiveColor::new(fg.light.alpha(0.14), fg.dark.alpha(0.24));
-                (fg, bg)
-            }
-            None => match style {
-                UrlHoverStyle::CleanPill | UrlHoverStyle::Off => (
-                    adaptive(0x0284C7, 0x7DD3FC),
-                    AdaptiveColor::new(
-                        Hsla::from(rgb(0xE0F2FE)),
-                        Hsla::from(rgb(0x38BDF8)).alpha(0.18),
+        let (query_fg, query_bg) =
+            match settings.text(URL_HOVER_COLOR_QUERY).and_then(parse_hex_rgb) {
+                Some(custom) => {
+                    let fg = adaptive_from_custom(custom);
+                    let bg = AdaptiveColor::new(fg.light.alpha(0.14), fg.dark.alpha(0.24));
+                    (fg, bg)
+                }
+                None => match style {
+                    UrlHoverStyle::CleanPill | UrlHoverStyle::Off => (
+                        adaptive(0x0284C7, 0x7DD3FC),
+                        AdaptiveColor::new(
+                            Hsla::from(rgb(0xE0F2FE)),
+                            Hsla::from(rgb(0x38BDF8)).alpha(0.18),
+                        ),
                     ),
-                ),
-                UrlHoverStyle::MicroRibbon => (
-                    adaptive(0xB45309, 0xFCD34D),
-                    AdaptiveColor::new(
-                        Hsla::from(rgb(0xFEF3C7)),
-                        Hsla::from(rgb(0xF59E0B)).alpha(0.22),
+                    UrlHoverStyle::MicroRibbon => (
+                        adaptive(0xB45309, 0xFCD34D),
+                        AdaptiveColor::new(
+                            Hsla::from(rgb(0xFEF3C7)),
+                            Hsla::from(rgb(0xF59E0B)).alpha(0.22),
+                        ),
                     ),
-                ),
-                UrlHoverStyle::TokenizedPill => (
-                    adaptive(0x7E22CE, 0xC4B5FD),
-                    AdaptiveColor::new(
-                        Hsla::from(rgb(0xF3E8FF)),
-                        Hsla::from(rgb(0x8B5CF6)).alpha(0.24),
+                    UrlHoverStyle::TokenizedPill => (
+                        adaptive(0x7E22CE, 0xC4B5FD),
+                        AdaptiveColor::new(
+                            Hsla::from(rgb(0xF3E8FF)),
+                            Hsla::from(rgb(0x8B5CF6)).alpha(0.24),
+                        ),
                     ),
-                ),
-            },
-        };
+                },
+            };
 
         Self {
             https,
@@ -915,13 +900,11 @@ fn render_popup_card(
                         .flex_row()
                         .items_start()
                         .gap(px(6.0))
-                        .child(
-                            view().pt(px(2.5)).flex_shrink(0.0).child(tinted_svg(
-                                status_icon_uri,
-                                12.5,
-                                accent,
-                            )),
-                        )
+                        .child(view().pt(px(2.5)).flex_shrink(0.0).child(tinted_svg(
+                            status_icon_uri,
+                            12.5,
+                            accent,
+                        )))
                         .child(view().flex_1().min_w(px(0.0)).child(flow)),
                 )
         }
@@ -1213,140 +1196,140 @@ pub(crate) fn url_hover_settings_section(live: Live) -> View {
 
     let drafts: [Signal<Option<String>>; 5] = std::array::from_fn(|_| signal(None));
 
-    let color_rows = UrlColorPart::ALL
-        .into_iter()
-        .enumerate()
-        .fold(view().gap_2(), |col, (idx, part)| {
-            let key = part.setting_key();
-            let draft = drafts[idx];
-            let part_label = t!(part.label_key());
-            let swatches = part.presets().iter().copied().fold(
-                view().flex_row().items_center().gap(px(6.0)),
-                |row, hex| {
-                    let hex_str = format_hex_rgb(hex);
-                    let swatch_a11y = format!("{part_label}: {hex_str}");
-                    let is_sel = move || {
-                        live.read(|s| s.text(key).and_then(parse_hex_rgb) == Some(hex))
-                    };
-                    row.child(
-                        button()
-                            .accessibility_label(swatch_a11y)
-                            .on_press(move || {
-                                draft.set(None);
-                                live.change(|s| s.set_text(key, Some(&hex_str)));
-                            })
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(99.0))
-                            .border_2()
-                            .border_color(move || {
-                                if is_sel() {
-                                    theme().foreground
-                                } else {
-                                    theme().border
-                                }
-                            })
-                            .bg(Hsla::from(rgb(hex))),
-                    )
-                },
-            );
-
-            let hex_value = move || {
-                live.read(|s| {
-                    s.text(key)
-                        .and_then(parse_hex_rgb)
-                        .map(format_hex_rgb)
-                        .unwrap_or_default()
-                })
-            };
-
-            let commit = move || {
-                let Some(raw) = draft.get_untracked() else {
-                    return;
-                };
-                draft.set(None);
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    live.change(|s| s.set_text(key, None));
-                } else if let Some(rgb24) = parse_hex_rgb(trimmed) {
-                    let norm = format_hex_rgb(rgb24);
-                    live.change(|s| s.set_text(key, Some(&norm)));
-                }
-            };
-
-            let reset_part = button()
-                .on_press(move || {
-                    draft.set(None);
-                    live.change(|s| s.set_text(key, None));
-                })
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().background)
-                .child(
-                    text(move || t!("settings.url_color_auto"))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground),
+    let color_rows =
+        UrlColorPart::ALL
+            .into_iter()
+            .enumerate()
+            .fold(view().gap_2(), |col, (idx, part)| {
+                let key = part.setting_key();
+                let draft = drafts[idx];
+                let part_label = t!(part.label_key());
+                let swatches = part.presets().iter().copied().fold(
+                    view().flex_row().items_center().gap(px(6.0)),
+                    |row, hex| {
+                        let hex_str = format_hex_rgb(hex);
+                        let swatch_a11y = format!("{part_label}: {hex_str}");
+                        let is_sel =
+                            move || live.read(|s| s.text(key).and_then(parse_hex_rgb) == Some(hex));
+                        row.child(
+                            button()
+                                .accessibility_label(swatch_a11y)
+                                .on_press(move || {
+                                    draft.set(None);
+                                    live.change(|s| s.set_text(key, Some(&hex_str)));
+                                })
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(99.0))
+                                .border_2()
+                                .border_color(move || {
+                                    if is_sel() {
+                                        theme().foreground
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(Hsla::from(rgb(hex))),
+                        )
+                    },
                 );
 
-            col.child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .py(px(4.0))
-                    .border_b_1()
-                    .border_b_color(move || theme().border)
+                let hex_value = move || {
+                    live.read(|s| {
+                        s.text(key)
+                            .and_then(parse_hex_rgb)
+                            .map(format_hex_rgb)
+                            .unwrap_or_default()
+                    })
+                };
+
+                let commit = move || {
+                    let Some(raw) = draft.get_untracked() else {
+                        return;
+                    };
+                    draft.set(None);
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        live.change(|s| s.set_text(key, None));
+                    } else if let Some(rgb24) = parse_hex_rgb(trimmed) {
+                        let norm = format_hex_rgb(rgb24);
+                        live.change(|s| s.set_text(key, Some(&norm)));
+                    }
+                };
+
+                let reset_part = button()
+                    .on_press(move || {
+                        draft.set(None);
+                        live.change(|s| s.set_text(key, None));
+                    })
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
                     .child(
-                        text(move || t!(part.label_key()))
-                            .w(px(170.0))
-                            .text_size(px(12.5))
+                        text(move || t!("settings.url_color_auto"))
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(swatches)
-                            .child(
-                                input()
-                                    .value(move || draft.get().unwrap_or_else(hex_value))
-                                    .placeholder("#RRGGBB")
-                                    .on_change(move |raw: &str| {
-                                        draft.set(Some(raw.to_owned()));
-                                        let trimmed = raw.trim();
-                                        if trimmed.is_empty() {
-                                            live.change(|s| s.set_text(key, None));
-                                        } else if let Some(rgb24) = parse_hex_rgb(trimmed) {
-                                            let norm = format_hex_rgb(rgb24);
-                                            live.change(|s| s.set_text(key, Some(&norm)));
-                                        }
-                                    })
-                                    .on_submit(move |_: &str| commit())
-                                    .on_blur(commit)
-                                    .label(t!(part.label_key()))
-                                    .w(px(88.0))
-                                    .h(px(30.0))
-                                    .px_2()
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(move || theme().input)
-                                    .focus(|s| s.border_color(move || theme().ring))
-                                    .text_size(px(12.5))
-                                    .tabular_nums()
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(reset_part),
-                    ),
-            )
-        });
+                            .text_color(move || theme().muted_foreground),
+                    );
+
+                col.child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .py(px(4.0))
+                        .border_b_1()
+                        .border_b_color(move || theme().border)
+                        .child(
+                            text(move || t!(part.label_key()))
+                                .w(px(170.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(swatches)
+                                .child(
+                                    input()
+                                        .value(move || draft.get().unwrap_or_else(hex_value))
+                                        .placeholder("#RRGGBB")
+                                        .on_change(move |raw: &str| {
+                                            draft.set(Some(raw.to_owned()));
+                                            let trimmed = raw.trim();
+                                            if trimmed.is_empty() {
+                                                live.change(|s| s.set_text(key, None));
+                                            } else if let Some(rgb24) = parse_hex_rgb(trimmed) {
+                                                let norm = format_hex_rgb(rgb24);
+                                                live.change(|s| s.set_text(key, Some(&norm)));
+                                            }
+                                        })
+                                        .on_submit(move |_: &str| commit())
+                                        .on_blur(commit)
+                                        .label(t!(part.label_key()))
+                                        .w(px(88.0))
+                                        .h(px(30.0))
+                                        .px_2()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(move || theme().input)
+                                        .focus(|s| s.border_color(move || theme().ring))
+                                        .text_size(px(12.5))
+                                        .tabular_nums()
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(reset_part),
+                        ),
+                )
+            });
 
     let live_preview = dynamic(move || {
         let style = style_now();
@@ -1576,7 +1559,8 @@ mod tests {
     #[test]
     fn chunk_runs_handles_zero_chunk_budget_safely() {
         let parsed = ParsedUrl::parse("https://example.org/abc");
-        let colors = ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
+        let colors =
+            ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
         let runs = build_url_runs(&parsed, colors);
         let chunked = chunk_runs_for_wrap(&runs, 0);
         let rebuilt: String = chunked.iter().map(|r| r.text.as_str()).collect();
@@ -1596,8 +1580,7 @@ mod tests {
         let width = compute_card_width(narrow.view_w);
         assert_eq!(width, 280.0);
 
-        let (left, top) =
-            compute_popup_position(&narrow, 420, width, UrlHoverStyle::TokenizedPill);
+        let (left, top) = compute_popup_position(&narrow, 420, width, UrlHoverStyle::TokenizedPill);
         assert!(left >= VIEWPORT_MARGIN);
         assert!(left + width <= narrow.view_w - VIEWPORT_MARGIN + f32::EPSILON);
         assert!(top >= VIEWPORT_MARGIN);
@@ -1644,7 +1627,8 @@ mod tests {
         let parsed = ParsedUrl::parse(
             "https://jobs.micro1.ai/post/mathematics-expert-msc-phd-numerical-methods?utm_source=ecclesia&id=88421",
         );
-        let colors = ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
+        let colors =
+            ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
         let runs = build_url_runs(&parsed, colors);
         let (head, tail) = split_runs_at_char_budget(&runs, 40);
         let rebuilt: String = head

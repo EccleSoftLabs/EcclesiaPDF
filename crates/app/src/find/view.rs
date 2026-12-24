@@ -73,7 +73,6 @@ pub(crate) fn find_bar(state: FindState, live: Live) -> impl IntoElement {
     let holder = element_ref();
     holder.on_focus_in(move || focused.set(true));
     holder.on_focus_out(move || focused.set(false));
-    cleanup(move || focused.set(false));
     // Its own keys, only while it has the keyboard: the pages keep theirs (Escape leaves their modes).
     effect(move || {
         if !focused.get() {

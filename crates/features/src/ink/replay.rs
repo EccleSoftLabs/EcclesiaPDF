@@ -427,8 +427,7 @@ mod tests {
     #[test]
     fn replay_timing_matches_the_recording() {
         // Load the real recorded session fixture from ecclesia-ink.
-        let fixture =
-            include_str!("../../../ink/tests/sessions/synthetic-e-line-circle.session");
+        let fixture = include_str!("../../../ink/tests/sessions/synthetic-e-line-circle.session");
         let session = Session::parse(fixture).expect("parses session fixture");
         assert!(session.strokes.len() >= 3);
 

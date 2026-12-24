@@ -52,8 +52,10 @@ pub(crate) const AI_PROVIDER_KIND: &str = "ai_provider_kind";
 pub(crate) const AI_ENDPOINT_URL: &str = "ai_endpoint_url";
 /// `settings.toml` key for the selected model name.
 pub(crate) const AI_MODEL_NAME: &str = "ai_model_name";
-/// `settings.toml` key for the provider API key (for cloud/custom endpoints).
+/// `settings.toml` key for the provider API key (legacy; migrated automatically to the OS credential store).
 pub(crate) const AI_API_KEY: &str = "ai_api_key";
+/// OS credential store target name used for persisting the AI provider API key.
+const AI_API_KEY_CREDENTIAL_TARGET: &str = "EcclesiaPDF/ai/api_key";
 /// `settings.toml` key controlling PII redaction before dispatch (`"redact"` or `"raw"`).
 pub(crate) const AI_REDACTION_MODE: &str = "ai_redaction_mode";
 /// `settings.toml` key capping session tokens (`0` = unlimited).
@@ -122,6 +124,71 @@ pub(crate) fn labeled_field(
             .placeholder(placeholder_text)
             .label(label_text),
     )
+}
+
+/// Shared styled masked password input wrapping [`crate::bookmarks::field`] with an inline
+/// Show/Hide toggle button for Security, Digital IDs, and AI Settings.
+pub(crate) fn password_field(
+    value: impl Fn() -> String + 'static,
+    on_change: impl Fn(String) + 'static,
+    placeholder_text: String,
+    label_text: String,
+) -> impl IntoElement {
+    let revealed = signal(false);
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(
+            field(
+                input()
+                    .value(value)
+                    .on_change(move |text: &str| on_change(text.to_owned()))
+                    .placeholder(placeholder_text)
+                    .label(label_text)
+                    .masked(move || !revealed.get())
+                    .auto_correct(false),
+            )
+            .flex_1()
+            .min_w(px(0.0)),
+        )
+        .child(
+            button()
+                .accessibility_label(move || {
+                    let label = if revealed.get() {
+                        t!("action.hide")
+                    } else {
+                        t!("action.show")
+                    };
+                    Some(SharedString::from(label))
+                })
+                .on_press(move || revealed.update(|r| *r = !*r))
+                .h(px(34.0))
+                .px_2p5()
+                .flex_shrink(0.0)
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+                .items_center()
+                .justify_center()
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(
+                    text(move || {
+                        if revealed.get() {
+                            t!("action.hide")
+                        } else {
+                            t!("action.show")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().secondary_foreground),
+                ),
+        )
 }
 
 /// Tabs inside the AI Assistant dialog.
@@ -216,6 +283,101 @@ fn budget_from_live(live: Live) -> UsageBudget {
     }
 }
 
+fn load_ai_api_key_with_settings(
+    settings: &mut settings::Settings,
+    target_name: &str,
+) -> Option<String> {
+    if let Some(raw) = settings.text(AI_API_KEY).map(str::to_owned) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            settings.set_text(AI_API_KEY, None);
+        } else {
+            match ecclesia_platform::secret_store::store_credential(target_name, trimmed) {
+                Ok(()) => {
+                    settings.set_text(AI_API_KEY, None);
+                    return Some(trimmed.to_owned());
+                }
+                Err(err) => {
+                    log::warn!(
+                        "ai_ui: failed to migrate legacy AI API key to OS credential store: {err}"
+                    );
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    match ecclesia_platform::secret_store::load_credential(target_name) {
+        Ok(Some(secret)) => {
+            let trimmed = secret.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Ok(None) => None,
+        Err(err) => {
+            log::warn!("ai_ui: failed to load AI API key from OS credential store: {err}");
+            None
+        }
+    }
+}
+
+fn store_ai_api_key_with_settings(
+    settings: &mut settings::Settings,
+    target_name: &str,
+    key: &str,
+) -> Result<(), String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        settings.set_text(AI_API_KEY, None);
+        ecclesia_platform::secret_store::delete_credential(target_name)?;
+        return Ok(());
+    }
+    ecclesia_platform::secret_store::store_credential(target_name, trimmed)?;
+    settings.set_text(AI_API_KEY, None);
+    Ok(())
+}
+
+/// Loads the configured AI provider API key from the OS credential store.
+///
+/// Any legacy plaintext `ai_api_key` entry still present in `settings.toml` is migrated into the
+/// OS credential store and deleted from `settings.toml`.
+#[must_use]
+pub(crate) fn load_ai_api_key(live: Live) -> Option<String> {
+    let has_legacy = live.read(|s| s.text(AI_API_KEY).is_some());
+    if has_legacy {
+        let mut loaded = None;
+        live.change(|s| {
+            loaded = load_ai_api_key_with_settings(s, AI_API_KEY_CREDENTIAL_TARGET);
+        });
+        return loaded;
+    }
+    match ecclesia_platform::secret_store::load_credential(AI_API_KEY_CREDENTIAL_TARGET) {
+        Ok(Some(secret)) => {
+            let trimmed = secret.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Ok(None) => None,
+        Err(err) => {
+            log::warn!("ai_ui: failed to load AI API key from OS credential store: {err}");
+            None
+        }
+    }
+}
+
+/// Persists or clears the AI provider API key in the OS credential store.
+///
+/// Empty or whitespace-only values delete the stored credential. Any legacy plaintext `ai_api_key`
+/// entry in `settings.toml` is removed and never rewritten.
+///
+/// # Errors
+///
+/// Returns an error message if the OS credential store rejects the write or delete.
+pub(crate) fn store_ai_api_key(live: Live, key: &str) -> Result<(), String> {
+    let mut outcome = Ok(());
+    live.change(|s| {
+        outcome = store_ai_api_key_with_settings(s, AI_API_KEY_CREDENTIAL_TARGET, key);
+    });
+    outcome
+}
+
 enum ConfiguredProvider {
     Ollama(OllamaProvider),
     OpenAiCompat(OpenAiCompatibleProvider),
@@ -225,14 +387,14 @@ enum ConfiguredProvider {
 
 impl ConfiguredProvider {
     fn from_live(live: Live) -> Result<Self, String> {
-        let (kind, url, model, key) = live.read(|s| {
+        let (kind, url, model) = live.read(|s| {
             (
                 s.text(AI_PROVIDER_KIND).unwrap_or("ollama").to_owned(),
                 s.text(AI_ENDPOINT_URL).unwrap_or_default().to_owned(),
                 s.text(AI_MODEL_NAME).unwrap_or_default().to_owned(),
-                s.text(AI_API_KEY).unwrap_or_default().to_owned(),
             )
         });
+        let key = load_ai_api_key(live).unwrap_or_default();
         match kind.as_str() {
             "llama_server" => {
                 let endpoint = if url.is_empty() {
@@ -1826,4 +1988,94 @@ fn visual_search_dialog(state: AiUiState, panes: Panes, live: Live) -> impl Into
     );
 
     list_dialog(t!("ai.lens.title"), close, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CredentialCleanup(String);
+
+    impl Drop for CredentialCleanup {
+        fn drop(&mut self) {
+            let _ = ecclesia_platform::secret_store::delete_credential(&self.0);
+        }
+    }
+
+    fn unique_test_target(label: &str) -> (String, CredentialCleanup) {
+        let mut suffix = [0u8; 8];
+        ecclesia_platform::secret_store::fill_random(&mut suffix).expect("CSPRNG suffix");
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let target = format!("EcclesiaPDF/test/{label}/{}-{hex}", std::process::id());
+        let guard = CredentialCleanup(target.clone());
+        (target, guard)
+    }
+
+    #[test]
+    fn empty_key_clears_cleanly_without_writing_plaintext_to_settings() {
+        let (target, _guard) = unique_test_target("empty_clear");
+        let mut settings = settings::Settings::default();
+        settings.set_text(AI_API_KEY, Some("legacy-plaintext-key"));
+
+        let res = store_ai_api_key_with_settings(&mut settings, &target, "   ");
+        assert_eq!(
+            settings.text(AI_API_KEY),
+            None,
+            "clearing key must delete any legacy plaintext AI_API_KEY from Settings"
+        );
+        #[cfg(windows)]
+        {
+            assert!(
+                res.is_ok(),
+                "empty key clear must succeed on Windows: {res:?}"
+            );
+            assert_eq!(
+                load_ai_api_key_with_settings(&mut settings, &target),
+                None,
+                "cleared credential must read back as None"
+            );
+            assert_eq!(settings.text(AI_API_KEY), None);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = res;
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn store_and_legacy_migration_never_persist_plaintext_in_settings() {
+        let (target, _guard) = unique_test_target("migrate");
+        let mut settings = settings::Settings::default();
+        settings.set_text(AI_API_KEY, Some("  legacy-token-123  "));
+
+        let migrated = load_ai_api_key_with_settings(&mut settings, &target);
+        assert_eq!(migrated.as_deref(), Some("legacy-token-123"));
+        assert_eq!(
+            settings.text(AI_API_KEY),
+            None,
+            "legacy plaintext key must be removed from Settings after migration"
+        );
+        assert_eq!(
+            load_ai_api_key_with_settings(&mut settings, &target).as_deref(),
+            Some("legacy-token-123"),
+            "migrated key must load from Credential Manager"
+        );
+
+        store_ai_api_key_with_settings(&mut settings, &target, "rotated-token-456")
+            .expect("store updated key");
+        assert_eq!(
+            settings.text(AI_API_KEY),
+            None,
+            "storing a key must never write plaintext AI_API_KEY to Settings"
+        );
+        assert_eq!(
+            load_ai_api_key_with_settings(&mut settings, &target).as_deref(),
+            Some("rotated-token-456")
+        );
+
+        store_ai_api_key_with_settings(&mut settings, &target, "").expect("clear stored key");
+        assert_eq!(load_ai_api_key_with_settings(&mut settings, &target), None);
+        assert_eq!(settings.text(AI_API_KEY), None);
+    }
 }

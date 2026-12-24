@@ -8,7 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::export_doc::PdfPaperSize;
-use ecclesia_core::sandbox::{OsSandboxConfig, OsSandboxGuard, SecurityLimits};
+use ecclesia_core::sandbox::{
+    OsSandboxConfig, OsSandboxGuard, PlatformSandboxKind, SandboxAttachment, SecurityLimits,
+    TokenState,
+};
 use ecclesia_features::camera_scan::{
     CleanupPreset, KeystoneTarget, RawImage, ScanPdfOptions, ScanPixelFormat, ScanSource,
     build_scanned_pdf, detect_document_quads,
@@ -342,7 +345,8 @@ pub(crate) fn security_limits_from_live(live: Live) -> SecurityLimits {
     })
 }
 
-/// Human-readable summary of the active OS sandbox mechanism & token state (`K.22`).
+/// Human-readable summary of plugin OS containment and PDF preflight limits (`K.22`, `K.23`).
+#[must_use]
 pub(crate) fn sandbox_status_summary(live: Live) -> String {
     let limits = security_limits_from_live(live);
     let os_cfg = OsSandboxConfig {
@@ -350,19 +354,33 @@ pub(crate) fn sandbox_status_summary(live: Live) -> String {
         ..OsSandboxConfig::default()
     };
     match OsSandboxGuard::create(os_cfg) {
-        Ok(guard) => {
-            let att = guard.attachment();
-            format!(
-                "{:?} | {:?} | {} MiB | {}s | {}p",
-                att.kind,
-                att.token_state,
-                limits.worker_memory_cap_bytes / (1024 * 1024),
-                limits.worker_timeout.as_secs(),
-                limits.max_pages
-            )
-        }
-        Err(err) => err.to_string(),
+        Ok(guard) => format_sandbox_summary(guard.attachment(), &limits),
+        Err(err) => format!(
+            "Plugin OS containment unavailable ({err}); PDF preflight: max {} pages (documents render in-process)",
+            limits.max_pages
+        ),
     }
+}
+
+fn format_sandbox_summary(attachment: &SandboxAttachment, limits: &SecurityLimits) -> String {
+    let containment = match attachment.kind {
+        PlatformSandboxKind::WindowsJobAndRestrictedToken => "Windows Job Object",
+        PlatformSandboxKind::PosixRlimitFallback => "POSIX resource limits",
+        PlatformSandboxKind::PortableMetadataOnly => "Portable policy guard",
+        _ => "Platform policy guard",
+    };
+    let token = match attachment.token_state {
+        TokenState::Restricted => "restricted token",
+        TokenState::Standard => "standard token",
+        _ => "platform token",
+    };
+    let memory_mib = limits.worker_memory_cap_bytes / (1024 * 1024);
+    let timeout_secs = limits.worker_timeout.as_secs();
+    format!(
+        "Plugins: {containment} ({token}, {memory_mib} MiB cap, {timeout_secs}s timeout); \
+         PDF preflight: max {} pages (documents render in-process)",
+        limits.max_pages,
+    )
 }
 
 /// Renders whichever Phase 8/9 ecosystem dialog is active.
@@ -2074,4 +2092,43 @@ fn plugins_dialog(state: EcosystemUiState) -> impl IntoElement {
             ))),
     );
     list_dialog(t!("eco.plugins.title"), close, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use ecclesia_core::sandbox::JobAssignment;
+
+    use super::*;
+
+    #[test]
+    fn sandbox_summary_is_human_readable_and_truthful() {
+        let limits = SecurityLimits::default();
+        let win_att = SandboxAttachment {
+            kind: PlatformSandboxKind::WindowsJobAndRestrictedToken,
+            memory_cap_bytes: limits.worker_memory_cap_bytes,
+            active_process_limit: 1,
+            token_state: TokenState::Restricted,
+            job_assigned: JobAssignment::Unassigned,
+        };
+        let win_summary = format_sandbox_summary(&win_att, &limits);
+        assert!(win_summary.contains("Plugins: Windows Job Object (restricted token"));
+        assert!(win_summary.contains("PDF preflight: max "));
+        assert!(win_summary.contains("documents render in-process"));
+        assert!(!win_summary.contains("WindowsJobAndRestrictedToken"));
+        assert!(!win_summary.contains("Restricted"));
+        assert!(!win_summary.to_ascii_lowercase().contains("per-tab"));
+        assert!(!win_summary.contains('\u{2014}'));
+
+        let posix_att = SandboxAttachment {
+            kind: PlatformSandboxKind::PosixRlimitFallback,
+            memory_cap_bytes: limits.worker_memory_cap_bytes,
+            active_process_limit: 1,
+            token_state: TokenState::Standard,
+            job_assigned: JobAssignment::Unassigned,
+        };
+        let posix_summary = format_sandbox_summary(&posix_att, &limits);
+        assert!(posix_summary.contains("Plugins: POSIX resource limits (standard token"));
+        assert!(posix_summary.contains("documents render in-process"));
+        assert!(!posix_summary.contains("PosixRlimitFallback"));
+    }
 }

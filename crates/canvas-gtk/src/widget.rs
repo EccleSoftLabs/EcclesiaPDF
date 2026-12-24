@@ -229,6 +229,8 @@ impl CanvasWidget {
             Cursor::ResizeNs => "ns-resize",
             Cursor::ResizeNwse => "nwse-resize",
             Cursor::ResizeNesw => "nesw-resize",
+            // Keep the OS crosshair until `GtkHost` overrides the pen-pointer vector primitives.
+            Cursor::Hidden => "crosshair",
         }));
     }
 

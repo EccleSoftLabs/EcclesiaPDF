@@ -474,15 +474,17 @@ impl<H: Host> PageCanvas<H> {
         self.emit("autoScrollSpeed", serde_json::json!({ "speed": speed }));
     }
 
-    /// Escape: the reference hover popover, ruler, focus mode, auto-scroll and middle-click scrolling all stop.
+    /// Escape: stops any active laser stroke, reference hover popover, ruler, focus mode,
+    /// auto-scroll, and middle-click scrolling.
     pub fn leave_modes(&mut self) {
+        let cancelled_laser = self.cancel_active_laser_stroke();
         let dismissed_popover = self.dismiss_popover();
         let reading = &mut self.reading;
         let was = reading.wants_line() || reading.auto.is_some() || reading.pan.is_some();
         reading.ruler = false;
         reading.focus = false;
         reading.reset();
-        if was || dismissed_popover {
+        if was || dismissed_popover || cancelled_laser {
             self.invalidate();
         }
     }

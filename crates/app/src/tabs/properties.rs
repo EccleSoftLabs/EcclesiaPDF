@@ -16,7 +16,9 @@ use nsh_core::WheelDelta;
 use nsh_core::prelude::*;
 
 use super::{TabId, TabState, Tone, action_button};
-use crate::list_dialog::{DialogPlacement, card, resizable_anchored_dialog, use_native_dialog_window};
+use crate::list_dialog::{
+    DialogPlacement, card, resizable_anchored_dialog, use_native_dialog_window,
+};
 use crate::reading::{
     MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_PREVIEW_FONT_FAMILY,
     REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE,
@@ -78,7 +80,10 @@ fn classify_font_category(
     pdf_flags: u32,
     role_hint: Option<FontCategory>,
 ) -> FontCategory {
-    if matches!(role_hint, Some(FontCategory::Monospace | FontCategory::Math)) {
+    if matches!(
+        role_hint,
+        Some(FontCategory::Monospace | FontCategory::Math)
+    ) {
         return role_hint.unwrap();
     }
     let lower = name.to_ascii_lowercase();
@@ -289,8 +294,8 @@ struct DocProperties {
 /// `[MIN_PROPERTIES_SCALE, MAX_PROPERTIES_SCALE]`.
 fn step_properties_scale(current: f32, steps: f32) -> f32 {
     let base = if current.is_finite() { current } else { 1.0 };
-    let next = (base + steps * PROPERTIES_SCALE_STEP)
-        .clamp(MIN_PROPERTIES_SCALE, MAX_PROPERTIES_SCALE);
+    let next =
+        (base + steps * PROPERTIES_SCALE_STEP).clamp(MIN_PROPERTIES_SCALE, MAX_PROPERTIES_SCALE);
     (next * 100.0).round() / 100.0
 }
 
@@ -343,7 +348,17 @@ fn is_reflowable_path(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "epub" | "mobi" | "prc" | "azw" | "azw3" | "fb2" | "html" | "htm" | "xhtml" | "txt" | "text"
+        "epub"
+            | "mobi"
+            | "prc"
+            | "azw"
+            | "azw3"
+            | "fb2"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "txt"
+            | "text"
     )
 }
 
@@ -871,9 +886,7 @@ fn dialog_body(
                         "tabs.properties.reading_direction",
                         move || {
                             props.with(|p| {
-                                p.reading_direction_key
-                                    .map(|k| t!(k))
-                                    .unwrap_or_default()
+                                p.reading_direction_key.map(|k| t!(k)).unwrap_or_default()
                             })
                         },
                         col_w,
@@ -1140,13 +1153,11 @@ fn dialog_body(
         ))
         .child(crate::shell::primary_button("tabs.properties.close", close));
 
-    let mut root = view()
-        .flex_col()
-        .on_wheel(move |ev: &WheelEvent| {
-            if let Some(step) = wheel_zoom_step(ev) {
-                zoom_by(step);
-            }
-        });
+    let mut root = view().flex_col().on_wheel(move |ev: &WheelEvent| {
+        if let Some(step) = wheel_zoom_step(ev) {
+            zoom_by(step);
+        }
+    });
     if use_native_dialog_window() {
         root = root.flex_1().size_full().min_w(px(0.0)).min_h(px(0.0));
     } else {
@@ -1162,8 +1173,10 @@ fn dialog_body(
                     .prop("pageKeysActive", || nsh_core::JsonValue::Bool(false))
                     .on_native_event(move |event: &NativeEvent| {
                         if &*event.name == "osShortcut"
-                            && let Some(action) =
-                                event.data.get("action").and_then(nsh_core::JsonValue::as_str)
+                            && let Some(action) = event
+                                .data
+                                .get("action")
+                                .and_then(nsh_core::JsonValue::as_str)
                         {
                             match action {
                                 "zoomIn" => zoom_by(1.0),
@@ -1862,10 +1875,7 @@ fn format_copy_info(props: &DocProperties, fonts: &[FontRow]) -> String {
         ));
     }
     if let Some(created) = &props.created {
-        lines.push(format!(
-            "{}: {created}",
-            t!("tabs.properties.meta.created")
-        ));
+        lines.push(format!("{}: {created}", t!("tabs.properties.meta.created")));
     }
     if let Some(modified) = &props.modified {
         lines.push(format!(
@@ -2118,10 +2128,7 @@ mod tests {
             classify_font_category("ABC Arizona Flare Unlicensed Trial", 0, None),
             FontCategory::Serif
         );
-        assert_eq!(
-            classify_font_category("Inter", 0, None),
-            FontCategory::Sans
-        );
+        assert_eq!(classify_font_category("Inter", 0, None), FontCategory::Sans);
         assert_eq!(
             classify_font_category("Maple Mono NF", 0, None),
             FontCategory::Monospace

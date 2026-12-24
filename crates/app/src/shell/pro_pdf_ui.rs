@@ -3,7 +3,7 @@
 //! (`O.1`–`O.3`, `O.5`–`O.10`, `O.17`–`O.19`, `O.24`, `R.18`, `R.26`, `B.12`, `A.23`, `F.15`,
 //! `F.16`, `L.4`, `G.9`–`G.13`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ecclesia_core::bates::{BatesConfig, BatesPosition, apply_bates_to_pdf};
@@ -12,10 +12,6 @@ use ecclesia_core::cad::{
     cad_enhance_active, cad_layers, detect_cad_pdf,
 };
 use ecclesia_core::compress::{CompressionProfile, CompressionSettings, compress_pdf};
-use ecclesia_core::crypto::{
-    EncryptionAlgorithm, MetadataEncryption, PdfPermissions, SanitizeOptions, SecurityPolicy,
-    decrypt_pdf, encrypt_pdf, inspect_encryption, sanitize_pdf,
-};
 use ecclesia_core::edit::{Change, Operation};
 use ecclesia_core::edit_content::{
     ReplacementImage, SignatureGuard, TextBoxAlign, TextRunEdit, edit_text_run, extract_image,
@@ -59,14 +55,18 @@ use ecclesia_features::outline_extra::actions::{
     LaunchTrust, NamedAction, OutlineAction, UriMapMode, WindowOpenMode,
 };
 use ecclesia_mupdf::{Background, Matrix, PagePoint, PageRect};
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
 use super::page_organizer_ui::OrganizerUiState;
+use super::security_ui::{
+    SecurityUiState, derived_pdf_filename, paths_refer_to_same_file, security_panel_body,
+};
 use crate::list_dialog::{card, list_dialog};
 use crate::panes::Panes;
+use crate::scroll_bar::popup_scroll;
 use crate::settings::{self, Live, write_atomically};
 use crate::settings_window::{segment_owned, segmented};
 use crate::workspaces::Workspaces;
@@ -86,10 +86,12 @@ pub(crate) enum ProPdfDialog {
     None,
     /// Page organizer, thumbnail drag reorder, split, merge, crop (`O.1`–`O.3`, `R.18`).
     Organizer,
-    /// Edit text runs, replace images, true redaction, convert/export (`O.5`–`O.7`, `O.9`, `O.10`).
+    /// Edit text runs, replace images, true redaction, convert/export (`O.5`-`O.7`, `O.9`, `O.10`).
     EditAndExport,
-    /// Compress, security/encryption/permissions & sanitize (`O.8`, `O.19`).
-    SecurityCompress,
+    /// AES-256 encryption, permissions, unlock, and hidden-data sanitization (`O.19`).
+    ProtectSecurity,
+    /// PDF compression and stream optimization (`O.8`).
+    CompressPdf,
     /// Bates numbering & headers/footers/watermarks (`O.17`, `O.18`).
     BatesHeaders,
     /// Print production preflight & CAD view (`O.24`, `R.26`).
@@ -151,6 +153,16 @@ pub(crate) enum EditExportTab {
     Convert,
 }
 
+/// Page scope used when scanning for redaction marks in [`ProPdfDialog::EditAndExport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RedactScanScope {
+    /// Scan every page of the active PDF.
+    #[default]
+    AllPages,
+    /// Scan only the currently visible page.
+    CurrentPage,
+}
+
 /// Sub-tab inside [`ProPdfDialog::Grading`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum GradingTab {
@@ -178,12 +190,13 @@ pub(crate) struct ProPdfUiState {
     text_find_old: Signal<String>,
     text_replace_new: Signal<String>,
     redact_pattern: Signal<String>,
-    redact_marks: Stored<Vec<RedactionMark>>,
+    redact_marks: Stored<BTreeMap<PathBuf, Vec<RedactionMark>>>,
     redact_rev: Signal<u64>,
+    redact_scope: Signal<RedactScanScope>,
+    redact_busy: Signal<bool>,
     compress_profile: Signal<CompressionProfile>,
-    enc_user_pw: Signal<String>,
-    enc_owner_pw: Signal<String>,
-    enc_algo: Signal<EncryptionAlgorithm>,
+    compress_busy: Signal<bool>,
+    security: SecurityUiState,
     bates_prefix: Signal<String>,
     bates_start: Signal<String>,
     header_center: Signal<String>,
@@ -256,12 +269,13 @@ impl ProPdfUiState {
             text_find_old: signal(String::new()),
             text_replace_new: signal(String::new()),
             redact_pattern: signal(String::new()),
-            redact_marks: stored(Vec::new()),
+            redact_marks: stored(BTreeMap::new()),
             redact_rev: signal(0),
+            redact_scope: signal(RedactScanScope::AllPages),
+            redact_busy: signal(false),
             compress_profile: signal(CompressionProfile::Ebook),
-            enc_user_pw: signal(String::new()),
-            enc_owner_pw: signal(String::new()),
-            enc_algo: signal(EncryptionAlgorithm::Aes256),
+            compress_busy: signal(false),
+            security: SecurityUiState::new(),
             bates_prefix: signal("DOC-".to_owned()),
             bates_start: signal("1".to_owned()),
             header_center: signal("Page {page} of {pages}".to_owned()),
@@ -313,6 +327,14 @@ impl ProPdfUiState {
         self.organizer_ui
     }
 
+    /// Returns the staged redaction marks scoped to `path` (reactive via `redact_rev`).
+    #[must_use]
+    pub(crate) fn active_redact_marks_for(self, path: &Path) -> Vec<RedactionMark> {
+        let _rev = self.redact_rev.get();
+        self.redact_marks
+            .with(|by_doc| by_doc.get(path).cloned().unwrap_or_default())
+    }
+
     /// True if CAD enhancement is active on the current document (`R.26`).
     pub(crate) fn is_cad_active(self, live: Live) -> bool {
         cad_enhance_active(
@@ -353,13 +375,15 @@ impl ProPdfUiState {
         self.screencast_running.get()
     }
 
-    /// Closes open Pro PDF modal, exiting measure mode or cleaning up organizer caches.
+    /// Closes open Pro PDF modal, clearing sensitive security inputs and mode caches.
     pub(crate) fn close(self) {
         let current = self.active_dialog.get_untracked();
         if current == ProPdfDialog::Measure {
             self.measure_active.set(false);
         } else if current == ProPdfDialog::Organizer {
             self.organizer_ui.on_close();
+        } else if current == ProPdfDialog::ProtectSecurity {
+            self.security.clear_secrets();
         }
         self.active_dialog.set(ProPdfDialog::None);
     }
@@ -386,6 +410,9 @@ impl ProPdfUiState {
                 self.active_dialog.set(ProPdfDialog::None);
             }
             return;
+        }
+        if dialog == ProPdfDialog::ProtectSecurity {
+            self.security.status.set(String::new());
         }
         if let Some(path) = panes.active().tabs.shown_path() {
             match dialog {
@@ -543,8 +570,12 @@ pub(crate) fn pro_pdf_dialogs(
             move || edit_export_dialog(state, panes, workspaces),
         ))
         .child(when(
-            move || state.active_dialog.get() == ProPdfDialog::SecurityCompress,
-            move || security_compress_dialog(state, panes, workspaces),
+            move || state.active_dialog.get() == ProPdfDialog::ProtectSecurity,
+            move || protect_security_dialog(state, panes),
+        ))
+        .child(when(
+            move || state.active_dialog.get() == ProPdfDialog::CompressPdf,
+            move || compress_pdf_dialog(state, panes, workspaces),
         ))
         .child(when(
             move || state.active_dialog.get() == ProPdfDialog::BatesHeaders,
@@ -765,71 +796,354 @@ fn edit_images_view(
         ))
 }
 
+fn rects_nearly_equal(a: PageRect, b: PageRect) -> bool {
+    const EPS_PT: f32 = 0.5;
+    (a.x0 - b.x0).abs() <= EPS_PT
+        && (a.y0 - b.y0).abs() <= EPS_PT
+        && (a.x1 - b.x1).abs() <= EPS_PT
+        && (a.y1 - b.y1).abs() <= EPS_PT
+}
+
+/// Merges `incoming` redaction marks into `existing`, skipping spatial/text duplicates and
+/// returning the number of newly added marks.
+#[must_use]
+fn merge_dedup_redaction_marks(
+    existing: &mut Vec<RedactionMark>,
+    incoming: Vec<RedactionMark>,
+) -> usize {
+    let mut added = 0usize;
+    for mark in incoming {
+        let duplicate = existing.iter().any(|cur| {
+            cur.page == mark.page
+                && rects_nearly_equal(cur.rect, mark.rect)
+                && cur.expected_removed_text == mark.expected_removed_text
+        });
+        if !duplicate {
+            existing.push(mark);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Builds deduplicated case-insensitive verification patterns from every mark's removed text.
+#[must_use]
+fn build_mark_verification_patterns(marks: &[RedactionMark]) -> Vec<RedactionPattern> {
+    let mut unique = BTreeSet::new();
+    for mark in marks {
+        if let Some(text) = mark.expected_removed_text.as_deref() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                unique.insert(trimmed.to_owned());
+            }
+        }
+    }
+    unique
+        .into_iter()
+        .map(|text| RedactionPattern::Literal {
+            text,
+            case: PatternCase::Insensitive,
+        })
+        .collect()
+}
+
 fn edit_redact_view(
     state: ProPdfUiState,
     panes: Panes,
     workspaces: Workspaces,
 ) -> impl IntoElement {
+    let active_mark_count = move || {
+        let _rev = state.redact_rev.get();
+        let Some(path) = panes.active().tabs.shown_path() else {
+            return 0usize;
+        };
+        state
+            .redact_marks
+            .with(|by_doc| by_doc.get(&path).map_or(0, Vec::len))
+    };
+
     let mark_pattern = move |pat: Option<RedactionPattern>| {
+        if state.redact_busy.get_untracked() {
+            return;
+        }
+        let Some(path) = panes.active().tabs.shown_path() else {
+            state.status.set(t!("pro_tools.hub.open_doc_hint"));
+            return;
+        };
+        let pattern = match pat {
+            Some(p) => p,
+            None => {
+                let raw = state.redact_pattern.get_untracked();
+                if raw.trim().is_empty() {
+                    state.status.set(t!("pro.redact.pattern_empty"));
+                    return;
+                }
+                RedactionPattern::Literal {
+                    text: raw,
+                    case: PatternCase::Insensitive,
+                }
+            }
+        };
+        let scope = state.redact_scope.get_untracked();
+        let active_page = panes.active().pages.current();
+        let scan_path = path.clone();
+        state.redact_busy.set(true);
+        state.status.set(t!("pro_tools.hub.working"));
+        spawn(async move {
+            let res = blocking(move || -> Result<Vec<RedactionMark>, String> {
+                let doc = ecclesia_mupdf::Document::open(&scan_path).map_err(|e| e.to_string())?;
+                let page_count = doc.page_count().map_err(|e| e.to_string())?;
+                let range = match scope {
+                    RedactScanScope::AllPages => 0..page_count,
+                    RedactScanScope::CurrentPage => {
+                        if active_page < page_count {
+                            active_page..(active_page + 1)
+                        } else {
+                            0..0
+                        }
+                    }
+                };
+                let mut found = Vec::new();
+                for page_idx in range {
+                    let page = doc.load_page(page_idx).map_err(|e| e.to_string())?;
+                    let stext = page.text(None).map_err(|e| e.to_string())?;
+                    found.extend(mark_from_text_layout(page_idx, &stext.layout(), &pattern));
+                }
+                Ok(found)
+            })
+            .await;
+            let _ = state.redact_busy.try_set(false);
+            match res {
+                Ok(Ok(found)) => {
+                    let (added, total) = state.redact_marks.with(|by_doc| {
+                        let entry = by_doc.entry(path.clone()).or_default();
+                        let added = merge_dedup_redaction_marks(entry, found);
+                        (added, entry.len())
+                    });
+                    state.redact_rev.update(|r| *r = r.wrapping_add(1));
+                    state
+                        .status
+                        .set(t!("pro.redact.scanned", added = added, total = total));
+                }
+                Ok(Err(err)) => {
+                    let _ = state.status.try_set(err);
+                }
+                Err(err) => {
+                    let _ = state.status.try_set(err.to_string());
+                }
+            }
+        });
+    };
+
+    let clear_marks = move || {
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let page = panes.active().pages.current();
-        let pattern = pat.unwrap_or_else(|| RedactionPattern::Literal {
-            text: state.redact_pattern.get_untracked(),
-            case: PatternCase::Insensitive,
+        state.redact_marks.with(|by_doc| {
+            by_doc.remove(&path);
         });
-        if let Ok(doc) = ecclesia_mupdf::Document::open(&path)
-            && let Ok(p) = doc.load_page(page)
-            && let Ok(stext) = p.text(None)
-        {
-            let marks = mark_from_text_layout(page, &stext.layout(), &pattern);
-            state.redact_marks.with(|v| v.extend(marks));
-            state.redact_rev.update(|r| *r = r.wrapping_add(1));
-        }
+        state.redact_rev.update(|r| *r = r.wrapping_add(1));
+        state.status.set(t!("pro.redact.cleared"));
     };
 
     let apply_perm = move || {
+        if state.redact_busy.get_untracked() {
+            return;
+        }
         let Some(path) = panes.active().tabs.shown_path() else {
+            state.status.set(t!("pro_tools.hub.open_doc_hint"));
             return;
         };
-        let marks = state.redact_marks.with(|v| v.clone());
+        let marks = state
+            .redact_marks
+            .with(|by_doc| by_doc.get(&path).cloned().unwrap_or_default());
         if marks.is_empty() {
             return;
         }
-        let marks_count = marks.len();
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        match apply_redactions(&bytes, &marks, &RedactionOptions::default()) {
-            Ok(out_bytes) => {
-                let pat = RedactionPattern::Literal {
-                    text: state.redact_pattern.get_untracked(),
-                    case: PatternCase::Insensitive,
-                };
-                let verified = verify_redaction(&out_bytes, &[pat]).is_ok_and(|rep| rep.is_clean());
-                let save = SaveDialog::new()
-                    .title(t!("pro.redact.save"))
-                    .file_name("redacted.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
-                spawn(async move {
-                    if let Ok(Some(dest)) = answer.await
-                        && write_atomically(&dest, &out_bytes).is_ok()
-                    {
-                        state.status.set(t!(
-                            "pro.redact.applied",
-                            count = marks_count,
-                            verified = verified
-                        ));
-                        workspaces.open_paths(vec![dest]);
-                    }
-                });
-            }
-            Err(err) => state.status.set(err.to_string()),
+        let verify_patterns = build_mark_verification_patterns(&marks);
+        if verify_patterns.is_empty() {
+            state.status.set(t!("pro.redact.verify_failed_empty"));
+            return;
         }
+        let marks_count = marks.len();
+        let suggested = derived_pdf_filename(&path, "redacted");
+        let save = SaveDialog::new()
+            .title(t!("pro.redact.save"))
+            .file_name(suggested)
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
+        let answer = pick_save_path(save);
+        spawn(async move {
+            let Ok(Some(dest)) = answer.await else {
+                return;
+            };
+            if paths_refer_to_same_file(&path, &dest) {
+                let _ = state.status.try_set(t!("pro.redact.same_file_refused"));
+                return;
+            }
+            let _ = state.redact_busy.try_set(true);
+            let _ = state.status.try_set(t!("pro_tools.hub.working"));
+            let src_for_worker = path.clone();
+            let dest_for_worker = dest.clone();
+            let res = blocking(move || -> Result<(), String> {
+                let bytes = std::fs::read(&src_for_worker).map_err(|e| e.to_string())?;
+                let out_bytes =
+                    apply_redactions(&bytes, &marks, &RedactionOptions::default())
+                        .map_err(|e| e.to_string())?;
+                let verification =
+                    verify_redaction(&out_bytes, &verify_patterns).map_err(|e| e.to_string())?;
+                if !verification.is_clean() {
+                    return Err(format!(
+                        "Redaction verification failed: {} surviving hit(s) remain; output file was not written.",
+                        verification.remaining_hits.len()
+                    ));
+                }
+                write_atomically(&dest_for_worker, &out_bytes).map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await;
+            let _ = state.redact_busy.try_set(false);
+            match res {
+                Ok(Ok(())) => {
+                    state.redact_marks.with(|by_doc| {
+                        by_doc.remove(&path);
+                    });
+                    state.redact_rev.update(|r| *r = r.wrapping_add(1));
+                    let _ = state.status.try_set(t!(
+                        "pro.redact.applied",
+                        count = marks_count,
+                        verified = true
+                    ));
+                    workspaces.open_paths(vec![dest]);
+                }
+                Ok(Err(err)) => {
+                    let _ = state.status.try_set(err);
+                }
+                Err(err) => {
+                    let _ = state.status.try_set(err.to_string());
+                }
+            }
+        });
     };
+
+    let scope_bar = segmented()
+        .child(segment_owned(
+            t!("pro.redact.scope_all"),
+            move || state.redact_scope.get() == RedactScanScope::AllPages,
+            move || state.redact_scope.set(RedactScanScope::AllPages),
+        ))
+        .child(segment_owned(
+            t!("pro.redact.scope_current"),
+            move || state.redact_scope.get() == RedactScanScope::CurrentPage,
+            move || state.redact_scope.set(RedactScanScope::CurrentPage),
+        ));
+
+    let apply_button = button()
+        .accessibility_label(t!("pro.redact.apply"))
+        .disabled(move || active_mark_count() == 0 || state.redact_busy.get())
+        .busy(move || state.redact_busy.get())
+        .style_when(
+            move || active_mark_count() == 0 || state.redact_busy.get(),
+            |s| s.opacity(0.45),
+        )
+        .on_press(apply_perm)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!("pro.redact.apply"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        );
+
+    let clear_button = button()
+        .accessibility_label(t!("pro.redact.clear_marks"))
+        .disabled(move || active_mark_count() == 0 || state.redact_busy.get())
+        .style_when(
+            move || active_mark_count() == 0 || state.redact_busy.get(),
+            |s| s.opacity(0.45),
+        )
+        .on_press(clear_marks)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!("pro.redact.clear_marks"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().secondary_foreground),
+        );
+
+    let preview_list = dynamic(move || {
+        let marks = panes
+            .active()
+            .tabs
+            .shown_path()
+            .map(|p| state.active_redact_marks_for(&p))
+            .unwrap_or_default();
+
+        if marks.is_empty() {
+            return view()
+                .w_full()
+                .p_2p5()
+                .rounded(px(6.0))
+                .bg(move || theme().muted)
+                .child(
+                    text(move || t!("pro.redact.preview_empty"))
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .into_element();
+        }
+
+        let rows = view()
+            .w_full()
+            .p_2()
+            .gap_1()
+            .children(marks.into_iter().map(|mark| {
+                let snippet = mark
+                    .expected_removed_text
+                    .unwrap_or_else(|| format!("({:.0}, {:.0})", mark.rect.x0, mark.rect.y0));
+                view()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(move || theme().background)
+                    .child(
+                        text(format!("p.{}: \"{snippet}\"", mark.page + 1))
+                            .text_size(px(11.5))
+                            .number_of_lines(1u32)
+                            .text_color(move || theme().foreground),
+                    )
+            }));
+
+        view()
+            .w_full()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().muted)
+            .overflow_hidden()
+            .child(popup_scroll(rows).max_h(px(140.0)).w_full())
+            .into_element()
+    });
 
     view()
         .gap_2()
+        .child(scope_bar)
         .child(labeled_field(
             move || state.redact_pattern.get(),
             move |v| state.redact_pattern.set(v),
@@ -850,13 +1164,20 @@ fn edit_redact_view(
                 .child(pill_button("Email", false, move || {
                     mark_pattern(Some(RedactionPattern::Email))
                 }))
-                .child(pill_button(t!("pro.redact.apply"), true, apply_perm)),
+                .child(pill_button("Phone", false, move || {
+                    mark_pattern(Some(RedactionPattern::Phone))
+                }))
+                .child(pill_button("Card", false, move || {
+                    mark_pattern(Some(RedactionPattern::CreditCard))
+                }))
+                .child(clear_button)
+                .child(apply_button),
         )
         .child(status_caption(move || {
-            let _r = state.redact_rev.get();
-            let count = state.redact_marks.with(|v| v.len());
+            let count = active_mark_count();
             t!("pro.redact.marks_count", count = count)
         }))
+        .child(preview_list)
 }
 
 fn export_convert_view(
@@ -1016,7 +1337,30 @@ fn export_convert_view(
         .child(pill_button(t!("pro.export.docx"), true, to_docx))
 }
 
-fn security_compress_dialog(
+fn protect_security_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElement {
+    let close = move || state.close();
+    let body = card(
+        view()
+            .w(px(620.0))
+            .max_h(px(620.0))
+            .p_4()
+            .gap_3()
+            .child(
+                popup_scroll(security_panel_body(state.security, panes))
+                    .max_h(px(520.0))
+                    .w_full(),
+            )
+            .child(view().flex_row().justify_end().child(pill_button(
+                t!("action.close"),
+                false,
+                close,
+            ))),
+    );
+
+    list_dialog(t!("pro.security.title"), close, body)
+}
+
+fn compress_pdf_dialog(
     state: ProPdfUiState,
     panes: Panes,
     workspaces: Workspaces,
@@ -1024,147 +1368,84 @@ fn security_compress_dialog(
     let close = move || state.close();
 
     let run_compress = move || {
+        if state.compress_busy.get_untracked() {
+            return;
+        }
         let Some(path) = panes.active().tabs.shown_path() else {
+            state.status.set(t!("pro_tools.hub.open_doc_hint"));
             return;
         };
         let profile = state.compress_profile.get_untracked();
+        let suggested = derived_pdf_filename(&path, "compressed");
         let save = SaveDialog::new()
             .title(t!("pro.compress.save"))
-            .file_name("compressed.pdf")
+            .file_name(suggested)
             .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
         let answer = pick_save_path(save);
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
             };
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            let settings = CompressionSettings::from(profile);
-            match compress_pdf(&bytes, settings) {
-                Ok(rep) => {
-                    if write_atomically(&dest, &rep.bytes).is_ok() {
-                        state.status.set(t!(
-                            "pro.compress.done",
-                            before = rep.stats.original_bytes,
-                            after = rep.stats.compressed_bytes
-                        ));
-                        workspaces.open_paths(vec![dest]);
-                    }
+            if paths_refer_to_same_file(&path, &dest) {
+                let _ = state.status.try_set(t!("pro.security.same_file_refused"));
+                return;
+            }
+            let _ = state.compress_busy.try_set(true);
+            let _ = state.status.try_set(t!("pro_tools.hub.working"));
+            let dest_for_worker = dest.clone();
+            let res = blocking(move || -> Result<(usize, usize), String> {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let settings = CompressionSettings::from(profile);
+                let rep = compress_pdf(&bytes, settings).map_err(|e| e.to_string())?;
+                write_atomically(&dest_for_worker, &rep.bytes).map_err(|e| e.to_string())?;
+                Ok((rep.stats.original_bytes, rep.stats.compressed_bytes))
+            })
+            .await;
+            let _ = state.compress_busy.try_set(false);
+            match res {
+                Ok(Ok((before, after))) => {
+                    let _ = state.status.try_set(t!(
+                        "pro.compress.done",
+                        before = before,
+                        after = after
+                    ));
+                    workspaces.open_paths(vec![dest]);
                 }
-                Err(err) => state.status.set(err.to_string()),
+                Ok(Err(err)) => {
+                    let _ = state.status.try_set(err);
+                }
+                Err(err) => {
+                    let _ = state.status.try_set(err.to_string());
+                }
             }
         });
     };
 
-    let run_encrypt = move || {
-        let Some(path) = panes.active().tabs.shown_path() else {
-            return;
-        };
-        let user_password = state.enc_user_pw.get_untracked();
-        let owner_pw = state.enc_owner_pw.get_untracked();
-        let algorithm = state.enc_algo.get_untracked();
-        let policy = SecurityPolicy {
-            algorithm,
-            user_password,
-            owner_password: if owner_pw.is_empty() {
-                "owner".to_owned()
-            } else {
-                owner_pw
-            },
-            permissions: PdfPermissions::allow_all(),
-            encrypt_metadata: MetadataEncryption::Encrypted,
-        };
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        match encrypt_pdf(&bytes, &policy) {
-            Ok(out) => {
-                let save = SaveDialog::new()
-                    .title(t!("pro.security.save"))
-                    .file_name("protected.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
-                spawn(async move {
-                    if let Ok(Some(dest)) = answer.await
-                        && write_atomically(&dest, &out).is_ok()
-                    {
-                        state.status.set(t!("pro.saved"));
-                        workspaces.open_paths(vec![dest]);
-                    }
-                });
-            }
-            Err(err) => state.status.set(err.to_string()),
-        }
-    };
-
-    let run_decrypt = move || {
-        let Some(path) = panes.active().tabs.shown_path() else {
-            return;
-        };
-        let pw = state.enc_owner_pw.get_untracked();
-        let user = state.enc_user_pw.get_untracked();
-        let pass = if !pw.is_empty() { pw } else { user };
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        match decrypt_pdf(&bytes, &pass) {
-            Ok(out) => {
-                let save = SaveDialog::new()
-                    .title(t!("pro.security.save"))
-                    .file_name("unlocked.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
-                spawn(async move {
-                    if let Ok(Some(dest)) = answer.await
-                        && write_atomically(&dest, &out).is_ok()
-                    {
-                        state.status.set(t!("pro.saved"));
-                        workspaces.open_paths(vec![dest]);
-                    }
-                });
-            }
-            Err(err) => state.status.set(err.to_string()),
-        }
-    };
-
-    let run_sanitize = move || {
-        let Some(path) = panes.active().tabs.shown_path() else {
-            return;
-        };
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        match sanitize_pdf(&bytes, SanitizeOptions::default()) {
-            Ok(out) => {
-                let save = SaveDialog::new()
-                    .title(t!("pro.security.sanitize"))
-                    .file_name("sanitized.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
-                spawn(async move {
-                    if let Ok(Some(dest)) = answer.await
-                        && write_atomically(&dest, &out).is_ok()
-                    {
-                        state.status.set(t!("pro.saved"));
-                        workspaces.open_paths(vec![dest]);
-                    }
-                });
-            }
-            Err(err) => state.status.set(err.to_string()),
-        }
-    };
-
-    let inspect_btn = move || {
-        if let Some(path) = panes.active().tabs.shown_path()
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            match inspect_encryption(&bytes) {
-                Ok(Some(desc)) => state.status.set(format!(
-                    "Encrypted ({:?}, {} bits)",
-                    desc.algorithm, desc.key_bits
-                )),
-                Ok(None) => state.status.set("Encrypted: false".to_owned()),
-                Err(err) => state.status.set(err.to_string()),
-            }
-        }
-    };
+    let compress_btn = button()
+        .accessibility_label(t!("pro.compress.run"))
+        .disabled(move || state.compress_busy.get())
+        .busy(move || state.compress_busy.get())
+        .style_when(move || state.compress_busy.get(), |s| s.opacity(0.45))
+        .on_press(run_compress)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!("pro.compress.run"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        );
 
     let body = card(
         view()
-            .w(px(560.0))
+            .w(px(520.0))
             .p_4()
             .gap_3()
             .child(when(
@@ -1174,56 +1455,33 @@ fn security_compress_dialog(
             .child(
                 segmented()
                     .child(segment_owned(
-                        "Screen (72 dpi)".to_owned(),
+                        t!("pro.compress.screen"),
                         move || state.compress_profile.get() == CompressionProfile::Screen,
                         move || state.compress_profile.set(CompressionProfile::Screen),
                     ))
                     .child(segment_owned(
-                        "Ebook (150 dpi)".to_owned(),
+                        t!("pro.compress.ebook"),
                         move || state.compress_profile.get() == CompressionProfile::Ebook,
                         move || state.compress_profile.set(CompressionProfile::Ebook),
                     ))
                     .child(segment_owned(
-                        "Print (300 dpi)".to_owned(),
+                        t!("pro.compress.print"),
                         move || state.compress_profile.get() == CompressionProfile::Print,
                         move || state.compress_profile.set(CompressionProfile::Print),
                     )),
             )
-            .child(pill_button(t!("pro.compress.run"), true, run_compress))
-            .child(labeled_field(
-                move || state.enc_user_pw.get(),
-                move |v| state.enc_user_pw.set(v),
-                t!("pro.security.user_pw_placeholder"),
-                t!("pro.security.user_pw"),
-            ))
-            .child(labeled_field(
-                move || state.enc_owner_pw.get(),
-                move |v| state.enc_owner_pw.set(v),
-                t!("pro.security.owner_pw_placeholder"),
-                t!("pro.security.owner_pw"),
-            ))
             .child(
                 view()
                     .flex_row()
-                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
-                    .child(pill_button(t!("pro.security.inspect"), false, inspect_btn))
-                    .child(pill_button(t!("pro.security.encrypt"), false, run_encrypt))
-                    .child(pill_button(t!("pro.security.decrypt"), false, run_decrypt))
-                    .child(pill_button(
-                        t!("pro.security.sanitize"),
-                        false,
-                        run_sanitize,
-                    )),
-            )
-            .child(view().flex_row().justify_end().child(pill_button(
-                t!("action.close"),
-                false,
-                close,
-            ))),
+                    .child(compress_btn)
+                    .child(pill_button(t!("action.close"), false, close)),
+            ),
     );
 
-    list_dialog(t!("pro.sec_comp.title"), close, body)
+    list_dialog(t!("pro.compress.title"), close, body)
 }
 
 fn bates_headers_dialog(
@@ -2392,4 +2650,62 @@ fn outline_action_dialog(state: ProPdfUiState) -> impl IntoElement {
             ),
     );
     list_dialog(t!("pro.outline_action.title"), close, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mark(page: usize, x0: f32, text: Option<&str>) -> RedactionMark {
+        RedactionMark {
+            id: format!("m-{page}-{x0}"),
+            page,
+            rect: PageRect {
+                x0,
+                y0: 100.0,
+                x1: x0 + 60.0,
+                y1: 112.0,
+            },
+            expected_removed_text: text.map(str::to_owned),
+            fill_color: [0.0, 0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn merge_dedup_redaction_marks_skips_spatial_duplicates() {
+        let mut existing = vec![sample_mark(0, 72.0, Some("123-45-6789"))];
+        let incoming = vec![
+            sample_mark(0, 72.2, Some("123-45-6789")),
+            sample_mark(1, 72.0, Some("123-45-6789")),
+            sample_mark(0, 200.0, Some("alice@example.org")),
+        ];
+        let added = merge_dedup_redaction_marks(&mut existing, incoming);
+        assert_eq!(added, 2);
+        assert_eq!(existing.len(), 3);
+    }
+
+    #[test]
+    fn build_mark_verification_patterns_collects_all_unique_non_empty_mark_texts() {
+        let marks = vec![
+            sample_mark(0, 72.0, Some("123-45-6789")),
+            sample_mark(1, 72.0, Some("123-45-6789")),
+            sample_mark(1, 140.0, Some("alice@example.org")),
+            sample_mark(2, 72.0, Some("   ")),
+            sample_mark(2, 140.0, None),
+        ];
+        let patterns = build_mark_verification_patterns(&marks);
+        assert_eq!(
+            patterns,
+            vec![
+                RedactionPattern::Literal {
+                    text: "123-45-6789".to_owned(),
+                    case: PatternCase::Insensitive,
+                },
+                RedactionPattern::Literal {
+                    text: "alice@example.org".to_owned(),
+                    case: PatternCase::Insensitive,
+                },
+            ]
+        );
+    }
 }

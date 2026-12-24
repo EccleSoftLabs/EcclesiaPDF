@@ -125,7 +125,7 @@ pub(crate) const WALKTHROUGH_CHAPTERS: [WalkthroughChapter; 10] = [
     WalkthroughChapter {
         number: 5,
         title: "Offline Dictionary & Study Studio",
-        summary: "Shift+D auto-lookup, 4 styles, semantic colors, 1-5 Mastery Sync & Word Wise.",
+        summary: "Shift+D auto-lookup, 4 styles, semantic colors & 1-5 Mastery Study.",
     },
     WalkthroughChapter {
         number: 6,
@@ -323,8 +323,8 @@ pub(crate) const WALKTHROUGH_STEPS: [WalkthroughStep; 37] = [
     },
     WalkthroughStep {
         chapter_idx: 4,
-        title: "Live PDF Mastery Highlights & Word Wise",
-        body: "On the live PDF canvas, tracked words show soft 1-5 mastery washes and non-overlapping Word Wise ruby glosses above rare terms (toggleable anytime in Settings).",
+        title: "Saved Vocabulary & Daily Study Review",
+        body: "Track word familiarity (1-5) inside the Dictionary and Vocabulary Studio, and launch Daily Review anytime to strengthen recall with FSRS flashcards.",
         shortcut: None,
         region: SpotlightRegion::CenterCanvas,
         try_action: Some(("Open Daily Review", CommandId::DailyReview)),
@@ -448,8 +448,8 @@ pub(crate) const WALKTHROUGH_STEPS: [WalkthroughStep; 37] = [
     },
     WalkthroughStep {
         chapter_idx: 9,
-        title: "Live Color Coding & PDF Highlight Toggles",
-        body: "Turn Color-coded dictionary text, PDF page word highlights, and Word Wise hints on or off immediately, and tune font family, size, and line spacing.",
+        title: "Live Color Coding & Dictionary Typography",
+        body: "Turn Color-coded dictionary text on or off immediately, and tune font family, size, and line spacing.",
         shortcut: Some("Ctrl+,"),
         region: SpotlightRegion::SettingsButton,
         try_action: Some(("Open Settings", CommandId::OpenSettings)),

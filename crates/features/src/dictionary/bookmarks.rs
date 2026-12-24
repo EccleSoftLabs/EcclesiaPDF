@@ -358,7 +358,11 @@ impl DictionaryBookmarkStore {
         for (k, v) in &self.familiarity {
             fam_map.insert(k.clone(), json!(v));
         }
-        let items: Vec<Value> = self.list_recent().into_iter().map(DictionaryBookmark::to_json).collect();
+        let items: Vec<Value> = self
+            .list_recent()
+            .into_iter()
+            .map(DictionaryBookmark::to_json)
+            .collect();
         let doc = json!({
             "app": "EcclesiaPDF",
             "version": BOOKMARK_SCHEMA_VERSION,
@@ -376,9 +380,9 @@ impl DictionaryBookmarkStore {
     /// Returns [`BookmarkError::Json`] or [`BookmarkError::InvalidFormat`] on malformed input.
     pub fn from_json_str(raw: &str) -> Result<Self, BookmarkError> {
         let root: Value = serde_json::from_str(raw)?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| BookmarkError::InvalidFormat("root value must be a JSON object".to_owned()))?;
+        let obj = root.as_object().ok_or_else(|| {
+            BookmarkError::InvalidFormat("root value must be a JSON object".to_owned())
+        })?;
         let version = obj
             .get("version")
             .and_then(Value::as_u64)
@@ -658,7 +662,10 @@ mod tests {
     fn temp_path(name: &str) -> PathBuf {
         let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
-            .join(format!("ecclesia-dict-bookmarks-test-{}-{n}", std::process::id()))
+            .join(format!(
+                "ecclesia-dict-bookmarks-test-{}-{n}",
+                std::process::id()
+            ))
             .join(name)
     }
 
@@ -755,7 +762,10 @@ mod tests {
                 ..DictionaryBookmark::default()
             },
         );
-        assert_eq!(store.explicit_familiarity("\"NAÏVE!\""), Some(MAX_FAMILIARITY));
+        assert_eq!(
+            store.explicit_familiarity("\"NAÏVE!\""),
+            Some(MAX_FAMILIARITY)
+        );
         assert_eq!(store.familiarity("naïve"), MAX_FAMILIARITY);
     }
 }

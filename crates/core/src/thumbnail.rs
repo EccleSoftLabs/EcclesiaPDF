@@ -9,9 +9,7 @@ use std::sync::Arc;
 use ecclesia_mupdf::{Background, Matrix, ReflowStyle};
 
 use crate::document::{Document, SharedMupdf};
-use crate::markdown_pdf::{
-    DEFAULT_MARKDOWN_FONT_SIZE_PT, render_markdown_to_a4_pdf_with_style,
-};
+use crate::markdown_pdf::{DEFAULT_MARKDOWN_FONT_SIZE_PT, render_markdown_to_a4_pdf_with_style};
 use crate::render::{Job, Priority, RenderPool};
 
 /// Maximum leading bytes read from a `.md` / `.markdown` file when generating a Page-0 Home cover.

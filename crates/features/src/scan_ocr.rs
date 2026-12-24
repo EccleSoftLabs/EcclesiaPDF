@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use ecclesia_mupdf::{Background, Document, Matrix, PageRect};
 
-use crate::ocr::{AutoOcrEngine, ExistingTextPolicy, OcrConfig, OcrEngine, OcrPageResult, ocr_pdf_bytes};
+use crate::ocr::{
+    AutoOcrEngine, ExistingTextPolicy, OcrConfig, OcrEngine, OcrPageResult, ocr_pdf_bytes,
+};
 use crate::pdf_obj::build_raster_pdf;
 use crate::pro_edit::{TextStyleOverride, apply_text_block_edit};
 
@@ -112,12 +114,7 @@ pub struct ScanEnhanceReport {
 /// 3x3 median despeckle, shadow normalization, background whitening, adaptive contrast stretch,
 /// and bounding-box edge trimming.
 #[must_use]
-pub fn enhance_scan_rgba(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    opts: &ScanEnhanceOptions,
-) -> EnhancedRaster {
+pub fn enhance_scan_rgba(rgba: &[u8], w: u32, h: u32, opts: &ScanEnhanceOptions) -> EnhancedRaster {
     let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
     if w == 0 || h == 0 || rgba.len() < expected {
         return EnhancedRaster {
@@ -187,8 +184,8 @@ pub fn enhance_scanned_pdf(
     out_path: impl AsRef<Path>,
     opts: &ScanEnhanceOptions,
 ) -> Result<ScanEnhanceReport> {
-    let doc = Document::open(pdf_path.as_ref())
-        .map_err(|e| ScanOcrError::Document(e.to_string()))?;
+    let doc =
+        Document::open(pdf_path.as_ref()).map_err(|e| ScanOcrError::Document(e.to_string()))?;
     let count = doc
         .page_count()
         .map_err(|e| ScanOcrError::Document(e.to_string()))?;
@@ -217,7 +214,8 @@ pub fn enhance_scanned_pdf(
         let enhanced = enhance_scan_rgba(&rgba, pix.width(), pix.height(), opts);
         skews.push(enhanced.detected_skew_deg);
 
-        let mut rgb = Vec::with_capacity((enhanced.width as usize) * (enhanced.height as usize) * 3);
+        let mut rgb =
+            Vec::with_capacity((enhanced.width as usize) * (enhanced.height as usize) * 3);
         for px in enhanced.rgba.as_chunks::<4>().0 {
             rgb.push(px[0]);
             rgb.push(px[1]);
@@ -351,8 +349,8 @@ impl OcrReviewSession {
         mode: OcrMode,
         confidence_threshold: f32,
     ) -> Result<Self> {
-        let doc = Document::open(pdf_path.as_ref())
-            .map_err(|e| ScanOcrError::Document(e.to_string()))?;
+        let doc =
+            Document::open(pdf_path.as_ref()).map_err(|e| ScanOcrError::Document(e.to_string()))?;
         let count = doc
             .page_count()
             .map_err(|e| ScanOcrError::Document(e.to_string()))?;
@@ -515,7 +513,10 @@ impl OcrReviewSession {
             } else {
                 tmp_path.clone()
             };
-            let replacement = suspect.accepted_text.as_deref().unwrap_or(&suspect.raw_word);
+            let replacement = suspect
+                .accepted_text
+                .as_deref()
+                .unwrap_or(&suspect.raw_word);
             let style = TextStyleOverride {
                 box_rect: Some(suspect.bbox),
                 allow_invalidate_signatures: true,
@@ -610,7 +611,8 @@ impl BatchOcrJob {
         language: impl Into<String>,
     ) -> Result<Self> {
         let mut pdfs = Vec::new();
-        for entry in fs::read_dir(input_dir.as_ref()).map_err(|e| ScanOcrError::Io(e.to_string()))?
+        for entry in
+            fs::read_dir(input_dir.as_ref()).map_err(|e| ScanOcrError::Io(e.to_string()))?
         {
             let entry = entry.map_err(|e| ScanOcrError::Io(e.to_string()))?;
             let path = entry.path();
@@ -706,7 +708,9 @@ impl BatchOcrJob {
                 Ok((out_bytes, report)) => {
                     let final_bytes = match self.mode {
                         OcrMode::SearchableImage => out_bytes,
-                        OcrMode::EditableText => build_editable_text_pdf(&report).unwrap_or(out_bytes),
+                        OcrMode::EditableText => {
+                            build_editable_text_pdf(&report).unwrap_or(out_bytes)
+                        }
                     };
                     match fs::write(&item.output_path, final_bytes) {
                         Ok(()) => {
@@ -1085,12 +1089,7 @@ fn auto_crop_rgba(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>, [u32; 4]) 
         let start = (y * wu + x0) * 4;
         out.extend_from_slice(&rgba[start..start + nw * 4]);
     }
-    let margins = [
-        x0 as u32,
-        y0 as u32,
-        (wu - x1) as u32,
-        (hu - y1) as u32,
-    ];
+    let margins = [x0 as u32, y0 as u32, (wu - x1) as u32, (hu - y1) as u32];
     (nw as u32, nh as u32, out, margins)
 }
 
@@ -1132,7 +1131,9 @@ fn estimate_word_confidence(word: &str) -> f32 {
     let has_digit = word.chars().any(|c| c.is_ascii_digit());
     let weird_punct = word
         .chars()
-        .filter(|c| !c.is_alphanumeric() && !matches!(c, '-' | '\'' | '.' | ',' | ':' | ';' | '(' | ')'))
+        .filter(|c| {
+            !c.is_alphanumeric() && !matches!(c, '-' | '\'' | '.' | ',' | ':' | ';' | '(' | ')')
+        })
         .count();
     if has_alpha && has_digit && word.len() >= 3 {
         return 0.55;
@@ -1162,11 +1163,7 @@ fn suggest_ocr_cleanup(raw: &str) -> String {
             out.push(ch);
         }
     }
-    if out.is_empty() {
-        raw.to_owned()
-    } else {
-        out
-    }
+    if out.is_empty() { raw.to_owned() } else { out }
 }
 
 #[cfg(test)]
@@ -1176,10 +1173,7 @@ mod tests {
     use ecclesia_core::notebook::pdf_ops::{PdfBuilder, PdfPageInput};
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "ecclesia_scan_ocr_{}_{name}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("ecclesia_scan_ocr_{}_{name}", std::process::id()))
     }
 
     #[test]
@@ -1239,10 +1233,14 @@ mod tests {
         let enh_pdf = out_dir.join("enhanced.pdf");
         fs::write(&in_pdf, &pdf).expect("write");
 
-        let report = enhance_scanned_pdf(&in_pdf, &enh_pdf, &ScanEnhanceOptions {
-            render_dpi: 72.0,
-            ..Default::default()
-        })
+        let report = enhance_scanned_pdf(
+            &in_pdf,
+            &enh_pdf,
+            &ScanEnhanceOptions {
+                render_dpi: 72.0,
+                ..Default::default()
+            },
+        )
         .expect("enhance pdf");
         assert_eq!(report.pages_processed, 1);
         assert!(report.output_bytes > 100);
@@ -1275,7 +1273,8 @@ mod tests {
             0.0,
             "test",
         );
-        let mut session = OcrReviewSession::from_ocr_pages(&[ocr_page], OcrMode::SearchableImage, 0.85);
+        let mut session =
+            OcrReviewSession::from_ocr_pages(&[ocr_page], OcrMode::SearchableImage, 0.85);
         assert_eq!(session.suspects.len(), 1);
         assert_eq!(session.suspects[0].suggestion, "Hello");
         assert!(session.correct_suspect(0, "Hello"));

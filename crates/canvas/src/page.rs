@@ -7,17 +7,20 @@
 
 pub(crate) mod clicks;
 mod component;
-pub(crate) mod dict_overlay;
 pub mod gestures;
 pub mod host;
+pub mod laser;
 pub(crate) mod near;
+pub mod pen_pointer;
 pub(crate) mod placement;
 pub(crate) mod saved;
 
 pub use crate::canvas::{Cursor, PageCanvas, PenSample, ZoomChange};
 pub use clicks::ClickLimits;
 pub use ecclesia_ink::sample::Tilt;
-pub use host::{Host, Wash};
+pub use host::{Host, LaserCursorStyle, LaserStrokeStyle, Wash};
+pub use laser::{LaserConfig, LaserMode};
+pub use pen_pointer::{PenPointerConfig, PenPointerStyle};
 
 /// The component's name, as the app's `native(...)` element uses it.
 pub const NAME: &str = "ecclesia.page-canvas";

@@ -193,7 +193,7 @@ impl Workspaces {
         self.panes.windows().dock_all(self.panes);
         for pane in self.panes.slots() {
             crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
-            pane.editing.save_now();
+            pane.editing.save_sync();
         }
         self.keeper.save_now();
         windows::remove(self.window);

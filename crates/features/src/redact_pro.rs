@@ -14,8 +14,8 @@ use std::path::Path;
 use ecclesia_core::crypto::{SanitizeAction, SanitizeOptions, sanitize_pdf};
 use ecclesia_core::forms::AcroForm;
 use ecclesia_core::redact::{
-    PatternCase, RedactionBoxStyle, RedactionMark, RedactionOptions, RedactionPattern, ScrubMode,
-    apply_redactions, mark_from_text_layout, verify_redaction,
+    PatternCase, RedactionMark, RedactionOptions, RedactionPattern, apply_redactions,
+    mark_from_text_layout, mark_spans_from_text_layout, verify_redaction,
 };
 use ecclesia_mupdf::{Document, PageRect, TextLayout};
 
@@ -154,8 +154,8 @@ pub fn scan_redaction_candidates(
     pdf_path: impl AsRef<Path>,
     preset: &RedactPreset,
 ) -> Result<Vec<RedactionCandidate>> {
-    let doc = Document::open(pdf_path.as_ref())
-        .map_err(|e| RedactProError::Document(e.to_string()))?;
+    let doc =
+        Document::open(pdf_path.as_ref()).map_err(|e| RedactProError::Document(e.to_string()))?;
     let count = doc
         .page_count()
         .map_err(|e| RedactProError::Document(e.to_string()))?;
@@ -173,27 +173,15 @@ pub fn scan_redaction_candidates(
             .layout();
 
         match preset {
-            RedactPreset::Ssn => collect_core_pattern(
-                page_idx,
-                &layout,
-                &RedactionPattern::Ssn,
-                label,
-                &mut out,
-            ),
-            RedactPreset::Email => collect_core_pattern(
-                page_idx,
-                &layout,
-                &RedactionPattern::Email,
-                label,
-                &mut out,
-            ),
-            RedactPreset::Phone => collect_core_pattern(
-                page_idx,
-                &layout,
-                &RedactionPattern::Phone,
-                label,
-                &mut out,
-            ),
+            RedactPreset::Ssn => {
+                collect_core_pattern(page_idx, &layout, &RedactionPattern::Ssn, label, &mut out)
+            }
+            RedactPreset::Email => {
+                collect_core_pattern(page_idx, &layout, &RedactionPattern::Email, label, &mut out)
+            }
+            RedactPreset::Phone => {
+                collect_core_pattern(page_idx, &layout, &RedactionPattern::Phone, label, &mut out)
+            }
             RedactPreset::CreditCard => collect_core_pattern(
                 page_idx,
                 &layout,
@@ -227,28 +215,28 @@ pub fn scan_redaction_candidates(
 }
 
 /// Permanently redacts all `selected` candidates from `pdf_path`, draws optional styled overlay
-/// text/exemption codes and borders, verifies zero surviving strings, and writes to `out_path`.
+/// text/exemption codes and borders, scrubs metadata, attachments, and hidden layers, verifies
+/// zero surviving strings or patterns, and writes to `out_path`.
 ///
 /// # Errors
 ///
-/// Returns [`RedactProError`] if reading, redacting, styling, verifying, or writing fails.
+/// Returns [`RedactProError`] if no candidates are selected, if reading, redacting, styling,
+/// verifying, or writing fails, or if post-redaction verification detects any surviving hits
+/// (in which case `out_path` is not written).
 pub fn apply_styled_redactions(
     pdf_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
     candidates: &[RedactionCandidate],
     style: &RedactionStyle,
 ) -> Result<StyledRedactionReport> {
-    let bytes = fs::read(pdf_path.as_ref()).map_err(|e| RedactProError::Io(e.to_string()))?;
     let selected: Vec<&RedactionCandidate> = candidates.iter().filter(|c| c.selected).collect();
     if selected.is_empty() {
-        fs::write(out_path.as_ref(), &bytes).map_err(|e| RedactProError::Io(e.to_string()))?;
-        return Ok(StyledRedactionReport {
-            applied_count: 0,
-            pages_modified: 0,
-            verified_clean: true,
-            remaining_hits: 0,
-        });
+        return Err(RedactProError::Redact(
+            "No redaction marks selected; nothing was redacted.".to_owned(),
+        ));
     }
+
+    let bytes = fs::read(pdf_path.as_ref()).map_err(|e| RedactProError::Io(e.to_string()))?;
 
     let marks: Vec<RedactionMark> = selected
         .iter()
@@ -261,20 +249,10 @@ pub fn apply_styled_redactions(
         })
         .collect();
 
-    let opts = RedactionOptions {
-        box_style: RedactionBoxStyle::SolidFill,
-        redact_text: ScrubMode::Scrub,
-        redact_vectors: ScrubMode::Scrub,
-        redact_images: ScrubMode::Scrub,
-        scrub_metadata: ScrubMode::Keep,
-        scrub_attachments: ScrubMode::Keep,
-        scrub_hidden_layers: ScrubMode::Keep,
-        scrub_overlapping_annots: ScrubMode::Scrub,
-        scrub_overlapping_forms: ScrubMode::Scrub,
-    };
+    let opts = RedactionOptions::default();
 
-    let mut redacted_bytes =
-        apply_redactions(&bytes, &marks, &opts).map_err(|e| RedactProError::Redact(e.to_string()))?;
+    let mut redacted_bytes = apply_redactions(&bytes, &marks, &opts)
+        .map_err(|e| RedactProError::Redact(e.to_string()))?;
 
     let overlay_label = build_overlay_label(style);
     let has_border = style.border_rgb.is_some();
@@ -283,30 +261,25 @@ pub fn apply_styled_redactions(
             paint_redaction_overlays(&redacted_bytes, &selected, style, overlay_label.as_deref())?;
     }
 
-    // Independent verification against redacted literal strings (ignoring any string that also
-    // equals the user's own overlay label).
-    let mut verify_pats = Vec::new();
-    let mut seen = BTreeSet::new();
-    for cand in &selected {
-        let trimmed = cand.matched_text.trim();
-        if trimmed.len() >= 3
-            && overlay_label
-                .as_deref()
-                .is_none_or(|lbl| !lbl.eq_ignore_ascii_case(trimmed))
-            && seen.insert(trimmed.to_ascii_lowercase())
-        {
-            verify_pats.push(RedactionPattern::Literal {
-                text: trimmed.to_owned(),
-                case: PatternCase::Sensitive,
-            });
-        }
-    }
+    let verify_pats = build_verification_patterns(candidates, &selected, overlay_label.as_deref());
 
     let verification = verify_redaction(&redacted_bytes, &verify_pats)
         .map_err(|e| RedactProError::Redact(e.to_string()))?;
 
-    fs::write(out_path.as_ref(), &redacted_bytes)
-        .map_err(|e| RedactProError::Io(e.to_string()))?;
+    if !verification.is_clean() {
+        let msg = if verification.targets_checked == 0 {
+            "Redaction verification had zero active targets to verify; refusing to write output."
+                .to_owned()
+        } else {
+            format!(
+                "Redaction verification failed: {} surviving hit(s) remain; refusing to write output.",
+                verification.remaining_hits.len()
+            )
+        };
+        return Err(RedactProError::Redact(msg));
+    }
+
+    fs::write(out_path.as_ref(), &redacted_bytes).map_err(|e| RedactProError::Io(e.to_string()))?;
 
     let pages_modified: BTreeSet<usize> = selected.iter().map(|c| c.page).collect();
     Ok(StyledRedactionReport {
@@ -455,7 +428,9 @@ pub fn inspect_hidden_information(pdf_path: impl AsRef<Path>) -> Result<HiddenIn
         if let Some(catalog) = store.get_dict(store.root_id) {
             report.has_xmp_metadata = catalog.contains_key("Metadata");
             if catalog.contains_key("OpenAction") {
-                report.javascript_actions.push("Catalog /OpenAction".to_owned());
+                report
+                    .javascript_actions
+                    .push("Catalog /OpenAction".to_owned());
             }
             if catalog.contains_key("AA") {
                 report.javascript_actions.push("Catalog /AA".to_owned());
@@ -582,7 +557,11 @@ pub fn sanitize_selected(
                         let subtype = item
                             .as_ref_id()
                             .and_then(|aid| store.get_dict(aid))
-                            .and_then(|d| d.get("Subtype").and_then(PdfVal::as_name).map(str::to_owned));
+                            .and_then(|d| {
+                                d.get("Subtype")
+                                    .and_then(PdfVal::as_name)
+                                    .map(str::to_owned)
+                            });
                         let drop_it = (selection.links && subtype.as_deref() == Some("Link"))
                             || (selection.form_fields && subtype.as_deref() == Some("Widget"));
                         if drop_it {
@@ -633,6 +612,50 @@ pub fn sanitize_selected(
 // Pattern scanning & overlay helpers
 // ---------------------------------------------------------------------------
 
+fn preset_label_to_pattern(label: &str) -> Option<RedactionPattern> {
+    match label {
+        "SSN" => Some(RedactionPattern::Ssn),
+        "Email" => Some(RedactionPattern::Email),
+        "Phone" => Some(RedactionPattern::Phone),
+        "Credit Card" => Some(RedactionPattern::CreditCard),
+        _ => None,
+    }
+}
+
+fn build_verification_patterns(
+    all_candidates: &[RedactionCandidate],
+    selected: &[&RedactionCandidate],
+    overlay_label: Option<&str>,
+) -> Vec<RedactionPattern> {
+    let mut verify_pats = Vec::new();
+    let mut seen_literals = BTreeSet::new();
+    let mut seen_presets = BTreeSet::new();
+
+    for cand in selected {
+        let trimmed = cand.matched_text.trim();
+        if !trimmed.is_empty()
+            && overlay_label.is_none_or(|lbl| !lbl.eq_ignore_ascii_case(trimmed))
+            && seen_literals.insert(trimmed.to_ascii_lowercase())
+        {
+            verify_pats.push(RedactionPattern::Literal {
+                text: trimmed.to_owned(),
+                case: PatternCase::Insensitive,
+            });
+        }
+
+        if let Some(pat) = preset_label_to_pattern(&cand.preset_label) {
+            let has_unselected_same_preset = all_candidates
+                .iter()
+                .any(|other| !other.selected && other.preset_label == cand.preset_label);
+            if !has_unselected_same_preset && seen_presets.insert(cand.preset_label.as_str()) {
+                verify_pats.push(pat);
+            }
+        }
+    }
+
+    verify_pats
+}
+
 fn collect_core_pattern(
     page: usize,
     layout: &TextLayout,
@@ -659,36 +682,15 @@ fn collect_span_finder(
     label: &str,
     out: &mut Vec<RedactionCandidate>,
 ) {
-    for (line_idx, line) in layout.lines.iter().enumerate() {
-        let chars = layout.chars.get(line.chars.clone()).unwrap_or(&[]);
-        if chars.is_empty() {
-            continue;
-        }
-        let line_text: String = chars.iter().map(|c| c.c).collect();
-        for (b_start, b_end) in finder(&line_text) {
-            let c_start = line_text[..b_start].chars().count();
-            let c_end = line_text[..b_end].chars().count();
-            let slice = chars.get(c_start..c_end).unwrap_or(&[]);
-            if slice.is_empty() {
-                continue;
-            }
-            let mut rect = slice[0].quad.bounds();
-            for ch in &slice[1..] {
-                let b = ch.quad.bounds();
-                rect.x0 = rect.x0.min(b.x0);
-                rect.y0 = rect.y0.min(b.y0);
-                rect.x1 = rect.x1.max(b.x1);
-                rect.y1 = rect.y1.max(b.y1);
-            }
-            out.push(RedactionCandidate {
-                id: format!("cand-p{page}-l{line_idx}-c{c_start}"),
-                page,
-                rect,
-                matched_text: line_text[b_start..b_end].to_owned(),
-                preset_label: label.to_owned(),
-                selected: true,
-            });
-        }
+    for mark in mark_spans_from_text_layout(page, layout, finder) {
+        out.push(RedactionCandidate {
+            id: format!("cand-{}-{}", out.len(), mark.id),
+            page: mark.page,
+            rect: mark.rect,
+            matched_text: mark.expected_removed_text.unwrap_or_default(),
+            preset_label: label.to_owned(),
+            selected: true,
+        });
     }
 }
 
@@ -701,9 +703,7 @@ fn find_date_spans(text: &str) -> Vec<(usize, usize)> {
         // Numeric dates: YYYY-MM-DD, YYYY/MM/DD, MM/DD/YYYY, DD-MM-YYYY
         if bytes[i].is_ascii_digit() {
             let start = i;
-            while i < len
-                && (bytes[i].is_ascii_digit() || bytes[i] == b'-' || bytes[i] == b'/')
-            {
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'-' || bytes[i] == b'/') {
                 i += 1;
             }
             let cand = &text[start..i];
@@ -726,7 +726,10 @@ fn is_numeric_date(s: &str) -> bool {
         return false;
     };
     let parts: Vec<&str> = s.split(sep).collect();
-    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     {
         return false;
     }
@@ -774,8 +777,16 @@ fn find_ipv4_spans(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn build_overlay_label(style: &RedactionStyle) -> Option<String> {
-    let t = style.overlay_text.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let c = style.overlay_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let t = style
+        .overlay_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let c = style
+        .overlay_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match (t, c) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (Some(a), None) => Some(a.to_owned()),
@@ -854,10 +865,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "ecclesia_redact_pro_{}_{name}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("ecclesia_redact_pro_{}_{name}", std::process::id()))
     }
 
     #[test]
@@ -923,5 +931,145 @@ mod tests {
         let _ = fs::remove_file(&in_path);
         let _ = fs::remove_file(&red_path);
         let _ = fs::remove_file(&san_path);
+    }
+
+    #[test]
+    fn apply_styled_redactions_rejects_zero_selected_without_writing_output() {
+        let mut builder = PdfBuilder::new();
+        builder.enable_standard_fonts();
+        builder.add_page(PdfPageInput {
+            width: 500.0,
+            height: 400.0,
+            content: "BT /F1 12 Tf 40 340 Td (SSN: 123-45-6789) Tj ET\n".into(),
+            crop_box: None,
+        });
+        let pdf = builder.build().expect("pdf");
+        let in_path = temp_path("zero_sel_in.pdf");
+        let out_path = temp_path("zero_sel_out.pdf");
+        fs::write(&in_path, &pdf).expect("write input");
+        let _ = fs::remove_file(&out_path);
+
+        let err_empty =
+            apply_styled_redactions(&in_path, &out_path, &[], &RedactionStyle::default())
+                .expect_err("empty candidate list must fail");
+        assert!(matches!(err_empty, RedactProError::Redact(_)));
+        assert!(
+            !out_path.exists(),
+            "output file must not be written when zero candidates are passed"
+        );
+
+        let mut unselected =
+            scan_redaction_candidates(&in_path, &RedactPreset::Ssn).expect("scan ssn");
+        assert_eq!(unselected.len(), 1);
+        unselected[0].selected = false;
+
+        let err_unsel =
+            apply_styled_redactions(&in_path, &out_path, &unselected, &RedactionStyle::default())
+                .expect_err("all-unselected candidates must fail");
+        assert!(matches!(err_unsel, RedactProError::Redact(_)));
+        assert!(
+            !out_path.exists(),
+            "output file must not be written when zero candidates are selected"
+        );
+
+        let _ = fs::remove_file(&in_path);
+        let _ = fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn apply_styled_redactions_scrubs_metadata_checks_short_targets_and_fails_closed() {
+        let mut builder = PdfBuilder::new();
+        builder.enable_standard_fonts();
+        builder.add_page(PdfPageInput {
+            width: 500.0,
+            height: 400.0,
+            content: "\
+                BT /F1 12 Tf 40 340 Td (SSN: 123-45-6789 Code: 42) Tj ET\n\
+                BT /F1 12 Tf 40 280 Td (Public Summary) Tj ET\n"
+                .into(),
+            crop_box: None,
+        });
+        let base_pdf = builder.build().expect("pdf");
+        let mut store = PdfStore::parse(&base_pdf).expect("parse");
+        let info_id = store.alloc_id();
+        let mut info_dict = BTreeMap::new();
+        info_dict.insert(
+            "Author".to_owned(),
+            PdfVal::Str(b"Confidential Author".to_vec()),
+        );
+        info_dict.insert(
+            "Subject".to_owned(),
+            PdfVal::Str(b"Record 123-45-6789".to_vec()),
+        );
+        store.set(info_id, PdfVal::Dict(info_dict));
+        store.info_id = Some(info_id);
+        let pdf_with_meta = store.save_clean();
+
+        let in_path = temp_path("hardened_in.pdf");
+        let ok_out = temp_path("hardened_ok.pdf");
+        let fail_out = temp_path("hardened_fail.pdf");
+        fs::write(&in_path, &pdf_with_meta).expect("write input");
+        let _ = fs::remove_file(&ok_out);
+        let _ = fs::remove_file(&fail_out);
+
+        // Confirm metadata exists prior to redaction.
+        let pre_hidden = inspect_hidden_information(&in_path).expect("pre inspect");
+        assert!(
+            !pre_hidden.metadata_keys.is_empty(),
+            "test fixture must contain /Info metadata"
+        );
+
+        // 1. Valid redaction of SSN + short 2-char target ("42") scrubs metadata and verifies clean.
+        let mut candidates =
+            scan_redaction_candidates(&in_path, &RedactPreset::Ssn).expect("scan ssn");
+        candidates.extend(
+            scan_redaction_candidates(&in_path, &RedactPreset::CustomWordList(vec!["42".into()]))
+                .expect("scan short literal"),
+        );
+        assert_eq!(candidates.len(), 2);
+
+        let report =
+            apply_styled_redactions(&in_path, &ok_out, &candidates, &RedactionStyle::default())
+                .expect("valid redaction must succeed");
+        assert_eq!(report.applied_count, 2);
+        assert!(report.verified_clean);
+        assert_eq!(report.remaining_hits, 0);
+        assert!(ok_out.exists());
+
+        let post_hidden = inspect_hidden_information(&ok_out).expect("post inspect");
+        assert!(
+            post_hidden.metadata_keys.is_empty(),
+            "metadata must be scrubbed: {:?}",
+            post_hidden.metadata_keys
+        );
+
+        // 2. Missed target (including a 2-char target) must fail closed without writing `fail_out`.
+        let missed = vec![RedactionCandidate {
+            id: "cand-missed".to_owned(),
+            page: 0,
+            rect: PageRect {
+                x0: 450.0,
+                y0: 380.0,
+                x1: 480.0,
+                y1: 390.0,
+            },
+            matched_text: "42".to_owned(),
+            preset_label: "Custom Word".to_owned(),
+            selected: true,
+        }];
+        let err = apply_styled_redactions(&in_path, &fail_out, &missed, &RedactionStyle::default())
+            .expect_err("surviving 2-char target must fail verification");
+        assert!(
+            matches!(err, RedactProError::Redact(ref msg) if msg.contains("surviving")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !fail_out.exists(),
+            "output file must not be written when verification fails"
+        );
+
+        let _ = fs::remove_file(&in_path);
+        let _ = fs::remove_file(&ok_out);
+        let _ = fs::remove_file(&fail_out);
     }
 }

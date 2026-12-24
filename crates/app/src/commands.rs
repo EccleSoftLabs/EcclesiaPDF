@@ -3601,12 +3601,21 @@ pub(crate) fn find(name: &str) -> Option<CommandId> {
     COMMANDS.iter().find(|c| c.name == name).map(|c| c.id)
 }
 
-/// The command palette's items: every command available now, in table order.
-pub(crate) fn palette_items(has_document: bool) -> Vec<CommandItem> {
-    let keymap = keymap::current();
+/// Commands offered in the command palette for `has_document`, in table order.
+///
+/// [`CommandId::OpenPalette`] is excluded because the palette is already open when
+/// these rows are presented.
+fn palette_commands(has_document: bool) -> impl Iterator<Item = &'static Command> {
     COMMANDS
         .iter()
-        .filter(|c| c.id.is_available(has_document))
+        .filter(move |c| c.id != CommandId::OpenPalette && c.id.is_available(has_document))
+}
+
+/// The command palette's items: every command available now, in table order.
+#[must_use]
+pub(crate) fn palette_items(has_document: bool) -> Vec<CommandItem> {
+    let keymap = keymap::current();
+    palette_commands(has_document)
         .map(|c| c.palette_item(&keymap))
         .collect()
 }
@@ -3898,6 +3907,27 @@ mod tests {
         assert!(CommandId::Mode(Mode::Markdown).is_available(false));
         assert!(!CommandId::Markdown(MarkdownCommand::Save).is_available(false));
         assert!(CommandId::Markdown(MarkdownCommand::Save).is_available(true));
+    }
+
+    #[test]
+    fn palette_excludes_open_palette() {
+        for has_document in [false, true] {
+            let items: Vec<&Command> = palette_commands(has_document).collect();
+            assert!(
+                !items.is_empty(),
+                "palette must still list available commands (has_document={has_document})"
+            );
+            assert!(
+                items.iter().all(|c| c.id != CommandId::OpenPalette),
+                "CommandId::OpenPalette must not appear in palette items (has_document={has_document})"
+            );
+            assert_ne!(
+                items[0].id,
+                CommandId::OpenPalette,
+                "first palette item must not be OpenPalette (has_document={has_document})"
+            );
+        }
+        assert_eq!(find("palette.open"), Some(CommandId::OpenPalette));
     }
 
     #[test]

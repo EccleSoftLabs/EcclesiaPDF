@@ -1,13 +1,13 @@
-//! The first-run guide and tips (plan U.9), the view: three short steps in a dialog the first time the app starts,
-//! and a one-line tip below the pages the first time each tip's moment comes. The model (the steps, when the guide
-//! opens, the tips seen) is `ecclesia_features::onboarding`.
+//! The first-run guide and tips (plan U.9), the view: three short steps in a dialog the first time the app starts.
+//! The model (the steps and when the guide opens) is `ecclesia_features::onboarding`.
 //!
-//! Only the desktop binary offers them ([`offer`]): tests start the app with neither, so no dialog lies over what they
-//! drive. The guide never opens over files the launch opens, and closes when a later launch brings files.
+//! Only the desktop binary offers the guide ([`offer`]): tests start the app without it, so no dialog lies over what
+//! they drive. The guide never opens over files the launch opens, and closes when a later launch brings files.
+//! Reading-view tip banners are suppressed so active documents stay unobstructed while Home page tips remain clean.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ecclesia_features::onboarding::{Guide, STEPS, SeenTips, Step, Tip, opens_at_start};
+use ecclesia_features::onboarding::{Guide, STEPS, Step, Tip, opens_at_start};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
@@ -19,8 +19,6 @@ use crate::settings::Live;
 
 /// `guide_seen` in `settings.toml`: the guide was finished or skipped, so it doesn't open by itself again.
 pub(crate) const GUIDE_SEEN: &str = "guide_seen";
-/// `tips_seen`: the tips shown already, by id, separated by commas.
-pub(crate) const TIPS_SEEN: &str = "tips_seen";
 /// `show_tips`: whether tips show at all (default on).
 pub(crate) const SHOW_TIPS: &str = "show_tips";
 
@@ -112,7 +110,9 @@ impl Onboarding {
         let Some(cur) = untracked(|| self.walkthrough_step.get()) else {
             return;
         };
-        let last = crate::walkthrough::WALKTHROUGH_STEPS.len().saturating_sub(1);
+        let last = crate::walkthrough::WALKTHROUGH_STEPS
+            .len()
+            .saturating_sub(1);
         if cur >= last {
             self.close_walkthrough(true);
         } else {
@@ -137,7 +137,11 @@ impl Onboarding {
 
     /// Jumps directly to global step `step_idx` inside the interactive walkthrough.
     pub(crate) fn jump_walkthrough_step(self, step_idx: usize) {
-        let clamped = step_idx.min(crate::walkthrough::WALKTHROUGH_STEPS.len().saturating_sub(1));
+        let clamped = step_idx.min(
+            crate::walkthrough::WALKTHROUGH_STEPS
+                .len()
+                .saturating_sub(1),
+        );
         self.walkthrough_step.set(Some(clamped));
     }
 
@@ -170,24 +174,13 @@ impl Onboarding {
         self.live.change(|s| s.set_flag(GUIDE_SEEN, Some(true)));
     }
 
-    /// `tip`'s moment has come: it shows, unless tips are off, it was seen, or the guide or another tip is showing.
-    /// Shown is seen: it doesn't come back in a later run.
-    pub(crate) fn moment(self, tip: Tip) {
+    /// Reading-view tip moments are suppressed so the bottom tip strip never intrudes over an
+    /// active document; tips remain on the Home page footer instead.
+    pub(crate) fn moment(self, _tip: Tip) {
         untracked(|| {
-            if !offered() || self.is_open() || self.tip.with(Option::is_some) {
-                return;
+            if self.tip.with(Option::is_some) {
+                self.tip.set(None);
             }
-            let mut seen = self
-                .live
-                .read(|s| SeenTips::parse(s.text(TIPS_SEEN).unwrap_or_default()));
-            let on = self.live.read(|s| s.flag(SHOW_TIPS).unwrap_or(true));
-            if !seen.shows(tip, on) {
-                return;
-            }
-            seen.insert(tip);
-            self.live
-                .change(|s| s.set_text(TIPS_SEEN, Some(&seen.to_text())));
-            self.tip.set(Some(tip));
         });
     }
 
@@ -308,18 +301,17 @@ fn guide_card(
                 .line_height(px(20.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(
-            view().pt_1().flex_row().child(dialog_button(
-                t!("guide.interactive_walkthrough"),
-                Tone::Quiet,
-                move || state.open_walkthrough(),
-            )),
-        )
+        .child(view().pt_1().flex_row().child(dialog_button(
+            t!("guide.interactive_walkthrough"),
+            Tone::Quiet,
+            move || state.open_walkthrough(),
+        )))
         .child(actions);
     list_dialog(t!("guide.title"), skip, card(content).w(px(460.0)))
 }
 
-/// The tip strip below the pages, while a tip shows.
+/// The tip strip below the pages; remains hidden unless explicitly requested so it never
+/// intrudes over active reading documents.
 pub(crate) fn tip_strip(state: Onboarding) -> impl IntoElement {
     when(
         move || state.tip.with(Option::is_some),

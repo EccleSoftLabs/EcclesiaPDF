@@ -1,0 +1,107 @@
+# Reusable workspace build, lint, test, and desktop archive job called by platform workflows.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: Job name shown in the checks list
+        type: string
+        required: true
+      runner:
+        description: GitHub-hosted runner image
+        type: string
+        required: true
+      target:
+        description: Rust target triple
+        type: string
+        required: true
+      test:
+        description: Run workspace tests on runners that can execute the target
+        type: boolean
+        default: false
+      clippy:
+        description: Run clippy with warnings as errors
+        type: boolean
+        default: false
+      package:
+        description: Build the release binary and upload a tar.gz artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Line tables keep full file:line backtraces while fitting linking inside CI runner RAM.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  build:
+    name: ${{ inputs.name }}
+    runs-on: ${{ inputs.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust toolchain (rust-toolchain.toml) and target
+        run: |
+          rustup toolchain install
+          rustup target add ${{ inputs.target }}
+
+      - name: NASM (libjpeg-turbo SIMD)
+        if: startsWith(inputs.target, 'x86_64') || startsWith(inputs.target, 'i686')
+        uses: ilammy/setup-nasm@v1
+
+      - name: Linux system libraries
+        if: contains(inputs.target, 'linux-gnu')
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libssl-dev libgtk-4-dev
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev lld
+
+      - name: cargo-ndk
+        if: contains(inputs.target, 'android')
+        run: cargo install cargo-ndk --locked
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.target }}
+
+      - name: Clippy
+        if: inputs.clippy
+        run: cargo clippy --workspace --all-targets --locked --target ${{ inputs.target }} -- -D warnings
+
+      - name: Build
+        run: |
+          if [[ "${{ inputs.target }}" == *android* ]]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+            cargo ndk --target ${{ inputs.target }} --platform 28 build --workspace --all-targets --locked
+          else
+            cargo build --workspace --all-targets --locked --target ${{ inputs.target }}
+          fi
+
+      - name: Test
+        if: inputs.test
+        run: cargo test --workspace --locked --no-fail-fast --target ${{ inputs.target }}
+
+      - name: Package
+        if: inputs.package
+        run: |
+          cargo build --release --locked -p ecclesia-app --target ${{ inputs.target }}
+          version=$(cargo pkgid -p ecclesia-app | sed 's/.*[#@]//')
+          name="EcclesiaPDF-v$(date +%y-%m-%d).0-v$version-${{ inputs.name }}"
+          mkdir -p "dist/$name"
+          cp target/${{ inputs.target }}/release/ecclesiapdf "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          echo "ARTIFACT=$name" >> "$GITHUB_ENV"
+
+      - name: Upload
+        if: inputs.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: dist/${{ env.ARTIFACT }}.tar.gz
+          retention-days: 14

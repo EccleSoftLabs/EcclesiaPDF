@@ -8,12 +8,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -48,6 +46,23 @@ impl ControlCapability {
             Self::RunTool,
             Self::InspectState,
             Self::Screenshot,
+        ])
+    }
+
+    /// Read-only capabilities permitting inspection and screenshots without state mutation.
+    #[must_use]
+    pub fn read_only() -> BTreeSet<Self> {
+        BTreeSet::from([Self::InspectState, Self::Screenshot])
+    }
+
+    /// Mutating capabilities permitting document opening, navigation, actions, and tools.
+    #[must_use]
+    pub fn mutating() -> BTreeSet<Self> {
+        BTreeSet::from([
+            Self::OpenDocument,
+            Self::Navigate,
+            Self::ExecuteAction,
+            Self::RunTool,
         ])
     }
 
@@ -167,22 +182,31 @@ impl fmt::Debug for ControlToken {
 }
 
 impl ControlToken {
-    /// Generates a fresh 128-bit random token granting `capabilities`.
+    /// Generates a fresh 256-bit OS CSPRNG token (64 lowercase hex characters) granting `capabilities`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the operating system cryptographic RNG fails.
+    pub fn try_generate(capabilities: BTreeSet<ControlCapability>) -> io::Result<Self> {
+        let mut raw = [0u8; 32];
+        os_random_bytes(&mut raw)?;
+        Ok(Self {
+            secret: encode_hex(&raw),
+            capabilities,
+        })
+    }
+
+    /// Generates a fresh 256-bit OS CSPRNG token (64 lowercase hex characters) granting `capabilities`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cryptographic RNG fails. Prefer [`Self::try_generate`]
+    /// when a fallible result is needed.
     #[must_use]
     pub fn generate(capabilities: BTreeSet<ControlCapability>) -> Self {
-        let mut h1 = std::collections::hash_map::RandomState::new().build_hasher();
-        let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        h1.write_u128(nanos);
-        h1.write_u32(std::process::id());
-        h2.write_u64(h1.finish());
-        h2.write_usize((&capabilities as *const BTreeSet<ControlCapability>) as usize);
-        let secret = format!("{:016x}{:016x}", h1.finish(), h2.finish());
-        Self {
-            secret,
-            capabilities,
+        match Self::try_generate(capabilities) {
+            Ok(token) => token,
+            Err(err) => panic!("failed to generate OS CSPRNG control token: {err}"),
         }
     }
 
@@ -285,6 +309,68 @@ impl ControlToken {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing token"))?
             .to_owned();
         Ok((endpoint, token))
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn os_random_bytes(dest: &mut [u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+
+        let len = u32::try_from(dest.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "random buffer too large"))?;
+        // SAFETY: `dest` is uniquely borrowed and valid for `len` writable bytes; passing a null
+        // algorithm handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` selects the OS CSPRNG without
+        // opening an algorithm provider handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                dest.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    {
+        let mut file = fs::File::open("/dev/urandom")?;
+        file.read_exact(dest)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dest;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "OS CSPRNG unavailable on this target",
+        ))
     }
 }
 
@@ -411,6 +497,18 @@ impl ControlCommand {
             Self::InspectState => Some(ControlCapability::InspectState),
             Self::Screenshot { .. } => Some(ControlCapability::Screenshot),
         }
+    }
+
+    /// Whether executing this command mutates application or document state.
+    #[must_use]
+    pub const fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenDocument { .. }
+                | Self::JumpToPage { .. }
+                | Self::RunAction { .. }
+                | Self::RunTool { .. }
+        )
     }
 
     /// Serializes this command to its wire JSON representation.
@@ -1302,6 +1400,131 @@ mod tests {
             assert_eq!(state_res.result["active_document"], "book.pdf");
 
             handle.join().expect("server thread finished");
+        }
+    }
+
+    #[test]
+    fn generated_tokens_are_unique_64_hex_chars() {
+        let first = ControlToken::generate(ControlCapability::all());
+        let second = ControlToken::try_generate(ControlCapability::read_only())
+            .expect("OS CSPRNG token generation should succeed");
+
+        assert_ne!(
+            first.as_str(),
+            second.as_str(),
+            "two CSPRNG tokens must differ"
+        );
+        for token in [first.as_str(), second.as_str()] {
+            assert_eq!(token.len(), 64, "256-bit token must be 64 hex chars");
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "token must be lowercase hex: {token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_capabilities_partition_and_reject_mutating_commands() {
+        let read_only = ControlCapability::read_only();
+        let mutating = ControlCapability::mutating();
+        assert_eq!(
+            read_only,
+            BTreeSet::from([
+                ControlCapability::InspectState,
+                ControlCapability::Screenshot,
+            ])
+        );
+        assert_eq!(
+            mutating,
+            BTreeSet::from([
+                ControlCapability::OpenDocument,
+                ControlCapability::Navigate,
+                ControlCapability::ExecuteAction,
+                ControlCapability::RunTool,
+            ])
+        );
+        assert!(read_only.is_disjoint(&mutating));
+        let union: BTreeSet<ControlCapability> = read_only.union(&mutating).copied().collect();
+        assert_eq!(union, ControlCapability::all());
+
+        assert!(!ControlCommand::Ping.is_mutating());
+        assert!(!ControlCommand::InspectState.is_mutating());
+        assert!(
+            !ControlCommand::Screenshot {
+                output: None,
+                page: None,
+                dpi: None,
+            }
+            .is_mutating()
+        );
+        assert!(
+            ControlCommand::OpenDocument {
+                path: "doc.pdf".into(),
+            }
+            .is_mutating()
+        );
+        assert!(ControlCommand::JumpToPage { page: 0 }.is_mutating());
+        assert!(
+            ControlCommand::RunAction {
+                action: "view.zoom_in".into(),
+                args: Value::Null,
+            }
+            .is_mutating()
+        );
+        assert!(
+            ControlCommand::RunTool {
+                name: "doc.info".into(),
+                arguments: json!({}),
+            }
+            .is_mutating()
+        );
+
+        let token = ControlToken::generate(ControlCapability::read_only());
+        let transport =
+            MockControlTransport::new(vec![token.clone()], MockAppControlHost::default());
+        let mut client = ControlClient::new(transport, token.as_str());
+
+        assert!(client.send(ControlCommand::Ping).expect("ping").ok);
+        assert!(
+            client
+                .send(ControlCommand::InspectState)
+                .expect("inspect")
+                .ok
+        );
+        assert!(
+            client
+                .send(ControlCommand::Screenshot {
+                    output: None,
+                    page: Some(0),
+                    dpi: Some(150),
+                })
+                .expect("screenshot")
+                .ok
+        );
+
+        for cmd in [
+            ControlCommand::OpenDocument {
+                path: "doc.pdf".into(),
+            },
+            ControlCommand::JumpToPage { page: 1 },
+            ControlCommand::RunAction {
+                action: "view.zoom_in".into(),
+                args: Value::Null,
+            },
+            ControlCommand::RunTool {
+                name: "doc.info".into(),
+                arguments: json!({}),
+            },
+        ] {
+            let resp = client.send(cmd.clone()).expect("mutating exchange");
+            assert!(!resp.ok, "{cmd:?} must be rejected under read_only()");
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(ControlErrorCode::Forbidden),
+                "{cmd:?} must fail with Forbidden"
+            );
         }
     }
 }

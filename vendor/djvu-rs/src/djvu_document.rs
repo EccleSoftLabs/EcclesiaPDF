@@ -684,8 +684,7 @@ impl DjVuDocument {
                                 resolved_djbz
                             });
 
-                        let page =
-                            parse_page_from_chunks(&sub_form.chunks, page_idx, shared_djbz)?;
+                        let page = parse_page_from_chunks(&sub_form.chunks, page_idx, shared_djbz)?;
                         pages.push(page);
                         page_idx += 1;
                     }

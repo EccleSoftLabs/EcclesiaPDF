@@ -11,7 +11,7 @@ use nsh_testing::Headless;
 
 fn open_sample_doc() -> Headless {
     let mut config = EngineConfig::new(ecclesia_app::root());
-    config.viewport = size(px(1400.0), px(860.0));
+    config.viewport = size(px(2800.0), px(900.0));
     let mut app = Headless::start(config).expect("app starts");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
     app.on_pick_paths(vec![file]).expect("open dialog answers");

@@ -455,7 +455,14 @@ pub(crate) fn goto_dialog(
                     Feedback::Missing(_) => theme().destructive,
                     Feedback::Hint(_) | Feedback::Target(_) => theme().muted_foreground,
                 });
-            let body = card(view().flex_1().size_full().flex_col().child(field).child(message));
+            let body = card(
+                view()
+                    .flex_1()
+                    .size_full()
+                    .flex_col()
+                    .child(field)
+                    .child(message),
+            );
             if use_native_dialog_window() {
                 body.flex_1().size_full()
             } else {

@@ -540,6 +540,8 @@ fn show_cursor(cursor: Cursor) {
         Cursor::ResizeEw => NSCursor::resizeLeftRightCursor(),
         Cursor::ResizeNs => NSCursor::resizeUpDownCursor(),
         Cursor::ResizeNwse | Cursor::ResizeNesw => NSCursor::crosshairCursor(),
+        // Keep the OS crosshair until `MacHost` overrides the pen-pointer vector primitives.
+        Cursor::Hidden => NSCursor::crosshairCursor(),
     };
     cursor.set();
 }

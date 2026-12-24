@@ -325,11 +325,14 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
         } else {
             AccessibilityCheckStatus::Fail
         },
-        details: document_title
-            .as_ref()
-            .map_or_else(|| "Missing /Info /Title metadata".to_owned(), |t| format!("Title: \"{t}\"")),
+        details: document_title.as_ref().map_or_else(
+            || "Missing /Info /Title metadata".to_owned(),
+            |t| format!("Title: \"{t}\""),
+        ),
         page: None,
-        remediation_hint: "Set a descriptive document title in Accessibility Fixes or Document Properties.".to_owned(),
+        remediation_hint:
+            "Set a descriptive document title in Accessibility Fixes or Document Properties."
+                .to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -340,11 +343,13 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
         } else {
             AccessibilityCheckStatus::Fail
         },
-        details: document_lang
-            .as_ref()
-            .map_or_else(|| "Catalog /Lang entry not set".to_owned(), |l| format!("Language: {l}")),
+        details: document_lang.as_ref().map_or_else(
+            || "Catalog /Lang entry not set".to_owned(),
+            |l| format!("Language: {l}"),
+        ),
         page: None,
-        remediation_hint: "Specify a BCP-47 language tag such as en-US or ar on the PDF catalog.".to_owned(),
+        remediation_hint: "Specify a BCP-47 language tag such as en-US or ar on the PDF catalog."
+            .to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -361,7 +366,8 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
             "Document is not marked as a Tagged PDF".to_owned()
         },
         page: None,
-        remediation_hint: "Run Autotag to write /MarkInfo << /Marked true >> and logical tags.".to_owned(),
+        remediation_hint: "Run Autotag to write /MarkInfo << /Marked true >> and logical tags."
+            .to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -378,7 +384,8 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
             "No /StructTreeRoot found in document catalog".to_owned()
         },
         page: None,
-        remediation_hint: "Run Autotag to synthesize Document, Heading, Paragraph, and Figure tags.".to_owned(),
+        remediation_hint:
+            "Run Autotag to synthesize Document, Heading, Paragraph, and Figure tags.".to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -397,7 +404,9 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
             format!("{figures_with_alt} of {total_figures} figure(s) have /Alt text")
         },
         page: None,
-        remediation_hint: "Use the Alt-Text Wizard to add descriptive alternative text to every figure.".to_owned(),
+        remediation_hint:
+            "Use the Alt-Text Wizard to add descriptive alternative text to every figure."
+                .to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -433,7 +442,8 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
             "PDF security flags block accessibility extraction".to_owned()
         },
         page: None,
-        remediation_hint: "Enable accessibility extraction permission in Protect PDF settings.".to_owned(),
+        remediation_hint: "Enable accessibility extraction permission in Protect PDF settings."
+            .to_owned(),
     });
 
     issues.push(AccessibilityIssue {
@@ -476,7 +486,8 @@ pub fn run_accessibility_check(pdf_path: impl AsRef<Path>) -> Result<Accessibili
         status: contrast_status,
         details: contrast_details,
         page: Some(0),
-        remediation_hint: "Ensure body text meets at least 4.5:1 contrast against its background.".to_owned(),
+        remediation_hint: "Ensure body text meets at least 4.5:1 contrast against its background."
+            .to_owned(),
     });
 
     Ok(AccessibilityReport {
@@ -1021,8 +1032,8 @@ mod tests {
 
     #[test]
     fn audits_corpus_zlib_manual_without_panicking() {
-        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/corpus/zlib-manual.pdf");
+        let corpus =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
         if corpus.exists() {
             let report = run_accessibility_check(&corpus).expect("audit zlib manual");
             assert!(report.page_count >= 1);

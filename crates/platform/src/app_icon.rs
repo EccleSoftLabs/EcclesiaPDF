@@ -469,12 +469,7 @@ mod tests {
                 -78i32,
             ),
             (AppIconStyle::TileG1, "g1", 79u16, -79i32),
-            (
-                AppIconStyle::TileG1Inscribed,
-                "g1_inscribed",
-                80u16,
-                -80i32,
-            ),
+            (AppIconStyle::TileG1Inscribed, "g1_inscribed", 80u16, -80i32),
         ];
         assert_eq!(AppIconStyle::ALL.len(), expected.len());
         for (style, id, res_id, shortcut_idx) in expected {
@@ -491,7 +486,10 @@ mod tests {
 
     #[test]
     fn accepts_hyphenated_aliases() {
-        assert_eq!(AppIconStyle::from_id("app-t1"), Some(AppIconStyle::ClassicT1));
+        assert_eq!(
+            AppIconStyle::from_id("app-t1"),
+            Some(AppIconStyle::ClassicT1)
+        );
         assert_eq!(
             AppIconStyle::from_id("classic_stack"),
             Some(AppIconStyle::ClassicT1)

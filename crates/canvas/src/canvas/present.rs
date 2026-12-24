@@ -1,6 +1,7 @@
 //! Presentation mode overlays, live tools, whiteboard, curtain, blank screen, and CAD blueprint
 //! colors on the canvas:
 //! - `presentTool`: `"laser" | "spotlight" | "magnifier" | "fadingInk"`
+//! - `laserConfig`: `{ mode, color, widthPx, disappearAfterSecs }`
 //! - `presentBlank`: `"black" | "white"`
 //! - `presentCurtain`: `"top:<f>" | "bottom:<f>" | "left:<f>" | "right:<f>"`
 //! - `presentWhiteboard`: `"white" | "grid" | "ruled" | "dotted" | "blackboard"`
@@ -8,26 +9,27 @@
 //! - Commands: `"clearSlideInk"`, `"clearWhiteboard"`
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::fmt;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use ecclesia_core::darkmode::{PageColors, Pictures};
+use ecclesia_core::transform::Rotation;
 use ecclesia_ink::pens::Blend;
 use ecclesia_mupdf::PagePoint;
 
-use super::{PageCanvas, segment_quads};
+use super::{PageCanvas, Waker, segment_quads, union_opt_rects};
 use crate::Rect;
-use crate::page::host::{Host, InkPixel};
+use crate::page::host::{Host, InkPixel, LaserCursorStyle, LaserStrokeStyle};
+use crate::page::laser::{
+    LASER_STROKE_ALPHA, LASER_TRAIL_MAX_POINTS, LaserConfig, LaserMode, hollow_rim_px,
+    laser_cursor_bounds, laser_cursor_radii, laser_stroke_bounds,
+};
 use crate::page::placement::Placement;
 use crate::tiles::{self, TileKey};
 
-/// How long laser trail samples stay visible before pruning.
-const LASER_TRAIL_TTL: Duration = Duration::from_millis(600);
-/// Laser dot core radius (at 96 dpi).
-const LASER_CORE_RADIUS: f32 = 5.5;
-/// Laser outer glow halo radius (at 96 dpi).
-const LASER_HALO_RADIUS: f32 = 14.0;
-/// Laser primary red colour.
-const LASER_COLOR: u32 = 0xff1e1e;
+/// Minimum distance in device pixels between consecutive recorded laser polyline points.
+const LASER_MIN_POINT_STEP_PX: f32 = 1.0;
 /// Spotlight circular cutout radius (at 96 dpi).
 const SPOTLIGHT_RADIUS: f32 = 115.0;
 /// Spotlight surround dimming opacity.
@@ -222,6 +224,155 @@ struct WhiteboardStroke {
     width: f32,
 }
 
+/// Shared state for the zero-idle-spin laser stroke disappearance timer.
+struct LaserTimerInner {
+    deadline: Option<Instant>,
+    shutdown: bool,
+    running: bool,
+}
+
+/// Lightweight on-demand wake timer that sleeps in the OS until the earliest finished laser
+/// stroke expires, then invokes the canvas [`Waker`] without spinning idle frames.
+pub(super) struct LaserExpiryTimer {
+    shared: Arc<(Mutex<LaserTimerInner>, Condvar)>,
+}
+
+impl Default for LaserExpiryTimer {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(LaserTimerInner {
+                    deadline: None,
+                    shutdown: false,
+                    running: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+}
+
+impl fmt::Debug for LaserExpiryTimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaserExpiryTimer").finish_non_exhaustive()
+    }
+}
+
+impl LaserExpiryTimer {
+    /// Schedules a single wakeup at or after `deadline`, reusing an existing sleeper if running.
+    fn arm(&self, deadline: Instant, waker: &Arc<Waker>) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().expect("laser timer lock poisoned");
+        guard.deadline = Some(deadline);
+        if guard.running {
+            cvar.notify_one();
+            return;
+        }
+        guard.running = true;
+        drop(guard);
+
+        let shared = Arc::clone(&self.shared);
+        let wake = Arc::clone(waker);
+        if std::thread::Builder::new()
+            .name("laser-expiry-timer".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                let mut guard = lock.lock().expect("laser timer lock poisoned");
+                loop {
+                    if guard.shutdown {
+                        guard.running = false;
+                        return;
+                    }
+                    let Some(target) = guard.deadline else {
+                        guard.running = false;
+                        return;
+                    };
+                    let now = Instant::now();
+                    if now >= target {
+                        guard.deadline = None;
+                        drop(guard);
+                        wake.wake();
+                        guard = lock.lock().expect("laser timer lock poisoned");
+                        if guard.shutdown || guard.deadline.is_none() {
+                            guard.running = false;
+                            return;
+                        }
+                        continue;
+                    }
+                    let wait = target.saturating_duration_since(now);
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, wait)
+                        .expect("laser timer lock poisoned");
+                    guard = next_guard;
+                }
+            })
+            .is_err()
+        {
+            let mut guard = lock.lock().expect("laser timer lock poisoned");
+            guard.running = false;
+            drop(guard);
+            waker.wake();
+        }
+    }
+
+    /// Clears any pending disappearance wakeup so the timer thread exits immediately.
+    fn clear(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().expect("laser timer lock poisoned");
+        guard.deadline = None;
+        cvar.notify_one();
+    }
+}
+
+impl Drop for LaserExpiryTimer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().expect("laser timer lock poisoned");
+        guard.shutdown = true;
+        guard.deadline = None;
+        cvar.notify_one();
+    }
+}
+
+/// Snapshot of viewport transform used to detect zoom, scroll, resize, rotation, or page-layout
+/// changes that invalidate screen-space laser strokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaserViewSignature {
+    visible_x0_bits: u32,
+    visible_y0_bits: u32,
+    scale_bits: u32,
+    width_bits: u32,
+    height_bits: u32,
+    rotation: Rotation,
+    page_count: usize,
+}
+
+/// One screen-space optical laser stroke recorded during press-and-drag.
+#[derive(Debug, Clone)]
+pub(super) struct CanvasLaserStroke {
+    /// Mode captured when this stroke began so switching modes lets existing strokes expire naturally.
+    pub(super) mode: LaserMode,
+    /// Laser RGB color (`0xRRGGBB`) captured for this stroke.
+    pub(super) color_rgb: u32,
+    /// Logical stroke diameter at 96 DPI captured for this stroke.
+    pub(super) width_px: f32,
+    /// Recorded screen-space coordinates `(x, y)` in canvas device pixels.
+    pub(super) points: Vec<(f32, f32)>,
+    /// Pointer release timestamp (`None` while held down; countdown begins strictly on lift).
+    pub(super) finished_at: Option<Instant>,
+}
+
+impl CanvasLaserStroke {
+    fn is_expired(&self, now: Instant, lifetime: std::time::Duration) -> bool {
+        self.finished_at
+            .is_some_and(|finished| now.saturating_duration_since(finished) >= lifetime)
+    }
+
+    fn expiry_at(&self, lifetime: std::time::Duration) -> Option<Instant> {
+        self.finished_at.map(|finished| finished + lifetime)
+    }
+}
+
 /// All presentation-mode canvas state.
 #[derive(Debug, Default)]
 pub(super) struct PresentState {
@@ -230,12 +381,20 @@ pub(super) struct PresentState {
     pub(super) curtain: Option<PresentCurtain>,
     pub(super) whiteboard: Option<WhiteboardKind>,
     pub(super) cad: bool,
+    /// Configured optical laser pointer style, color, diameter, and post-lift disappearance delay.
+    pub(super) laser_config: LaserConfig,
     /// Live pointer position in viewport pixels (tracked even without mouse button pressed).
     pub(super) hover_pos: Option<(f32, f32)>,
     /// Last known pointer position, used as fallback center when spotlight/magnifier turns on.
     last_hover_pos: Option<(f32, f32)>,
-    /// Laser pointer fading trail samples `(x, y, timestamp)`.
-    laser_trail: VecDeque<(f32, f32, Instant)>,
+    /// Active and post-lift waiting optical laser strokes.
+    pub(super) laser_strokes: VecDeque<CanvasLaserStroke>,
+    /// Whether the pointer is currently held down recording a laser stroke.
+    pub(super) laser_drawing: bool,
+    /// Viewport snapshot when the stored laser strokes were recorded.
+    laser_view_sig: Option<LaserViewSignature>,
+    /// Zero-idle-spin timer that wakes the canvas right when the earliest finished stroke expires.
+    laser_timer: LaserExpiryTimer,
     /// Fading slide ink strokes.
     slide_ink: Vec<SlideStroke>,
     /// Whether a fading slide ink drag is in progress.
@@ -252,17 +411,20 @@ impl PresentState {
         self.tool == Some(PresentTool::FadingInk) || self.whiteboard.is_some()
     }
 
-    /// Whether a hover-following visual tool is active and needs repaint on every hover move.
-    fn tracks_hover(&self) -> bool {
+    /// Whether a hover-following visual overlay (other than the dirty-rect laser cursor) needs
+    /// a full canvas repaint on hover move.
+    fn tracks_full_hover(&self) -> bool {
         matches!(
             self.tool,
-            Some(PresentTool::Laser | PresentTool::Spotlight | PresentTool::Magnifier)
+            Some(PresentTool::Spotlight | PresentTool::Magnifier)
         )
     }
 
-    /// Whether time-based presentation animations (laser trail decay or fading ink) require another frame.
+    /// Whether continuous frame-by-frame presentation animations (fading slide ink) require another
+    /// frame immediately. Finished laser strokes wake on demand via [`LaserExpiryTimer`] instead
+    /// of spinning idle frames.
     pub(super) fn is_animating(&self) -> bool {
-        !self.laser_trail.is_empty() || self.slide_ink.iter().any(|s| !s.active)
+        self.slide_ink.iter().any(|s| !s.active)
     }
 }
 
@@ -271,14 +433,236 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_present_tool(&mut self, kind: Option<&str>) {
         let next = kind.and_then(PresentTool::parse);
         if self.present.tool != next {
-            self.present.tool = next;
-            if next != Some(PresentTool::Laser) {
-                self.present.laser_trail.clear();
+            let old_laser_rect = self.laser_cursor_rect_if_visible();
+            if self.present.tool == Some(PresentTool::Laser)
+                && next != Some(PresentTool::Laser)
+                && self.present.laser_drawing
+            {
+                self.finish_laser_stroke_at(Instant::now());
             }
+            self.present.tool = next;
             if next != Some(PresentTool::FadingInk) && self.present.active_slide_stroke {
                 self.finish_slide_stroke();
             }
+            if next == Some(PresentTool::Laser) {
+                self.over_text = false;
+                self.clear_link_hover();
+                let new_laser_rect = self.laser_cursor_rect_if_visible();
+                if let Some(dirty) = union_opt_rects(old_laser_rect, new_laser_rect) {
+                    self.host.invalidate_rect(dirty);
+                } else {
+                    self.invalidate();
+                }
+            } else if let Some(dirty) = old_laser_rect {
+                self.host.invalidate_rect(dirty);
+            } else {
+                self.invalidate();
+            }
+        }
+    }
+
+    /// Updates the optical laser pointer configuration (`laserConfig` prop).
+    ///
+    /// Changing the laser color clears active and waiting strokes cleanly; switching laser mode
+    /// allows existing strokes to finish expiring naturally; shortening the disappearance delay
+    /// immediately prunes newly expired strokes and reschedules the wake timer.
+    pub fn set_laser_config(&mut self, config: LaserConfig) {
+        let config = LaserConfig::new(
+            config.mode,
+            config.color_rgb,
+            config.width_px,
+            config.disappear_after_secs,
+        );
+        if self.present.laser_config == config {
+            return;
+        }
+        let color_changed = self.present.laser_config.color_rgb != config.color_rgb;
+        let disappear_changed =
+            (self.present.laser_config.disappear_after_secs - config.disappear_after_secs).abs()
+                > f32::EPSILON;
+        let old_rect = self.laser_cursor_rect_if_visible();
+        self.present.laser_config = config;
+
+        let mut full_repaint = false;
+        if color_changed && (!self.present.laser_strokes.is_empty() || self.present.laser_drawing) {
+            self.present.laser_strokes.clear();
+            self.present.laser_drawing = false;
+            self.present.laser_view_sig = None;
+            self.present.laser_timer.clear();
+            full_repaint = true;
+        } else if disappear_changed {
+            if self.prune_expired_laser_strokes(Instant::now()) {
+                full_repaint = true;
+            } else {
+                self.sync_laser_timer();
+            }
+        }
+
+        if full_repaint {
             self.invalidate();
+        } else {
+            let new_rect = self.laser_cursor_rect_if_visible();
+            if let Some(dirty) = union_opt_rects(old_rect, new_rect) {
+                self.host.invalidate_rect(dirty);
+            }
+        }
+    }
+
+    /// Whether the optical laser pointer is currently armed and should hide the OS cursor over the
+    /// document canvas (suppressed on blank screens and during middle-click panning).
+    #[must_use]
+    pub(super) fn is_laser_cursor_armed(&self) -> bool {
+        self.present.tool == Some(PresentTool::Laser)
+            && self.present.blank.is_none()
+            && !self.reading.is_panning()
+    }
+
+    /// Whether the GPU optical laser cursor should render at the live pointer position.
+    #[must_use]
+    pub(super) fn should_show_laser_cursor(&self) -> bool {
+        self.is_laser_cursor_armed()
+            && self
+                .present
+                .hover_pos
+                .is_some_and(|(x, y)| !self.pointer_over_canvas_chrome(x, y))
+    }
+
+    /// Whether a laser press-and-drag stroke is currently active (used by platform hosts to drain
+    /// coalesced high-frequency stylus motion samples).
+    #[must_use]
+    pub fn is_laser_drawing(&self) -> bool {
+        self.present.laser_drawing
+    }
+
+    /// Conservative device-pixel dirty rectangle for the optical laser cursor when visible.
+    fn laser_cursor_rect_if_visible(&self) -> Option<Rect> {
+        self.should_show_laser_cursor()
+            .then_some(())
+            .and(self.present.hover_pos)
+            .map(|pos| laser_cursor_bounds(pos, self.present.laser_config, self.dpi_scale()))
+    }
+
+    /// Captures the current viewport signature to detect scroll, zoom, resize, rotation, or page
+    /// changes that invalidate screen-space laser strokes.
+    fn current_laser_view_sig(&self) -> LaserViewSignature {
+        let visible = self.viewport.visible();
+        LaserViewSignature {
+            visible_x0_bits: visible.x0.to_bits(),
+            visible_y0_bits: visible.y0.to_bits(),
+            scale_bits: self.viewport.scale().to_bits(),
+            width_bits: self.viewport.width().to_bits(),
+            height_bits: self.viewport.height().to_bits(),
+            rotation: self.view.rotation,
+            page_count: self.layout.len(),
+        }
+    }
+
+    /// Clears all screen-space laser strokes cleanly (on zoom, scroll, resize, page, or document
+    /// change) and disarms the disappearance timer.
+    pub(super) fn clear_laser_strokes(&mut self) {
+        if !self.present.laser_strokes.is_empty() || self.present.laser_drawing {
+            self.present.laser_strokes.clear();
+            self.present.laser_drawing = false;
+            self.present.laser_view_sig = None;
+            self.present.laser_timer.clear();
+            self.invalidate();
+        }
+    }
+
+    /// Cancels an active in-progress laser stroke cleanly (e.g. when pressing `Escape`), returning
+    /// `true` if a stroke was cancelled.
+    pub(super) fn cancel_active_laser_stroke(&mut self) -> bool {
+        if !self.present.laser_drawing {
+            return false;
+        }
+        self.present.laser_drawing = false;
+        self.present
+            .laser_strokes
+            .retain(|stroke| stroke.finished_at.is_some());
+        if self.present.laser_strokes.is_empty() {
+            self.present.laser_view_sig = None;
+        }
+        self.sync_laser_timer();
+        self.invalidate();
+        true
+    }
+
+    /// Prunes every finished laser stroke whose post-lift disappearance delay has elapsed by `now`
+    /// and re-arms or clears [`LaserExpiryTimer`] accordingly. Returns `true` if any stroke was
+    /// removed.
+    pub(super) fn prune_expired_laser_strokes(&mut self, now: Instant) -> bool {
+        if self.present.laser_strokes.is_empty() {
+            self.present.laser_timer.clear();
+            return false;
+        }
+        let lifetime = self.present.laser_config.disappear_duration();
+        let before = self.present.laser_strokes.len();
+        self.present
+            .laser_strokes
+            .retain(|stroke| !stroke.is_expired(now, lifetime));
+        let removed = self.present.laser_strokes.len() != before;
+        if self.present.laser_strokes.is_empty() {
+            self.present.laser_view_sig = None;
+        }
+        self.sync_laser_timer();
+        removed
+    }
+
+    /// Schedules [`LaserExpiryTimer`] for the earliest finished stroke expiry, or clears it when
+    /// no finished strokes are waiting.
+    fn sync_laser_timer(&self) {
+        let lifetime = self.present.laser_config.disappear_duration();
+        let earliest = self
+            .present
+            .laser_strokes
+            .iter()
+            .filter_map(|stroke| stroke.expiry_at(lifetime))
+            .min();
+        match earliest {
+            Some(deadline) => self.present.laser_timer.arm(deadline, &self.waker),
+            None => self.present.laser_timer.clear(),
+        }
+    }
+
+    /// Marks the currently held laser stroke as finished at `now`, starting its disappearance
+    /// countdown strictly on lift.
+    fn finish_laser_stroke_at(&mut self, now: Instant) {
+        self.present.laser_drawing = false;
+        for stroke in &mut self.present.laser_strokes {
+            if stroke.finished_at.is_none() {
+                stroke.finished_at = Some(now);
+            }
+        }
+        self.sync_laser_timer();
+    }
+
+    /// Enforces [`LASER_TRAIL_MAX_POINTS`] across all stored strokes by evicting oldest points
+    /// first.
+    fn enforce_laser_point_cap(&mut self) {
+        let mut total: usize = self
+            .present
+            .laser_strokes
+            .iter()
+            .map(|s| s.points.len())
+            .sum();
+        while total > LASER_TRAIL_MAX_POINTS {
+            if self.present.laser_strokes.len() > 1 {
+                if let Some(evicted) = self.present.laser_strokes.pop_front() {
+                    total = total.saturating_sub(evicted.points.len());
+                } else {
+                    break;
+                }
+            } else if let Some(only) = self.present.laser_strokes.front_mut() {
+                let excess = total.saturating_sub(LASER_TRAIL_MAX_POINTS);
+                let drop_count = excess.min(only.points.len().saturating_sub(1));
+                if drop_count == 0 {
+                    break;
+                }
+                only.points.drain(..drop_count);
+                total = total.saturating_sub(drop_count);
+            } else {
+                break;
+            }
         }
     }
 
@@ -286,6 +670,9 @@ impl<H: Host> PageCanvas<H> {
     pub(crate) fn set_present_blank(&mut self, kind: Option<&str>) {
         let next = kind.and_then(PresentBlank::parse);
         if self.present.blank != next {
+            if next.is_some() && self.present.laser_drawing {
+                self.finish_laser_stroke_at(Instant::now());
+            }
             self.present.blank = next;
             self.invalidate();
         }
@@ -351,28 +738,107 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
-    /// Whether presentation animations (laser trail / fading ink) need another repaint frame.
+    /// Whether presentation animations (fading slide ink) need another repaint frame immediately.
     pub(super) fn present_animating(&self) -> bool {
         self.present.is_animating()
     }
 
     /// Tracks live pointer hover position and updates active laser/fadingInk/whiteboard interactions.
     /// Returns `true` when an active presentation drag consumed the move.
-    pub(super) fn present_mouse_moved(&mut self, at: Option<(i32, i32)>) -> bool {
-        let pos = at.map(|(x, y)| (x as f32, y as f32));
+    pub(super) fn present_mouse_moved(
+        &mut self,
+        at: Option<(i32, i32)>,
+        exact: Option<(f32, f32)>,
+    ) -> bool {
+        let pos = exact
+            .or_else(|| at.map(|(x, y)| (x as f32, y as f32)))
+            .filter(|(x, y)| x.is_finite() && y.is_finite());
+
+        if self.present.tool == Some(PresentTool::Laser) {
+            let old_cursor_rect = self.laser_cursor_rect_if_visible();
+            self.present.hover_pos = pos;
+            if let Some(p) = pos {
+                self.present.last_hover_pos = Some(p);
+            }
+            let new_cursor_rect = self.laser_cursor_rect_if_visible();
+
+            if self.present.laser_drawing {
+                let mut stroke_dirty = None;
+                if let Some(p) = pos {
+                    let scale = self.dpi_scale();
+                    if let Some(stroke) = self.present.laser_strokes.back_mut()
+                        && stroke.finished_at.is_none()
+                    {
+                        match stroke.mode {
+                            LaserMode::Dot => {
+                                let prev_bounds =
+                                    laser_stroke_bounds(&stroke.points, stroke.width_px, scale);
+                                stroke.points.clear();
+                                stroke.points.push(p);
+                                let next_bounds =
+                                    laser_stroke_bounds(&stroke.points, stroke.width_px, scale);
+                                stroke_dirty = union_opt_rects(prev_bounds, next_bounds);
+                            }
+                            LaserMode::Solid | LaserMode::Hollow => {
+                                let should_push = stroke.points.last().is_none_or(|&(lx, ly)| {
+                                    (lx - p.0).hypot(ly - p.1) >= LASER_MIN_POINT_STEP_PX
+                                });
+                                if should_push {
+                                    let prev_pt = stroke.points.last().copied();
+                                    let prev_bounds = (stroke.mode == LaserMode::Hollow)
+                                        .then(|| {
+                                            laser_stroke_bounds(
+                                                &stroke.points,
+                                                stroke.width_px,
+                                                scale,
+                                            )
+                                        })
+                                        .flatten();
+                                    stroke.points.push(p);
+                                    stroke_dirty = if stroke.mode == LaserMode::Hollow {
+                                        let full_bounds = laser_stroke_bounds(
+                                            &stroke.points,
+                                            stroke.width_px,
+                                            scale,
+                                        );
+                                        union_opt_rects(prev_bounds, full_bounds)
+                                    } else {
+                                        match prev_pt {
+                                            Some(prev) => laser_stroke_bounds(
+                                                &[prev, p],
+                                                stroke.width_px,
+                                                scale,
+                                            ),
+                                            None => {
+                                                laser_stroke_bounds(&[p], stroke.width_px, scale)
+                                            }
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    self.enforce_laser_point_cap();
+                }
+                let cursor_dirty = union_opt_rects(old_cursor_rect, new_cursor_rect);
+                if let Some(dirty) = union_opt_rects(cursor_dirty, stroke_dirty) {
+                    self.host.invalidate_rect(dirty);
+                }
+                return true;
+            }
+
+            if let Some(dirty) = union_opt_rects(old_cursor_rect, new_cursor_rect) {
+                self.host.invalidate_rect(dirty);
+            }
+            return false;
+        }
+
         self.present.hover_pos = pos;
         if let Some(p) = pos {
             self.present.last_hover_pos = Some(p);
         }
 
-        if self.present.tool == Some(PresentTool::Laser) {
-            let now = Instant::now();
-            self.prune_laser(now);
-            if let Some((x, y)) = pos {
-                self.present.laser_trail.push_back((x, y, now));
-            }
-            self.invalidate();
-        } else if self.present.tracks_hover() {
+        if self.present.tracks_full_hover() {
             self.invalidate();
         }
 
@@ -412,12 +878,46 @@ impl<H: Host> PageCanvas<H> {
         false
     }
 
-    /// Handles left-button down for fading slide ink and whiteboard freehand drawing.
-    pub(super) fn present_down(&mut self, x: i32, y: i32) -> bool {
-        if self.present.blank.is_some() {
+    /// Handles left-button or stylus press for optical laser pointer, fading slide ink, and
+    /// whiteboard freehand drawing.
+    pub(super) fn present_down_f32(&mut self, fx: f32, fy: f32) -> bool {
+        if self.present.blank.is_some() || !fx.is_finite() || !fy.is_finite() {
             return false;
         }
-        let pt = (x as f32, y as f32);
+        let pt = (fx, fy);
+
+        if self.present.tool == Some(PresentTool::Laser) {
+            let (ix, iy) = (fx.round() as i32, fy.round() as i32);
+            if self.over_minimap(ix, iy) || self.over_hscroll(ix, iy) {
+                return false;
+            }
+            let old_cursor = self.laser_cursor_rect_if_visible();
+            self.present.hover_pos = Some(pt);
+            self.present.last_hover_pos = Some(pt);
+            let cfg = self.present.laser_config;
+            self.present.laser_view_sig = Some(self.current_laser_view_sig());
+            self.present.laser_strokes.push_back(CanvasLaserStroke {
+                mode: cfg.mode,
+                color_rgb: cfg.color_rgb,
+                width_px: cfg.width_px,
+                points: vec![pt],
+                finished_at: None,
+            });
+            self.present.laser_drawing = true;
+            self.enforce_laser_point_cap();
+            let scale = self.dpi_scale();
+            let stroke_rect = laser_stroke_bounds(&[pt], cfg.width_px, scale);
+            let new_cursor = self.laser_cursor_rect_if_visible();
+            if let Some(dirty) =
+                union_opt_rects(union_opt_rects(old_cursor, new_cursor), stroke_rect)
+            {
+                self.host.invalidate_rect(dirty);
+            } else {
+                self.invalidate();
+            }
+            return true;
+        }
+
         self.present.hover_pos = Some(pt);
         self.present.last_hover_pos = Some(pt);
 
@@ -450,9 +950,49 @@ impl<H: Host> PageCanvas<H> {
         false
     }
 
-    /// Handles left-button up for fading slide ink and whiteboard drawing.
-    pub(super) fn present_up(&mut self, x: i32, y: i32) -> bool {
-        let pt = (x as f32, y as f32);
+    /// Handles left-button or stylus release for optical laser pointer, fading slide ink, and
+    /// whiteboard drawing.
+    pub(super) fn present_up_f32(&mut self, fx: f32, fy: f32) -> bool {
+        let pt = (fx, fy);
+        if self.present.laser_drawing {
+            let mut dirty = self.laser_cursor_rect_if_visible();
+            if fx.is_finite() && fy.is_finite() {
+                let scale = self.dpi_scale();
+                self.present.hover_pos = Some(pt);
+                self.present.last_hover_pos = Some(pt);
+                if let Some(stroke) = self.present.laser_strokes.back_mut()
+                    && stroke.finished_at.is_none()
+                {
+                    let prev_bounds = laser_stroke_bounds(&stroke.points, stroke.width_px, scale);
+                    match stroke.mode {
+                        LaserMode::Dot => {
+                            stroke.points.clear();
+                            stroke.points.push(pt);
+                        }
+                        LaserMode::Solid | LaserMode::Hollow => {
+                            if stroke
+                                .points
+                                .last()
+                                .is_none_or(|&(lx, ly)| (lx - pt.0).hypot(ly - pt.1) >= 0.5)
+                            {
+                                stroke.points.push(pt);
+                            }
+                        }
+                    }
+                    let next_bounds = laser_stroke_bounds(&stroke.points, stroke.width_px, scale);
+                    dirty = union_opt_rects(dirty, union_opt_rects(prev_bounds, next_bounds));
+                }
+                self.enforce_laser_point_cap();
+            }
+            self.finish_laser_stroke_at(Instant::now());
+            dirty = union_opt_rects(dirty, self.laser_cursor_rect_if_visible());
+            if let Some(rect) = dirty {
+                self.host.invalidate_rect(rect);
+            } else {
+                self.invalidate();
+            }
+            return true;
+        }
         if self.present.active_slide_stroke {
             if let Some(stroke) = self.present.slide_ink.last_mut()
                 && stroke.active
@@ -483,8 +1023,12 @@ impl<H: Host> PageCanvas<H> {
         false
     }
 
-    /// Cancels in-progress presentation strokes when mouse capture is lost.
+    /// Finishes in-progress presentation strokes cleanly when mouse capture is lost.
     pub(super) fn present_cancel(&mut self) {
+        if self.present.laser_drawing {
+            self.finish_laser_stroke_at(Instant::now());
+            self.invalidate();
+        }
         if self.present.active_slide_stroke {
             self.finish_slide_stroke();
             self.invalidate();
@@ -506,25 +1050,24 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
-    fn prune_laser(&mut self, now: Instant) {
-        while let Some(&(_, _, ts)) = self.present.laser_trail.front() {
-            if now.saturating_duration_since(ts) > LASER_TRAIL_TTL {
-                self.present.laser_trail.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
     /// Paints all active presentation layers (whiteboard, curtain, fading ink, live pointer tools,
-    /// and blank screen) on top of the pages and annotations.
+    /// optical laser strokes/cursor, and blank screen) on top of the pages and annotations.
     pub(super) fn draw_present_overlay(&mut self, needed: &[TileKey]) -> Result<(), H::Error> {
         let now = Instant::now();
-        self.prune_laser(now);
+        if !self.present.laser_strokes.is_empty()
+            && self.present.laser_view_sig != Some(self.current_laser_view_sig())
+        {
+            self.present.laser_strokes.clear();
+            self.present.laser_drawing = false;
+            self.present.laser_view_sig = None;
+            self.present.laser_timer.clear();
+        }
+        let _ = self.prune_expired_laser_strokes(now);
         self.present.slide_ink.retain(|s| !s.expired(now));
 
         let screen = self.screen();
-        let scale = self.dpi_scale().max(1.0);
+        let dpi = self.dpi_scale();
+        let scale = dpi.max(1.0);
 
         // 1. Blank screen covers 100% of the canvas cleanly; skip everything beneath when active.
         if let Some(blank) = self.present.blank {
@@ -566,11 +1109,16 @@ impl<H: Host> PageCanvas<H> {
             }
         }
 
-        // 5. Active live pointer tool (spotlight, magnifier, laser).
+        // 5. Waiting and active optical laser strokes (continue expiring naturally after mode/tool switch).
+        if !self.present.laser_strokes.is_empty() {
+            self.draw_laser_strokes(dpi)?;
+        }
+
+        // 6. Active live pointer tool (spotlight, magnifier, optical laser cursor).
         match self.present.tool {
             Some(PresentTool::Spotlight) => self.draw_spotlight(&screen, scale)?,
             Some(PresentTool::Magnifier) => self.draw_magnifier(needed, scale)?,
-            Some(PresentTool::Laser) => self.draw_laser(now, scale)?,
+            Some(PresentTool::Laser) => self.draw_laser_cursor(dpi)?,
             Some(PresentTool::FadingInk) | None => {}
         }
 
@@ -875,50 +1423,41 @@ impl<H: Host> PageCanvas<H> {
         Ok(())
     }
 
-    fn draw_laser(&mut self, now: Instant, scale: f32) -> Result<(), H::Error> {
-        let ttl_ms = LASER_TRAIL_TTL.as_secs_f32() * 1000.0;
-        let trail: Vec<(f32, f32, f32)> = self
-            .present
-            .laser_trail
-            .iter()
-            .filter_map(|&(x, y, ts)| {
-                let age_ms = now.saturating_duration_since(ts).as_secs_f32() * 1000.0;
-                let life = (1.0 - age_ms / ttl_ms).clamp(0.0, 1.0);
-                (life > 0.01).then_some((x, y, life))
-            })
-            .collect();
-
-        // Fading red trail tapering in width and alpha.
-        for pair in trail.windows(2) {
-            let (x0, y0, l0) = pair[0];
-            let (x1, y1, l1) = pair[1];
-            let life = (l0 + l1) * 0.5;
-            let w0 = (1.2 + 5.8 * l0) * scale;
-            let w1 = (1.2 + 5.8 * l1) * scale;
-            let alpha = life * life * 0.65;
-            self.host
-                .polyline_alpha(&[(x0, y0, w0), (x1, y1, w1)], LASER_COLOR, alpha)?;
+    fn draw_laser_strokes(&mut self, dpi: f32) -> Result<(), H::Error> {
+        let scale = dpi.clamp(0.5, 4.0);
+        for stroke in &self.present.laser_strokes {
+            if stroke.points.is_empty() {
+                continue;
+            }
+            let diameter_px = stroke.width_px * scale;
+            let style = LaserStrokeStyle {
+                mode: stroke.mode,
+                rgb: stroke.color_rgb,
+                alpha: LASER_STROKE_ALPHA,
+                diameter_px,
+                hollow_rim_px: hollow_rim_px(diameter_px, scale),
+            };
+            self.host.draw_laser_stroke(&stroke.points, style)?;
         }
-
-        // Live laser pointer core + soft outer glow halo.
-        if let Some((cx, cy)) = self.present.hover_pos {
-            self.host.polyline_alpha(
-                &[(cx, cy, LASER_HALO_RADIUS * 2.0 * scale)],
-                LASER_COLOR,
-                0.28,
-            )?;
-            self.host.polyline_alpha(
-                &[(cx, cy, (LASER_CORE_RADIUS + 3.5) * 2.0 * scale)],
-                LASER_COLOR,
-                0.45,
-            )?;
-            self.host
-                .polyline(&[(cx, cy, LASER_CORE_RADIUS * 2.0 * scale)], LASER_COLOR)?;
-            self.host
-                .polyline_alpha(&[(cx, cy, 4.0 * scale)], 0xffffff, 0.9)?;
-        }
-
         Ok(())
+    }
+
+    fn draw_laser_cursor(&mut self, dpi: f32) -> Result<(), H::Error> {
+        if !self.should_show_laser_cursor() {
+            return Ok(());
+        }
+        let Some(center) = self.present.hover_pos else {
+            return Ok(());
+        };
+        let cfg = self.present.laser_config;
+        let (core_radius_px, glow_radius_px) = laser_cursor_radii(cfg.width_px, dpi);
+        self.host.draw_laser_cursor(LaserCursorStyle {
+            center,
+            mode: cfg.mode,
+            rgb: cfg.color_rgb,
+            core_radius_px,
+            glow_radius_px,
+        })
     }
 }
 

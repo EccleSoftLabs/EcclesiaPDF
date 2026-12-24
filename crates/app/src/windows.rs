@@ -91,6 +91,7 @@ impl Windows {
         for popped in all {
             // Flush any unsaved Markdown drafts and PDF edits before discarding the window's tabs.
             crate::markdown_view::flush_pane_markdown_drafts(popped.pane.tabs);
+            popped.pane.editing.save_sync();
             popped.pane.tabs.take_all();
             popped.window.close();
         }
@@ -141,6 +142,7 @@ pub(crate) fn pop_out(panes: Panes, shared: Shared) {
 /// What a popped-out window shows: its tabs in a bar, the pages, and the dialogs its pages ask for.
 fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoElement {
     let windows = panes.windows();
+    let window_owner = Owner::current();
     let window = stored(current_window());
     let is_full_screen = move || {
         window
@@ -211,29 +213,14 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
             }
         }
         CommandId::ReloadDocument => {
-            if pane.markdown.reload_from_disk() {
-                return;
-            }
-            if let Some(path) = untracked(|| pane.tabs.shown_path()) {
-                let resolved = crate::expdf::resolve_open_path(&path);
-                match ecclesia_core::shared::registry().reload(&resolved) {
-                    Ok(_) => {
-                        pane.editing.on_external_reload(&resolved);
-                        pane.canvas.command("reload", JsonValue::Null);
-                    }
-                    Err(err) => {
-                        log::warn!("reload: cannot reload {}: {err}", resolved.display());
-                        pane.canvas.command("reload", JsonValue::Null);
-                    }
-                }
-            }
+            crate::shell::reload_pdf_document(pane, window_owner);
         }
         CommandId::Pane(PaneAction::PopOut) => windows.dock(id, panes),
         // The rest are the main window's: its dialogs, its sidebar and its panes.
         _ => {}
     };
     let page_key_state = computed(move || {
-        if pane.covers_pages() {
+        if pane.covers_pages() || pane.is_locked() {
             return commands::PageKeyState::Inactive;
         }
         if showing_markdown() {
@@ -299,6 +286,7 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
                 .bg(move || theme().sidebar)
                 .border_b_1()
                 .border_b_color(move || theme().border)
+                .child(tabs::home_button(pane.tabs, pane.home_open))
                 .child(
                     view()
                         .flex_1()
@@ -391,9 +379,9 @@ fn popped_view(panes: Panes, pane: Pane, shared: Shared, id: u64) -> impl IntoEl
                         match shortcut {
                             commands::OsShortcut::Quit => {
                                 crate::markdown_view::save_all_drafts_sync();
-                                pane.editing.save_now();
+                                pane.editing.save_sync();
                                 for slot in panes.slots() {
-                                    slot.editing.save_now();
+                                    slot.editing.save_sync();
                                 }
                                 quit();
                             }

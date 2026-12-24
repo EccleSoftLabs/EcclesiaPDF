@@ -478,6 +478,40 @@ int ex_count_pages(fz_context *ctx, fz_document *doc, int *out, ex_error *err)
 	return 0;
 }
 
+int ex_doc_needs_password(fz_context *ctx, fz_document *doc, int *out, ex_error *err)
+{
+	int needed = 0;
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output pointer is null", err);
+	*out = 0;
+	if (!ctx || !doc)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "document pointer is null", err);
+	fz_try(ctx)
+		needed = fz_needs_password(ctx, doc) ? 1 : 0;
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	*out = needed;
+	return 0;
+}
+
+int ex_doc_authenticate_password(fz_context *ctx, fz_document *doc, const char *password, int *out, ex_error *err)
+{
+	int auth = 0;
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output pointer is null", err);
+	*out = 0;
+	if (!ctx || !doc)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "document pointer is null", err);
+	if (!password)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "password pointer is null", err);
+	fz_try(ctx)
+		auth = fz_authenticate_password(ctx, doc, password);
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	*out = auth;
+	return 0;
+}
+
 int ex_page_box(fz_context *ctx, fz_document *doc, int number, int box, fz_rect *out, ex_error *err)
 {
 	fz_rect rect = fz_empty_rect;
@@ -4448,8 +4482,8 @@ int ex_new_pixmap_rgb(fz_context *ctx, int width, int height, fz_pixmap **out, e
 
 /* ---- PDF redaction, compression, and page operations (plan D3, D4, O.1-O.3, O.7, O.8) ---- */
 
-/* Opens a PDF document from raw bytes in memory and runs pdf_check_document so any repairs settle before editing. */
-static pdf_document *ex_open_pdf_from_bytes(fz_context *ctx, const unsigned char *data, size_t len)
+/* Opens a PDF document from raw bytes in memory without pre-caching objects (safe before password authentication). */
+static pdf_document *ex_open_pdf_from_bytes_unchecked(fz_context *ctx, const unsigned char *data, size_t len)
 {
 	fz_stream *stm = NULL;
 	pdf_document *pdf = NULL;
@@ -4461,10 +4495,23 @@ static pdf_document *ex_open_pdf_from_bytes(fz_context *ctx, const unsigned char
 	{
 		stm = fz_open_memory(ctx, data, len);
 		pdf = pdf_open_document_with_stream(ctx, stm);
-		pdf_check_document(ctx, pdf);
 	}
 	fz_always(ctx)
 		fz_drop_stream(ctx, stm);
+	fz_catch(ctx)
+	{
+		pdf_drop_document(ctx, pdf);
+		fz_rethrow(ctx);
+	}
+	return pdf;
+}
+
+/* Opens a PDF document from raw bytes in memory and runs pdf_check_document so any repairs settle before editing. */
+static pdf_document *ex_open_pdf_from_bytes(fz_context *ctx, const unsigned char *data, size_t len)
+{
+	pdf_document *pdf = ex_open_pdf_from_bytes_unchecked(ctx, data, len);
+	fz_try(ctx)
+		pdf_check_document(ctx, pdf);
 	fz_catch(ctx)
 	{
 		pdf_drop_document(ctx, pdf);
@@ -6398,6 +6445,115 @@ int ex_pdf_set_page_boxes_bytes(fz_context *ctx, const unsigned char *data, size
 		wopts = pdf_default_write_options;
 		wopts.do_incremental = 0;
 		wopts.do_compress = 1;
+		buf = ex_write_pdf_to_buffer(ctx, pdf, &wopts);
+		*out = buf;
+		buf = NULL;
+	}
+	fz_always(ctx)
+	{
+		fz_drop_buffer(ctx, buf);
+		pdf_drop_document(ctx, pdf);
+	}
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	return 0;
+}
+
+int ex_pdf_encrypt_bytes(fz_context *ctx, const unsigned char *data, size_t len,
+	const char *upwd_utf8, const char *opwd_utf8, int permissions,
+	fz_buffer **out, ex_error *err)
+{
+	pdf_document *pdf = NULL;
+	fz_buffer *buf = NULL;
+	size_t ulen, olen;
+	const char *effective_opwd;
+	fz_var(pdf);
+	fz_var(buf);
+
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output buffer pointer is null", err);
+	*out = NULL;
+	if (!ctx)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "context pointer is null", err);
+	if (!upwd_utf8 || !opwd_utf8)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "password pointer must not be null", err);
+	ulen = strlen(upwd_utf8);
+	olen = strlen(opwd_utf8);
+	if (ulen == 0 && olen == 0)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "at least one password must be non-empty", err);
+	if (ulen > 127 || olen > 127)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "password exceeds 127 UTF-8 bytes", err);
+	effective_opwd = olen > 0 ? opwd_utf8 : upwd_utf8;
+
+	fz_try(ctx)
+	{
+		pdf_write_options wopts;
+
+		pdf = ex_open_pdf_from_bytes_unchecked(ctx, data, len);
+		if (pdf->crypt != NULL)
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "already encrypted");
+		pdf_check_document(ctx, pdf);
+
+		wopts = pdf_default_write_options;
+		wopts.do_incremental = 0;
+		wopts.do_garbage = 2;
+		wopts.do_compress = 1;
+		wopts.do_encrypt = PDF_ENCRYPT_AES_256;
+		wopts.permissions = permissions;
+		fz_strlcpy(wopts.upwd_utf8, upwd_utf8, sizeof(wopts.upwd_utf8));
+		fz_strlcpy(wopts.opwd_utf8, effective_opwd, sizeof(wopts.opwd_utf8));
+
+		buf = ex_write_pdf_to_buffer(ctx, pdf, &wopts);
+		*out = buf;
+		buf = NULL;
+	}
+	fz_always(ctx)
+	{
+		fz_drop_buffer(ctx, buf);
+		pdf_drop_document(ctx, pdf);
+	}
+	fz_catch(ctx)
+		return ex_fail(ctx, err);
+	return 0;
+}
+
+int ex_pdf_decrypt_bytes(fz_context *ctx, const unsigned char *data, size_t len,
+	const char *pwd_utf8, fz_buffer **out, ex_error *err)
+{
+	pdf_document *pdf = NULL;
+	fz_buffer *buf = NULL;
+	fz_var(pdf);
+	fz_var(buf);
+
+	if (!out)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "output buffer pointer is null", err);
+	*out = NULL;
+	if (!ctx)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "context pointer is null", err);
+	if (!pwd_utf8)
+		return ex_fail_message(FZ_ERROR_ARGUMENT, "password pointer must not be null", err);
+
+	fz_try(ctx)
+	{
+		int auth;
+		pdf_write_options wopts;
+
+		pdf = ex_open_pdf_from_bytes_unchecked(ctx, data, len);
+		if (pdf->crypt == NULL)
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "not encrypted");
+
+		auth = pdf_authenticate_password(ctx, pdf, pwd_utf8);
+		if (auth == 0 || (pwd_utf8[0] == '\0' && (auth & 4) == 0))
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "wrong password");
+
+		pdf_check_document(ctx, pdf);
+
+		wopts = pdf_default_write_options;
+		wopts.do_incremental = 0;
+		wopts.do_garbage = 2;
+		wopts.do_compress = 1;
+		wopts.do_encrypt = PDF_ENCRYPT_NONE;
+
 		buf = ex_write_pdf_to_buffer(ctx, pdf, &wopts);
 		*out = buf;
 		buf = NULL;

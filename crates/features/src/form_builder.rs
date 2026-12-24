@@ -181,7 +181,12 @@ pub fn apply_fill_sign_marks(
                 annot.insert("Subtype".into(), PdfVal::Name(subtype.into()));
                 annot.insert(
                     "Rect".into(),
-                    PdfVal::Array(pdf_rect.iter().map(|&v| PdfVal::Real(f64::from(v))).collect()),
+                    PdfVal::Array(
+                        pdf_rect
+                            .iter()
+                            .map(|&v| PdfVal::Real(f64::from(v)))
+                            .collect(),
+                    ),
                 );
                 annot.insert("F".into(), PdfVal::Int(4)); // Print flag
                 annot.insert("P".into(), PdfVal::Ref(page_id, 0));
@@ -311,8 +316,8 @@ pub fn auto_detect_form_fields(
     pdf_path: impl AsRef<Path>,
     page: usize,
 ) -> Result<Vec<FormFieldDraft>> {
-    let doc = Document::open(pdf_path.as_ref())
-        .map_err(|e| FormBuilderError::Document(e.to_string()))?;
+    let doc =
+        Document::open(pdf_path.as_ref()).map_err(|e| FormBuilderError::Document(e.to_string()))?;
     let count = doc
         .page_count()
         .map_err(|e| FormBuilderError::Document(e.to_string()))?;
@@ -387,7 +392,9 @@ pub fn auto_detect_form_fields(
             let mut matched_end = None;
             if matches!(ch, '\u{2610}' | '\u{2611}' | '\u{25A1}' | '\u{25A2}') {
                 matched_end = Some(ci + 1);
-            } else if ch == '[' && ci + 2 < chars.len() && chars[ci + 2].c == ']'
+            } else if ch == '['
+                && ci + 2 < chars.len()
+                && chars[ci + 2].c == ']'
                 && matches!(chars[ci + 1].c, ' ' | 'x' | 'X' | '_')
             {
                 matched_end = Some(ci + 3);
@@ -446,8 +453,7 @@ pub fn auto_detect_form_fields(
                     y1: (line.bbox.y1 + 2.0).max(line.bbox.y0 + 18.0),
                 };
                 let overlaps_existing_text = layout.lines.iter().any(|other| {
-                    other.bbox.x0 > line.bbox.x1
-                        && rects_overlap(other.bbox, field_rect)
+                    other.bbox.x0 > line.bbox.x1 && rects_overlap(other.bbox, field_rect)
                 });
                 if !overlaps_existing_text {
                     let label = extract_label_hint(label_raw, "field");
@@ -711,7 +717,12 @@ pub fn write_prepared_form_fields(
         wdict.insert("Subtype".into(), PdfVal::Name("Widget".into()));
         wdict.insert(
             "Rect".into(),
-            PdfVal::Array(pdf_rect.iter().map(|&v| PdfVal::Real(f64::from(v))).collect()),
+            PdfVal::Array(
+                pdf_rect
+                    .iter()
+                    .map(|&v| PdfVal::Real(f64::from(v)))
+                    .collect(),
+            ),
         );
         wdict.insert("P".into(), PdfVal::Ref(page_id, 0));
         wdict.insert("F".into(), PdfVal::Int(4)); // Print
@@ -979,12 +990,7 @@ fn page_rect_to_pdf_rect(r: PageRect, page_left: f32, page_top: f32) -> [f32; 4]
     [x0, y0, x1, y1]
 }
 
-fn emit_fill_sign_ops(
-    ops: &mut String,
-    mark: &PlacedFillSignMark,
-    rect: [f32; 4],
-    local: bool,
-) {
+fn emit_fill_sign_ops(ops: &mut String, mark: &PlacedFillSignMark, rect: [f32; 4], local: bool) {
     let [x0, y0, x1, y1] = rect;
     let w = (x1 - x0).max(1.0);
     let h = (y1 - y0).max(1.0);
@@ -1144,7 +1150,11 @@ fn emit_fill_sign_ops(
                 } else {
                     y0 + 2.0
                 };
-                let _ = writeln!(ops, "BT /Helv {sz:.1} Tf {:.2} {ty:.2} Td ({esc}) Tj ET", x0 + 2.0);
+                let _ = writeln!(
+                    ops,
+                    "BT /Helv {sz:.1} Tf {:.2} {ty:.2} Td ({esc}) Tj ET",
+                    x0 + 2.0
+                );
             }
         }
     }
@@ -1231,10 +1241,7 @@ fn rects_overlap(a: PageRect, b: PageRect) -> bool {
 }
 
 fn extract_label_hint(raw: &str, fallback: &str) -> String {
-    let cleaned = raw
-        .trim()
-        .trim_end_matches([':', '-', '_', '.'])
-        .trim();
+    let cleaned = raw.trim().trim_end_matches([':', '-', '_', '.']).trim();
     if cleaned.is_empty() {
         fallback.to_owned()
     } else {
@@ -1329,7 +1336,11 @@ mod tests {
 
         let mut detected = auto_detect_form_fields(&in_path, 0).expect("auto_detect");
         assert!(detected.len() >= 3, "detected: {detected:?}");
-        assert!(detected.iter().any(|f| f.kind == FormFieldKindDraft::CheckBox));
+        assert!(
+            detected
+                .iter()
+                .any(|f| f.kind == FormFieldKindDraft::CheckBox)
+        );
         assert!(detected.iter().any(|f| f.kind == FormFieldKindDraft::Date));
 
         // Align and distribute test.

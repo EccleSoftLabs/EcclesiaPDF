@@ -236,8 +236,8 @@ pub fn compare_pdfs_pro(
     right_path: impl AsRef<Path>,
     filter: &CompareFilter,
 ) -> Result<ProCompareReport> {
-    let ldoc = Document::open(left_path.as_ref())
-        .map_err(|e| CompareProError::Document(e.to_string()))?;
+    let ldoc =
+        Document::open(left_path.as_ref()).map_err(|e| CompareProError::Document(e.to_string()))?;
     let rdoc = Document::open(right_path.as_ref())
         .map_err(|e| CompareProError::Document(e.to_string()))?;
 
@@ -613,8 +613,8 @@ pub fn preview_pdf_page_separations(
     dpi: f32,
     toggle: InkPlateToggle,
 ) -> Result<OutputPreviewResult> {
-    let doc = Document::open(pdf_path.as_ref())
-        .map_err(|e| CompareProError::Document(e.to_string()))?;
+    let doc =
+        Document::open(pdf_path.as_ref()).map_err(|e| CompareProError::Document(e.to_string()))?;
     let count = doc
         .page_count()
         .map_err(|e| CompareProError::Document(e.to_string()))?;
@@ -794,7 +794,11 @@ mod tests {
         let report = compare_pdfs_pro(&p1, &p2, &CompareFilter::default()).expect("compare");
         assert!(report.total_changes >= 2);
         assert!(report.pages[0].heatmap_rgba.is_some());
-        assert!(report.export_html().contains("Side-by-Side PDF Comparison Report"));
+        assert!(
+            report
+                .export_html()
+                .contains("Side-by-Side PDF Comparison Report")
+        );
 
         // Excluding headers/footers should ignore the header rev difference.
         let body_only = compare_pdfs_pro(

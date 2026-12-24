@@ -50,10 +50,10 @@ pub use document::{
 pub use edit::{
     CompressFlags, CompressStats, Edit, Forms, MergeOutlineMode, MergeSourceBytes, NewOutlineEntry,
     OutlineChange, PdfPageBoxEdit, PdfPageBoxKind, PdfPageLabelRange, RedactionFlags,
-    RedactionSpec, Save, StampArt, UndoState, compress_pdf_bytes, insert_blank_page_bytes,
-    merge_pdf_bytes, pdf_info_entries, read_pdf_page_labels, rearrange_pdf_bytes, redact_pdf_bytes,
-    rotate_pages_pdf_bytes, set_pdf_page_boxes_bytes, set_pdf_page_labels_bytes,
-    uncrop_pdf_pages_bytes,
+    RedactionSpec, Save, StampArt, UndoState, compress_pdf_bytes, decrypt_pdf_bytes,
+    encrypt_pdf_bytes_aes256, insert_blank_page_bytes, merge_pdf_bytes, pdf_info_entries,
+    read_pdf_page_labels, rearrange_pdf_bytes, redact_pdf_bytes, rotate_pages_pdf_bytes,
+    set_pdf_page_boxes_bytes, set_pdf_page_labels_bytes, uncrop_pdf_pages_bytes,
 };
 pub use error::{MuError, Result};
 pub use geometry::{DevicePoint, DeviceRect, Matrix, PageBox, PagePoint, PageRect, Quad};

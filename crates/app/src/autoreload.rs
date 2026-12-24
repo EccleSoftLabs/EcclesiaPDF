@@ -6,6 +6,8 @@
 //! ignores Ecclesia PDF's own saves, and either reloads silently in place or shows a non-blocking
 //! confirmation banner above the pages.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -82,19 +84,196 @@ struct FileStamp {
     synctex_modified: Option<SystemTime>,
 }
 
+/// Normalizes `path` for case-insensitive lookup in [`WatchBookkeeping::baselines`].
+fn baseline_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// Whether an on-disk stamp matches an internal save initiated by Ecclesia PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveOrigin {
+    /// Written by Ecclesia PDF itself.
+    Internal,
+    /// Modified outside Ecclesia PDF.
+    External,
+}
+
+/// Whether the watched document currently has unsaved local edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalEditState {
+    /// No unsaved edits in memory or in flight.
+    Clean,
+    /// Unsaved edits exist, so silent reload must prompt instead of discarding them.
+    Unsaved,
+}
+
 /// Mutable watcher bookkeeping held inside [`AutoReloadState`].
 #[derive(Debug, Default)]
 struct WatchBookkeeping {
     /// Last resolved path watched in this pane.
     path: Option<PathBuf>,
-    /// Last accepted on-disk stamp for `path`.
-    baseline: Option<FileStamp>,
+    /// Last accepted on-disk stamp per open tab (keyed by normalized resolved path) so switching
+    /// away from a tab and back never erases external changes made while the tab was hidden.
+    baselines: HashMap<PathBuf, FileStamp>,
     /// Candidate new stamp waiting one poll interval to confirm the write has settled.
     pending: Option<FileStamp>,
+    /// Stamp that exhausted [`MAX_RETRIES`] consecutive reload failures so polling waits for a
+    /// newer disk write without overwriting the tab's accepted baseline.
+    exhausted: Option<(PathBuf, FileStamp)>,
     /// Whether a background reload task is currently running for this pane.
     reloading: bool,
     /// Consecutive transient reload errors on the current stamp.
     retries: u8,
+}
+
+impl WatchBookkeeping {
+    /// Drops baseline entries for tabs that are no longer open in this pane.
+    fn prune_baselines(&mut self, open_paths: &[PathBuf]) {
+        let open_keys: HashSet<PathBuf> = open_paths
+            .iter()
+            .filter(|path| !ecclesia_core::markdown_pdf::is_markdown_path(path))
+            .map(|path| baseline_key(&crate::expdf::resolve_open_path_cached(path)))
+            .collect();
+        self.baselines.retain(|key, _| open_keys.contains(key));
+    }
+
+    /// Updates active tab bookkeeping when the pane switches to `resolved`.
+    ///
+    /// Records an initial baseline only when `resolved` has no entry yet; never overwrites an
+    /// existing tab's baseline when switching back to a previously viewed tab.
+    fn on_shown(&mut self, resolved: Option<&Path>, open_paths: &[PathBuf]) -> bool {
+        self.prune_baselines(open_paths);
+        if self.path.as_deref() == resolved {
+            return false;
+        }
+        self.path = resolved.map(Path::to_path_buf);
+        if let Some(path) = resolved {
+            let key = baseline_key(path);
+            if let Entry::Vacant(slot) = self.baselines.entry(key)
+                && let Some(stamp) = read_stamp(path)
+            {
+                slot.insert(stamp);
+            }
+        }
+        self.pending = None;
+        self.retries = 0;
+        self.exhausted = None;
+        true
+    }
+
+    /// Evaluates one poll tick for `resolved` against its recorded per-tab baseline.
+    fn evaluate_poll(
+        &mut self,
+        resolved: &Path,
+        current_stamp: FileStamp,
+        mode: AutoReloadMode,
+        origin: SaveOrigin,
+        edits: LocalEditState,
+        open_paths: &[PathBuf],
+    ) -> PollAction {
+        self.prune_baselines(open_paths);
+        let key = baseline_key(resolved);
+        if self.path.as_deref() != Some(resolved) {
+            self.path = Some(resolved.to_path_buf());
+            self.baselines.entry(key).or_insert(current_stamp);
+            self.pending = None;
+            self.retries = 0;
+            self.exhausted = None;
+            return PollAction::ClearPrompt;
+        }
+        let baseline = match self.baselines.entry(key.clone()) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(slot) => {
+                slot.insert(current_stamp);
+                self.pending = None;
+                return PollAction::None;
+            }
+        };
+        if current_stamp == baseline {
+            self.pending = None;
+            self.retries = 0;
+            self.exhausted = None;
+            return PollAction::None;
+        }
+        if self
+            .exhausted
+            .as_ref()
+            .is_some_and(|(exhausted_key, stamp)| *exhausted_key == key && *stamp == current_stamp)
+        {
+            return PollAction::None;
+        }
+        let same_synctex = baseline.synctex_len == current_stamp.synctex_len
+            && baseline.synctex_modified == current_stamp.synctex_modified;
+        if same_synctex && origin == SaveOrigin::Internal {
+            self.baselines.insert(key, current_stamp);
+            self.pending = None;
+            self.retries = 0;
+            self.exhausted = None;
+            return PollAction::None;
+        }
+        if self.pending != Some(current_stamp) {
+            self.pending = Some(current_stamp);
+            return PollAction::None;
+        }
+        // Stamp remained stable across two consecutive ticks: verify the file is completely
+        // written before reloading or prompting.
+        if !is_pdf_write_complete(resolved) {
+            return PollAction::None;
+        }
+        self.pending = None;
+        if mode == AutoReloadMode::Silent && edits == LocalEditState::Clean {
+            PollAction::Reload {
+                target_stamp: current_stamp,
+            }
+        } else {
+            PollAction::Prompt
+        }
+    }
+
+    /// Records a successfully completed reload for `resolved`.
+    fn record_reload_succeeded(&mut self, resolved: &Path, fresh: FileStamp) {
+        let key = baseline_key(resolved);
+        self.baselines.insert(key.clone(), fresh);
+        if self.path.as_deref() == Some(resolved) {
+            self.retries = 0;
+            self.pending = None;
+        }
+        if self
+            .exhausted
+            .as_ref()
+            .is_some_and(|(exhausted_key, _)| *exhausted_key == key)
+        {
+            self.exhausted = None;
+        }
+    }
+
+    /// Records an explicit user dismissal of the reload prompt for `resolved`.
+    fn record_dismissed(&mut self, resolved: &Path, fresh: FileStamp) {
+        let key = baseline_key(resolved);
+        self.baselines.insert(key.clone(), fresh);
+        self.pending = None;
+        self.retries = 0;
+        if self
+            .exhausted
+            .as_ref()
+            .is_some_and(|(exhausted_key, _)| *exhausted_key == key)
+        {
+            self.exhausted = None;
+        }
+    }
+
+    /// Tracks transient reload failures so the next poll tick retries up to [`MAX_RETRIES`] times.
+    fn record_reload_failed(&mut self, resolved: &Path, target_stamp: Option<FileStamp>) {
+        if self.path.as_deref() != Some(resolved) {
+            return;
+        }
+        self.pending = None;
+        if self.retries < MAX_RETRIES {
+            self.retries += 1;
+        } else if let Some(stamp) = target_stamp {
+            self.exhausted = Some((baseline_key(resolved), stamp));
+        }
+    }
 }
 
 /// Per-pane watcher state for external file modifications and reload confirmation prompts.
@@ -150,7 +329,15 @@ impl AutoReloadState {
 
     /// Dismisses the confirmation banner without reloading this version of the file.
     pub(crate) fn dismiss(self) {
+        let dismissed = self.prompt.get_untracked();
         self.prompt.set(None);
+        if let Some(resolved) = dismissed
+            && let Some(fresh) = read_stamp(&resolved)
+        {
+            self.watch.with(|watch| {
+                watch.record_dismissed(&resolved, fresh);
+            });
+        }
     }
 
     /// Reloads `resolved` in place on a background thread and notifies views and `canvas`.
@@ -162,7 +349,7 @@ impl AutoReloadState {
         self,
         resolved: PathBuf,
         canvas: ElementRef,
-        rollback_baseline: Option<FileStamp>,
+        target_stamp: Option<FileStamp>,
     ) {
         self.prompt.set(None);
         let already_reloading = self.watch.with(|watch| {
@@ -184,64 +371,57 @@ impl AutoReloadState {
             });
             match outcome {
                 Ok(Ok(_reloaded)) => {
-                    self.watch.with(|watch| {
-                        watch.retries = 0;
-                        if watch.path.as_deref() == Some(resolved.as_path())
-                            && let Some(fresh) = read_stamp(&resolved)
-                        {
-                            watch.baseline = Some(fresh);
-                        }
-                    });
+                    if let Some(fresh) = read_stamp(&resolved) {
+                        self.watch.with(|watch| {
+                            watch.record_reload_succeeded(&resolved, fresh);
+                        });
+                    } else {
+                        self.watch.with(|watch| {
+                            if watch.path.as_deref() == Some(resolved.as_path()) {
+                                watch.retries = 0;
+                            }
+                        });
+                    }
                     self.editing.on_external_reload(&resolved);
                     canvas.command("reload", JsonValue::Null);
                 }
                 Ok(Err(err)) => {
                     log::warn!("autoreload: cannot reload {}: {err}", resolved.display());
-                    self.maybe_rollback_for_retry(&resolved, rollback_baseline);
+                    self.watch.with(|watch| {
+                        watch.record_reload_failed(&resolved, target_stamp);
+                    });
                 }
                 Err(err) => {
                     log::warn!(
                         "autoreload: reload task failed for {}: {err}",
                         resolved.display()
                     );
-                    self.maybe_rollback_for_retry(&resolved, rollback_baseline);
+                    self.watch.with(|watch| {
+                        watch.record_reload_failed(&resolved, target_stamp);
+                    });
                 }
             }
         });
     }
 
-    /// Restores `rollback_baseline` so the next poll tick retries when a compiler briefly held a
-    /// lock on the file, up to [`MAX_RETRIES`] attempts.
-    fn maybe_rollback_for_retry(self, resolved: &Path, rollback_baseline: Option<FileStamp>) {
-        let Some(previous) = rollback_baseline else {
-            return;
-        };
-        self.watch.with(|watch| {
-            if watch.path.as_deref() != Some(resolved) {
-                return;
-            }
-            if watch.retries < MAX_RETRIES {
-                watch.retries += 1;
-                watch.baseline = Some(previous);
-                watch.pending = None;
-            }
-        });
+    fn open_tab_paths(self) -> Vec<PathBuf> {
+        untracked(|| {
+            self.tabs
+                .open_places()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect()
+        })
     }
 
     fn on_shown_changed(self, shown: Option<&Path>) {
         // Native Markdown tabs manage their own buffer and reload lifecycle; skip PDF watcher state.
         let shown = shown.filter(|path| !ecclesia_core::markdown_pdf::is_markdown_path(path));
         let resolved = shown.map(crate::expdf::resolve_open_path);
-        let changed = self.watch.with(|watch| {
-            if watch.path == resolved {
-                return false;
-            }
-            watch.path = resolved.clone();
-            watch.baseline = resolved.as_deref().and_then(read_stamp);
-            watch.pending = None;
-            watch.retries = 0;
-            true
-        });
+        let open_paths = self.open_tab_paths();
+        let changed = self
+            .watch
+            .with(|watch| watch.on_shown(resolved.as_deref(), &open_paths));
         if changed && self.prompt.with_untracked(Option::is_some) {
             self.prompt.set(None);
         }
@@ -254,24 +434,34 @@ impl AutoReloadState {
                 self.prompt.set(None);
             }
             self.watch.with(|watch| {
-                watch.baseline = None;
+                watch.baselines.clear();
                 watch.pending = None;
                 watch.retries = 0;
+                watch.exhausted = None;
             });
             return;
         }
         let Some(shown) = untracked(|| self.tabs.shown_path()) else {
+            self.watch.with(|watch| {
+                watch.path = None;
+                watch.baselines.clear();
+                watch.pending = None;
+                watch.retries = 0;
+                watch.exhausted = None;
+            });
             return;
         };
+        let open_paths = self.open_tab_paths();
         if ecclesia_core::markdown_pdf::is_markdown_path(&shown) {
             if self.prompt.with_untracked(Option::is_some) {
                 self.prompt.set(None);
             }
             self.watch.with(|watch| {
+                watch.prune_baselines(&open_paths);
                 watch.path = None;
-                watch.baseline = None;
                 watch.pending = None;
                 watch.retries = 0;
+                watch.exhausted = None;
             });
             return;
         }
@@ -282,55 +472,22 @@ impl AutoReloadState {
         let Some(current_stamp) = read_stamp(&resolved) else {
             return;
         };
+        let origin = if self
+            .editing
+            .was_recently_saved(&resolved, current_stamp.modified)
+        {
+            SaveOrigin::Internal
+        } else {
+            SaveOrigin::External
+        };
+        let edits = if self.editing.has_unsaved_changes(&resolved) {
+            LocalEditState::Unsaved
+        } else {
+            LocalEditState::Clean
+        };
 
         let decision = self.watch.with(|watch| {
-            if watch.path.as_deref() != Some(resolved.as_path()) {
-                watch.path = Some(resolved.clone());
-                watch.baseline = Some(current_stamp);
-                watch.pending = None;
-                watch.retries = 0;
-                return PollAction::ClearPrompt;
-            }
-            let Some(baseline) = watch.baseline else {
-                watch.baseline = Some(current_stamp);
-                watch.pending = None;
-                return PollAction::None;
-            };
-            if current_stamp == baseline {
-                watch.pending = None;
-                watch.retries = 0;
-                return PollAction::None;
-            }
-            let same_synctex = baseline.synctex_len == current_stamp.synctex_len
-                && baseline.synctex_modified == current_stamp.synctex_modified;
-            if same_synctex
-                && self
-                    .editing
-                    .was_recently_saved(&resolved, current_stamp.modified)
-            {
-                watch.baseline = Some(current_stamp);
-                watch.pending = None;
-                watch.retries = 0;
-                return PollAction::None;
-            }
-            if watch.pending != Some(current_stamp) {
-                watch.pending = Some(current_stamp);
-                return PollAction::None;
-            }
-            // Stamp remained stable across two consecutive ticks: verify the file is completely
-            // written before reloading or prompting.
-            if !is_pdf_write_complete(&resolved) {
-                return PollAction::None;
-            }
-            watch.baseline = Some(current_stamp);
-            watch.pending = None;
-            if mode == AutoReloadMode::Silent && !self.editing.has_unsaved_changes(&resolved) {
-                PollAction::Reload {
-                    previous_baseline: baseline,
-                }
-            } else {
-                PollAction::Prompt
-            }
+            watch.evaluate_poll(&resolved, current_stamp, mode, origin, edits, &open_paths)
         });
 
         match decision {
@@ -340,22 +497,27 @@ impl AutoReloadState {
                     self.prompt.set(None);
                 }
             }
-            PollAction::Reload { previous_baseline } => {
-                self.trigger_reload_inner(resolved, canvas, Some(previous_baseline));
+            PollAction::Reload { target_stamp } => {
+                self.trigger_reload_inner(resolved, canvas, Some(target_stamp));
             }
             PollAction::Prompt => {
-                self.prompt.set(Some(resolved));
+                if self
+                    .prompt
+                    .with_untracked(|existing| existing.as_deref() != Some(resolved.as_path()))
+                {
+                    self.prompt.set(Some(resolved));
+                }
             }
         }
     }
 }
 
 /// Outcome of a single watcher poll tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollAction {
     None,
     ClearPrompt,
-    Reload { previous_baseline: FileStamp },
+    Reload { target_stamp: FileStamp },
     Prompt,
 }
 
@@ -556,6 +718,123 @@ mod tests {
             is_pdf_write_complete(&epub),
             "non-empty non-PDF is complete"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_tab_external_modification_is_detected_after_switching_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-autoreload-hidden-tab-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+
+        let tab_a = dir.join("tab_a.pdf");
+        let tab_b = dir.join("tab_b.pdf");
+        fs::write(
+            &tab_a,
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+        )
+        .expect("write tab_a");
+        fs::write(
+            &tab_b,
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+        )
+        .expect("write tab_b");
+        let open_tabs = vec![tab_a.clone(), tab_b.clone()];
+
+        let mut watch = WatchBookkeeping::default();
+
+        // 1. Show Tab A and confirm steady-state polling does not trigger reload.
+        assert!(watch.on_shown(Some(&tab_a), &open_tabs));
+        let stamp_a_initial = read_stamp(&tab_a).expect("initial stamp A");
+        assert_eq!(
+            watch.evaluate_poll(
+                &tab_a,
+                stamp_a_initial,
+                AutoReloadMode::Silent,
+                SaveOrigin::External,
+                LocalEditState::Clean,
+                &open_tabs,
+            ),
+            PollAction::None
+        );
+
+        // 2. Switch away to Tab B.
+        assert!(watch.on_shown(Some(&tab_b), &open_tabs));
+        let stamp_b = read_stamp(&tab_b).expect("stamp B");
+        assert_eq!(
+            watch.evaluate_poll(
+                &tab_b,
+                stamp_b,
+                AutoReloadMode::Silent,
+                SaveOrigin::External,
+                LocalEditState::Clean,
+                &open_tabs,
+            ),
+            PollAction::None
+        );
+
+        // 3. Modify Tab A on disk while Tab A is hidden.
+        fs::write(
+            &tab_a,
+            b"%PDF-1.7\n% externally recompiled while hidden\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+        )
+        .expect("modify tab_a while hidden");
+        let stamp_a_modified = read_stamp(&tab_a).expect("modified stamp A");
+        assert_ne!(stamp_a_modified, stamp_a_initial);
+
+        // 4. Switch back to Tab A: baseline must NOT be reset to the modified stamp.
+        assert!(watch.on_shown(Some(&tab_a), &open_tabs));
+
+        // Tick 1 observes the changed stamp and marks it pending to verify write settlement.
+        assert_eq!(
+            watch.evaluate_poll(
+                &tab_a,
+                stamp_a_modified,
+                AutoReloadMode::Silent,
+                SaveOrigin::External,
+                LocalEditState::Clean,
+                &open_tabs,
+            ),
+            PollAction::None
+        );
+        // Tick 2 confirms the write settled with %%EOF and triggers reload.
+        assert_eq!(
+            watch.evaluate_poll(
+                &tab_a,
+                stamp_a_modified,
+                AutoReloadMode::Silent,
+                SaveOrigin::External,
+                LocalEditState::Clean,
+                &open_tabs,
+            ),
+            PollAction::Reload {
+                target_stamp: stamp_a_modified,
+            },
+            "external change made while Tab A was hidden must be detected after switching back"
+        );
+
+        // Explicit dismiss updates the baseline so subsequent polls stay quiet.
+        watch.record_dismissed(&tab_a, stamp_a_modified);
+        assert_eq!(
+            watch.evaluate_poll(
+                &tab_a,
+                stamp_a_modified,
+                AutoReloadMode::Silent,
+                SaveOrigin::External,
+                LocalEditState::Clean,
+                &open_tabs,
+            ),
+            PollAction::None
+        );
+
+        // Closing Tab B prunes its baseline entry.
+        watch.prune_baselines(std::slice::from_ref(&tab_a));
+        assert!(watch.baselines.contains_key(&baseline_key(&tab_a)));
+        assert!(!watch.baselines.contains_key(&baseline_key(&tab_b)));
 
         let _ = fs::remove_dir_all(&dir);
     }

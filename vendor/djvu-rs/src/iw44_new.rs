@@ -1467,44 +1467,44 @@ impl Iw44Image {
             // Fast path: sub=1 (most common, full-resolution render).
             if sub == 1 {
                 let mut y_norm = vec![0i32; pw];
-                    let mut cb_norm = vec![0i32; pw];
-                    let mut cr_norm = vec![0i32; pw];
+                let mut cb_norm = vec![0i32; pw];
+                let mut cr_norm = vec![0i32; pw];
 
-                    for row in 0..ph {
-                        let out_row = ph - 1 - row; // DjVu rows are bottom-to-top
-                        let y_off = row * y_plane.stride;
+                for row in 0..ph {
+                    let out_row = ph - 1 - row; // DjVu rows are bottom-to-top
+                    let y_off = row * y_plane.stride;
 
-                        for (col, v) in y_norm.iter_mut().enumerate() {
-                            *v = normalize(y_plane.data[y_off + col]);
-                        }
-
-                        if self.chroma_half {
-                            // Chroma plane is half-resolution: index with row/2, col/2.
-                            let c_row = row / 2;
-                            let cb_off = c_row * cb_plane.stride;
-                            let cr_off = c_row * cr_plane.stride;
-                            for col in 0..pw {
-                                let c_col = col / 2;
-                                cb_norm[col] = normalize(cb_plane.data[cb_off + c_col]);
-                                cr_norm[col] = normalize(cr_plane.data[cr_off + c_col]);
-                            }
-                        } else {
-                            let cb_off = row * cb_plane.stride;
-                            let cr_off = row * cr_plane.stride;
-                            for col in 0..pw {
-                                cb_norm[col] = normalize(cb_plane.data[cb_off + col]);
-                                cr_norm[col] = normalize(cr_plane.data[cr_off + col]);
-                            }
-                        }
-
-                        let row_start = out_row * pw * 4;
-                        ycbcr_row_to_rgba(
-                            &y_norm,
-                            &cb_norm,
-                            &cr_norm,
-                            &mut pm.data[row_start..row_start + pw * 4],
-                        );
+                    for (col, v) in y_norm.iter_mut().enumerate() {
+                        *v = normalize(y_plane.data[y_off + col]);
                     }
+
+                    if self.chroma_half {
+                        // Chroma plane is half-resolution: index with row/2, col/2.
+                        let c_row = row / 2;
+                        let cb_off = c_row * cb_plane.stride;
+                        let cr_off = c_row * cr_plane.stride;
+                        for col in 0..pw {
+                            let c_col = col / 2;
+                            cb_norm[col] = normalize(cb_plane.data[cb_off + c_col]);
+                            cr_norm[col] = normalize(cr_plane.data[cr_off + c_col]);
+                        }
+                    } else {
+                        let cb_off = row * cb_plane.stride;
+                        let cr_off = row * cr_plane.stride;
+                        for col in 0..pw {
+                            cb_norm[col] = normalize(cb_plane.data[cb_off + col]);
+                            cr_norm[col] = normalize(cr_plane.data[cr_off + col]);
+                        }
+                    }
+
+                    let row_start = out_row * pw * 4;
+                    ycbcr_row_to_rgba(
+                        &y_norm,
+                        &cb_norm,
+                        &cr_norm,
+                        &mut pm.data[row_start..row_start + pw * 4],
+                    );
+                }
                 return Ok(pm);
             }
 

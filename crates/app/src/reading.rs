@@ -563,9 +563,8 @@ impl Reading {
     /// and returns the resulting size in points.
     pub(crate) fn step_markdown_font_size(self, delta_pt: f32) -> f32 {
         let current = untracked(|| self.markdown_font_size_pt());
-        let next = ecclesia_core::markdown_pdf::clamp_markdown_font_size(
-            (current + delta_pt).round(),
-        );
+        let next =
+            ecclesia_core::markdown_pdf::clamp_markdown_font_size((current + delta_pt).round());
         let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
         self.live.change(|s| {
             let is_default = (next - default_pt).abs() < 0.01;
@@ -690,7 +689,7 @@ impl Reading {
 
     /// Shows `reading_theme` on the pages without keeping it (`None`: the kept one again).
     pub(crate) fn preview(self, reading_theme: Option<ReadingTheme>) {
-        self.preview.set(reading_theme);
+        let _ = self.preview.try_set(reading_theme);
     }
 
     /// The colours of `theme`: the app theme's text, background and AA-readable accent link,
@@ -934,9 +933,8 @@ pub(crate) fn build_markdown_typography_css(
 ) -> Option<String> {
     let mut rules = String::new();
     if whole_document {
-        rules.push_str(
-            "body, div, p, li, blockquote, td, th { text-align: justify !important; }\n",
-        );
+        rules
+            .push_str("body, div, p, li, blockquote, td, th { text-align: justify !important; }\n");
         rules.push_str("code, pre, pre code, tt, kbd, samp { text-align: left !important; }\n");
     } else {
         if paragraphs {
@@ -1040,13 +1038,16 @@ mod tests {
         );
         for pos in EbookPageNumberPosition::ALL {
             assert_eq!(EbookPageNumberPosition::parse(pos.setting_value()), pos);
-            assert_eq!(
-                EbookPageNumberPosition::parse(Some(pos.prop_value())),
-                pos
-            );
+            assert_eq!(EbookPageNumberPosition::parse(Some(pos.prop_value())), pos);
         }
-        assert_eq!(EbookPageNumberFormat::default(), EbookPageNumberFormat::Slash);
-        assert_eq!(EbookPageNumberFormat::parse(None), EbookPageNumberFormat::Slash);
+        assert_eq!(
+            EbookPageNumberFormat::default(),
+            EbookPageNumberFormat::Slash
+        );
+        assert_eq!(
+            EbookPageNumberFormat::parse(None),
+            EbookPageNumberFormat::Slash
+        );
         for fmt in EbookPageNumberFormat::ALL {
             assert_eq!(EbookPageNumberFormat::parse(fmt.setting_value()), fmt);
             assert_eq!(EbookPageNumberFormat::parse(Some(fmt.prop_value())), fmt);

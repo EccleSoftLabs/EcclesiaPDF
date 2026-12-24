@@ -554,6 +554,7 @@ pub(crate) fn strip_button(label: &'static str, press: impl Fn() + 'static) -> i
         .on_press(press)
         .h(px(26.0))
         .px_3()
+        .flex_shrink_0()
         .rounded(px(6.0))
         .items_center()
         .justify_center()

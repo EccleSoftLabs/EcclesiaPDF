@@ -12,15 +12,18 @@
 //! - Automatically yields (`PointerEvents::None` / empty layer) whenever Write/ink, shape drawing,
 //!   lasso, block select, snapshot, measure, or click-to-place annotation tools are active.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use ecclesia_core::forms::{AcroForm, ChoiceOption, FieldFlags, FieldKind, FieldValue, FormField};
-use ecclesia_core::signing::DocumentEditKind;
+use ecclesia_core::signing::{
+    DocumentEditKind, SignatureVerification, TrustStatus, TrustStore, verify_pdf_signatures,
+};
 use ecclesia_features::annotate::margin::ToScreen;
 use ecclesia_features::forms::FormSession;
 use ecclesia_features::modes::Mode;
-use ecclesia_features::signing::{EditGuardDecision, evaluate_edit_guard};
+use ecclesia_features::signing::{EditGuardDecision, SignatureSummary, evaluate_edit_guard};
 use ecclesia_mupdf::{PagePoint, PageRect};
 use nsh_base::{button, input, theme};
 use nsh_core::JsonValue;
@@ -54,9 +57,135 @@ const SIG_AMBER_FILL: u32 = 0xF5_9E0B;
 const SIG_AMBER_BORDER: u32 = 0xD9_7706;
 const SIG_AMBER_BADGE_BG: u32 = 0x92_400E;
 const SIG_AMBER_BADGE_FG: u32 = 0xFF_FBEB;
-/// Signed signature field emerald palette.
+/// Signed signature field emerald palette (used strictly for verified trusted signatures).
 const SIG_GREEN_BORDER: u32 = 0x16_A34A;
 const SIG_GREEN_BADGE_BG: u32 = 0x15_803D;
+/// Tampered, incomplete, or modified-after-signing red palette.
+const SIG_RED_BORDER: u32 = 0xDC_2626;
+const SIG_RED_BADGE_BG: u32 = 0xB9_1C1C;
+
+/// Whether incremental updates exist after a signature's covered PDF revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostSignModification {
+    /// No bytes follow the signature's covered revision.
+    Unmodified,
+    /// Incremental updates or modifications were appended after signing.
+    Modified,
+}
+
+/// Honest 3-state verification classification for a signed PDF signature field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SigBadgeState {
+    /// Cryptographic digest and chain verified against a trust anchor with no trailing edits.
+    Trusted,
+    /// Cryptographic digest is intact, but the signer certificate is not anchored in a trust store.
+    UnverifiedIdentity,
+    /// Document bytes were tampered with, the byte range is incomplete, or edits followed signing.
+    ModifiedAfterSigning,
+}
+
+impl SigBadgeState {
+    /// Classifies a trust status and post-signing revision state into an honest [`SigBadgeState`].
+    #[must_use]
+    pub(crate) const fn classify(
+        trust_status: TrustStatus,
+        modification: PostSignModification,
+    ) -> Self {
+        if matches!(modification, PostSignModification::Modified) {
+            return Self::ModifiedAfterSigning;
+        }
+        match trust_status {
+            TrustStatus::Trusted => Self::Trusted,
+            TrustStatus::UnknownIssuer => Self::UnverifiedIdentity,
+            TrustStatus::Tampered | TrustStatus::ByteRangeIncomplete => Self::ModifiedAfterSigning,
+        }
+    }
+
+    /// Classifies a [`SignatureVerification`] into its honest 3-state badge presentation.
+    #[must_use]
+    pub(crate) fn from_verification(verification: &SignatureVerification) -> Self {
+        let modification = if verification.modified_after_signing {
+            PostSignModification::Modified
+        } else {
+            PostSignModification::Unmodified
+        };
+        Self::classify(verification.trust_status, modification)
+    }
+
+    /// Classifies a [`SignatureSummary`] into its honest 3-state badge presentation.
+    #[must_use]
+    pub(crate) fn from_summary(summary: &SignatureSummary) -> Self {
+        let modification = if summary.modified_after_signing {
+            PostSignModification::Modified
+        } else {
+            PostSignModification::Unmodified
+        };
+        Self::classify(summary.trust_status, modification)
+    }
+
+    /// Border color hex matching this verification state.
+    #[must_use]
+    pub(crate) const fn border_hex(self) -> u32 {
+        match self {
+            Self::Trusted => SIG_GREEN_BORDER,
+            Self::UnverifiedIdentity => SIG_AMBER_BORDER,
+            Self::ModifiedAfterSigning => SIG_RED_BORDER,
+        }
+    }
+
+    /// High-contrast badge pill background color hex matching this verification state.
+    #[must_use]
+    pub(crate) const fn badge_bg_hex(self) -> u32 {
+        match self {
+            Self::Trusted => SIG_GREEN_BADGE_BG,
+            Self::UnverifiedIdentity => SIG_AMBER_BADGE_BG,
+            Self::ModifiedAfterSigning => SIG_RED_BADGE_BG,
+        }
+    }
+
+    /// Badge pill foreground text color hex matching this verification state.
+    #[must_use]
+    pub(crate) const fn badge_fg_hex(self) -> u32 {
+        match self {
+            Self::UnverifiedIdentity => SIG_AMBER_BADGE_FG,
+            Self::Trusted | Self::ModifiedAfterSigning => 0xFF_FFFF,
+        }
+    }
+
+    /// Localization key for the concise honest badge label.
+    #[must_use]
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::Trusted => "forms.sig.badge_trusted",
+            Self::UnverifiedIdentity => "forms.sig.badge_unverified",
+            Self::ModifiedAfterSigning => "forms.sig.badge_modified",
+        }
+    }
+}
+
+/// Verifies all digital signatures in `bytes` against an empty trust store and maps each
+/// signature field name to its honest [`SigBadgeState`].
+#[must_use]
+pub(crate) fn verify_signature_badges(bytes: &[u8]) -> HashMap<String, SigBadgeState> {
+    let Ok(verifications) = verify_pdf_signatures(bytes, &TrustStore::new()) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(verifications.len());
+    for verification in &verifications {
+        let state = SigBadgeState::from_verification(verification);
+        map.entry(verification.field_name.clone())
+            .and_modify(|existing| {
+                if state == SigBadgeState::ModifiedAfterSigning
+                    || (*existing == SigBadgeState::Trusted
+                        && state == SigBadgeState::UnverifiedIdentity)
+                {
+                    *existing = state;
+                }
+            })
+            .or_insert(state);
+    }
+    map
+}
 
 fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
     let mut color = Hsla::from(rgb(hex));
@@ -275,6 +404,7 @@ pub(crate) fn step_tab_field(
 struct FormCache {
     key: Option<(PathBuf, u64)>,
     session: Option<FormSession>,
+    sig_verifications: HashMap<String, SigBadgeState>,
     load_gen: u64,
 }
 
@@ -404,6 +534,7 @@ pub(crate) fn forms_overlay(
                 c.load_gen = c.load_gen.wrapping_add(1);
                 c.key = None;
                 c.session = None;
+                c.sig_verifications.clear();
             });
             form_version.update(|v| *v = v.wrapping_add(1));
             return;
@@ -413,6 +544,7 @@ pub(crate) fn forms_overlay(
                 c.load_gen = c.load_gen.wrapping_add(1);
                 c.key = Some((path, rev));
                 c.session = None;
+                c.sig_verifications.clear();
             });
             form_version.update(|v| *v = v.wrapping_add(1));
             return;
@@ -423,6 +555,7 @@ pub(crate) fn forms_overlay(
             c.key = Some((path.clone(), rev));
             if changed_path {
                 c.session = None;
+                c.sig_verifications.clear();
             }
             c.load_gen
         });
@@ -432,14 +565,23 @@ pub(crate) fn forms_overlay(
         let target_path = path.clone();
         spawn(async move {
             let load_path = target_path.clone();
-            let next_session = blocking(move || {
+            let loaded = blocking(move || {
                 let resolved = crate::expdf::resolve_open_path(&load_path);
                 let bytes = std::fs::read(&resolved).ok()?;
                 let form = AcroForm::from_pdf_bytes(&bytes).ok()?;
                 if form.fields().is_empty() {
                     return None;
                 }
-                Some(FormSession::new(form))
+                let has_signed_signature = form
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f.kind, FieldKind::Signature { signed: true, .. }));
+                let sig_verifications = if has_signed_signature {
+                    verify_signature_badges(&bytes)
+                } else {
+                    HashMap::new()
+                };
+                Some((FormSession::new(form), sig_verifications))
             })
             .await
             .ok()
@@ -455,7 +597,16 @@ pub(crate) fn forms_overlay(
             }
             cache.with(|c| {
                 c.key = Some((target_path, rev));
-                c.session = next_session;
+                match loaded {
+                    Some((session, sigs)) => {
+                        c.session = Some(session);
+                        c.sig_verifications = sigs;
+                    }
+                    None => {
+                        c.session = None;
+                        c.sig_verifications.clear();
+                    }
+                }
             });
             form_version.update(|v| *v = v.wrapping_add(1));
         });
@@ -590,11 +741,13 @@ pub(crate) fn forms_overlay(
         if maps.is_empty() {
             return view().into_element();
         }
-        let projected = cache.with(|c| {
-            c.session
+        let (projected, sig_verifications) = cache.with(|c| {
+            let projected = c
+                .session
                 .as_ref()
                 .map(|s| project_form_widgets(s.form(), &maps))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (projected, c.sig_verifications.clone())
         });
         if projected.is_empty() {
             return view().into_element();
@@ -906,9 +1059,20 @@ pub(crate) fn forms_overlay(
                     let sig_rect = widget.page_rect;
                     let sig_w = widget.w.max(32.0);
                     let sig_h = widget.h.max(20.0);
-                    let tooltip_text = if signed {
+                    let badge_state = signed.then(|| {
+                        sig_verifications
+                            .get(&widget.field_name)
+                            .copied()
+                            .unwrap_or(SigBadgeState::UnverifiedIdentity)
+                    });
+                    let tooltip_text = if let Some(state) = badge_state {
                         let who = signer_name.as_deref().unwrap_or("Signer");
-                        t!("forms.sig.signed_tooltip", name = who)
+                        let status_label = t!(state.label_key());
+                        t!(
+                            "forms.sig.signed_status_tooltip",
+                            name = who,
+                            status = status_label
+                        )
                     } else {
                         t!("forms.sig.unsigned_tooltip", field = tip.clone())
                     };
@@ -934,14 +1098,17 @@ pub(crate) fn forms_overlay(
                                 fs.open_sign_field(pane, fname.clone(), sig_page, sig_rect, signed);
                             }
                         });
-                    if signed {
+                    if let Some(state) = badge_state {
+                        let border_hex = state.border_hex();
+                        let badge_bg = state.badge_bg_hex();
+                        let badge_fg = state.badge_fg_hex();
                         badge_box = badge_box
-                            .bg(hsla_alpha(SIG_GREEN_BORDER, 0.08))
+                            .bg(hsla_alpha(border_hex, 0.10))
                             .border_1()
-                            .border_color(hsla_alpha(SIG_GREEN_BORDER, 0.78))
-                            .hover(|s| {
-                                s.bg(hsla_alpha(SIG_GREEN_BORDER, 0.18))
-                                    .border_color(Hsla::from(rgb(SIG_GREEN_BORDER)))
+                            .border_color(hsla_alpha(border_hex, 0.82))
+                            .hover(move |s| {
+                                s.bg(hsla_alpha(border_hex, 0.20))
+                                    .border_color(Hsla::from(rgb(border_hex)))
                             })
                             .items_end()
                             .justify_start()
@@ -951,12 +1118,12 @@ pub(crate) fn forms_overlay(
                                     .px(px(6.0))
                                     .py(px(1.5))
                                     .rounded(px(3.0))
-                                    .bg(Hsla::from(rgb(SIG_GREEN_BADGE_BG)))
+                                    .bg(Hsla::from(rgb(badge_bg)))
                                     .child(
-                                        text(t!("forms.sig.signed_badge"))
+                                        text(t!(state.label_key()))
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Hsla::from(rgb(0xFF_FFFF))),
+                                            .text_color(Hsla::from(rgb(badge_fg))),
                                     ),
                             );
                     } else {
@@ -1390,5 +1557,114 @@ mod tests {
 
         let (wrapped_back, _, _) = step_tab_field(&form, "full_name", true).expect("wrap backward");
         assert_eq!(wrapped_back, "country");
+    }
+
+    #[test]
+    fn sig_badge_state_classifies_three_honest_states_and_never_trusts_self_signed() {
+        use ecclesia_core::signing::{
+            CertRole, CertValidity, DistinguishedName, SignDocumentRequest, SignatureAppearance,
+            X509Certificate, sign_pdf_bytes,
+        };
+        use ed25519_dalek::SigningKey;
+
+        assert_eq!(
+            SigBadgeState::classify(TrustStatus::Trusted, PostSignModification::Unmodified),
+            SigBadgeState::Trusted
+        );
+        assert_eq!(SigBadgeState::Trusted.border_hex(), 0x16_A34A);
+
+        assert_eq!(
+            SigBadgeState::classify(TrustStatus::Trusted, PostSignModification::Modified),
+            SigBadgeState::ModifiedAfterSigning
+        );
+        assert_eq!(
+            SigBadgeState::classify(TrustStatus::UnknownIssuer, PostSignModification::Unmodified),
+            SigBadgeState::UnverifiedIdentity
+        );
+        assert_eq!(SigBadgeState::UnverifiedIdentity.border_hex(), 0xD9_7706);
+        assert_eq!(
+            SigBadgeState::classify(TrustStatus::UnknownIssuer, PostSignModification::Modified),
+            SigBadgeState::ModifiedAfterSigning
+        );
+        assert_eq!(
+            SigBadgeState::classify(TrustStatus::Tampered, PostSignModification::Unmodified),
+            SigBadgeState::ModifiedAfterSigning
+        );
+        assert_eq!(
+            SigBadgeState::classify(
+                TrustStatus::ByteRangeIncomplete,
+                PostSignModification::Unmodified
+            ),
+            SigBadgeState::ModifiedAfterSigning
+        );
+        assert_eq!(SigBadgeState::ModifiedAfterSigning.border_hex(), 0xDC_2626);
+
+        let mut pdf = Vec::new();
+        let mut offsets = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let mut push_obj = |id: u32, body: &str| {
+            offsets.push((id, pdf.len()));
+            pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for (_, off) in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let cert = X509Certificate::issue_ed25519(
+            &DistinguishedName::with_common_name("Self Signer"),
+            &key.verifying_key(),
+            None,
+            &key,
+            CertValidity::default(),
+            CertRole::EndEntity,
+            99,
+        )
+        .expect("self-signed cert");
+        let signed = sign_pdf_bytes(
+            &pdf,
+            &SignDocumentRequest {
+                signer_cert: &cert,
+                chain_certs: &[],
+                signing_key: &key,
+                field_name: "SelfSig".to_owned(),
+                reason: Some("Review".to_owned()),
+                location: None,
+                signing_time: 1_760_000_000,
+                appearance: SignatureAppearance::Invisible,
+                certification: None,
+                timestamp_token_der: None,
+            },
+        )
+        .expect("sign self-signed pdf");
+
+        let badges = verify_signature_badges(&signed);
+        assert_eq!(
+            badges.get("SelfSig").copied(),
+            Some(SigBadgeState::UnverifiedIdentity),
+            "self-signed signature must show UnverifiedIdentity (amber), never Trusted (green)"
+        );
+
+        let mut tampered = signed;
+        let pos = tampered
+            .windows(8)
+            .position(|w| w == b"MediaBox")
+            .expect("find MediaBox");
+        tampered[pos] = b'X';
+        let tampered_badges = verify_signature_badges(&tampered);
+        assert_eq!(
+            tampered_badges.get("SelfSig").copied(),
+            Some(SigBadgeState::ModifiedAfterSigning),
+            "tampered signature must show ModifiedAfterSigning (red)"
+        );
     }
 }

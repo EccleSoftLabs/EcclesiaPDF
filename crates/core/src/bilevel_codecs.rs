@@ -259,9 +259,9 @@ fn checked_bilevel_layout(width: u32, height: u32) -> Result<(usize, usize), Bil
         )));
     }
     let row_stride = (width as usize).div_ceil(8);
-    let total_bytes = row_stride
-        .checked_mul(height as usize)
-        .ok_or_else(|| BilevelCodecError::InvalidDimensions("bitmap size overflows usize".into()))?;
+    let total_bytes = row_stride.checked_mul(height as usize).ok_or_else(|| {
+        BilevelCodecError::InvalidDimensions("bitmap size overflows usize".into())
+    })?;
     Ok((row_stride, total_bytes))
 }
 
@@ -353,12 +353,12 @@ const fn hc(bits: u16, len: u8) -> HuffCode {
 const WHITE_TERM: [HuffCode; 64] = [
     hc(0b00110101, 8), // 0
     hc(0b000111, 6),   // 1
-    hc(0b0111, 4),      // 2
-    hc(0b1000, 4),      // 3
-    hc(0b1011, 4),      // 4
-    hc(0b1100, 4),      // 5
-    hc(0b1110, 4),      // 6
-    hc(0b1111, 4),      // 7
+    hc(0b0111, 4),     // 2
+    hc(0b1000, 4),     // 3
+    hc(0b1011, 4),     // 4
+    hc(0b1100, 4),     // 5
+    hc(0b1110, 4),     // 6
+    hc(0b1111, 4),     // 7
     hc(0b10011, 5),    // 8
     hc(0b10100, 5),    // 9
     hc(0b00111, 5),    // 10
@@ -419,16 +419,16 @@ const WHITE_TERM: [HuffCode; 64] = [
 
 /// ITU-T T.4 Table 2: White make-up codes for multiples of 64 (64..=1728).
 const WHITE_MAKEUP: [HuffCode; 27] = [
-    hc(0b11011, 5),      // 64
-    hc(0b10010, 5),      // 128
-    hc(0b010111, 6),     // 192
-    hc(0b0110111, 7),    // 256
-    hc(0b00110110, 8),   // 320
-    hc(0b00110111, 8),   // 384
-    hc(0b01100100, 8),   // 448
-    hc(0b01100101, 8),   // 512
-    hc(0b01101000, 8),   // 576
-    hc(0b01100111, 8),   // 640
+    hc(0b11011, 5),     // 64
+    hc(0b10010, 5),     // 128
+    hc(0b010111, 6),    // 192
+    hc(0b0110111, 7),   // 256
+    hc(0b00110110, 8),  // 320
+    hc(0b00110111, 8),  // 384
+    hc(0b01100100, 8),  // 448
+    hc(0b01100101, 8),  // 512
+    hc(0b01101000, 8),  // 576
+    hc(0b01100111, 8),  // 640
     hc(0b011001100, 9), // 704
     hc(0b011001101, 9), // 768
     hc(0b011010010, 9), // 832
@@ -444,27 +444,27 @@ const WHITE_MAKEUP: [HuffCode; 27] = [
     hc(0b010011000, 9), // 1472
     hc(0b010011001, 9), // 1536
     hc(0b010011010, 9), // 1600
-    hc(0b011000, 6),     // 1664
+    hc(0b011000, 6),    // 1664
     hc(0b010011011, 9), // 1728
 ];
 
 /// ITU-T T.4 Table 1: Black terminating codes for run lengths 0..=63.
 const BLACK_TERM: [HuffCode; 64] = [
     hc(0b0000110111, 10),   // 0
-    hc(0b010, 3),             // 1
-    hc(0b11, 2),              // 2
-    hc(0b10, 2),              // 3
-    hc(0b011, 3),             // 4
-    hc(0b0011, 4),            // 5
-    hc(0b0010, 4),            // 6
-    hc(0b00011, 5),          // 7
-    hc(0b000101, 6),         // 8
-    hc(0b000100, 6),         // 9
-    hc(0b0000100, 7),        // 10
-    hc(0b0000101, 7),        // 11
-    hc(0b0000111, 7),        // 12
-    hc(0b00000100, 8),       // 13
-    hc(0b00000111, 8),       // 14
+    hc(0b010, 3),           // 1
+    hc(0b11, 2),            // 2
+    hc(0b10, 2),            // 3
+    hc(0b011, 3),           // 4
+    hc(0b0011, 4),          // 5
+    hc(0b0010, 4),          // 6
+    hc(0b00011, 5),         // 7
+    hc(0b000101, 6),        // 8
+    hc(0b000100, 6),        // 9
+    hc(0b0000100, 7),       // 10
+    hc(0b0000101, 7),       // 11
+    hc(0b0000111, 7),       // 12
+    hc(0b00000100, 8),      // 13
+    hc(0b00000111, 8),      // 14
     hc(0b000011000, 9),     // 15
     hc(0b0000010111, 10),   // 16
     hc(0b0000011000, 10),   // 17
@@ -1249,7 +1249,10 @@ fn build_generic_region_payload(bitmap: &BilevelBitmap, x: u32, y: u32) -> Vec<u
 }
 
 /// Encodes a single page as PageInfo + Immediate Generic Region (no `/JBIG2Globals`).
-fn encode_page_generic(bitmap: &BilevelBitmap, start_seg_num: u32) -> Result<Vec<u8>, BilevelCodecError> {
+fn encode_page_generic(
+    bitmap: &BilevelBitmap,
+    start_seg_num: u32,
+) -> Result<Vec<u8>, BilevelCodecError> {
     let mut out = Vec::with_capacity(128);
     let page_info = build_page_info_payload(bitmap.width(), bitmap.height());
     write_jbig2_segment(&mut out, start_seg_num, 48, &[], 1, &page_info)?;
@@ -1993,9 +1996,21 @@ pub fn write_multipage_tiff(pages: &[TiffPageInput<'_>]) -> Result<Vec<u8>, Bile
             );
         }
         // 259: Compression
-        push_ifd_entry(&mut out, 259, TIFF_TYPE_SHORT, 1, short_val(page.compression));
+        push_ifd_entry(
+            &mut out,
+            259,
+            TIFF_TYPE_SHORT,
+            1,
+            short_val(page.compression),
+        );
         // 262: PhotometricInterpretation
-        push_ifd_entry(&mut out, 262, TIFF_TYPE_SHORT, 1, short_val(page.photometric));
+        push_ifd_entry(
+            &mut out,
+            262,
+            TIFF_TYPE_SHORT,
+            1,
+            short_val(page.photometric),
+        );
         // 266: FillOrder = 1 (MSB-to-LSB)
         push_ifd_entry(&mut out, 266, TIFF_TYPE_SHORT, 1, short_val(1));
         // 273: StripOffsets
@@ -2378,63 +2393,23 @@ mod tests {
         const GLYPHS: [[&str; 12]; 4] = [
             // H
             [
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "########",
-                "########",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
+                "##....##", "##....##", "##....##", "##....##", "########", "########", "##....##",
+                "##....##", "##....##", "##....##", "##....##", "##....##",
             ],
             // O
             [
-                ".######.",
-                "########",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "##....##",
-                "########",
-                ".######.",
+                ".######.", "########", "##....##", "##....##", "##....##", "##....##", "##....##",
+                "##....##", "##....##", "##....##", "########", ".######.",
             ],
             // E
             [
-                "########",
-                "########",
-                "##......",
-                "##......",
-                "######..",
-                "######..",
-                "##......",
-                "##......",
-                "##......",
-                "##......",
-                "########",
-                "########",
+                "########", "########", "##......", "##......", "######..", "######..", "##......",
+                "##......", "##......", "##......", "########", "########",
             ],
             // T
             [
-                "########",
-                "########",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
-                "...##...",
+                "########", "########", "...##...", "...##...", "...##...", "...##...", "...##...",
+                "...##...", "...##...", "...##...", "...##...", "...##...",
             ],
         ];
         let glyph = &GLYPHS[kind % GLYPHS.len()];
@@ -2478,9 +2453,14 @@ mod tests {
         assert_eq!(batch.pages.len(), 2);
 
         let globals = batch.globals.as_deref();
-        let jbig2_total = globals.map_or(0, <[u8]>::len) + batch.pages[0].len() + batch.pages[1].len();
-        let jbig2_generic_total = encode_jbig2_page(&p1, Jbig2Mode::LosslessGeneric).unwrap().len()
-            + encode_jbig2_page(&p2, Jbig2Mode::LosslessGeneric).unwrap().len();
+        let jbig2_total =
+            globals.map_or(0, <[u8]>::len) + batch.pages[0].len() + batch.pages[1].len();
+        let jbig2_generic_total = encode_jbig2_page(&p1, Jbig2Mode::LosslessGeneric)
+            .unwrap()
+            .len()
+            + encode_jbig2_page(&p2, Jbig2Mode::LosslessGeneric)
+                .unwrap()
+                .len();
         let ccitt_total = encode_ccitt_g4(&p1).unwrap().len() + encode_ccitt_g4(&p2).unwrap().len();
         eprintln!(
             "2-page 256x128 benchmark: JBIG2 SymDict={jbig2_total} B (globals={} B, p1={} B, p2={} B), JBIG2 Generic={jbig2_generic_total} B, CCITT G4={ccitt_total} B",
@@ -2598,7 +2578,10 @@ mod tests {
         let left_off = 8 * p0.stride() + 2 * p0.components();
         let right_off = 8 * p0.stride() + 12 * p0.components();
         assert!(s0[left_off] < 16, "expected black ink on left half");
-        assert!(s0[right_off] > 240, "expected white background on right half");
+        assert!(
+            s0[right_off] > 240,
+            "expected white background on right half"
+        );
 
         // Check Page 1 (Gray8): ~120 across R, G, B.
         let p1 = doc

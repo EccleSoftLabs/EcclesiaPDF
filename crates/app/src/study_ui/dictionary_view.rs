@@ -24,9 +24,9 @@ use nsh_core::prelude::*;
 
 use super::StudyState;
 use super::dict_settings::{
-    DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle, DictionaryTypography, WordWiseDensity,
-    color_coding_enabled, disabled_pack_ids, resolved_bookmarks_file, resolved_download_dir,
-    show_relations_upfront, toggle_pack_enabled,
+    DICTIONARY_STYLE, DictionaryStyle, DictionaryTypography, color_coding_enabled,
+    disabled_pack_ids, resolved_bookmarks_file, resolved_download_dir, show_relations_upfront,
+    toggle_pack_enabled,
 };
 use crate::bookmarks::field;
 use crate::editing::show_message;
@@ -1145,7 +1145,6 @@ pub(crate) fn dictionary_studio_content(
         let typo = live.read(DictionaryTypography::from_settings);
         let show_rel = live.read(show_relations_upfront);
         let color_coding = live.read(color_coding_enabled);
-        let ww = live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
         let download_dir = live.read(resolved_download_dir);
         let disabled = live.read(disabled_pack_ids);
         let installed_packs: Vec<InstalledEdpInfo> = scan_edp_directory(&download_dir);
@@ -2080,13 +2079,6 @@ pub(crate) fn dictionary_studio_content(
             box_el
         };
 
-        let ww_label = match ww {
-            WordWiseDensity::Off => "Word Wise: Off",
-            WordWiseDensity::RareC2 => "Word Wise: Rare C2",
-            WordWiseDensity::AcademicC1 => "Word Wise: Academic C1+",
-            WordWiseDensity::All => "Word Wise: All",
-        };
-
         let main_content: View = match style {
             DictionaryStyle::EcclesiaHybrid => {
                 let tab = active_tab.get();
@@ -2123,31 +2115,6 @@ pub(crate) fn dictionary_studio_content(
                                 move || tab == DictTab::Study,
                                 move || active_tab.set(DictTab::Study),
                             )),
-                    )
-                    .child(
-                        view()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(move || {
-                                if color_coding && ww != WordWiseDensity::Off {
-                                    adaptive(0xFEF3C7, 0x78350F)
-                                } else {
-                                    theme().accent
-                                }
-                            })
-                            .child(
-                                text(ww_label)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if color_coding && ww != WordWiseDensity::Off {
-                                            adaptive(0xB45309, 0xFDE68A)
-                                        } else {
-                                            theme().accent_foreground
-                                        }
-                                    }),
-                            ),
                     );
 
                 let inner = match tab {
@@ -2291,31 +2258,6 @@ pub(crate) fn dictionary_studio_content(
                                 move || tab == DictTab::Study,
                                 move || active_tab.set(DictTab::Study),
                             )),
-                    )
-                    .child(
-                        view()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(move || {
-                                if color_coding && ww != WordWiseDensity::Off {
-                                    adaptive(0xFEF3C7, 0x78350F)
-                                } else {
-                                    theme().accent
-                                }
-                            })
-                            .child(
-                                text(ww_label)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        if color_coding && ww != WordWiseDensity::Off {
-                                            adaptive(0xB45309, 0xFDE68A)
-                                        } else {
-                                            theme().accent_foreground
-                                        }
-                                    }),
-                            ),
                     );
 
                 let inner = match tab {

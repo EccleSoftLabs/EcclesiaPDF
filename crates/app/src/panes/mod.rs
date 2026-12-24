@@ -17,7 +17,7 @@ mod grid;
 mod layout;
 mod sync;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ecclesia_features::split::Follow;
@@ -139,6 +139,8 @@ pub(crate) struct Pane {
     pub(crate) tabs: TabState,
     /// When `true`, this pane renders the Digital Library Home Page instead of its active canvas.
     pub(crate) home_open: Signal<bool>,
+    /// Path of the encrypted PDF currently locked in this pane awaiting a password, if any.
+    pub(crate) locked_path: Signal<Option<PathBuf>>,
     pub(crate) link_state: LinkState,
     pub(crate) thumbs: Thumbnails,
     pub(crate) editing: Editing,
@@ -204,6 +206,7 @@ impl Pane {
             pages,
             tabs,
             home_open,
+            locked_path: signal(None),
             link_state: LinkState::new(tabs),
             thumbs: Thumbnails::new(tabs),
             editing,
@@ -236,6 +239,19 @@ impl Pane {
     pub(crate) fn go_to(self, index: usize) {
         self.canvas
             .command("goToPage", serde_json::json!({ "index": index }));
+    }
+
+    /// Whether the currently shown tab in this pane is a password-protected PDF awaiting unlock.
+    #[must_use]
+    pub(crate) fn is_locked(self) -> bool {
+        let Some(shown) = self.tabs.shown_path() else {
+            return false;
+        };
+        let resolved = crate::expdf::resolve_open_path_cached(&shown);
+        self.locked_path.with(|lp| {
+            lp.as_ref()
+                .is_some_and(|p| paths_match(p, &shown) || paths_match(p, &resolved))
+        })
     }
 
     /// Whether one of its dialogs or menus is open: the canvas, a window over the app's, hides under it.
@@ -348,6 +364,19 @@ impl Panes {
     /// Every pane, open or not, by cell.
     pub(crate) fn slots(self) -> [Pane; CELLS] {
         self.slots
+    }
+
+    /// Clears the locked-PDF state on every grid pane whose locked path matches `path`.
+    pub(crate) fn clear_locked_for_path(self, path: &Path) {
+        let resolved = crate::expdf::resolve_open_path_cached(path);
+        for pane in self.slots {
+            let matches = untracked(|| pane.locked_path.try_get())
+                .flatten()
+                .is_some_and(|p| paths_match(&p, path) || paths_match(&p, &resolved));
+            if matches {
+                let _ = pane.locked_path.try_set(None);
+            }
+        }
     }
 
     /// The active pane, as it is now (untracked: for commands and for what is built once).
@@ -787,6 +816,24 @@ impl Panes {
     }
 }
 
+/// Compares two document paths using platform-appropriate normalization without filesystem I/O.
+#[must_use]
+pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let normalize = |path: &Path| {
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if cfg!(target_os = "windows") {
+            stripped.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            stripped.to_owned()
+        }
+    };
+    normalize(a) == normalize(b)
+}
+
 /// Gives `pane`'s pages the keyboard focus once what made it active has been laid out (a new pane's view isn't
 /// shown before).
 fn focus_later(pane: Pane) {
@@ -1085,5 +1132,23 @@ mod tests {
         assert_eq!(tabs[0].groups()[0].name, "Tiled");
         let group_id = tabs[0].groups()[0].id;
         assert_eq!(tabs[0].members(group_id).count(), 4);
+    }
+
+    #[test]
+    fn paths_match_normalizes_separators_and_extended_prefix() {
+        assert!(paths_match(
+            Path::new("C:/docs/Report.pdf"),
+            Path::new("C:/docs/Report.pdf")
+        ));
+        assert!(!paths_match(
+            Path::new("C:/docs/a.pdf"),
+            Path::new("C:/docs/b.pdf")
+        ));
+        if cfg!(target_os = "windows") {
+            assert!(paths_match(
+                Path::new(r"\\?\C:\Docs\Report.PDF"),
+                Path::new("c:/docs/report.pdf")
+            ));
+        }
     }
 }

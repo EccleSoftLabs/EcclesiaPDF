@@ -1697,10 +1697,11 @@ static void render_page_layers(fz_context *ctx, ofd_document *doc, ofd_subdoc *s
 
 /* ---------- MuPDF fz_page & fz_document Callbacks ---------- */
 
-static fz_rect ofd_bound_page(fz_context *ctx, fz_page *page_)
+static fz_rect ofd_bound_page(fz_context *ctx, fz_page *page_, fz_box_type box)
 {
 	ofd_page *page = (ofd_page *)page_;
 	(void)ctx;
+	(void)box;
 	return page->mediabox_pt;
 }
 

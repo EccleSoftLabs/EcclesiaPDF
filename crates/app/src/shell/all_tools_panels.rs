@@ -21,7 +21,6 @@ use ecclesia_core::create_pdf::{
     BlankPdfSpec, PageOrientation, PagePattern, create_blank_pdf, create_pdf_from_files,
     create_pdf_from_html, create_pdf_from_text,
 };
-use ecclesia_core::crypto::{decrypt_pdf, inspect_encryption};
 use ecclesia_core::ebook_pdf::{convert_ebook_to_pdf_file, is_convertible_ebook_or_markup_ext};
 use ecclesia_core::export_doc::{
     DocumentExportOptions, ExportPageRange, PageBreakMarkers, PdfPaperSize, RasterExportOptions,
@@ -56,10 +55,9 @@ use ecclesia_features::accessibility::{
     extract_reading_order, list_figure_alt_texts, run_accessibility_check,
 };
 use ecclesia_features::cert_sign::{
-    CertificatePolicyPreset, ESignEnvelope, ESignFieldKind, ESignFieldSlot, ESignRecipient,
-    ESignRecipientStatus, SelfSignedIdSpec, apply_security_preset, create_esign_envelope,
-    create_self_signed_digital_id, inspect_pkcs12_summary, list_saved_digital_ids,
-    verify_esign_envelope,
+    ESignEnvelope, ESignFieldKind, ESignFieldSlot, ESignRecipient, ESignRecipientStatus,
+    SelfSignedIdSpec, create_esign_envelope, create_self_signed_digital_id, inspect_pkcs12_summary,
+    list_saved_digital_ids, verify_esign_envelope,
 };
 use ecclesia_features::compare_pro::{
     CompareFilter, InkPlateToggle, compare_pdfs_pro, preview_pdf_page_separations,
@@ -82,7 +80,8 @@ use ecclesia_features::form_builder::{
 use ecclesia_features::measure::{LengthUnit, MeasureTool, ortho_constrain};
 use ecclesia_features::modes::Mode;
 use ecclesia_features::ocr::{
-    DEFAULT_TESSERACT_ZIP_URL, download_portable_tesseract, download_tessdata_language,
+    DEFAULT_TESSERACT_ZIP_URL, TesseractStatus, WindowsOcrEngine, discover_tesseract,
+    download_portable_tesseract, download_tessdata_language, resolve_tesseract_in_path,
 };
 use ecclesia_features::pro_edit::{
     ImageTransformOp, TextStyleOverride, apply_text_block_edit, inspect_editable_page,
@@ -105,14 +104,17 @@ use super::ai_ui::{labeled_field, pill_button, status_caption};
 use super::all_tools_ui::{
     AllToolsUiState, ConverterSourceMode, CreateSourceKind, DjvuMaskChoice, EbookPaperChoice,
     ExportFormatChoice, FillSignMarkChoice, FormFieldKindChoice, PRO_TOOLS_PINNED_KEY,
-    PageBoxTarget, PdfStandardChoice, RedactPresetChoice, ScalePaperChoice, SecurityPresetChoice,
-    SpaceAuditRow, StagedCombineFile, build_djvu_convert_options, build_ebook_pdf_options,
-    pinned_tools, serialize_pinned_slugs, suggest_converter_mode_for_path,
+    PageBoxTarget, PdfStandardChoice, RedactPresetChoice, ScalePaperChoice, SpaceAuditRow,
+    StagedCombineFile, build_djvu_convert_options, build_ebook_pdf_options, pinned_tools,
+    serialize_pinned_slugs, suggest_converter_mode_for_path,
 };
 use super::page_organizer_ui::parse_page_range;
+use super::security_ui::{
+    derived_pdf_filename, masked_password_field, paths_refer_to_same_file, security_panel_body,
+};
 use crate::annotate::phase5::{
     OCR_TESSERACT_PATH_KEY, configured_tesseract_path, current_tesseract_status,
-    format_tesseract_status, managed_tesseract_dir, save_custom_tesseract_path,
+    format_tesseract_status, managed_tesseract_dir,
 };
 use crate::commands::CommandId;
 use crate::panes::Panes;
@@ -132,9 +134,7 @@ pub(crate) fn render_tool_panel(
 ) -> AnyElement {
     match tool {
         ProToolId::CreatePdf => panel_01_create_pdf(state, workspaces).into_element(),
-        ProToolId::ExportPdf => {
-            panel_02_export_pdf(state, panes, workspaces, live).into_element()
-        }
+        ProToolId::ExportPdf => panel_02_export_pdf(state, panes, workspaces, live).into_element(),
         ProToolId::CombineFiles => panel_03_combine_files(state, panes, workspaces).into_element(),
         ProToolId::PdfPortfolio => panel_04_pdf_portfolio(state, panes, workspaces).into_element(),
         ProToolId::EditPdf => panel_05_edit_pdf(state, panes, workspaces).into_element(),
@@ -164,7 +164,7 @@ pub(crate) fn render_tool_panel(
         ProToolId::FormData => panel_19_form_data(state, panes, run).into_element(),
         ProToolId::Certificates => panel_20_certificates(state, panes, run).into_element(),
         ProToolId::RequestEsign => panel_21_request_esign(state, panes).into_element(),
-        ProToolId::ProtectPdf => panel_22_protect_pdf(state, panes, workspaces).into_element(),
+        ProToolId::ProtectPdf => panel_22_protect_pdf(state, panes).into_element(),
         ProToolId::RedactPdf => panel_23_redact_pdf(state, panes, workspaces).into_element(),
         ProToolId::OptimizePdf => panel_24_optimize_pdf(state, panes, workspaces).into_element(),
         ProToolId::PdfStandards => panel_25_pdf_standards(state, panes, workspaces).into_element(),
@@ -174,15 +174,11 @@ pub(crate) fn render_tool_panel(
         ProToolId::PrintProduction => {
             panel_29_print_production(state, panes, workspaces).into_element()
         }
-        ProToolId::Accessibility => {
-            panel_30_accessibility(state, panes, workspaces).into_element()
-        }
+        ProToolId::Accessibility => panel_30_accessibility(state, panes, workspaces).into_element(),
         ProToolId::CreateCustomTool => panel_31_custom_tool(state, live).into_element(),
         ProToolId::ActionWizard => panel_32_action_wizard(state, panes, workspaces).into_element(),
         ProToolId::IndexCatalog => panel_33_index(state, panes, workspaces).into_element(),
-        ProToolId::JavaScriptTools => {
-            panel_34_javascript(state, panes, workspaces).into_element()
-        }
+        ProToolId::JavaScriptTools => panel_34_javascript(state, panes, workspaces).into_element(),
     }
 }
 
@@ -309,12 +305,12 @@ fn save_pdf_via_writer(
     state: AllToolsUiState,
     workspaces: Workspaces,
     dialog_title: &'static str,
-    suggested_name: &'static str,
+    suggested_name: impl Into<String>,
     writer: impl FnOnce(PathBuf) -> Result<String, String> + Send + 'static,
 ) {
     let dialog = SaveDialog::new()
         .title(dialog_title)
-        .file_name(suggested_name)
+        .file_name(suggested_name.into())
         .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
     let answer = pick_save_path(dialog);
     spawn(async move {
@@ -413,7 +409,9 @@ fn panel_01_create_pdf(state: AllToolsUiState, workspaces: Workspaces) -> impl I
         }
         CreateSourceKind::Images => {
             let dialog = OpenDialog::files()
-                .title("Select Files (PDF, DjVu, Ebooks, Images, Markdown, HTML, Text) to Create PDF")
+                .title(
+                    "Select Files (PDF, DjVu, Ebooks, Images, Markdown, HTML, Text) to Create PDF",
+                )
                 .multiple(true)
                 .filter(FileFilter::new(
                     "Supported Documents, Ebooks, DjVu & Images",
@@ -558,8 +556,8 @@ fn allocate_unique_pdf_output(
 fn create_pdf_from_mixed_paths(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     let temp_guard = if paths.iter().any(|p| is_djvu_path(p)) {
         let seq = DJVU_MERGE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("ecclesia-djvu-merge-{}-{seq}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ecclesia-djvu-merge-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Some(TempDirGuard(dir))
     } else {
@@ -717,11 +715,7 @@ fn summarize_selected_paths(paths: &[PathBuf], empty_hint: &str) -> String {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map_or_else(|| p.display().to_string(), str::to_owned);
-            if p.is_dir() {
-                format!("{name}/")
-            } else {
-                name
-            }
+            if p.is_dir() { format!("{name}/") } else { name }
         })
         .collect();
     let more = if paths.len() > 5 {
@@ -730,7 +724,11 @@ fn summarize_selected_paths(paths: &[PathBuf], empty_hint: &str) -> String {
         String::new()
     };
     let noun = if paths.len() == 1 { "item" } else { "items" };
-    format!("{} {noun} selected: {}{more}", paths.len(), preview.join(", "))
+    format!(
+        "{} {noun} selected: {}{more}",
+        paths.len(),
+        preview.join(", ")
+    )
 }
 
 fn collect_ebook_dir_entries(
@@ -1001,45 +999,46 @@ fn panel_02_active_pdf_section(state: AllToolsUiState, panes: Panes) -> impl Int
         }
     };
 
-    let format_chips = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(ExportFormatChoice::ALL.into_iter().map(|fmt| {
-            button()
-                .accessibility_label(fmt.label())
-                .on_press(move || state.export_format.set(fmt))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.export_format.get() == fmt {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.export_format.get() == fmt {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(fmt.label())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if state.export_format.get() == fmt {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let format_chips =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(ExportFormatChoice::ALL.into_iter().map(|fmt| {
+                button()
+                    .accessibility_label(fmt.label())
+                    .on_press(move || state.export_format.set(fmt))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.export_format.get() == fmt {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.export_format.get() == fmt {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(fmt.label())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if state.export_format.get() == fmt {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
 
     section_card(
         "Target Format & Export Settings (All 10 Formats)",
@@ -1145,8 +1144,8 @@ fn panel_02_djvu_section(
             return;
         }
 
-        let custom_tess = configured_tesseract_path(live)
-            .or_else(|| current_tesseract_status(live).executable);
+        let custom_tess =
+            configured_tesseract_path(live).or_else(|| current_tesseract_status(live).executable);
         let options = build_djvu_convert_options(state, custom_tess);
         let recursive = state.djvu_recursive.get_untracked();
         let is_single_file = inputs.len() == 1 && inputs[0].is_file();
@@ -1160,7 +1159,9 @@ fn panel_02_djvu_section(
 
         let launch_job = move |dest: PathBuf, batch_mode: bool| {
             let cancel = Arc::new(AtomicBool::new(false));
-            state.djvu_cancel.with(|slot| *slot = Some(Arc::clone(&cancel)));
+            state
+                .djvu_cancel
+                .with(|slot| *slot = Some(Arc::clone(&cancel)));
             state.djvu_running.set(true);
             state.djvu_last_pdf.set(None);
             state
@@ -1227,17 +1228,18 @@ fn panel_02_djvu_section(
                     } else {
                         let started = Instant::now();
                         let cb_slot = Arc::clone(&worker_progress);
-                        let cb = move |file_idx: usize,
-                                       total_files: usize,
-                                       _path: &Path,
-                                       progress: DjvuConvertProgress| {
-                            if let Ok(mut guard) = cb_slot.lock() {
-                                *guard = Some(DjvuProgressSnapshot {
-                                    batch_pos: Some((file_idx, total_files)),
-                                    progress,
-                                });
-                            }
-                        };
+                        let cb =
+                            move |file_idx: usize,
+                                  total_files: usize,
+                                  _path: &Path,
+                                  progress: DjvuConvertProgress| {
+                                if let Ok(mut guard) = cb_slot.lock() {
+                                    *guard = Some(DjvuProgressSnapshot {
+                                        batch_pos: Some((file_idx, total_files)),
+                                        progress,
+                                    });
+                                }
+                            };
                         let batch = convert_djvu_batch(
                             &inputs_for_worker,
                             &dest,
@@ -1254,7 +1256,8 @@ fn panel_02_djvu_section(
                         let mut first_pdf = None;
                         for outcome in &batch.outcomes {
                             if let Some(rep) = outcome.report.as_ref() {
-                                converted_pages = converted_pages.saturating_add(rep.converted_pages);
+                                converted_pages =
+                                    converted_pages.saturating_add(rep.converted_pages);
                                 mrc_pages = mrc_pages.saturating_add(rep.mrc_pages);
                                 pages_ocred = pages_ocred.saturating_add(rep.pages_ocred);
                                 input_bytes = input_bytes.saturating_add(rep.input_bytes);
@@ -1323,9 +1326,8 @@ fn panel_02_djvu_section(
         };
 
         if needs_folder {
-            let pick = pick_paths(
-                OpenDialog::folders().title("Select Output Folder for DjVu Conversion"),
-            );
+            let pick =
+                pick_paths(OpenDialog::folders().title("Select Output Folder for DjVu Conversion"));
             spawn(async move {
                 let Ok(Some(dirs)) = pick.await else {
                     return;
@@ -1350,46 +1352,47 @@ fn panel_02_djvu_section(
         }
     };
 
-    let format_chips = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(DjvuOutputFormat::ALL.into_iter().map(|fmt| {
-            let label = djvu_format_chip_label(fmt);
-            button()
-                .accessibility_label(label)
-                .on_press(move || state.djvu_format.set(fmt))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.djvu_format.get() == fmt {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.djvu_format.get() == fmt {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(label)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if state.djvu_format.get() == fmt {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let format_chips =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(DjvuOutputFormat::ALL.into_iter().map(|fmt| {
+                let label = djvu_format_chip_label(fmt);
+                button()
+                    .accessibility_label(label)
+                    .on_press(move || state.djvu_format.set(fmt))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.djvu_format.get() == fmt {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.djvu_format.get() == fmt {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if state.djvu_format.get() == fmt {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
 
     let epub_layout_bar = when(
         move || state.djvu_format.get() == DjvuOutputFormat::Epub,
@@ -1486,11 +1489,8 @@ fn panel_02_djvu_section(
     let advanced_section = when(
         move || state.djvu_show_advanced.get(),
         move || {
-            let mask_chips = view()
-                .flex_row()
-                .flex_wrap()
-                .gap_1p5()
-                .children(DjvuMaskChoice::ALL.into_iter().map(|choice| {
+            let mask_chips = view().flex_row().flex_wrap().gap_1p5().children(
+                DjvuMaskChoice::ALL.into_iter().map(|choice| {
                     button()
                         .accessibility_label(choice.label())
                         .on_press(move || state.djvu_mask_codec.set(choice))
@@ -1524,7 +1524,8 @@ fn panel_02_djvu_section(
                                     }
                                 }),
                         )
-                }));
+                }),
+            );
             view()
                 .w_full()
                 .p_3()
@@ -1582,101 +1583,103 @@ fn panel_02_djvu_section(
         },
     );
 
-    view()
-        .w_full()
-        .gap_4()
-        .child(section_card(
-            "DjVu Multi-Format Converter (MRC PDF, EPUB 3, CBZ, TIFF, Images, Text)",
-            view()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(pill_button("Select DjVu File(s)...", false, pick_djvu_files))
-                        .child(pill_button("Select Folder...", false, pick_djvu_folder))
-                        .child(pill_button("Clear", false, clear_djvu_inputs))
-                        .child(when(
-                            move || {
-                                let _rev = state.djvu_inputs_rev.get();
-                                state.djvu_inputs.with(|v| v.iter().any(|p| p.is_dir()))
-                            },
-                            move || toggle_chip("Include subfolders", state.djvu_recursive),
-                        )),
-                )
-                .child(report_box(move || {
-                    let _rev = state.djvu_inputs_rev.get();
-                    state.djvu_inputs.with(|list| {
-                        summarize_selected_paths(
-                            list,
-                            "No DjVu files selected. Pick one or more .djvu / .djv files or a folder.",
-                        )
-                    })
-                }))
-                .child(
-                    view()
-                        .gap_1p5()
-                        .child(
-                            text("Output Format")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(format_chips),
-                )
-                .child(epub_layout_bar)
-                .child(pdf_preset_bar)
-                .child(
-                    view()
-                        .gap_1p5()
-                        .child(
-                            text("OCR During Conversion")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(ocr_mode_bar)
-                        .child(ocr_details),
-                )
-                .child(
-                    view()
-                        .gap_2()
-                        .child(view().flex_row().child(toggle_chip(
-                            "Advanced Options",
-                            state.djvu_show_advanced,
-                        )))
-                        .child(advanced_section),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(pill_button("Convert...", true, run_djvu_convert))
-                        .child(when(
-                            move || state.djvu_running.get(),
-                            move || pill_button("Cancel", false, cancel_djvu),
-                        ))
-                        .child(when(
-                            move || state.djvu_last_pdf.get().is_some(),
-                            move || {
-                                pill_button("Open PDF in EcclesiaPDF", false, move || {
-                                    if let Some(pdf_path) = state.djvu_last_pdf.get_untracked() {
-                                        workspaces.open_paths(vec![pdf_path]);
-                                        state.close();
-                                    }
-                                })
-                            },
-                        )),
-                )
-                .child(when(
-                    move || !state.djvu_progress_text.get().is_empty(),
-                    move || status_caption(move || state.djvu_progress_text.get()),
-                )),
-        ))
+    view().w_full().gap_4().child(section_card(
+        "DjVu Multi-Format Converter (MRC PDF, EPUB 3, CBZ, TIFF, Images, Text)",
+        view()
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(pill_button(
+                        "Select DjVu File(s)...",
+                        false,
+                        pick_djvu_files,
+                    ))
+                    .child(pill_button("Select Folder...", false, pick_djvu_folder))
+                    .child(pill_button("Clear", false, clear_djvu_inputs))
+                    .child(when(
+                        move || {
+                            let _rev = state.djvu_inputs_rev.get();
+                            state.djvu_inputs.with(|v| v.iter().any(|p| p.is_dir()))
+                        },
+                        move || toggle_chip("Include subfolders", state.djvu_recursive),
+                    )),
+            )
+            .child(report_box(move || {
+                let _rev = state.djvu_inputs_rev.get();
+                state.djvu_inputs.with(|list| {
+                    summarize_selected_paths(
+                        list,
+                        "No DjVu files selected. Pick one or more .djvu / .djv files or a folder.",
+                    )
+                })
+            }))
+            .child(
+                view()
+                    .gap_1p5()
+                    .child(
+                        text("Output Format")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(format_chips),
+            )
+            .child(epub_layout_bar)
+            .child(pdf_preset_bar)
+            .child(
+                view()
+                    .gap_1p5()
+                    .child(
+                        text("OCR During Conversion")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(ocr_mode_bar)
+                    .child(ocr_details),
+            )
+            .child(
+                view()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .child(toggle_chip("Advanced Options", state.djvu_show_advanced)),
+                    )
+                    .child(advanced_section),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(pill_button("Convert...", true, run_djvu_convert))
+                    .child(when(
+                        move || state.djvu_running.get(),
+                        move || pill_button("Cancel", false, cancel_djvu),
+                    ))
+                    .child(when(
+                        move || state.djvu_last_pdf.get().is_some(),
+                        move || {
+                            pill_button("Open PDF in EcclesiaPDF", false, move || {
+                                if let Some(pdf_path) = state.djvu_last_pdf.get_untracked() {
+                                    workspaces.open_paths(vec![pdf_path]);
+                                    state.close();
+                                }
+                            })
+                        },
+                    )),
+            )
+            .child(when(
+                move || !state.djvu_progress_text.get().is_empty(),
+                move || status_caption(move || state.djvu_progress_text.get()),
+            )),
+    ))
 }
 
 fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> impl IntoElement {
@@ -1754,7 +1757,8 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
                 .and_then(|e| e.to_str())
                 .unwrap_or_default();
             if is_convertible_ebook_or_markup_ext(ext) {
-                let rep = convert_ebook_to_pdf_file(input, dest, opts).map_err(|e| e.to_string())?;
+                let rep =
+                    convert_ebook_to_pdf_file(input, dest, opts).map_err(|e| e.to_string())?;
                 Ok((
                     rep.page_count,
                     rep.input_bytes,
@@ -1821,9 +1825,8 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
                 }
             });
         } else {
-            let pick = pick_paths(
-                OpenDialog::folders().title("Select Output Folder for Converted PDFs"),
-            );
+            let pick =
+                pick_paths(OpenDialog::folders().title("Select Output Folder for Converted PDFs"));
             spawn(async move {
                 let Ok(Some(dirs)) = pick.await else {
                     return;
@@ -1891,45 +1894,46 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
         }
     };
 
-    let paper_chips = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(EbookPaperChoice::ALL.into_iter().map(|paper| {
-            button()
-                .accessibility_label(paper.label())
-                .on_press(move || state.ebook_paper.set(paper))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.ebook_paper.get() == paper {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.ebook_paper.get() == paper {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(paper.label())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if state.ebook_paper.get() == paper {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let paper_chips =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(EbookPaperChoice::ALL.into_iter().map(|paper| {
+                button()
+                    .accessibility_label(paper.label())
+                    .on_press(move || state.ebook_paper.set(paper))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.ebook_paper.get() == paper {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.ebook_paper.get() == paper {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(paper.label())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if state.ebook_paper.get() == paper {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
 
     let orientation_bar = segmented()
         .child(segment_owned(
@@ -2234,8 +2238,7 @@ fn panel_04_pdf_portfolio(
                 move |dest| {
                     let mut entries = Vec::with_capacity(paths.len());
                     for p in &paths {
-                        entries
-                            .push(PortfolioEntry::from_path(p, "").map_err(|e| e.to_string())?);
+                        entries.push(PortfolioEntry::from_path(p, "").map_err(|e| e.to_string())?);
                     }
                     let summary =
                         create_pdf_portfolio(&title, &entries, &dest).map_err(|e| e.to_string())?;
@@ -2451,15 +2454,9 @@ fn panel_05_edit_pdf(
             "Save Edited Text PDF",
             "edited-text.pdf",
             move |dest| {
-                let outcome = apply_text_block_edit(
-                    &path,
-                    &dest,
-                    page,
-                    &old_txt,
-                    &new_txt,
-                    Some(&style),
-                )
-                .map_err(|e| e.to_string())?;
+                let outcome =
+                    apply_text_block_edit(&path, &dest, page, &old_txt, &new_txt, Some(&style))
+                        .map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Edited page {} ({} wrapped lines).",
                     outcome.page + 1,
@@ -2480,14 +2477,9 @@ fn panel_05_edit_pdf(
             "Save Rotated Image PDF",
             "image-rotated.pdf",
             move |dest| {
-                let outcome = transform_embedded_image(
-                    &path,
-                    &dest,
-                    page,
-                    0,
-                    &ImageTransformOp::Rotate90,
-                )
-                .map_err(|e| e.to_string())?;
+                let outcome =
+                    transform_embedded_image(&path, &dest, page, 0, &ImageTransformOp::Rotate90)
+                        .map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Rotated image {} on page {} ({}x{} px).",
                     outcome.resource_name,
@@ -2607,7 +2599,11 @@ fn panel_05_edit_pdf(
                         .flex_row()
                         .flex_wrap()
                         .gap_2()
-                        .child(pill_button("Inspect Page Blocks & Images", false, inspect_page))
+                        .child(pill_button(
+                            "Inspect Page Blocks & Images",
+                            false,
+                            inspect_page,
+                        ))
                         .child(pill_button("Apply Text Edit...", true, apply_text))
                         .child(pill_button("Rotate Img 90 deg...", false, rotate_first_img))
                         .child(pill_button("Flip Img H...", false, flip_first_img))
@@ -2742,7 +2738,9 @@ fn panel_06_edit_links(
             "auto-linked.pdf",
             move |dest| {
                 let count = auto_detect_url_links(&path, &dest).map_err(|e| e.to_string())?;
-                Ok(format!("Auto-detected and created {count} clickable URL links."))
+                Ok(format!(
+                    "Auto-detected and created {count} clickable URL links."
+                ))
             },
         );
     };
@@ -2848,18 +2846,43 @@ fn panel_07_crop_boxes(
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
-        let top: f32 = state.crop_top.get_untracked().trim().parse().unwrap_or(18.0);
-        let right: f32 = state.crop_right.get_untracked().trim().parse().unwrap_or(18.0);
-        let bottom: f32 = state.crop_bottom.get_untracked().trim().parse().unwrap_or(18.0);
-        let left: f32 = state.crop_left.get_untracked().trim().parse().unwrap_or(18.0);
+        let top: f32 = state
+            .crop_top
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let right: f32 = state
+            .crop_right
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let bottom: f32 = state
+            .crop_bottom
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let left: f32 = state
+            .crop_left
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
         save_pdf_via_writer(
             state,
             workspaces,
             "Save Cropped PDF",
             "cropped-margins.pdf",
             move |dest| {
-                crop_margins(&path, &dest, [left, bottom, right, top], &PageApplyScope::All)
-                    .map_err(|e| e.to_string())?;
+                crop_margins(
+                    &path,
+                    &dest,
+                    [left, bottom, right, top],
+                    &PageApplyScope::All,
+                )
+                .map_err(|e| e.to_string())?;
                 Ok("Applied margin crop to all pages.".to_owned())
             },
         );
@@ -2876,10 +2899,30 @@ fn panel_07_crop_boxes(
             PageBoxTarget::Trim => PageBoxKind::Trim,
             PageBoxTarget::Art => PageBoxKind::Art,
         };
-        let left: f32 = state.crop_left.get_untracked().trim().parse().unwrap_or(18.0);
-        let bottom: f32 = state.crop_bottom.get_untracked().trim().parse().unwrap_or(18.0);
-        let right: f32 = state.crop_right.get_untracked().trim().parse().unwrap_or(18.0);
-        let top: f32 = state.crop_top.get_untracked().trim().parse().unwrap_or(18.0);
+        let left: f32 = state
+            .crop_left
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let bottom: f32 = state
+            .crop_bottom
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let right: f32 = state
+            .crop_right
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
+        let top: f32 = state
+            .crop_top
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(18.0);
         save_pdf_via_writer(
             state,
             workspaces,
@@ -3153,7 +3196,12 @@ fn panel_09_watermark(
             return;
         };
         let text_val = state.wm_text.get_untracked();
-        let angle_deg: f32 = state.wm_angle.get_untracked().trim().parse().unwrap_or(45.0);
+        let angle_deg: f32 = state
+            .wm_angle
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(45.0);
         let opacity = state
             .wm_opacity
             .get_untracked()
@@ -3205,7 +3253,12 @@ fn panel_09_watermark(
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
-        let angle_deg: f32 = state.wm_angle.get_untracked().trim().parse().unwrap_or(45.0);
+        let angle_deg: f32 = state
+            .wm_angle
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(45.0);
         let opacity = state
             .wm_opacity
             .get_untracked()
@@ -3221,7 +3274,10 @@ fn panel_09_watermark(
         let pick = pick_paths(
             OpenDialog::files()
                 .title("Select Watermark Image (PNG/JPEG)")
-                .filter(FileFilter::new(t!("filter.images"), ["png", "jpg", "jpeg", "webp"])),
+                .filter(FileFilter::new(
+                    t!("filter.images"),
+                    ["png", "jpg", "jpeg", "webp"],
+                )),
         );
         spawn(async move {
             let Ok(Some(paths)) = pick.await else {
@@ -3318,7 +3374,11 @@ fn panel_09_watermark(
                     .gap_2()
                     .child(toggle_chip("Place Behind Page", state.wm_behind))
                     .child(pill_button("Apply Text Watermark...", true, apply_text_wm))
-                    .child(pill_button("Apply Image Watermark...", false, apply_image_wm))
+                    .child(pill_button(
+                        "Apply Image Watermark...",
+                        false,
+                        apply_image_wm,
+                    ))
                     .child(pill_button("Remove Watermarks...", false, remove_wm)),
             ),
     )
@@ -3375,7 +3435,10 @@ fn panel_10_background(
         let pick = pick_paths(
             OpenDialog::files()
                 .title("Select Background Image (PNG/JPEG)")
-                .filter(FileFilter::new(t!("filter.images"), ["png", "jpg", "jpeg", "webp"])),
+                .filter(FileFilter::new(
+                    t!("filter.images"),
+                    ["png", "jpg", "jpeg", "webp"],
+                )),
         );
         spawn(async move {
             let Ok(Some(paths)) = pick.await else {
@@ -3455,8 +3518,16 @@ fn panel_10_background(
                     .flex_row()
                     .flex_wrap()
                     .gap_2()
-                    .child(pill_button("Apply Color Background...", true, apply_color_bg))
-                    .child(pill_button("Apply Image Background...", false, apply_image_bg))
+                    .child(pill_button(
+                        "Apply Color Background...",
+                        true,
+                        apply_color_bg,
+                    ))
+                    .child(pill_button(
+                        "Apply Image Background...",
+                        false,
+                        apply_image_bg,
+                    ))
                     .child(pill_button("Remove Background...", false, remove_bg)),
             ),
     )
@@ -3608,8 +3679,16 @@ fn panel_11_bates(
                     .flex_wrap()
                     .gap_2()
                     .child(pill_button("Stamp Active PDF...", true, apply_single))
-                    .child(pill_button("Batch Stamp Multiple PDFs...", false, apply_batch))
-                    .child(pill_button("Remove Bates Stamps...", false, remove_bates_action)),
+                    .child(pill_button(
+                        "Batch Stamp Multiple PDFs...",
+                        false,
+                        apply_batch,
+                    ))
+                    .child(pill_button(
+                        "Remove Bates Stamps...",
+                        false,
+                        remove_bates_action,
+                    )),
             ),
     )
 }
@@ -4016,7 +4095,11 @@ fn panel_14_organize_pages(
                         open_org,
                     ))
                     .child(pill_button("Split by MB...", false, split_by_mb))
-                    .child(pill_button("Replace Pages from PDF...", false, replace_pages_action)),
+                    .child(pill_button(
+                        "Replace Pages from PDF...",
+                        false,
+                        replace_pages_action,
+                    )),
             ),
     )
 }
@@ -4079,6 +4162,50 @@ fn panel_15_enhance_scans(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrWinAvailability {
+    Ready,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrStatusDotTone {
+    Ready,
+    Pending,
+    Unavailable,
+}
+
+fn ocr_panel_dot_color(tone: OcrStatusDotTone) -> AdaptiveColor {
+    match tone {
+        OcrStatusDotTone::Ready => AdaptiveColor {
+            light: Hsla::from(rgb(0x10_B981)),
+            dark: Hsla::from(rgb(0x34_D399)),
+        },
+        OcrStatusDotTone::Pending => theme().muted_foreground,
+        OcrStatusDotTone::Unavailable => AdaptiveColor {
+            light: Hsla::from(rgb(0xD9_7706)),
+            dark: Hsla::from(rgb(0xFB_BF24)),
+        },
+    }
+}
+
+fn validate_tesseract_off_thread(picked: &Path) -> Result<TesseractStatus, String> {
+    if resolve_tesseract_in_path(picked).is_none() {
+        return Err(format!(
+            "No tesseract executable found in '{}'. Select the folder containing tesseract.exe (or pick tesseract.exe directly).",
+            picked.display()
+        ));
+    }
+    let status = discover_tesseract(Some(picked), None);
+    if !status.available {
+        return Err(format!(
+            "Found Tesseract in '{}', but running --version failed (check companion DLLs).",
+            picked.display()
+        ));
+    }
+    Ok(status)
+}
+
 fn panel_16_recognize_text(
     state: AllToolsUiState,
     panes: Panes,
@@ -4086,7 +4213,46 @@ fn panel_16_recognize_text(
     live: Live,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    let tess_rev = signal(0_u64);
+    let tess_probe: Signal<Option<TesseractStatus>> = signal(None);
+    let win_ocr_probe: Signal<Option<OcrWinAvailability>> = signal(if cfg!(windows) {
+        None
+    } else {
+        Some(OcrWinAvailability::Unavailable)
+    });
+    let probing = signal(false);
+
+    let refresh_probe = move || {
+        if probing.get_untracked() {
+            return;
+        }
+        probing.set(true);
+        let custom = configured_tesseract_path(live);
+        let managed = managed_tesseract_dir();
+        spawn(async move {
+            let res = blocking(move || {
+                let tess = discover_tesseract(custom.as_deref(), Some(&managed));
+                let win = if cfg!(windows) {
+                    if tess.available || WindowsOcrEngine::new().is_available() {
+                        OcrWinAvailability::Ready
+                    } else {
+                        OcrWinAvailability::Unavailable
+                    }
+                } else {
+                    OcrWinAvailability::Unavailable
+                };
+                (tess, win)
+            })
+            .await;
+            if let Ok((tess, win)) = res {
+                let _ = tess_probe.try_set(Some(tess));
+                let _ = win_ocr_probe.try_set(Some(win));
+            }
+            let _ = probing.try_set(false);
+        });
+    };
+
+    // Probe OCR engines off-thread on panel open without blocking the UI thread.
+    refresh_probe();
 
     let download_tesseract = move || {
         let managed = managed_tesseract_dir();
@@ -4099,8 +4265,9 @@ fn panel_16_recognize_text(
             .await;
             match res {
                 Ok(Ok(info)) => {
-                    tess_rev.update(|r| *r = r.wrapping_add(1));
-                    state.set_ok(format_tesseract_status(&info));
+                    let msg = format_tesseract_status(&info);
+                    let _ = tess_probe.try_set(Some(info));
+                    state.set_ok(msg);
                 }
                 Ok(Err(err)) => state.set_err(format!("Tesseract download failed: {err}")),
                 Err(err) => state.set_err(format!("Tesseract download failed: {err}")),
@@ -4109,9 +4276,8 @@ fn panel_16_recognize_text(
     };
 
     let locate_tesseract_folder = move || {
-        let pick = pick_paths(
-            OpenDialog::folders().title("Select Folder Containing tesseract.exe"),
-        );
+        let pick =
+            pick_paths(OpenDialog::folders().title("Select Folder Containing tesseract.exe"));
         spawn(async move {
             let Ok(Some(dirs)) = pick.await else {
                 return;
@@ -4119,12 +4285,18 @@ fn panel_16_recognize_text(
             let Some(dir) = dirs.into_iter().next() else {
                 return;
             };
-            match save_custom_tesseract_path(live, &dir) {
-                Ok(info) => {
-                    tess_rev.update(|r| *r = r.wrapping_add(1));
-                    state.set_ok(format_tesseract_status(&info));
+            state.set_working();
+            let probe_dir = dir.clone();
+            match blocking(move || validate_tesseract_off_thread(&probe_dir)).await {
+                Ok(Ok(info)) => {
+                    let stored = dir.to_string_lossy().into_owned();
+                    live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, Some(&stored)));
+                    let msg = format_tesseract_status(&info);
+                    let _ = tess_probe.try_set(Some(info));
+                    state.set_ok(msg);
                 }
-                Err(err) => state.set_err(err),
+                Ok(Err(err)) => state.set_err(err),
+                Err(err) => state.set_err(err.to_string()),
             }
         });
     };
@@ -4141,37 +4313,51 @@ fn panel_16_recognize_text(
             let Some(file) = files.into_iter().next() else {
                 return;
             };
-            match save_custom_tesseract_path(live, &file) {
-                Ok(info) => {
-                    tess_rev.update(|r| *r = r.wrapping_add(1));
-                    state.set_ok(format_tesseract_status(&info));
+            state.set_working();
+            let probe_file = file.clone();
+            match blocking(move || validate_tesseract_off_thread(&probe_file)).await {
+                Ok(Ok(info)) => {
+                    let stored = file.to_string_lossy().into_owned();
+                    live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, Some(&stored)));
+                    let msg = format_tesseract_status(&info);
+                    let _ = tess_probe.try_set(Some(info));
+                    state.set_ok(msg);
                 }
-                Err(err) => state.set_err(err),
+                Ok(Err(err)) => state.set_err(err),
+                Err(err) => state.set_err(err.to_string()),
             }
         });
     };
 
     let clear_custom_tesseract = move || {
         live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, None));
-        tess_rev.update(|r| *r = r.wrapping_add(1));
+        refresh_probe();
         state.set_ok("Cleared custom Tesseract path; reverted to automatic detection.");
     };
 
     let download_lang_pack = move || {
         let lang = state.ocr_lang.get_untracked();
-        let info = current_tesseract_status(live);
-        let tessdata_dir = info
-            .tessdata_dir
-            .unwrap_or_else(|| managed_tesseract_dir().join("tessdata"));
+        let custom = configured_tesseract_path(live);
+        let managed = managed_tesseract_dir();
+        let cached_dir =
+            tess_probe.with_untracked(|p| p.as_ref().and_then(|i| i.tessdata_dir.clone()));
         state.set_working();
         spawn(async move {
             let res = blocking(move || {
+                let tessdata_dir = cached_dir.unwrap_or_else(|| {
+                    discover_tesseract(custom.as_deref(), Some(&managed))
+                        .tessdata_dir
+                        .unwrap_or_else(|| managed.join("tessdata"))
+                });
                 download_tessdata_language(&lang, &tessdata_dir).map_err(|e| e.to_string())
             })
             .await;
             match res {
                 Ok(Ok(path)) => {
-                    state.set_ok(format!("Downloaded OCR language model to {}", path.display()));
+                    state.set_ok(format!(
+                        "Downloaded OCR language model to {}",
+                        path.display()
+                    ));
                 }
                 Ok(Err(err)) => state.set_err(err),
                 Err(err) => state.set_err(err.to_string()),
@@ -4249,7 +4435,8 @@ fn panel_16_recognize_text(
         };
         let custom_tess = configured_tesseract_path(live);
         let managed_dir = managed_tesseract_dir();
-        let pick_in = pick_paths(OpenDialog::folders().title("Select Input Folder of PDFs for OCR"));
+        let pick_in =
+            pick_paths(OpenDialog::folders().title("Select Input Folder of PDFs for OCR"));
         spawn(async move {
             let Ok(Some(in_dirs)) = pick_in.await else {
                 return;
@@ -4292,23 +4479,135 @@ fn panel_16_recognize_text(
         .w_full()
         .gap_4()
         .child(section_card(
-            "Tesseract OCR Engine Detection & Setup",
+            "OCR Engine Status & Optional Tesseract Setup",
             dynamic(move || {
-                let _rev = tess_rev.get();
-                let info = current_tesseract_status(live);
+                let probe = tess_probe.get();
+                let win = win_ocr_probe.get();
                 let has_custom = configured_tesseract_path(live).is_some();
-                let status_line = format_tesseract_status(&info);
+
+                let tess_available = probe.as_ref().is_some_and(|info| info.available);
+                let win_ready = matches!(win, Some(OcrWinAvailability::Ready));
+
+                let (tone, headline, detail) = match probe {
+                    None if cfg!(windows) => (
+                        OcrStatusDotTone::Ready,
+                        t!("ocr.status.windows_ready"),
+                        t!("ocr.status.checking_detail"),
+                    ),
+                    None => (
+                        OcrStatusDotTone::Pending,
+                        t!("ocr.status.checking"),
+                        t!("ocr.status.checking_detail"),
+                    ),
+                    Some(ref info) if info.available => {
+                        let exe = info
+                            .executable
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "tesseract".to_owned());
+                        let ver = info.version.as_deref().unwrap_or("Tesseract OCR");
+                        (
+                            OcrStatusDotTone::Ready,
+                            t!("ocr.status.tesseract_ready", source = info.source.label()),
+                            format!("{ver} [{exe}]"),
+                        )
+                    }
+                    Some(_) if win_ready => (
+                        OcrStatusDotTone::Ready,
+                        t!("ocr.status.windows_ready"),
+                        t!("ocr.status.windows_detail"),
+                    ),
+                    Some(_) => (
+                        OcrStatusDotTone::Unavailable,
+                        t!("ocr.status.not_detected"),
+                        t!("ocr.status.not_detected_detail"),
+                    ),
+                };
+
+                let refresh_btn = button()
+                    .accessibility_label(t!("ocr.status.refresh"))
+                    .disabled(move || probing.get())
+                    .busy(move || probing.get())
+                    .style_when(move || probing.get(), |s| s.opacity(0.45))
+                    .on_press(refresh_probe)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(move || {
+                            if probing.get() {
+                                t!("ocr.status.refreshing")
+                            } else {
+                                t!("ocr.status.refresh")
+                            }
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                    );
+
+                let status_card = view()
+                    .w_full()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().secondary)
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(move || ocr_panel_dot_color(tone)),
+                                    )
+                                    .child(
+                                        text(headline)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(refresh_btn),
+                    )
+                    .child(
+                        text(detail)
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
+                    );
+
+                let highlight_download = !tess_available && !win_ready && probe.is_some();
                 let mut row = view()
                     .flex_row()
                     .flex_wrap()
                     .gap_2()
                     .child(pill_button(
-                        if info.available {
+                        if tess_available {
                             "Re-download Portable Tesseract (GitHub)"
                         } else {
                             "Download Tesseract OCR (GitHub)"
                         },
-                        !info.available,
+                        highlight_download,
                         download_tesseract,
                     ))
                     .child(pill_button(
@@ -4336,7 +4635,7 @@ fn panel_16_recognize_text(
                 view()
                     .w_full()
                     .gap_2p5()
-                    .child(report_box(move || status_line.clone()))
+                    .child(status_card)
                     .child(row)
                     .into_element()
             }),
@@ -4454,45 +4753,46 @@ fn panel_17_fill_sign(
         }
     };
 
-    let kinds = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(FillSignMarkChoice::ALL.into_iter().map(|kind| {
-            button()
-                .accessibility_label(kind.label())
-                .on_press(move || state.fill_sign_kind.set(kind))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.fill_sign_kind.get() == kind {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.fill_sign_kind.get() == kind {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(kind.label())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if state.fill_sign_kind.get() == kind {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let kinds =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(FillSignMarkChoice::ALL.into_iter().map(|kind| {
+                button()
+                    .accessibility_label(kind.label())
+                    .on_press(move || state.fill_sign_kind.set(kind))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.fill_sign_kind.get() == kind {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.fill_sign_kind.get() == kind {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(kind.label())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if state.fill_sign_kind.get() == kind {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
 
     section_card(
         "Quick Fill & Sign Marks (Flat or Annotation-Backed)",
@@ -4523,7 +4823,11 @@ fn panel_17_fill_sign(
                     .gap_2()
                     .child(toggle_chip("Flatten Into Page", state.fill_sign_flatten))
                     .child(pill_button("Place Mark & Save PDF...", true, apply_mark))
-                    .child(pill_button("Open Interactive Forms Workspace", false, open_forms)),
+                    .child(pill_button(
+                        "Open Interactive Forms Workspace",
+                        false,
+                        open_forms,
+                    )),
             ),
     )
 }
@@ -4545,8 +4849,7 @@ fn panel_18_prepare_form(
             "Save Prepared AcroForm PDF",
             "prepared-form.pdf",
             move |dest| {
-                let mut fields =
-                    auto_detect_form_fields(&path, page).map_err(|e| e.to_string())?;
+                let mut fields = auto_detect_form_fields(&path, page).map_err(|e| e.to_string())?;
                 if fields.is_empty() {
                     return Err(format!(
                         "No blank underscore/checkbox fields auto-detected on page {}. Use 'Add Custom Field' below.",
@@ -4656,45 +4959,46 @@ fn panel_18_prepare_form(
         }
     };
 
-    let kinds = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(FormFieldKindChoice::ALL.into_iter().map(|kind| {
-            button()
-                .accessibility_label(kind.label())
-                .on_press(move || state.form_field_kind.set(kind))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.form_field_kind.get() == kind {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.form_field_kind.get() == kind {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(kind.label())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if state.form_field_kind.get() == kind {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let kinds =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(FormFieldKindChoice::ALL.into_iter().map(|kind| {
+                button()
+                    .accessibility_label(kind.label())
+                    .on_press(move || state.form_field_kind.set(kind))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.form_field_kind.get() == kind {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.form_field_kind.get() == kind {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(kind.label())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if state.form_field_kind.get() == kind {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
 
     section_card(
         "Prepare AcroForm Fields & Auto-Detection",
@@ -4943,6 +5247,8 @@ fn panel_20_certificates(
         }
     };
 
+    let cert_pw_revealed = signal(false);
+
     section_card(
         "Digital IDs, PKCS#12 & PAdES Digital Signatures",
         view()
@@ -4962,14 +5268,15 @@ fn panel_20_certificates(
                         move |v| state.cert_org.set(v),
                         "Organization".to_owned(),
                         "Organization".to_owned(),
-                    )))
-                    .child(view().flex_1().child(labeled_field(
-                        move || state.cert_password.get(),
-                        move |v| state.cert_password.set(v),
-                        "Passphrase".to_owned(),
-                        "Key / PKCS#12 Passphrase".to_owned(),
                     ))),
             )
+            .child(masked_password_field(
+                move || state.cert_password.get(),
+                move |v| state.cert_password.set(v),
+                cert_pw_revealed,
+                "Passphrase".to_owned(),
+                "Key / PKCS#12 Passphrase".to_owned(),
+            ))
             .child(
                 view()
                     .flex_row()
@@ -5159,135 +5466,10 @@ fn panel_21_request_esign(state: AllToolsUiState, panes: Panes) -> impl IntoElem
 // Category E: Protect, Redact & Optimize (Tools 22..=25)
 // =============================================================================
 
-fn panel_22_protect_pdf(
-    state: AllToolsUiState,
-    panes: Panes,
-    workspaces: Workspaces,
-) -> impl IntoElement {
-    let inspect_enc = move || {
-        let Some(path) = active_pdf_or_err(state, panes) else {
-            return;
-        };
-        state.set_working();
-        spawn(async move {
-            match blocking(move || -> Result<String, String> {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                match inspect_encryption(&bytes).map_err(|e| e.to_string())? {
-                    Some(desc) => Ok(format!(
-                        "Encrypted: {:?} ({} bits)",
-                        desc.algorithm, desc.key_bits
-                    )),
-                    None => Ok("Document is currently unencrypted.".to_owned()),
-                }
-            })
-            .await
-            {
-                Ok(Ok(summary)) => {
-                    state.protect_info_summary.set(summary.clone());
-                    state.set_ok(summary);
-                }
-                Ok(Err(err)) => state.set_err(err),
-                Err(err) => state.set_err(err.to_string()),
-            }
-        });
-    };
-
-    let run_encrypt = move || {
-        let Some(path) = active_pdf_or_err(state, panes) else {
-            return;
-        };
-        let user_pw = state.protect_user_pw.get_untracked();
-        let owner_raw = state.protect_owner_pw.get_untracked();
-        let owner_pw = if owner_raw.is_empty() {
-            "owner".to_owned()
-        } else {
-            owner_raw
-        };
-        let preset = match state.protect_preset.get_untracked() {
-            SecurityPresetChoice::HighSecurityAes256 => CertificatePolicyPreset::HighSecurityAes256,
-            SecurityPresetChoice::ReadOnlyDistribution => {
-                CertificatePolicyPreset::ReadOnlyDistribution
-            }
-            SecurityPresetChoice::ConfidentialInternal => {
-                CertificatePolicyPreset::ConfidentialInternal
-            }
-        };
-        save_pdf_via_writer(
-            state,
-            workspaces,
-            "Save Encrypted PDF",
-            "protected.pdf",
-            move |dest| {
-                apply_security_preset(&path, &dest, &preset, &user_pw, &owner_pw)
-                    .map_err(|e| e.to_string())?;
-                Ok(format!("Encrypted PDF with {:?} AES-256 policy.", preset))
-            },
-        );
-    };
-
-    let run_decrypt = move || {
-        let Some(path) = active_pdf_or_err(state, panes) else {
-            return;
-        };
-        let owner = state.protect_owner_pw.get_untracked();
-        let user = state.protect_user_pw.get_untracked();
-        let pass = if !owner.is_empty() { owner } else { user };
-        save_generated_pdf(
-            state,
-            workspaces,
-            "Save Unlocked PDF",
-            "unlocked.pdf",
-            move || {
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                decrypt_pdf(&bytes, &pass).map_err(|e| e.to_string())
-            },
-            "Saved decrypted PDF",
-        );
-    };
-
-    let presets = segmented().children(SecurityPresetChoice::ALL.into_iter().map(|preset| {
-        segment_owned(
-            preset.label().to_owned(),
-            move || state.protect_preset.get() == preset,
-            move || state.protect_preset.set(preset),
-        )
-    }));
-
+fn panel_22_protect_pdf(state: AllToolsUiState, panes: Panes) -> impl IntoElement {
     section_card(
-        "AES-256 Encryption, Permissions & Security Policy Presets",
-        view()
-            .gap_3()
-            .child(presets)
-            .child(
-                view()
-                    .flex_row()
-                    .gap_3()
-                    .child(view().flex_1().child(labeled_field(
-                        move || state.protect_user_pw.get(),
-                        move |v| state.protect_user_pw.set(v),
-                        "Open password (optional)".to_owned(),
-                        "Document Open Password".to_owned(),
-                    )))
-                    .child(view().flex_1().child(labeled_field(
-                        move || state.protect_owner_pw.get(),
-                        move |v| state.protect_owner_pw.set(v),
-                        "Permissions owner password".to_owned(),
-                        "Owner Permissions Password".to_owned(),
-                    ))),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(pill_button("Inspect Security", false, inspect_enc))
-                    .child(pill_button("Apply Security Policy...", true, run_encrypt))
-                    .child(pill_button("Remove Encryption...", false, run_decrypt)),
-            )
-            .child(when(
-                move || !state.protect_info_summary.get().is_empty(),
-                move || report_box(move || state.protect_info_summary.get()),
-            )),
+        &t!("pro.security.section_title"),
+        security_panel_body(state.security, panes),
     )
 }
 
@@ -5296,6 +5478,18 @@ fn panel_23_redact_pdf(
     panes: Panes,
     workspaces: Workspaces,
 ) -> impl IntoElement {
+    let staged_selected_count = move || {
+        let _rev = state.redact_candidates_rev.get();
+        let Some(path) = panes.active().tabs.shown_path() else {
+            return 0usize;
+        };
+        state.redact_candidates.with(|by_doc| {
+            by_doc
+                .get(&path)
+                .map_or(0, |items| items.iter().filter(|c| c.selected).count())
+        })
+    };
+
     let build_preset = move || match state.redact_preset.get_untracked() {
         RedactPresetChoice::Ssn => RedactPreset::Ssn,
         RedactPresetChoice::Email => RedactPreset::Email,
@@ -5319,24 +5513,45 @@ fn panel_23_redact_pdf(
             return;
         };
         let preset = build_preset();
+        let scan_path = path.clone();
         state.set_working();
         spawn(async move {
-            match blocking(move || scan_redaction_candidates(&path, &preset).map_err(|e| e.to_string()))
-                .await
+            match blocking(move || {
+                scan_redaction_candidates(&scan_path, &preset).map_err(|e| e.to_string())
+            })
+            .await
             {
                 Ok(Ok(items)) => {
+                    let count = items.len();
                     let text = if items.is_empty() {
                         "No sensitive pattern matches found.".to_owned()
                     } else {
                         items
                             .iter()
                             .take(20)
-                            .map(|c| format!("p.{}: [{}] '{}'", c.page + 1, c.preset_label, c.matched_text))
+                            .map(|c| {
+                                format!(
+                                    "p.{}: [{}] '{}'",
+                                    c.page + 1,
+                                    c.preset_label,
+                                    c.matched_text
+                                )
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
+                    state.redact_candidates.with(|by_doc| {
+                        if items.is_empty() {
+                            by_doc.remove(&path);
+                        } else {
+                            by_doc.insert(path.clone(), items);
+                        }
+                    });
+                    state
+                        .redact_candidates_rev
+                        .update(|r| *r = r.wrapping_add(1));
                     state.redact_summary.set(text);
-                    state.set_ok(format!("Found {} redaction candidate(s).", items.len()));
+                    state.set_ok(format!("Found {count} redaction candidate(s)."));
                 }
                 Ok(Err(err)) => state.set_err(err),
                 Err(err) => state.set_err(err.to_string()),
@@ -5344,35 +5559,99 @@ fn panel_23_redact_pdf(
         });
     };
 
+    let clear_staged = move || {
+        let Some(path) = panes.active().tabs.shown_path() else {
+            return;
+        };
+        state.redact_candidates.with(|by_doc| {
+            by_doc.remove(&path);
+        });
+        state
+            .redact_candidates_rev
+            .update(|r| *r = r.wrapping_add(1));
+        state.redact_summary.set(String::new());
+        state.set_ok(t!("pro.redact.cleared"));
+    };
+
     let run_redact = move || {
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
-        let preset = build_preset();
+        let candidates = state
+            .redact_candidates
+            .with(|by_doc| by_doc.get(&path).cloned().unwrap_or_default());
+        let selected_count = candidates.iter().filter(|c| c.selected).count();
+        if selected_count == 0 {
+            state.set_err("Scan and stage at least one redaction candidate first.");
+            return;
+        }
         let overlay = state.redact_overlay.get_untracked();
-        save_pdf_via_writer(
-            state,
-            workspaces,
-            "Save Permanently Redacted PDF",
-            "redacted.pdf",
-            move |dest| {
-                let candidates =
-                    scan_redaction_candidates(&path, &preset).map_err(|e| e.to_string())?;
-                if candidates.is_empty() {
-                    return Err("No matching redaction candidates found.".to_owned());
-                }
+        let suggested = derived_pdf_filename(&path, "redacted");
+        let dialog = SaveDialog::new()
+            .title(t!("pro.redact.save"))
+            .file_name(suggested)
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
+        let answer = pick_save_path(dialog);
+        spawn(async move {
+            let Ok(Some(dest)) = answer.await else {
+                return;
+            };
+            if paths_refer_to_same_file(&path, &dest) {
+                state.set_err(t!("pro.redact.same_file_refused"));
+                return;
+            }
+            state.set_working();
+            let src_for_worker = path.clone();
+            let dest_for_worker = dest.clone();
+            let res = blocking(move || -> Result<String, String> {
                 let style = RedactionStyle {
                     overlay_text: (!overlay.trim().is_empty()).then_some(overlay),
                     ..RedactionStyle::default()
                 };
-                let rep = apply_styled_redactions(&path, &dest, &candidates, &style)
-                    .map_err(|e| e.to_string())?;
+                let rep = apply_styled_redactions(
+                    &src_for_worker,
+                    &dest_for_worker,
+                    &candidates,
+                    &style,
+                )
+                .map_err(|e| e.to_string())?;
+                if !rep.verified_clean {
+                    let _ = std::fs::remove_file(&dest_for_worker);
+                    return Err(format!(
+                        "Redaction verification failed: {} surviving hit(s) remain; output file was not kept.",
+                        rep.remaining_hits
+                    ));
+                }
                 Ok(format!(
-                    "Permanently redacted {} hit(s) on {} page(s) (verified clean: {}).",
-                    rep.applied_count, rep.pages_modified, rep.verified_clean
+                    "Permanently redacted {} hit(s) on {} page(s) (verified clean: true).",
+                    rep.applied_count, rep.pages_modified
                 ))
-            },
-        );
+            })
+            .await;
+            match res {
+                Ok(Ok(summary)) => {
+                    state.redact_candidates.with(|by_doc| {
+                        by_doc.remove(&path);
+                    });
+                    state
+                        .redact_candidates_rev
+                        .update(|r| *r = r.wrapping_add(1));
+                    state.redact_summary.set(summary.clone());
+                    state.set_ok(summary);
+                    workspaces.open_paths(vec![dest]);
+                }
+                Ok(Err(err)) => {
+                    let failure = format!("Redaction failed (source unchanged): {err}");
+                    state.redact_summary.set(failure.clone());
+                    state.set_err(failure);
+                }
+                Err(err) => {
+                    let failure = format!("Redaction failed (source unchanged): {err}");
+                    state.redact_summary.set(failure.clone());
+                    state.set_err(failure);
+                }
+            }
+        });
     };
 
     let inspect_hidden = move || {
@@ -5414,12 +5693,18 @@ fn panel_23_redact_pdf(
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
+        let suggested = derived_pdf_filename(&path, "sanitized");
         save_pdf_via_writer(
             state,
             workspaces,
             "Save Sanitized PDF",
-            "sanitized.pdf",
+            suggested,
             move |dest| {
+                if paths_refer_to_same_file(&path, &dest) {
+                    return Err(
+                        "Choose a new file path instead of overwriting the open PDF.".to_owned(),
+                    );
+                }
                 let rep = sanitize_selected(&path, &dest, &SanitizeSelection::default())
                     .map_err(|e| e.to_string())?;
                 Ok(format!(
@@ -5434,45 +5719,88 @@ fn panel_23_redact_pdf(
         );
     };
 
-    let preset_chips = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_1p5()
-        .children(RedactPresetChoice::ALL.into_iter().map(|preset| {
-            button()
-                .accessibility_label(preset.label())
-                .on_press(move || state.redact_preset.set(preset))
-                .h(px(28.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if state.redact_preset.get() == preset {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if state.redact_preset.get() == preset {
-                        theme().primary
-                    } else {
-                        theme().secondary
-                    }
-                })
-                .child(
-                    text(preset.label())
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if state.redact_preset.get() == preset {
-                                theme().primary_foreground
-                            } else {
-                                theme().secondary_foreground
-                            }
-                        }),
-                )
-        }));
+    let preset_chips =
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_1p5()
+            .children(RedactPresetChoice::ALL.into_iter().map(|preset| {
+                button()
+                    .accessibility_label(preset.label())
+                    .on_press(move || state.redact_preset.set(preset))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if state.redact_preset.get() == preset {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if state.redact_preset.get() == preset {
+                            theme().primary
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .child(
+                        text(preset.label())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if state.redact_preset.get() == preset {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().secondary_foreground
+                                }
+                            }),
+                    )
+            }));
+
+    let apply_redact_btn = button()
+        .accessibility_label("Permanently Redact...")
+        .disabled(move || staged_selected_count() == 0)
+        .style_when(move || staged_selected_count() == 0, |s| s.opacity(0.45))
+        .on_press(run_redact)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().primary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text("Permanently Redact...")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().primary_foreground),
+        );
+
+    let clear_staged_btn = button()
+        .accessibility_label(t!("pro.redact.clear_marks"))
+        .disabled(move || staged_selected_count() == 0)
+        .style_when(move || staged_selected_count() == 0, |s| s.opacity(0.45))
+        .on_press(clear_staged)
+        .h(px(30.0))
+        .px_3()
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || theme().secondary)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!("pro.redact.clear_marks"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().secondary_foreground),
+        );
 
     section_card(
         "Pattern Redaction & Hidden Information Inspector",
@@ -5502,10 +5830,15 @@ fn panel_23_redact_pdf(
                     .flex_wrap()
                     .gap_2()
                     .child(pill_button("Scan Candidates", false, scan_candidates))
-                    .child(pill_button("Permanently Redact...", true, run_redact))
+                    .child(clear_staged_btn)
+                    .child(apply_redact_btn)
                     .child(pill_button("Inspect Hidden Info", false, inspect_hidden))
                     .child(pill_button("Sanitize Hidden Info...", false, run_sanitize)),
             )
+            .child(status_caption(move || {
+                let count = staged_selected_count();
+                t!("pro.redact.marks_count", count = count)
+            }))
             .child(when(
                 move || !state.redact_summary.get().is_empty(),
                 move || report_box(move || state.redact_summary.get()),
@@ -5608,13 +5941,15 @@ fn panel_24_optimize_pdf(
             jpeg_quality: quality,
             ..AdvancedOptimizeOptions::default()
         };
+        let suggested = derived_pdf_filename(&path, "optimized");
         save_pdf_via_writer(
             state,
             workspaces,
             "Save Optimized PDF",
-            "optimized.pdf",
+            suggested,
             move |dest| {
-                let stats = optimize_pdf_advanced(&path, &dest, &opts).map_err(|e| e.to_string())?;
+                let stats =
+                    optimize_pdf_advanced(&path, &dest, &opts).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Optimized PDF: {} KB -> {} KB.",
                     stats.original_bytes / 1024,
@@ -5626,7 +5961,7 @@ fn panel_24_optimize_pdf(
 
     let prof_seg = segmented()
         .child(segment_owned(
-            "Screen (72 dpi)".to_owned(),
+            t!("pro.compress.screen"),
             move || state.optimize_profile.get() == CompressionProfile::Screen,
             move || {
                 state.optimize_profile.set(CompressionProfile::Screen);
@@ -5634,7 +5969,7 @@ fn panel_24_optimize_pdf(
             },
         ))
         .child(segment_owned(
-            "Ebook (150 dpi)".to_owned(),
+            t!("pro.compress.ebook"),
             move || state.optimize_profile.get() == CompressionProfile::Ebook,
             move || {
                 state.optimize_profile.set(CompressionProfile::Ebook);
@@ -5642,7 +5977,7 @@ fn panel_24_optimize_pdf(
             },
         ))
         .child(segment_owned(
-            "Print (300 dpi)".to_owned(),
+            t!("pro.compress.print"),
             move || state.optimize_profile.get() == CompressionProfile::Print,
             move || {
                 state.optimize_profile.set(CompressionProfile::Print);
@@ -5750,8 +6085,8 @@ fn panel_25_pdf_standards(
             state.set_working();
             let dest_open = dest.clone();
             match blocking(move || -> Result<String, String> {
-                let rep = convert_to_standard(&path, &dest, std_target)
-                    .map_err(|e| e.to_string())?;
+                let rep =
+                    convert_to_standard(&path, &dest, std_target).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Converted {} pages to {:?}\nActions:\n- {}\nWarnings: {}",
                     rep.pages_processed,
@@ -5768,7 +6103,11 @@ fn panel_25_pdf_standards(
             {
                 Ok(Ok(details)) => {
                     state.standard_report.set(details);
-                    state.set_ok(format!("Saved {:?} PDF: {}", std_target, dest_open.display()));
+                    state.set_ok(format!(
+                        "Saved {:?} PDF: {}",
+                        std_target,
+                        dest_open.display()
+                    ));
                     workspaces.open_paths(vec![dest_open]);
                 }
                 Ok(Err(err)) => state.set_err(err),
@@ -5885,8 +6224,8 @@ fn panel_27_compare_files(
         state.set_working();
         spawn(async move {
             let res = blocking(move || -> Result<String, String> {
-                let report =
-                    compare_pdfs_pro(&left_path, &right_path, &filter).map_err(|e| e.to_string())?;
+                let report = compare_pdfs_pro(&left_path, &right_path, &filter)
+                    .map_err(|e| e.to_string())?;
                 let html = report.export_html();
                 let html_out = std::env::temp_dir().join("ecclesiapdf-compare-pro.html");
                 let _ = write_atomically(&html_out, html.as_bytes());
@@ -6029,7 +6368,10 @@ fn panel_28_measure_tool(
                     .flex_wrap()
                     .gap_2()
                     .child(toggle_chip("Ortho Lock (45/90 deg)", state.measure_ortho))
-                    .child(toggle_chip("Vector Endpoint/Midpoint Snap", state.measure_snap))
+                    .child(toggle_chip(
+                        "Vector Endpoint/Midpoint Snap",
+                        state.measure_snap,
+                    ))
                     .child(pill_button("Verify Calibration", false, preview_ortho))
                     .child(pill_button("Start Measuring on Canvas", true, move || {
                         state.close();
@@ -6263,8 +6605,8 @@ fn panel_30_accessibility(
                     alt_texts,
                     reading_order_overrides: BTreeMap::new(),
                 };
-                let rep = apply_accessibility_fixes(&path, &dest, &spec)
-                    .map_err(|e| e.to_string())?;
+                let rep =
+                    apply_accessibility_fixes(&path, &dest, &spec).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Applied PDF/UA fixes: tagged={}, {} pages, {} struct elements, {} alt texts.",
                     rep.marked_tagged,
@@ -6372,13 +6714,12 @@ fn panel_31_custom_tool(state: AllToolsUiState, live: Live) -> impl IntoElement 
         };
         let path = custom_tools_store_path();
         let mut store = CustomToolStore::load(&path).unwrap_or_default();
-        match CustomToolSet::new(name, desc, ids)
-            .and_then(|set| {
-                let set_name = set.name.clone();
-                store.upsert(set)?;
-                store.save(&path)?;
-                Ok(set_name)
-            }) {
+        match CustomToolSet::new(name, desc, ids).and_then(|set| {
+            let set_name = set.name.clone();
+            store.upsert(set)?;
+            store.save(&path)?;
+            Ok(set_name)
+        }) {
             Ok(set_name) => {
                 state.custom_sets_rev.update(|r| *r = r.wrapping_add(1));
                 state.set_ok(format!("Saved custom tool set '{set_name}'."));
@@ -6710,7 +7051,8 @@ fn panel_32_action_wizard(
             .min(all_presets.len().saturating_sub(1));
         let pipeline = all_presets[idx].clone();
 
-        let pick = pick_paths(OpenDialog::folders().title("Select Output Folder for Action Wizard"));
+        let pick =
+            pick_paths(OpenDialog::folders().title("Select Output Folder for Action Wizard"));
         spawn(async move {
             let Ok(Some(folders)) = pick.await else {
                 return;
@@ -6869,9 +7211,7 @@ fn panel_33_index(
                 return;
             };
             if let Some(dir) = folders.into_iter().next() {
-                state
-                    .index_folder
-                    .set(dir.to_string_lossy().into_owned());
+                state.index_folder.set(dir.to_string_lossy().into_owned());
             }
         });
     };
@@ -7107,25 +7447,26 @@ fn panel_34_javascript(
     panes: Panes,
     workspaces: Workspaces,
 ) -> impl IntoElement {
-    let trigger_bar = DocumentJsTrigger::ALL
-        .into_iter()
-        .enumerate()
-        .fold(segmented(), |bar, (idx, trig)| {
-            let short = match trig {
-                DocumentJsTrigger::Open => "Open",
-                DocumentJsTrigger::WillClose => "Will Close",
-                DocumentJsTrigger::WillSave => "Will Save",
-                DocumentJsTrigger::DidSave => "Did Save",
-                DocumentJsTrigger::WillPrint => "Will Print",
-                DocumentJsTrigger::DidPrint => "Did Print",
-                _ => "Trigger",
-            };
-            bar.child(segment_owned(
-                short.to_owned(),
-                move || state.js_trigger_idx.get() == idx,
-                move || state.js_trigger_idx.set(idx),
-            ))
-        });
+    let trigger_bar =
+        DocumentJsTrigger::ALL
+            .into_iter()
+            .enumerate()
+            .fold(segmented(), |bar, (idx, trig)| {
+                let short = match trig {
+                    DocumentJsTrigger::Open => "Open",
+                    DocumentJsTrigger::WillClose => "Will Close",
+                    DocumentJsTrigger::WillSave => "Will Save",
+                    DocumentJsTrigger::DidSave => "Did Save",
+                    DocumentJsTrigger::WillPrint => "Will Print",
+                    DocumentJsTrigger::DidPrint => "Did Print",
+                    _ => "Trigger",
+                };
+                bar.child(segment_owned(
+                    short.to_owned(),
+                    move || state.js_trigger_idx.get() == idx,
+                    move || state.js_trigger_idx.set(idx),
+                ))
+            });
 
     let inspect_scripts = move || {
         let Some(path) = active_pdf_or_err(state, panes) else {
@@ -7137,9 +7478,10 @@ fn panel_34_javascript(
             match res {
                 Ok(Ok(entries)) => {
                     if entries.is_empty() {
-                        state
-                            .js_summary
-                            .set("No document-level JavaScript or trigger actions found in this PDF.".to_owned());
+                        state.js_summary.set(
+                            "No document-level JavaScript or trigger actions found in this PDF."
+                                .to_owned(),
+                        );
                         state.set_ok("Inspected PDF: 0 document JavaScript entries.");
                     } else {
                         let mut lines =
@@ -7150,12 +7492,8 @@ fn panel_34_javascript(
                             } else {
                                 "Named (/Names /JavaScript)"
                             };
-                            let preview: String = entry
-                                .script
-                                .lines()
-                                .take(2)
-                                .collect::<Vec<_>>()
-                                .join(" ");
+                            let preview: String =
+                                entry.script.lines().take(2).collect::<Vec<_>>().join(" ");
                             lines.push(format!(
                                 "- [{kind}] {} ({} bytes): {preview}",
                                 entry.name, entry.byte_len
@@ -7240,7 +7578,11 @@ fn panel_34_javascript(
                 let removed =
                     delete_document_script(&path, &dest, &name).map_err(|e| e.to_string())?;
                 Ok(if removed {
-                    format!("Deleted named script '{}' -> {}", name.trim(), dest.display())
+                    format!(
+                        "Deleted named script '{}' -> {}",
+                        name.trim(),
+                        dest.display()
+                    )
                 } else {
                     format!(
                         "No named script '{}' found; wrote clean copy to {}.",
@@ -7296,11 +7638,7 @@ fn panel_34_javascript(
             move |dest| {
                 set_document_trigger_action(&path, &dest, trigger, None)
                     .map_err(|e| e.to_string())?;
-                Ok(format!(
-                    "Cleared {} -> {}",
-                    trigger.label(),
-                    dest.display()
-                ))
+                Ok(format!("Cleared {} -> {}", trigger.label(), dest.display()))
             },
         );
     };
@@ -7315,8 +7653,7 @@ fn panel_34_javascript(
             "Save PDF with All JavaScript Stripped",
             "no-javascript.pdf",
             move |dest| {
-                let count =
-                    strip_all_document_scripts(&path, &dest).map_err(|e| e.to_string())?;
+                let count = strip_all_document_scripts(&path, &dest).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Stripped {count} JavaScript action(s) -> {}",
                     dest.display()

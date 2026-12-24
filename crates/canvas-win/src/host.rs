@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 
 use ecclesia_canvas::Rect;
 use ecclesia_canvas::page::host::{
-    InkEffect, InkPixel, Quad, TextAlign, TriangleDirection, Wake, Wash, WetInkSpan,
+    InkEffect, InkPixel, LaserCursorStyle, LaserStrokeStyle, Quad, TextAlign, TriangleDirection,
+    Wake, Wash, WetInkSpan,
 };
 use ecclesia_canvas::page::{Host, PageCanvas};
 use ecclesia_mupdf::Pixmap;
@@ -410,6 +411,74 @@ impl Host for WinHost {
         )
     }
 
+    fn fill_circle(
+        &mut self,
+        center: (f32, f32),
+        radius: f32,
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let brush = self.require_brush()?;
+        gfx::fill_circle(dc, brush, center, radius, gfx::SolidPaint { rgb, alpha });
+        Ok(())
+    }
+
+    fn stroke_circle(
+        &mut self,
+        center: (f32, f32),
+        radius: f32,
+        width: f32,
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let brush = self.require_brush()?;
+        gfx::stroke_circle(
+            dc,
+            brush,
+            center,
+            radius,
+            width,
+            gfx::SolidPaint { rgb, alpha },
+        );
+        Ok(())
+    }
+
+    fn stroke_segment(
+        &mut self,
+        from: (f32, f32),
+        to: (f32, f32),
+        width: f32,
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let round = self.require_round()?;
+        let brush = self.require_brush()?;
+        gfx::stroke_segment(
+            dc,
+            round,
+            brush,
+            [from, to],
+            width,
+            gfx::SolidPaint { rgb, alpha },
+        );
+        Ok(())
+    }
+
+    fn fill_polygon(
+        &mut self,
+        points: &[(f32, f32)],
+        rgb: u32,
+        alpha: f32,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
+        let brush = self.require_brush()?;
+        gfx::fill_polygon(dc, factory, brush, points, gfx::SolidPaint { rgb, alpha })
+    }
+
     fn draw_text(
         &mut self,
         rect: &Rect,
@@ -696,6 +765,24 @@ impl Host for WinHost {
         if let Some(dc) = &self.dc {
             gfx::pop_clip(dc);
         }
+    }
+
+    fn draw_laser_stroke(
+        &mut self,
+        points: &[(f32, f32)],
+        style: LaserStrokeStyle,
+    ) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let factory = self.require_factory()?;
+        let round = self.require_round()?;
+        let brush = self.require_brush()?;
+        gfx::draw_laser_stroke(dc, factory, round, brush, points, style)
+    }
+
+    fn draw_laser_cursor(&mut self, style: LaserCursorStyle) -> windows::core::Result<()> {
+        let dc = self.require_dc()?;
+        let brush = self.require_brush()?;
+        gfx::draw_laser_cursor(dc, brush, style)
     }
 
     fn frame_ready(&mut self) -> bool {

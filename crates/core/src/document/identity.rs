@@ -2,15 +2,99 @@
 //! its first and last 64 KB. Two paths to one file, or a file opened twice, have one identity; a file changed on disk
 //! has a new one.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
 
 use crate::oplog::Fingerprint;
 
 /// Bytes hashed at each end of the file.
 const SAMPLE: u64 = 64 * 1024;
+
+/// Streaming read buffer size used when hashing a file for [`DiskVersion`].
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Cryptographic version snapshot of a file on disk used to detect external modifications before
+/// overwriting.
+///
+/// Combines file length and modification timestamp for an O(1) fast-path check with a full
+/// SHA-256 digest fallback when metadata changed or timestamps are unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskVersion {
+    /// File length in bytes.
+    pub size: u64,
+    /// Last modification timestamp reported by the filesystem, if available.
+    pub modified: Option<SystemTime>,
+    /// SHA-256 digest of the complete file contents.
+    pub sha256: [u8; 32],
+}
+
+impl DiskVersion {
+    /// Reads metadata and streams the file at `path` in 64 KiB chunks to compute its
+    /// [`DiskVersion`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file metadata cannot be read or the file cannot be opened or read.
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        let mut file = File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+        }
+        let sha256: [u8; 32] = hasher.finalize().into();
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            sha256,
+        })
+    }
+
+    /// Computes a [`DiskVersion`] from already-loaded `bytes` and the current filesystem
+    /// modification timestamp of `path` (if readable).
+    #[must_use]
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Self {
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let modified = fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        Self {
+            size: bytes.len() as u64,
+            modified,
+            sha256,
+        }
+    }
+
+    /// Returns whether the file at `path` still matches this [`DiskVersion`] on disk.
+    ///
+    /// Takes an O(1) metadata fast path when both byte length and modification timestamp match
+    /// (and `self.modified` is `Some`); otherwise streams and hashes the file on disk and compares
+    /// SHA-256 digests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` cannot be stat'd or read.
+    pub fn is_unchanged_on_disk(&self, path: &Path) -> io::Result<bool> {
+        let meta = fs::metadata(path)?;
+        if meta.len() == self.size
+            && self.modified.is_some()
+            && meta.modified().ok() == self.modified
+        {
+            return Ok(true);
+        }
+        let fresh = Self::of(path)?;
+        Ok(fresh.sha256 == self.sha256)
+    }
+}
 
 /// A file's identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -194,5 +278,104 @@ mod tests {
         let mut a = Fnv::default();
         a.write(b"a");
         assert_eq!(a.0, 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn disk_version_unchanged_fast_path_and_from_bytes_parity() {
+        let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        let path = temp_file("disk-version-fast-path.bin", &payload);
+
+        let streamed = DiskVersion::of(&path).expect("streamed DiskVersion");
+        let from_mem = DiskVersion::from_bytes(&path, &payload);
+        assert_eq!(streamed, from_mem);
+        assert!(
+            streamed
+                .is_unchanged_on_disk(&path)
+                .expect("unchanged check")
+        );
+
+        // When size and mtime both match, the O(1) metadata fast path returns true without
+        // re-hashing the file contents.
+        if streamed.modified.is_some() {
+            let same_meta_different_hash = DiskVersion {
+                size: streamed.size,
+                modified: streamed.modified,
+                sha256: [0xAB; 32],
+            };
+            assert!(
+                same_meta_different_hash
+                    .is_unchanged_on_disk(&path)
+                    .expect("O(1) fast path")
+            );
+        }
+
+        fs::remove_file(path).expect("clean up");
+    }
+
+    #[test]
+    fn disk_version_detects_same_size_content_change() {
+        let path = temp_file("disk-version-same-size.txt", b"alpha-12345");
+        let initial = DiskVersion::of(&path).expect("initial DiskVersion");
+
+        // Replace with different bytes of the exact same length and advance mtime so coarse
+        // filesystem timestamp resolution never masks the edit.
+        fs::write(&path, b"omega-12345").expect("overwrite same size");
+        let later =
+            initial.modified.unwrap_or_else(SystemTime::now) + std::time::Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for set_modified")
+            .set_modified(later)
+            .expect("set_modified");
+
+        assert!(
+            !initial
+                .is_unchanged_on_disk(&path)
+                .expect("same-size change check"),
+            "same-size content change must be detected"
+        );
+
+        // Missing modification timestamp must always fall back to SHA-256 verification.
+        let without_mtime = DiskVersion {
+            modified: None,
+            ..initial
+        };
+        assert!(
+            !without_mtime
+                .is_unchanged_on_disk(&path)
+                .expect("no-mtime change check")
+        );
+
+        fs::remove_file(path).expect("clean up");
+    }
+
+    #[test]
+    fn disk_version_touch_same_content_returns_true() {
+        let path = temp_file("disk-version-touch.txt", b"unchanged content\n");
+        let initial = DiskVersion::of(&path).expect("initial DiskVersion");
+
+        let later =
+            initial.modified.unwrap_or_else(SystemTime::now) + std::time::Duration::from_secs(5);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for touch")
+            .set_modified(later)
+            .expect("set_modified");
+
+        assert_ne!(
+            fs::metadata(&path).expect("stat").modified().ok(),
+            initial.modified,
+            "mtime should differ so SHA-256 fallback runs"
+        );
+        assert!(
+            initial
+                .is_unchanged_on_disk(&path)
+                .expect("touch same-content check"),
+            "touching mtime without changing bytes must still report unchanged"
+        );
+
+        fs::remove_file(path).expect("clean up");
     }
 }

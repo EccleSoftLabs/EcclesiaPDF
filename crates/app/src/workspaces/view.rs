@@ -159,8 +159,8 @@ pub(crate) fn switcher_button(
             .h(move || px((workspaces.live.read(crate::tabs::tab_font_size_px) + 14.0).max(26.0)))
             .max_w(px(240.0))
             .overflow_hidden()
-            .px_2()
-            .gap(px(6.0))
+            .px(px(4.0))
+            .gap(px(5.0))
             .flex_row()
             .items_center()
             .rounded(px(6.0))
@@ -806,11 +806,12 @@ fn edit_dialog(workspaces: Workspaces, id: WorkspaceId) -> impl IntoElement {
         DialogPlacement::Centered { top: px(72.0) },
         close,
         move || {
-            let start = untracked(|| workspaces.workspace(id)).map_or_else(Look::default, |w| Look {
-                name: w.name,
-                icon: w.icon,
-                color: w.color,
-            });
+            let start =
+                untracked(|| workspaces.workspace(id)).map_or_else(Look::default, |w| Look {
+                    name: w.name,
+                    icon: w.icon,
+                    color: w.color,
+                });
             let look = signal(start);
             let change = move |f: &dyn Fn(&mut Look)| {
                 look.update(|look| f(look));
@@ -888,24 +889,20 @@ fn edit_dialog(workspaces: Workspaces, id: WorkspaceId) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(
-                            view().window_drag(false).child(action_button(
-                                "workspace.move_earlier",
-                                Tone::Plain,
-                                move || {
-                                    workspaces.shift_id(id, Step::Previous);
-                                },
-                            )),
-                        )
-                        .child(
-                            view().window_drag(false).child(action_button(
-                                "workspace.move_later",
-                                Tone::Plain,
-                                move || {
-                                    workspaces.shift_id(id, Step::Next);
-                                },
-                            )),
-                        )
+                        .child(view().window_drag(false).child(action_button(
+                            "workspace.move_earlier",
+                            Tone::Plain,
+                            move || {
+                                workspaces.shift_id(id, Step::Previous);
+                            },
+                        )))
+                        .child(view().window_drag(false).child(action_button(
+                            "workspace.move_later",
+                            Tone::Plain,
+                            move || {
+                                workspaces.shift_id(id, Step::Next);
+                            },
+                        )))
                         .child(view().flex_1().min_w(px(8.0)))
                         .child(when(
                             move || deletable,

@@ -140,7 +140,9 @@ fn parse_dist(args: &[String]) -> Result<Task, TaskError> {
             "--release" => {
                 let raw = next_value(args, &mut idx, "--release")?;
                 let parsed = raw.parse::<u32>().map_err(|_| {
-                    TaskError::Usage(format!("`--release` expects a non-negative integer, got `{raw}`"))
+                    TaskError::Usage(format!(
+                        "`--release` expects a non-negative integer, got `{raw}`"
+                    ))
                 })?;
                 release = Some(parsed);
             }
@@ -216,7 +218,9 @@ fn parse_update_mupdf(args: &[String]) -> Result<Task, TaskError> {
     }
 
     let tag = tag.ok_or_else(|| {
-        TaskError::Usage("`update-mupdf` requires `--tag <TAG>` (for example `--tag 1.28.8`)".to_owned())
+        TaskError::Usage(
+            "`update-mupdf` requires `--tag <TAG>` (for example `--tag 1.28.8`)".to_owned(),
+        )
     })?;
 
     Ok(Task::UpdateMupdf { tag })
@@ -243,7 +247,13 @@ fn run_task(task: Task) -> Result<(), TaskError> {
             exe,
             out_dir,
             date,
-        } => run_dist(&root, release, exe.as_deref(), out_dir.as_deref(), date.as_deref()),
+        } => run_dist(
+            &root,
+            release,
+            exe.as_deref(),
+            out_dir.as_deref(),
+            date.as_deref(),
+        ),
         Task::TestMsi { exe } => run_test_msi(&root, exe.as_deref()),
         Task::UpdateMupdf { tag } => run_update_mupdf(&root, &tag),
         Task::Help => Ok(()),
@@ -377,11 +387,7 @@ fn run_update_mupdf(root: &Path, tag: &str) -> Result<(), TaskError> {
     run_command(root, powershell_program(), &args)
 }
 
-fn run_command<S: AsRef<OsStr>>(
-    cwd: &Path,
-    program: &str,
-    args: &[S],
-) -> Result<(), TaskError> {
+fn run_command<S: AsRef<OsStr>>(cwd: &Path, program: &str, args: &[S]) -> Result<(), TaskError> {
     let status = Command::new(program)
         .current_dir(cwd)
         .args(args)
@@ -459,7 +465,11 @@ mod tests {
     #[test]
     fn parse_test_msi_and_update_mupdf() {
         assert_eq!(
-            parse_args(&vec_str(&["test-msi", "--exe", "target/release/ecclesiapdf.exe"])),
+            parse_args(&vec_str(&[
+                "test-msi",
+                "--exe",
+                "target/release/ecclesiapdf.exe"
+            ])),
             Ok(Task::TestMsi {
                 exe: Some(PathBuf::from("target/release/ecclesiapdf.exe")),
             })
@@ -480,7 +490,17 @@ mod tests {
     fn workspace_root_contains_cargo_toml_and_platforms() {
         let root = workspace_root().expect("xtask sits inside workspace");
         assert!(root.join("Cargo.toml").is_file());
-        assert!(root.join("platforms").join("windows").join("build-msi.ps1").is_file());
-        assert!(root.join("vendor").join("scripts").join("update-mupdf.ps1").is_file());
+        assert!(
+            root.join("platforms")
+                .join("windows")
+                .join("build-msi.ps1")
+                .is_file()
+        );
+        assert!(
+            root.join("vendor")
+                .join("scripts")
+                .join("update-mupdf.ps1")
+                .is_file()
+        );
     }
 }

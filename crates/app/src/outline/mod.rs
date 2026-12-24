@@ -311,8 +311,8 @@ pub(crate) fn outline_panel(
     let pages = state.pages;
     state.shown.set(true);
     cleanup(move || {
-        state.shown.set(false);
-        state.focused.set(false);
+        let _ = state.shown.try_set(false);
+        let _ = state.focused.try_set(false);
     });
     // Read when the tab shows, again when another document is shown, and after every edit.
     effect(move || {

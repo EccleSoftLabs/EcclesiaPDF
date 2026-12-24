@@ -374,9 +374,8 @@ mod tests {
             start_number: 1,
             ..BatesConfig::default()
         };
-        let report =
-            apply_batch_bates(&[corpus_zlib.clone(), corpus_zlib.clone()], &tmp, &cfg)
-                .expect("batch bates");
+        let report = apply_batch_bates(&[corpus_zlib.clone(), corpus_zlib.clone()], &tmp, &cfg)
+            .expect("batch bates");
         assert_eq!(report.entries.len(), 2);
         assert_eq!(report.first_label.as_deref(), Some("EXH-0001"));
         assert!(report.total_pages_stamped >= 4);
@@ -391,7 +390,10 @@ mod tests {
             .expect("st")
             .text()
             .expect("t");
-        assert!(!text.contains("EXH-0001"), "bates should be removed: {text}");
+        assert!(
+            !text.contains("EXH-0001"),
+            "bates should be removed: {text}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

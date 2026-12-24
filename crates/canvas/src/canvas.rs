@@ -36,9 +36,12 @@ use ecclesia_text::{Granularity, PageText, Selection, TextPos};
 use nsh_core::JsonValue;
 
 use crate::page::clicks::{ClickLimits, Clicks};
-use crate::page::dict_overlay::{DictOverlayCacheKey, DictOverlayConfig, DictOverlayFrame};
 use crate::page::host::{Host, InkPixel, Quad as ScreenQuad, Wake, Wash, WetInkSpan};
 use crate::page::near::Near;
+use crate::page::pen_pointer::{
+    PaperTone, PenPointerConfig, PenPointerContext, PointerToolKind, draw_pen_pointer,
+    pen_pointer_bounds,
+};
 use crate::page::placement::Placement;
 use crate::page::saved::SavedView;
 
@@ -131,6 +134,8 @@ pub enum Cursor {
     ResizeNwse,
     /// Top-right / bottom-left corner resize (`nesw-resize`).
     ResizeNesw,
+    /// Writing-mode GPU pen pointer active: hides the OS cursor while the custom pointer renders.
+    Hidden,
 }
 
 /// Wakes the canvas's thread from a worker thread, once per batch of finished jobs.
@@ -174,6 +179,7 @@ pub struct PenSample {
 /// An open document, its pages' sizes and its reading direction.
 struct Opened {
     document: Arc<Document>,
+    locked: bool,
     bounds: Vec<PageRect>,
     /// True when pages beyond the initial fast-open prefix were seeded with Page 0's size and
     /// should be measured lazily in the background after Page 0 renders.
@@ -201,6 +207,7 @@ struct Reflowed {
 
 /// An externally reloaded document's refreshed page metrics and the reader's view to restore.
 struct Reloaded {
+    locked: bool,
     bounds: Vec<PageRect>,
     labels: Option<Vec<String>>,
     reflow: Option<Reflow>,
@@ -266,6 +273,10 @@ pub struct PageCanvas<H: Host> {
     pad: Option<zoompad::Pad>,
     /// The pen the next stroke draws with (H.2).
     ink_pen: Pen,
+    /// Configured writing-mode GPU pen pointer style and size (`penPointer` prop).
+    pen_pointer: PenPointerConfig,
+    /// Latest pointer coordinates in canvas device pixels while the writing-mode pen pointer is active.
+    pen_hover_pos: Option<(f32, f32)>,
     /// Tokens of the points handed to the host's ink trail that it still draws, oldest first.
     trail: Vec<u32>,
     /// The page last reported as the reader's.
@@ -310,14 +321,6 @@ pub struct PageCanvas<H: Host> {
     page_colors: Option<PageColors>,
     /// The reading ruler, focus mode and auto-scroll (R.19–R.21).
     reading: reading::Reading,
-    /// Live dictionary word mastery highlights & Word Wise ruby glosses on visible pages.
-    dict_overlay: DictOverlayConfig,
-    /// Generation bumped whenever `dict_overlay` changes.
-    dict_overlay_gen: u64,
-    /// Generation bumped whenever page text extraction completes or resets.
-    text_gen: u64,
-    /// Memoized dictionary overlay frame so inking frames never rescan visible text.
-    dict_overlay_cache: Option<(DictOverlayCacheKey, DictOverlayFrame)>,
     /// A reflowable book's or Markdown document's text size, in points (R.28).
     font_size: f32,
     /// Text size in points last applied to the currently open reflowable or Markdown document.
@@ -471,6 +474,8 @@ impl<H: Host> PageCanvas<H> {
             ink: Vec::new(),
             pen: None,
             ink_pen: Pen::default(),
+            pen_pointer: PenPointerConfig::default(),
+            pen_hover_pos: None,
             erasers: erase::Erasers::default(),
             palms: crate::page::gestures::Palms::default(),
             paper_texture: 0.0,
@@ -498,10 +503,6 @@ impl<H: Host> PageCanvas<H> {
             background: BACKGROUND,
             page_colors: None,
             reading: reading::Reading::default(),
-            dict_overlay: DictOverlayConfig::default(),
-            dict_overlay_gen: 0,
-            text_gen: 0,
-            dict_overlay_cache: None,
             font_size: formats::DEFAULT_FONT_SIZE,
             applied_font_size: formats::DEFAULT_FONT_SIZE,
             reflow_style: ReflowStyle::default(),
@@ -630,6 +631,9 @@ impl<H: Host> PageCanvas<H> {
         let Some(document) = self.document.clone() else {
             return;
         };
+        if document.is_locked() {
+            return;
+        }
         let is_markdown = self.reflow.is_none() && self.is_markdown();
         if self.reflow.is_none() && !is_markdown {
             return;
@@ -800,6 +804,7 @@ impl<H: Host> PageCanvas<H> {
         if anchor.page >= self.layout.len() {
             return;
         }
+        self.clear_laser_strokes();
         if self.reflow.is_some() {
             self.viewport.scroll_to_page(anchor.page, &self.layout);
         } else {
@@ -835,6 +840,7 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         self.pending_upgrade_view = None;
+        self.clear_laser_strokes();
         if self.reflow.is_some() {
             self.viewport.scroll_to_page(page, &self.layout);
             self.invalidate();
@@ -867,6 +873,7 @@ impl<H: Host> PageCanvas<H> {
     /// Jumps to `point` on page `page` (B.6), at `zoom` when there is one (1 is 100 %), else in the reader's zoom,
     /// remembering where the reader was (R.8).
     pub fn go_to_point(&mut self, page: usize, point: PagePoint, zoom: Option<f32>) {
+        self.clear_laser_strokes();
         if let Some(zoom) = zoom {
             self.viewport.set_zoom(zoom, &self.layout);
         }
@@ -878,6 +885,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Jumps to page `index` (R.6), remembering where the reader was (R.8).
     pub fn go_to_page(&mut self, index: usize) {
+        self.clear_laser_strokes();
         self.jump(Target {
             page: index,
             point: None,
@@ -1046,9 +1054,154 @@ impl<H: Host> PageCanvas<H> {
                 self.hover_moved(None, None);
             } else {
                 self.press_active.set(false);
+                self.pen_hover_pos = None;
             }
             self.invalidate();
         }
+    }
+
+    /// Updates the writing-mode GPU pen pointer style and base size (`penPointer` prop).
+    pub fn set_pen_pointer(&mut self, config: PenPointerConfig) {
+        let config = PenPointerConfig::new(config.style, config.size_px);
+        if self.pen_pointer == config {
+            return;
+        }
+        let old_rect = self
+            .should_show_pen_pointer()
+            .then_some(())
+            .and(self.pen_hover_pos)
+            .map(|pos| self.pen_pointer_rect(pos));
+        self.pen_pointer = config;
+        let new_rect = self
+            .should_show_pen_pointer()
+            .then_some(())
+            .and(self.pen_hover_pos)
+            .map(|pos| self.pen_pointer_rect(pos));
+        if let Some(dirty) = union_opt_rects(old_rect, new_rect) {
+            self.host.invalidate_rect(dirty);
+        }
+    }
+
+    /// Whether the writing-mode ink pen or highlighter is currently armed without a conflicting
+    /// tool (panning, erasing, lasso, shapes, block select, measuring, placement, or presentation).
+    #[must_use]
+    fn is_pen_pointer_armed(&self) -> bool {
+        (self.write_mode || self.pen.is_some())
+            && self.can_mark()
+            && !self.reading.is_panning()
+            && !self.erasing_chosen()
+            && !self.is_eraser_passing()
+            && !self.lasso_on()
+            && !self.is_drawing_tool()
+            && !self.is_block_selecting()
+            && !self.measure_mode_on()
+            && !self.placing
+            && self.present.tool.is_none()
+            && self.present.blank.is_none()
+            && self.present.whiteboard.is_none()
+    }
+
+    /// Whether canvas device pixel `(x, y)` sits over an interactive canvas chrome overlay
+    /// (scrollbars, reference hover popover, or markup bar) that keeps standard OS cursors.
+    fn pointer_over_canvas_chrome(&self, x: f32, y: f32) -> bool {
+        let (ix, iy) = (x.round() as i32, y.round() as i32);
+        self.over_minimap(ix, iy)
+            || self.over_hscroll(ix, iy)
+            || self.over_popover(ix, iy)
+            || self.over_markbar(ix, iy)
+    }
+
+    /// Whether the GPU writing-mode pen pointer should be shown (and the OS cursor hidden).
+    #[must_use]
+    pub(crate) fn should_show_pen_pointer(&self) -> bool {
+        self.is_pen_pointer_armed()
+            && self
+                .pen_hover_pos
+                .is_some_and(|(x, y)| !self.pointer_over_canvas_chrome(x, y))
+    }
+
+    /// Determines light or dark background contrast polarity at canvas pixel `(x, y)`.
+    fn paper_tone_at(&self, x: f32, y: f32) -> PaperTone {
+        let rgb = if self
+            .page_point(x.round() as i32, y.round() as i32)
+            .is_some()
+        {
+            self.paper()
+        } else {
+            self.background
+        };
+        let channels = [
+            ((rgb >> 16) & 0xff) as u8,
+            ((rgb >> 8) & 0xff) as u8,
+            (rgb & 0xff) as u8,
+        ];
+        if is_dark(channels) {
+            PaperTone::Dark
+        } else {
+            PaperTone::Light
+        }
+    }
+
+    /// Builds the per-frame [`PenPointerContext`] for drawing or bounding the pen pointer at `pos`.
+    fn pen_pointer_context(&self, pos: (f32, f32)) -> PenPointerContext {
+        let active_pen = self.pen.as_ref().map_or(self.ink_pen, |pen| pen.with);
+        let tool = match active_pen.blend {
+            Blend::Multiply => PointerToolKind::Highlighter,
+            Blend::Normal => PointerToolKind::Ink,
+        };
+        PenPointerContext {
+            pos,
+            config: self.pen_pointer,
+            color_rgb: active_pen.color,
+            stroke_screen_px: active_pen.curve.max * self.viewport.scale(),
+            dpi_scale: self.dpi_scale(),
+            tool,
+            paper_tone: self.paper_tone_at(pos.0, pos.1),
+        }
+    }
+
+    /// Returns the conservative device-pixel dirty rectangle for the pen pointer centered at `pos`.
+    fn pen_pointer_rect(&self, pos: (f32, f32)) -> crate::Rect {
+        pen_pointer_bounds(self.pen_pointer_context(pos))
+    }
+
+    /// Updates `pen_hover_pos` and invalidates only the padded union of the old and new pointer
+    /// bounding rectangles for zero-lag partial redraws.
+    fn update_pen_hover_pos(&mut self, next: Option<(f32, f32)>) {
+        let next = next.filter(|(x, y)| x.is_finite() && y.is_finite());
+        if self.pen_hover_pos == next {
+            return;
+        }
+        let old_rect = self.pen_hover_pos.map(|pos| self.pen_pointer_rect(pos));
+        self.pen_hover_pos = next;
+        let new_rect = next.map(|pos| self.pen_pointer_rect(pos));
+        if let Some(dirty) = union_opt_rects(old_rect, new_rect) {
+            self.host.invalidate_rect(dirty);
+        }
+    }
+
+    /// Clears `pen_hover_pos` and invalidates its last drawn area so no ghost pointer remains.
+    fn clear_pen_hover_pos(&mut self) {
+        self.update_pen_hover_pos(None);
+    }
+
+    /// Clears `pen_hover_pos` when a tool/prop change disarms the writing-mode pen pointer.
+    pub(crate) fn clear_pen_hover_if_disarmed(&mut self) {
+        if !self.is_pen_pointer_armed() {
+            self.clear_pen_hover_pos();
+        }
+    }
+
+    /// Renders the GPU pen pointer on top of wet ink and reading aids when active.
+    fn draw_pen_pointer(&mut self) -> Result<(), H::Error> {
+        if !self.should_show_pen_pointer() {
+            return Ok(());
+        }
+        let Some(pos) = self.pen_hover_pos else {
+            return Ok(());
+        };
+        let ctx = self.pen_pointer_context(pos);
+        draw_pen_pointer(&mut self.host, ctx)
     }
 
     /// Enables or disables 12 pt alignment grid snapping (`snapToGrid` prop).
@@ -1284,6 +1437,8 @@ impl<H: Host> PageCanvas<H> {
             Cursor::Pan
         } else if let Some(cursor) = self.popover_cursor() {
             cursor
+        } else if self.should_show_pen_pointer() || self.should_show_laser_cursor() {
+            Cursor::Hidden
         } else if self.uses_crosshair_cursor() {
             Cursor::Cross
         } else if let Some(cursor) = self.selected_cursor() {
@@ -1305,6 +1460,10 @@ impl<H: Host> PageCanvas<H> {
             Cursor::Arrow
         } else if let Some(cursor) = self.popover_cursor_at(x, y) {
             cursor
+        } else if (self.is_pen_pointer_armed() || self.is_laser_cursor_armed())
+            && !self.over_markbar(x, y)
+        {
+            Cursor::Hidden
         } else if self.uses_crosshair_cursor() {
             Cursor::Cross
         } else if let Some(cursor) = self.selected_cursor_at(x, y) {
@@ -1315,17 +1474,19 @@ impl<H: Host> PageCanvas<H> {
     }
 
     /// The mouse moved to sub-pixel client coordinates `(x, y)`, or left the canvas (`None`).
-    /// Preserves full floating-point precision for pen ink capture and falls through to
-    /// [`Self::mouse_moved`] for all non-ink interactions.
+    /// Preserves full floating-point precision for pen ink capture and GPU pen pointer tracking,
+    /// falling through to [`Self::mouse_moved`] for all non-ink interactions.
     pub fn mouse_moved_f32(&mut self, at: Option<(f32, f32)>) {
         if self.mouse_ink_active {
             if let Some((x, y)) = at {
                 let sample = self.mouse_pen_sample(x, y, true);
                 self.pen_moved(std::slice::from_ref(&sample));
+            } else {
+                self.clear_pen_hover_pos();
             }
             return;
         }
-        self.mouse_moved(at.map(|(x, y)| (x.round() as i32, y.round() as i32)));
+        self.mouse_moved_inner(at.map(|(x, y)| (x.round() as i32, y.round() as i32)), at);
     }
 
     /// The left button went down at sub-pixel client coordinates `(x, y)` (see [`Self::mouse_down`]).
@@ -1336,6 +1497,9 @@ impl<H: Host> PageCanvas<H> {
 
     /// The left button came up at sub-pixel client coordinates `(x, y)` (see [`Self::mouse_up`]).
     pub fn mouse_up_f32(&mut self, x: f32, y: f32) -> bool {
+        if self.present_up_f32(x, y) {
+            return true;
+        }
         if self.mouse_ink_active {
             self.mouse_ink_active = false;
             let sample = self.mouse_pen_sample(x, y, true);
@@ -1350,17 +1514,23 @@ impl<H: Host> PageCanvas<H> {
     /// follows it. Otherwise tells the app when the link under it changes (`linkHover`: `{uri, page}`, page `null`
     /// for a link out of the document; `null` for no link).
     pub fn mouse_moved(&mut self, at: Option<(i32, i32)>) {
+        self.mouse_moved_inner(at, at.map(|(x, y)| (x as f32, y as f32)));
+    }
+
+    fn mouse_moved_inner(&mut self, at: Option<(i32, i32)>, exact: Option<(f32, f32)>) {
         if at.is_none() {
             self.press_active.set(false);
+            self.clear_pen_hover_pos();
             self.minimap_hover(None);
             self.hscroll_hover(None);
         }
-        if self.present_mouse_moved(at) {
+        if self.present_mouse_moved(at, exact) {
+            self.clear_pen_hover_pos();
             return;
         }
         if self.mouse_ink_active {
-            if let Some((x, y)) = at {
-                let sample = self.mouse_pen_sample(x as f32, y as f32, true);
+            if let Some((x, y)) = exact {
+                let sample = self.mouse_pen_sample(x, y, true);
                 self.pen_moved(std::slice::from_ref(&sample));
             }
             return;
@@ -1373,6 +1543,7 @@ impl<H: Host> PageCanvas<H> {
             || self.select_moved(at)
             || self.block_select_moved(at)
         {
+            self.clear_pen_hover_pos();
             return;
         }
         self.markbar_hover(at);
@@ -1387,7 +1558,8 @@ impl<H: Host> PageCanvas<H> {
                 || self.over_markbar(x, y))
         {
             // Over the mini-map (R.17), a hover preview (R.25) or the markup bar (A.1): no text or link under the
-            // pointer.
+            // pointer, and keep the OS cursor instead of the GPU pen pointer.
+            self.clear_pen_hover_pos();
             self.hover_moved(at, None);
             self.over_text = false;
             self.clear_link_hover();
@@ -1395,6 +1567,7 @@ impl<H: Host> PageCanvas<H> {
         }
         if self.selecting {
             // shortcut: the selection stops at the screen's edge; dragging past it doesn't scroll yet.
+            self.clear_pen_hover_pos();
             let Some(selection) = self.selection else {
                 return;
             };
@@ -1405,7 +1578,17 @@ impl<H: Host> PageCanvas<H> {
             }
             return;
         }
-        if self.write_mode || self.erasing_chosen() || self.is_drawing_tool() {
+        if self.is_pen_pointer_armed() {
+            self.update_pen_hover_pos(exact);
+        } else {
+            self.clear_pen_hover_pos();
+        }
+        if self.write_mode
+            || self.erasing_chosen()
+            || self.is_drawing_tool()
+            || self.present.tool == Some(present::PresentTool::Laser)
+        {
+            self.hover_moved(at, None);
             self.over_text = false;
             self.clear_link_hover();
             return;
@@ -1458,7 +1641,7 @@ impl<H: Host> PageCanvas<H> {
         limits: ClickLimits,
     ) -> bool {
         self.on_page = false;
-        if self.present_down(x, y) {
+        if self.present_down_f32(fx, fy) {
             return true;
         }
         if self.present.blank.is_some() {
@@ -1556,7 +1739,7 @@ impl<H: Host> PageCanvas<H> {
     /// which decides whether to open it. A plain click that did neither goes to the app as `pagePress` (A.4).
     /// Returns whether a selection ended, when the window lets the mouse go.
     pub fn mouse_up(&mut self, x: i32, y: i32) -> bool {
-        if self.present_up(x, y) {
+        if self.present_up_f32(x as f32, y as f32) {
             return true;
         }
         if self.mouse_ink_active {
@@ -1623,6 +1806,7 @@ impl<H: Host> PageCanvas<H> {
     /// Something else took the mouse while a selection was being dragged: the selection stays as it is.
     pub fn capture_lost(&mut self) {
         self.press_active.set(false);
+        self.clear_pen_hover_pos();
         self.present_cancel();
         if self.mouse_ink_active {
             self.mouse_ink_active = false;
@@ -1806,6 +1990,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Forgets the document, its tiles and lists; pending jobs are cancelled.
     fn close(&mut self) {
+        let was_locked = self.document.as_ref().is_some_and(|doc| doc.is_locked());
         self.opening = None;
         self.reloading = None;
         self.upgrading = None;
@@ -1822,12 +2007,17 @@ impl<H: Host> PageCanvas<H> {
         self.forget_pages();
         self.finder.forget(false);
         self.pen = None;
+        self.pen_hover_pos = None;
         self.mouse_ink_active = false;
         self.press_active.set(false);
         self.cancel_ink_bake();
         self.measure_cancel();
         self.present_cancel();
+        self.clear_laser_strokes();
         self.trail.clear();
+        if was_locked {
+            self.emit("passwordRequired", serde_json::json!({ "locked": false }));
+        }
         self.report_pages(None);
         self.opened_at = None;
         self.bounds_approximate = false;
@@ -1854,8 +2044,6 @@ impl<H: Host> PageCanvas<H> {
         self.notes.clear();
         self.host.content_changed();
         self.texts.clear();
-        self.text_gen = self.text_gen.wrapping_add(1);
-        self.dict_overlay_cache = None;
         self.selection = None;
         self.selecting = false;
         self.over_text = false;
@@ -1867,6 +2055,7 @@ impl<H: Host> PageCanvas<H> {
         self.clear_external_popup();
         self.clear_margin();
         self.clear_link_hover();
+        self.clear_laser_strokes();
         self.pressed = None;
         self.on_page = false;
         self.finder.forget(true);
@@ -1879,6 +2068,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn resize(&mut self, width: u32, height: u32, ppp: f32) {
         log::debug!("page canvas: {width} x {height} pixels at {ppp} pixels a point");
         self.clear_link_hover();
+        self.clear_laser_strokes();
         if ppp != self.viewport.pixels_per_point() {
             self.viewport.set_pixels_per_point(ppp, &self.layout);
         }
@@ -1901,6 +2091,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
         self.pending_upgrade_view = None;
         self.clear_link_hover();
+        self.clear_laser_strokes();
         self.viewport.scroll_by(dx, dy, &self.layout);
         self.sync_margin();
         self.invalidate();
@@ -1910,6 +2101,7 @@ impl<H: Host> PageCanvas<H> {
     pub fn scroll_wheel(&mut self, dx: f32, dy: f32) {
         self.pending_upgrade_view = None;
         self.clear_link_hover();
+        self.clear_laser_strokes();
         if dx == 0.0 && self.layout.axis() == Axis::Horizontal {
             self.viewport.scroll_forward(dy, &self.layout);
             self.sync_margin();
@@ -1923,6 +2115,7 @@ impl<H: Host> PageCanvas<H> {
     /// are wider than the screen.
     pub fn step_side(&mut self, side: Side) {
         self.pending_upgrade_view = None;
+        self.clear_laser_strokes();
         let pixels = self.viewport.width() * SIDE_STEP;
         self.viewport.step_side(side, pixels, &self.layout);
         self.sync_margin();
@@ -1932,6 +2125,7 @@ impl<H: Host> PageCanvas<H> {
     /// Scrolls one screen toward the later pages (`direction` 1) or the earlier ones (-1), along the layout.
     pub fn scroll_screen(&mut self, direction: f32) {
         self.pending_upgrade_view = None;
+        self.clear_laser_strokes();
         let length = self.viewport.screen_length(&self.layout) * SCREEN_STEP;
         self.viewport
             .scroll_forward(direction * length, &self.layout);
@@ -1942,6 +2136,7 @@ impl<H: Host> PageCanvas<H> {
     /// Multiplies the zoom by `factor` about device pixel (`x`, `y`).
     pub fn zoom_about(&mut self, factor: f32, x: f32, y: f32) {
         self.clear_link_hover();
+        self.clear_laser_strokes();
         self.viewport.zoom_about(factor, x, y, &self.layout);
         self.report_view();
         self.sync_margin();
@@ -1951,6 +2146,7 @@ impl<H: Host> PageCanvas<H> {
     /// Zooms to the next step in (`ZoomChange::In`) or out.
     pub fn zoom_step(&mut self, change: ZoomChange) {
         self.clear_link_hover();
+        self.clear_laser_strokes();
         let zoom = self.viewport.zoom();
         let next = match change {
             ZoomChange::In => viewport::step_in(zoom),
@@ -1964,6 +2160,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Shows the page at its printed size.
     pub fn actual_size(&mut self) {
+        self.clear_laser_strokes();
         self.viewport.set_zoom(1.0, &self.layout);
         self.report_view();
         self.sync_margin();
@@ -1976,6 +2173,7 @@ impl<H: Host> PageCanvas<H> {
         if !percent.is_finite() || percent <= 0.0 {
             return;
         }
+        self.clear_laser_strokes();
         let zoom = (percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT) / 100.0)
             .clamp(viewport::MIN_ZOOM, viewport::MAX_ZOOM);
         self.viewport.set_zoom(zoom, &self.layout);
@@ -2112,13 +2310,21 @@ impl<H: Host> PageCanvas<H> {
     pub fn view_command(&mut self, command: ViewCommand) {
         match self.view.apply(command, self.viewport.width()) {
             Effect::None => {}
-            Effect::Relayout => self.relayout(),
+            Effect::Relayout => {
+                self.clear_laser_strokes();
+                self.relayout();
+            }
             Effect::Rerender => {
+                self.clear_laser_strokes();
                 self.tiles.clear();
                 self.relayout();
             }
-            Effect::Remeasure => self.measure(),
+            Effect::Remeasure => {
+                self.clear_laser_strokes();
+                self.measure();
+            }
             Effect::Fit(mode) => {
+                self.clear_laser_strokes();
                 self.viewport.fit(mode, &self.layout);
                 self.report_view();
                 self.sync_margin();
@@ -2138,6 +2344,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Shows `place`: its zoom, then its page and offset.
     fn go_to_place(&mut self, place: Place) {
+        self.clear_laser_strokes();
         match place.mode {
             ZoomMode::Custom => self.viewport.set_zoom(place.zoom, &self.layout),
             mode => self.viewport.fit(mode, &self.layout),
@@ -2182,6 +2389,7 @@ impl<H: Host> PageCanvas<H> {
 
     /// Lays the pages out again for the view, from the same reading position.
     fn relayout(&mut self) {
+        self.clear_laser_strokes();
         let anchor = self.viewport.anchor(&self.layout);
         self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
         self.viewport.relayout(anchor, &self.layout);
@@ -2210,6 +2418,7 @@ impl<H: Host> PageCanvas<H> {
             return false;
         }
         if sample.eraser || self.erasing_chosen() {
+            self.clear_pen_hover_pos();
             return self.erase_down(sample);
         }
         // The lasso (H.6), drawing tools (shapes and coordinate graphs), and the laser pointer
@@ -2254,8 +2463,10 @@ impl<H: Host> PageCanvas<H> {
     /// frame with them is drawn now if the host takes one without waiting, else as soon as it does.
     pub fn pen_moved(&mut self, samples: &[PenSample]) {
         if self.erase_moved(samples) {
+            self.clear_pen_hover_pos();
             return;
         }
+        let prev_hover = self.pen_hover_pos;
         let Some(page) = self.pen.as_ref().map(|pen| pen.page) else {
             return;
         };
@@ -2277,6 +2488,7 @@ impl<H: Host> PageCanvas<H> {
         let trailed = pen.with.blend == Blend::Normal;
         let mut on_screen = Vec::with_capacity(if trailed { samples.len() } else { 0 });
         let mut newest = None;
+        let mut last_pos = None;
         for (idx, sample) in samples
             .iter()
             .enumerate()
@@ -2317,6 +2529,7 @@ impl<H: Host> PageCanvas<H> {
                 ..ink
             });
             newest = Some(sample.input);
+            last_pos = Some((sx, sy));
         }
         let stale = pen.recent.len().saturating_sub(RECENT_SAMPLES);
         pen.recent.drain(..stale);
@@ -2366,6 +2579,20 @@ impl<H: Host> PageCanvas<H> {
                 None
             }
         };
+        let pointer_dirty = if let Some(pos) = last_pos
+            && pos.0.is_finite()
+            && pos.1.is_finite()
+        {
+            let old_rect = prev_hover.map(|p| self.pen_pointer_rect(p));
+            self.pen_hover_pos = Some(pos);
+            let new_rect = Some(self.pen_pointer_rect(pos));
+            union_opt_rects(old_rect, new_rect)
+        } else {
+            None
+        };
+        let dirty_rect = dirty_rect.map(|stroke_rect| {
+            union_opt_rects(Some(stroke_rect), pointer_dirty).unwrap_or(stroke_rect)
+        });
         if let Some(token) = trailed.then(|| self.host.trail_add(&on_screen)).flatten() {
             self.trail.push(token);
         }
@@ -2523,7 +2750,23 @@ impl<H: Host> PageCanvas<H> {
 
     /// The pen the next stroke draws with (H.2); a stroke under way keeps its own.
     pub fn set_pen(&mut self, pen: Pen) {
+        if self.ink_pen == pen {
+            return;
+        }
+        let old_rect = self
+            .should_show_pen_pointer()
+            .then_some(())
+            .and(self.pen_hover_pos)
+            .map(|pos| self.pen_pointer_rect(pos));
         self.ink_pen = pen;
+        let new_rect = self
+            .should_show_pen_pointer()
+            .then_some(())
+            .and(self.pen_hover_pos)
+            .map(|pos| self.pen_pointer_rect(pos));
+        if let Some(dirty) = union_opt_rects(old_rect, new_rect) {
+            self.host.invalidate_rect(dirty);
+        }
     }
 
     /// Whether pointer `id` is drawing a stroke.
@@ -2547,8 +2790,6 @@ impl<H: Host> PageCanvas<H> {
         read |= self.notes.take_done();
         if self.texts.take_done() {
             read = true;
-            self.text_gen = self.text_gen.wrapping_add(1);
-            self.dict_overlay_cache = None;
             changed |= self.selection.is_some();
             changed |= self.text_arrived();
             if self.copy_pending {
@@ -2566,6 +2807,9 @@ impl<H: Host> PageCanvas<H> {
             && !self.arm_ink_bake_timer(deadline)
         {
             self.ink_bake_deadline = Some(Instant::now());
+            changed = true;
+        }
+        if self.prune_expired_laser_strokes(Instant::now()) {
             changed = true;
         }
         if read {
@@ -2632,6 +2876,27 @@ impl<H: Host> PageCanvas<H> {
             return false;
         };
         match result {
+            Ok(opened) if opened.locked => {
+                let path = opened.document.path().to_string_lossy().into_owned();
+                self.bounds.clear();
+                self.bounds_approximate = false;
+                self.opened_at = None;
+                self.reflow = None;
+                self.applied_font_size = opened.reflow_font_size;
+                self.applied_reflow_style = opened.reflow_style;
+                self.edits = opened.document.edits();
+                self.document = Some(opened.document);
+                self.view.history = Default::default();
+                self.layout = Layout::default();
+                self.forget_pages();
+                self.upgrade_gen = 0;
+                self.pending_upgrade_view = None;
+                self.emit(
+                    "passwordRequired",
+                    serde_json::json!({ "locked": true, "path": path }),
+                );
+                self.report_pages(None);
+            }
             Ok(opened) => {
                 self.bounds = opened.bounds;
                 self.bounds_approximate = opened.bounds_approximate;
@@ -2641,7 +2906,9 @@ impl<H: Host> PageCanvas<H> {
                 self.reflow = opened.reflow;
                 self.applied_font_size = opened.reflow_font_size;
                 self.applied_reflow_style = opened.reflow_style;
+                self.edits = opened.document.edits();
                 self.document = Some(opened.document);
+                self.forget_pages();
                 self.view.history = Default::default();
                 // R.3: a document that reads right to left opens that way, without a setting.
                 self.view.spec.direction = if opened.right_to_left {
@@ -2662,6 +2929,7 @@ impl<H: Host> PageCanvas<H> {
                     self.viewport.fit(ZoomMode::FitWidth, &self.layout);
                 }
                 self.viewport.scroll_to_page(0, &self.layout);
+                self.emit("passwordRequired", serde_json::json!({ "locked": false }));
                 self.report_pages(opened.labels);
                 self.upgrade_gen = 0;
                 self.pending_upgrade_view = None;
@@ -2766,6 +3034,10 @@ impl<H: Host> PageCanvas<H> {
             self.bounds_approximate = false;
             return;
         };
+        if document.is_locked() {
+            self.bounds_approximate = false;
+            return;
+        }
         let page_box = self.view.page_box;
         self.bounds_approximate = false;
         self.measuring = self.in_background("measure-pages", move || {
@@ -2821,7 +3093,9 @@ impl<H: Host> PageCanvas<H> {
             self.notice_edits();
             // Defer full-document annotation scanning and trailing page-box measurement until the
             // first page has drawn so visible pages never wait behind background scans.
-            if self.opened_at.is_none() {
+            if self.opened_at.is_none()
+                && !self.document.as_ref().is_some_and(|doc| doc.is_locked())
+            {
                 self.start_deferred_measure();
                 self.update_marks();
             }
@@ -2879,6 +3153,9 @@ impl<H: Host> PageCanvas<H> {
         let Some(document) = &self.document else {
             return;
         };
+        if document.is_locked() {
+            return;
+        }
         let mupdf = match document.mupdf() {
             Ok(mupdf) => mupdf,
             Err(err) => {
@@ -2992,48 +3269,11 @@ impl<H: Host> PageCanvas<H> {
         });
     }
 
-    /// Updates the live dictionary PDF word-mastery highlight and Word Wise ruby overlay config.
-    pub(crate) fn set_dict_overlay(&mut self, value: Option<&JsonValue>) {
-        let next = DictOverlayConfig::from_json(value);
-        if self.dict_overlay != next {
-            self.dict_overlay = next;
-            self.dict_overlay_gen = self.dict_overlay_gen.wrapping_add(1);
-            self.dict_overlay_cache = None;
-            self.invalidate();
-        }
-    }
-
     /// Draws the pages: paper first, then any older zoom's tiles while this zoom's render, then this zoom's; then the
     /// selection, find's hits, the reading aids and the ink. The frame is begun and ended by [`Self::paint`].
     fn draw(&mut self, needed: &[TileKey]) -> Result<(), H::Error> {
         let aids = self.aids();
         let found = self.found_on_screen();
-        if self.dict_overlay.is_active() {
-            let key = DictOverlayCacheKey::new(
-                &self.viewport,
-                &self.layout,
-                self.view.rotation,
-                self.dict_overlay_gen,
-                self.text_gen,
-            );
-            if self
-                .dict_overlay_cache
-                .as_ref()
-                .is_none_or(|(cached_key, _)| *cached_key != key)
-            {
-                let collected = DictOverlayFrame::collect(
-                    &self.dict_overlay,
-                    &self.layout,
-                    &self.bounds,
-                    self.view.rotation,
-                    &self.viewport,
-                    |page| self.texts.get(page),
-                );
-                self.dict_overlay_cache = Some((key, collected));
-            }
-        } else {
-            self.dict_overlay_cache = None;
-        }
         let (paper, wash) = (self.paper(), self.wash());
         let swath = self.eraser_swath();
         let guide = self.guide_shapes();
@@ -3098,9 +3338,6 @@ impl<H: Host> PageCanvas<H> {
         }
         if !selected.is_empty() {
             self.host.highlight(&selected, SELECTION, wash)?;
-        }
-        if let Some((_, ref dict_overlays)) = self.dict_overlay_cache {
-            dict_overlays.draw(&mut self.host, wash)?;
         }
         found.draw(&mut self.host, wash)?;
         aids.draw_under(&mut self.host)?;
@@ -3308,6 +3545,7 @@ impl<H: Host> PageCanvas<H> {
         Self::draw_guide(&mut self.host, guide)?;
         Self::draw_pad(&mut self.host, pad)?;
         aids.draw_over(&mut self.host)?;
+        self.draw_pen_pointer()?;
         // This frame shows every point the trail has. While the pen draws, the trail keeps the newest batch, so its
         // next points join on to it; once the stroke is done, the trail empties.
         let keep = usize::from(self.pen.is_some());
@@ -3357,6 +3595,9 @@ impl<H: Host> PageCanvas<H> {
         let Some(document) = self.document.clone() else {
             return;
         };
+        if document.is_locked() {
+            return;
+        }
         let edits = document.edits();
         let mut immediate_non_ink = false;
         if edits != self.edits {
@@ -3459,6 +3700,33 @@ impl<H: Host> PageCanvas<H> {
         self.invalidate();
     }
 
+    /// Reloads page layout, bounds, labels, and viewport after the open encrypted [`Document`]
+    /// has been unlocked via [`Document::unlock`].
+    pub fn unlocked(&mut self) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        if document.is_locked() {
+            return;
+        }
+        self.opening = None;
+        self.reloading = None;
+        self.measuring = None;
+        self.reflowing = None;
+        self.reflow_again = false;
+        self.upgrading = None;
+        self.upgrade_gen = 0;
+        self.pending_upgrade_view = None;
+        self.forget_pages();
+        let page_box = self.view.page_box;
+        let reflow = self.reflow_size();
+        let reflow_style = self.reflow_style.clone();
+        self.opening = self.in_background("open-document", move || {
+            inspect_opened_document(document, page_box, reflow, reflow_style)
+        });
+        self.opened_at = self.opening.is_some().then(Instant::now);
+    }
+
     /// Re-reads page bounds and labels from the already-reloaded document in place, clears stale
     /// tiles and cached page metadata, and preserves the reader's current page, scroll offset,
     /// zoom, layout, and rotation (clamping the page index if the reloaded file has fewer pages).
@@ -3481,10 +3749,23 @@ impl<H: Host> PageCanvas<H> {
         let self_font_size = reflow.font_size;
         let reflow_style = self.reflow_style.clone();
         self.reloading = self.in_background("reload-document", move || {
+            if document.is_locked() {
+                return Ok(Reloaded {
+                    locked: true,
+                    bounds: Vec::new(),
+                    labels: None,
+                    reflow: None,
+                    reflow_font_size: self_font_size,
+                    reflow_style,
+                    saved,
+                });
+            }
             document.reflow_with_style(reflow, &reflow_style, None)?;
             let is_pdf = document.is_editable();
             let mupdf = document.mupdf()?;
-            let mupdf = mupdf.lock().expect("document lock poisoned");
+            let mupdf = mupdf.lock().map_err(|_| {
+                document::Error::Io(std::io::Error::other("document lock poisoned"))
+            })?;
             let is_reflowable = mupdf.is_reflowable()?;
             let reflow = is_reflowable.then_some(reflow);
             let probe = if is_reflowable {
@@ -3504,6 +3785,7 @@ impl<H: Host> PageCanvas<H> {
                 None
             };
             Ok(Reloaded {
+                locked: false,
                 bounds,
                 labels,
                 reflow,
@@ -3635,6 +3917,31 @@ impl<H: Host> PageCanvas<H> {
             return false;
         };
         match result {
+            Ok(reloaded) if reloaded.locked => {
+                let path = self
+                    .document
+                    .as_ref()
+                    .map(|doc| doc.path().to_string_lossy().into_owned())
+                    .or_else(|| self.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                self.measuring = None;
+                self.bounds_approximate = false;
+                self.bounds.clear();
+                self.opened_at = None;
+                self.reflow = None;
+                self.applied_font_size = reloaded.reflow_font_size;
+                self.applied_reflow_style = reloaded.reflow_style;
+                self.layout = Layout::default();
+                self.forget_pages();
+                if let Some(document) = &self.document {
+                    self.edits = document.edits();
+                }
+                self.emit(
+                    "passwordRequired",
+                    serde_json::json!({ "locked": true, "path": path }),
+                );
+                self.report_pages(None);
+            }
             Ok(reloaded) => {
                 let saved_popover = self.take_popover_for_reload();
                 self.measuring = None;
@@ -3654,6 +3961,7 @@ impl<H: Host> PageCanvas<H> {
                 self.view.resized(w);
                 self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
                 self.viewport.resize(w, h, &self.layout);
+                self.emit("passwordRequired", serde_json::json!({ "locked": false }));
                 self.report_pages(reloaded.labels);
                 if !self.layout.is_empty() {
                     match reloaded.saved {
@@ -3748,6 +4056,20 @@ impl<H: Host> PageCanvas<H> {
 /// Whether `[r, g, b]` is a dark colour: its luminance is below the middle.
 fn is_dark([r, g, b]: [u8; 3]) -> bool {
     0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b) < 128.0
+}
+
+/// Returns the bounding union of up to two optional rectangles.
+fn union_opt_rects(a: Option<crate::Rect>, b: Option<crate::Rect>) -> Option<crate::Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(crate::Rect {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        }),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
 }
 
 /// Union bounding box (in page points) covering all `quads`, or `None` when empty.
@@ -3875,13 +4197,39 @@ fn open_document(
 ) -> document::Result<Opened> {
     let document =
         registry().open_with_style_progressive(path, Some(reflow.font_size), &reflow_style)?;
+    inspect_opened_document(document, page_box, reflow, reflow_style)
+}
+
+/// Reads initial page boxes, direction, and labels from an already-opened [`Document`], or returns
+/// a locked [`Opened`] payload without touching MuPDF page APIs when `document.is_locked()`.
+fn inspect_opened_document(
+    document: Arc<Document>,
+    page_box: PageBox,
+    reflow: Reflow,
+    reflow_style: ReflowStyle,
+) -> document::Result<Opened> {
+    if document.is_locked() {
+        return Ok(Opened {
+            document,
+            locked: true,
+            bounds: Vec::new(),
+            bounds_approximate: false,
+            right_to_left: false,
+            labels: None,
+            reflow: None,
+            reflow_font_size: reflow.font_size,
+            reflow_style,
+        });
+    }
     document.reflow_with_style(reflow, &reflow_style, None)?;
     let reflow_font_size = reflow.font_size;
     let is_pdf = document.is_editable();
-    let is_markdown = !is_pdf && ecclesia_core::markdown_pdf::is_markdown_path(path);
+    let is_markdown = !is_pdf && ecclesia_core::markdown_pdf::is_markdown_path(document.path());
     let (bounds, bounds_approximate, right_to_left, labels, reflow) = {
         let mupdf = document.mupdf()?;
-        let mupdf = mupdf.lock().expect("document lock poisoned");
+        let mupdf = mupdf
+            .lock()
+            .map_err(|_| document::Error::Io(std::io::Error::other("document lock poisoned")))?;
         let is_reflowable = mupdf.is_reflowable()?;
         let reflow = is_reflowable.then_some(reflow);
         let probe = if is_reflowable || is_markdown {
@@ -3908,6 +4256,7 @@ fn open_document(
     };
     Ok(Opened {
         document,
+        locked: false,
         bounds,
         bounds_approximate,
         right_to_left,
@@ -4043,11 +4392,12 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use super::{PageCanvas, PenSample, ZoomChange, segment_quads, union_quad_bounds};
+    use super::{Cursor, PageCanvas, PenSample, ZoomChange, segment_quads, union_quad_bounds};
     use crate::Rect;
     use crate::layout::{Layout, PageSize, Spec};
     use crate::page::clicks::ClickLimits;
     use crate::page::host::{Host, InkPixel, Quad, Wake, Wash};
+    use crate::page::pen_pointer::{PenPointerConfig, PenPointerStyle};
     use crate::page::placement::Placement;
     use crate::viewport::{MAX_ZOOM, MIN_ZOOM, ZoomMode};
     use ecclesia_core::document::Document;
@@ -4066,6 +4416,10 @@ mod tests {
         draws: Vec<(Rect, usize)>,
         events: std::cell::RefCell<Vec<(String, JsonValue)>>,
         polylines: Vec<(Vec<InkPixel>, u32, f32)>,
+        invalidated_rects: std::cell::RefCell<Vec<Rect>>,
+        pointer_draws: usize,
+        laser_strokes_drawn: Vec<(Vec<(f32, f32)>, crate::page::host::LaserStrokeStyle)>,
+        laser_cursors_drawn: Vec<crate::page::host::LaserCursorStyle>,
     }
 
     struct TileImage {
@@ -4083,6 +4437,10 @@ mod tests {
                     draws: Vec::new(),
                     events: std::cell::RefCell::new(Vec::new()),
                     polylines: Vec::new(),
+                    invalidated_rects: std::cell::RefCell::new(Vec::new()),
+                    pointer_draws: 0,
+                    laser_strokes_drawn: Vec::new(),
+                    laser_cursors_drawn: Vec::new(),
                 },
                 wake_rx,
             )
@@ -4090,6 +4448,10 @@ mod tests {
 
         fn take_events(&self) -> Vec<(String, JsonValue)> {
             std::mem::take(&mut *self.events.borrow_mut())
+        }
+
+        fn take_invalidated_rects(&self) -> Vec<Rect> {
+            std::mem::take(&mut *self.invalidated_rects.borrow_mut())
         }
     }
 
@@ -4102,6 +4464,10 @@ mod tests {
         }
 
         fn invalidate(&self) {}
+
+        fn invalidate_rect(&self, rect: Rect) {
+            self.invalidated_rects.borrow_mut().push(rect);
+        }
 
         fn emit(&self, name: &str, data: JsonValue) {
             self.events.borrow_mut().push((name.to_owned(), data));
@@ -4142,6 +4508,9 @@ mod tests {
             self.device_ready = true;
             self.draws.clear();
             self.polylines.clear();
+            self.pointer_draws = 0;
+            self.laser_strokes_drawn.clear();
+            self.laser_cursors_drawn.clear();
             Ok(())
         }
 
@@ -4212,6 +4581,68 @@ mod tests {
             alpha: f32,
         ) -> Result<(), Self::Error> {
             self.polylines.push((points.to_vec(), rgb, alpha));
+            Ok(())
+        }
+
+        fn fill_circle(
+            &mut self,
+            _center: (f32, f32),
+            _radius: f32,
+            _rgb: u32,
+            _alpha: f32,
+        ) -> Result<(), Self::Error> {
+            self.pointer_draws += 1;
+            Ok(())
+        }
+
+        fn stroke_circle(
+            &mut self,
+            _center: (f32, f32),
+            _radius: f32,
+            _width: f32,
+            _rgb: u32,
+            _alpha: f32,
+        ) -> Result<(), Self::Error> {
+            self.pointer_draws += 1;
+            Ok(())
+        }
+
+        fn stroke_segment(
+            &mut self,
+            _from: (f32, f32),
+            _to: (f32, f32),
+            _width: f32,
+            _rgb: u32,
+            _alpha: f32,
+        ) -> Result<(), Self::Error> {
+            self.pointer_draws += 1;
+            Ok(())
+        }
+
+        fn fill_polygon(
+            &mut self,
+            _points: &[(f32, f32)],
+            _rgb: u32,
+            _alpha: f32,
+        ) -> Result<(), Self::Error> {
+            self.pointer_draws += 1;
+            Ok(())
+        }
+
+        fn draw_laser_stroke(
+            &mut self,
+            points: &[(f32, f32)],
+            style: crate::page::host::LaserStrokeStyle,
+        ) -> Result<(), Self::Error> {
+            self.laser_strokes_drawn.push((points.to_vec(), style));
+            Ok(())
+        }
+
+        fn draw_laser_cursor(
+            &mut self,
+            style: crate::page::host::LaserCursorStyle,
+        ) -> Result<(), Self::Error> {
+            self.laser_cursors_drawn.push(style);
             Ok(())
         }
     }
@@ -5082,6 +5513,259 @@ mod tests {
     }
 
     #[test]
+    fn pen_pointer_hides_os_cursor_invalidates_union_rect_and_clears_on_disarm_or_leave() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
+        let doc = Arc::new(Document::open(&path).expect("corpus pdf opens"));
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        canvas.document = Some(doc);
+
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let px = page0.x0 + 180.0;
+        let py = page0.y0 + 220.0;
+
+        // Reading mode: pen pointer is inactive and OS cursor stays visible.
+        canvas.mouse_moved_f32(Some((px, py)));
+        assert!(!canvas.should_show_pen_pointer());
+        assert_ne!(canvas.cursor(), Cursor::Hidden);
+        assert_ne!(canvas.cursor_at(px as i32, py as i32), Cursor::Hidden);
+
+        // Arm write mode + configure penPointer via JSON prop.
+        canvas.set_prop("writeMode", Some(&serde_json::json!(true)));
+        canvas.set_prop(
+            "penPointer",
+            Some(&serde_json::json!({ "style": "stylus_nib", "sizePx": 16.0 })),
+        );
+        assert_eq!(
+            canvas.pen_pointer,
+            PenPointerConfig::new(PenPointerStyle::StylusNib, 16.0)
+        );
+        let _ = canvas.host().take_invalidated_rects();
+
+        // Moving over the page arms hover tracking, hides OS cursor, and requests dirty-rect paint.
+        canvas.mouse_moved_f32(Some((px, py)));
+        assert!(canvas.should_show_pen_pointer());
+        assert_eq!(canvas.cursor(), Cursor::Hidden);
+        assert_eq!(canvas.cursor_at(px as i32, py as i32), Cursor::Hidden);
+        let first_rects = canvas.host().take_invalidated_rects();
+        assert_eq!(first_rects.len(), 1);
+        assert!(first_rects[0].x0 < px && first_rects[0].x1 > px);
+        assert!(first_rects[0].y0 < py && first_rects[0].y1 > py);
+
+        // Moving to a second point invalidates the union covering BOTH old and new positions.
+        let px2 = px + 40.0;
+        let py2 = py + 30.0;
+        canvas.mouse_moved_f32(Some((px2, py2)));
+        let move_rects = canvas.host().take_invalidated_rects();
+        assert_eq!(move_rects.len(), 1);
+        assert!(move_rects[0].x0 < px && move_rects[0].x1 > px2);
+        assert!(move_rects[0].y0 < py && move_rects[0].y1 > py2);
+
+        // Paint renders the GPU pen pointer primitives.
+        canvas.paint();
+        assert!(
+            canvas.host().pointer_draws > 0,
+            "paint must draw pen pointer primitives while armed and hovering"
+        );
+
+        // Switching to eraser disarms pen pointer and restores crosshair cursor immediately.
+        canvas.set_prop("eraser", Some(&serde_json::json!("stroke")));
+        assert!(!canvas.should_show_pen_pointer());
+        assert!(canvas.pen_hover_pos.is_none());
+        assert_eq!(canvas.cursor(), Cursor::Cross);
+        assert_eq!(canvas.cursor_at(px2 as i32, py2 as i32), Cursor::Cross);
+        canvas.paint();
+        assert_eq!(canvas.host().pointer_draws, 0);
+
+        // Clearing eraser and re-entering canvas restores GPU pen pointer.
+        canvas.set_prop("eraser", None);
+        canvas.mouse_moved_f32(Some((px, py)));
+        assert!(canvas.should_show_pen_pointer());
+        assert_eq!(canvas.cursor(), Cursor::Hidden);
+
+        // Leaving canvas clears hover position and stops drawing the pointer.
+        canvas.mouse_moved_f32(None);
+        assert!(!canvas.should_show_pen_pointer());
+        assert!(canvas.pen_hover_pos.is_none());
+        assert_ne!(canvas.cursor(), Cursor::Hidden);
+
+        // Re-hover then disable writeMode -> restores normal OS cursor immediately.
+        canvas.mouse_moved_f32(Some((px, py)));
+        assert!(canvas.should_show_pen_pointer());
+        canvas.set_prop("writeMode", Some(&serde_json::json!(false)));
+        assert!(!canvas.should_show_pen_pointer());
+        assert!(canvas.pen_hover_pos.is_none());
+        assert_ne!(canvas.cursor(), Cursor::Hidden);
+        assert_ne!(canvas.cursor_at(px as i32, py as i32), Cursor::Hidden);
+
+        // Closing document clears hover state even if writeMode remains true.
+        canvas.set_prop("writeMode", Some(&serde_json::json!(true)));
+        canvas.mouse_moved_f32(Some((px, py)));
+        assert!(canvas.should_show_pen_pointer());
+        canvas.close();
+        assert!(!canvas.should_show_pen_pointer());
+        assert!(canvas.pen_hover_pos.is_none());
+    }
+
+    #[test]
+    fn laser_pointer_lifecycle_modes_cursor_hiding_and_invalidation() {
+        use crate::page::laser::{LaserConfig, LaserMode};
+
+        let (mut canvas, _wake_rx) = synthetic_canvas(800.0, 1000.0);
+        let page0 = canvas
+            .viewport
+            .to_screen(&canvas.layout.page(0).expect("page 0"));
+        let x0 = page0.x0 + 120.0;
+        let y0 = page0.y0 + 140.0;
+        let limits = ClickLimits {
+            time: 400,
+            width: 4,
+            height: 4,
+        };
+
+        // Arm optical laser pointer with default Solid mode.
+        canvas.set_prop("presentTool", Some(&serde_json::json!("laser")));
+        canvas.set_prop(
+            "laserConfig",
+            Some(&serde_json::json!({
+                "mode": "solid",
+                "color": "#f44336",
+                "widthPx": 10.0,
+                "disappearAfterSecs": 0.2,
+            })),
+        );
+        assert_eq!(
+            canvas.present.laser_config,
+            LaserConfig::new(LaserMode::Solid, 0xf4_4336, 10.0, 0.2)
+        );
+        let _ = canvas.host().take_invalidated_rects();
+
+        // Hover hides OS cursor and invalidates only a compact dirty rect around the pointer.
+        canvas.mouse_moved_f32(Some((x0, y0)));
+        assert_eq!(canvas.cursor(), Cursor::Hidden);
+        assert_eq!(canvas.cursor_at(x0 as i32, y0 as i32), Cursor::Hidden);
+        let hover_rects = canvas.host().take_invalidated_rects();
+        assert_eq!(hover_rects.len(), 1);
+        assert!(hover_rects[0].x0 < x0 && hover_rects[0].x1 > x0);
+        assert!(hover_rects[0].y0 < y0 && hover_rects[0].y1 > y0);
+
+        // Hovering never adds a stroke and never triggers idle animation loop.
+        assert!(canvas.present.laser_strokes.is_empty());
+        assert!(!canvas.present_animating());
+
+        // Press-and-drag records a stroke and consumes input cleanly.
+        assert!(canvas.mouse_down_f32(x0, y0, 10, limits));
+        assert!(canvas.is_laser_drawing());
+        assert!(canvas.selection.is_none());
+        canvas.mouse_moved_f32(Some((x0 + 30.0, y0 + 20.0)));
+        canvas.mouse_moved_f32(Some((x0 + 60.0, y0 + 40.0)));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        assert_eq!(canvas.present.laser_strokes[0].points.len(), 3);
+        assert!(canvas.present.laser_strokes[0].finished_at.is_none());
+
+        // While held down, stroke NEVER expires even far beyond disappear_after_secs.
+        let future = Instant::now() + Duration::from_secs(30);
+        assert!(!canvas.prune_expired_laser_strokes(future));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+
+        // Paint draws both the solid stroke and the live optical cursor.
+        canvas.paint();
+        assert_eq!(canvas.host().laser_strokes_drawn.len(), 1);
+        assert_eq!(
+            canvas.host().laser_strokes_drawn[0].1.mode,
+            LaserMode::Solid
+        );
+        assert_eq!(canvas.host().laser_cursors_drawn.len(), 1);
+
+        // Releasing starts the disappearance countdown from lift.
+        assert!(canvas.mouse_up_f32(x0 + 70.0, y0 + 45.0));
+        assert!(!canvas.is_laser_drawing());
+        let lifted_at = canvas.present.laser_strokes[0]
+            .finished_at
+            .expect("release stamps finished_at");
+        assert!(!canvas.prune_expired_laser_strokes(lifted_at + Duration::from_millis(150)));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+
+        // Switching mode lets existing finished strokes keep their original mode until expiry.
+        canvas.set_prop(
+            "laserConfig",
+            Some(&serde_json::json!({
+                "mode": "dot",
+                "color": "#f44336",
+                "widthPx": 10.0,
+                "disappearAfterSecs": 0.2,
+            })),
+        );
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        assert_eq!(canvas.present.laser_strokes[0].mode, LaserMode::Solid);
+
+        // Expires once disappear_after_secs elapses after release.
+        assert!(canvas.prune_expired_laser_strokes(lifted_at + Duration::from_millis(250)));
+        assert!(canvas.present.laser_strokes.is_empty());
+
+        // Dot mode retains only the latest pressed/dragged position with no trail accumulation.
+        assert!(canvas.mouse_down_f32(x0, y0, 20, limits));
+        canvas.mouse_moved_f32(Some((x0 + 25.0, y0 + 15.0)));
+        canvas.mouse_moved_f32(Some((x0 + 80.0, y0 + 55.0)));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        assert_eq!(canvas.present.laser_strokes[0].mode, LaserMode::Dot);
+        assert_eq!(
+            canvas.present.laser_strokes[0].points,
+            vec![(x0 + 80.0, y0 + 55.0)]
+        );
+
+        // Pressing Escape (leave_modes) cancels the active stroke cleanly.
+        canvas.leave_modes();
+        assert!(!canvas.is_laser_drawing());
+        assert!(canvas.present.laser_strokes.is_empty());
+
+        // Hollow mode + changing laser color clears active/waiting strokes immediately.
+        canvas.set_prop(
+            "laserConfig",
+            Some(&serde_json::json!({
+                "mode": "hollow",
+                "color": "#2196f3",
+                "widthPx": 12.0,
+                "disappearAfterSecs": 5.0,
+            })),
+        );
+        assert!(canvas.mouse_down_f32(x0, y0, 30, limits));
+        assert!(canvas.mouse_up_f32(x0 + 40.0, y0 + 10.0));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        canvas.set_prop(
+            "laserConfig",
+            Some(&serde_json::json!({
+                "mode": "hollow",
+                "color": "#4caf50",
+                "widthPx": 12.0,
+                "disappearAfterSecs": 5.0,
+            })),
+        );
+        assert!(
+            canvas.present.laser_strokes.is_empty(),
+            "color change must clear laser strokes"
+        );
+
+        // Viewport scroll / zoom clears stale screen-space strokes cleanly.
+        assert!(canvas.mouse_down_f32(x0, y0, 40, limits));
+        assert!(canvas.mouse_up_f32(x0 + 15.0, y0 + 15.0));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        canvas.scroll_by(0.0, 24.0);
+        assert!(canvas.present.laser_strokes.is_empty());
+
+        assert!(canvas.mouse_down_f32(x0, y0, 50, limits));
+        assert!(canvas.mouse_up_f32(x0 + 15.0, y0 + 15.0));
+        assert_eq!(canvas.present.laser_strokes.len(), 1);
+        canvas.zoom_step(ZoomChange::In);
+        assert!(canvas.present.laser_strokes.is_empty());
+
+        // Leaving canvas restores visible OS cursor.
+        canvas.mouse_moved_f32(None);
+        assert_ne!(canvas.cursor(), Cursor::Hidden);
+    }
+
+    #[test]
     #[ignore = "local stress test: set ECCLESIA_STRESS_DOC_PATH to a huge PDF/EPUB/CBZ/HTML/FB2"]
     fn stress_open_and_render_large_document() {
         use super::open_document;
@@ -5171,5 +5855,99 @@ mod tests {
             t_cover.as_secs_f64() * 1000.0,
             cover_len,
         );
+    }
+
+    #[test]
+    fn locked_pdf_emits_password_required_and_renders_after_unlocked_command() {
+        use ecclesia_core::crypto::{
+            EncryptionAlgorithm, MetadataEncryption, PdfPermissions, SecurityPolicy, encrypt_pdf,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia-canvas-locked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/base14-outline-annot.pdf");
+        let plain = std::fs::read(&src).expect("read corpus pdf");
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "secret".to_owned(),
+            owner_password: "owner-secret".to_owned(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let encrypted = encrypt_pdf(&plain, &policy).expect("encrypt pdf");
+        let locked_path = dir.join("protected.pdf");
+        std::fs::write(&locked_path, &encrypted).expect("write encrypted pdf");
+
+        let (host, wake_rx) = RecordingHost::new(800.0, 1000.0);
+        let mut canvas = PageCanvas::new(host, 96.0 / 72.0);
+        canvas.open(Some(&locked_path));
+        wake_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("open_document completed");
+        canvas.jobs_done();
+        canvas.paint();
+
+        let events = canvas.host().take_events();
+        let pw_event = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "passwordRequired")
+            .expect("passwordRequired event must be emitted for locked PDF");
+        assert_eq!(pw_event.1["locked"], true);
+        assert!(
+            pw_event.1["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("protected.pdf")),
+            "passwordRequired must include locked PDF path: {}",
+            pw_event.1
+        );
+        let pages_event = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "pages")
+            .expect("pages event emitted for locked PDF");
+        assert_eq!(pages_event.1["count"], 0);
+        assert!(
+            canvas.lists.is_empty(),
+            "locked PDF must not schedule display lists"
+        );
+        assert!(
+            canvas.host().draws.is_empty(),
+            "locked PDF must not draw tiles"
+        );
+
+        // Unlock shared document and dispatch the `unlocked` canvas command.
+        let doc = canvas.document.clone().expect("locked document stored");
+        assert!(doc.unlock("secret").expect("unlock succeeds"));
+        let _ = canvas.host().take_events();
+        canvas.command("unlocked", &JsonValue::Null);
+        let (tiles, ink_pixels) = pump_until_drawn(&mut canvas, &wake_rx, Duration::from_secs(15));
+        assert!(
+            tiles > 0 && ink_pixels > 0,
+            "unlocked PDF must render tiles"
+        );
+
+        let events = canvas.host().take_events();
+        let unlocked_ev = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "passwordRequired")
+            .expect("passwordRequired unlocked event emitted");
+        assert_eq!(unlocked_ev.1["locked"], false);
+        let real_pages = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "pages")
+            .expect("real pages event emitted after unlock");
+        assert_eq!(real_pages.1["count"], 2);
+
+        canvas.close();
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

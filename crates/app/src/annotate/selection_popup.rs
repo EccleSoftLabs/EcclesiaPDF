@@ -26,12 +26,17 @@ use crate::settings::{Live, Settings};
 use crate::settings_window::on_off;
 use crate::shell::app_menu::{ShellIcon, shell_icon};
 use crate::study_ui::StudyState;
+use crate::toolbar_icons::{IconAccent, IconColorMode, IconColorState, UI_ICON_COLORS};
 
 /// Settings key persisting the ordered list of action items enabled in the text-selection popup.
 pub(crate) const SELECTION_POPUP_ITEMS: &str = "selection_popup_items";
 
 /// Settings key persisting which custom color picker icon design shows as the 6th swatch button.
 pub(crate) const COLOR_PICKER_ICON: &str = "selection_popup_color_picker_icon";
+
+/// Settings key toggling semantic jewel colors on Copy, Dictionary, and Comment icons inside the
+/// floating selection popup (when unset, mirrors [`UI_ICON_COLORS`]).
+pub(crate) const SELECTION_POPUP_COLORED_ICONS: &str = "selection_popup_colored_icons";
 
 /// Original five pastel default highlighter swatch colors (`STANDARD_LIGHT`: yellow, green, blue,
 /// pink, orange) designed to keep black PDF text sharp and legible underneath.
@@ -99,6 +104,14 @@ const POPUP_COMMENT_SVG: &[u8] = include_bytes!("../../assets/icons/popup-commen
 const POPUP_COPY_SVG: &[u8] = include_bytes!("../../assets/icons/popup-copy.svg");
 /// Embedded white-on-transparent SVG for the open-book dictionary lookup action.
 const POPUP_DICTIONARY_SVG: &[u8] = include_bytes!("../../assets/icons/popup-dictionary.svg");
+/// Embedded full-highlighter-tile serif `A` SVG for the Highlight action.
+const POPUP_HIGHLIGHT_A_SVG: &[u8] = include_bytes!("../../assets/icons/popup-highlight-a.svg");
+/// Embedded pure-vector classic serif `A` SVG shared by Underline and Squiggly.
+const POPUP_SERIF_A_SVG: &[u8] = include_bytes!("../../assets/icons/popup-serif-a.svg");
+/// Embedded pure-vector underline bar SVG aligned beneath [`POPUP_SERIF_A_SVG`].
+const POPUP_UNDERLINE_BAR_SVG: &[u8] = include_bytes!("../../assets/icons/popup-underline-bar.svg");
+/// Embedded pure-vector sine wave SVG aligned beneath [`POPUP_SERIF_A_SVG`].
+const POPUP_SQUIGGLY_WAVE_SVG: &[u8] = include_bytes!("../../assets/icons/popup-squiggly-wave.svg");
 /// Embedded multi-color SVG for the rainbow color wheel picker icon.
 const PICKER_WHEEL_SVG: &[u8] = include_bytes!("../../assets/icons/color-picker-wheel.svg");
 /// Embedded multi-color SVG for the artist palette picker icon.
@@ -123,8 +136,13 @@ const LASSO_SWATCHES: [(u32, &str); 5] = [
     (0xF5_9E0B, "annotate.lasso.color.amber"),
 ];
 
-/// Floating pill height in logical DIPs.
-const PILL_HEIGHT: f32 = 44.0;
+/// Floating pill height in logical DIPs (Option A concentric 7.0 px: 39 px inner + 2 px border).
+const PILL_HEIGHT: f32 = 41.0;
+/// Left horizontal inset inside floating selection pills in logical DIPs (exact 7.0 px to swatch).
+const PILL_INSET_LEFT: f32 = 7.0;
+/// Right horizontal inset compensating for the ~2.6 px button + SVG viewBox margin so the visible
+/// outer stroke of the trailing rounded Comment bubble sits at exact 7.0 px from the right border.
+const PILL_INSET_RIGHT: f32 = 4.4;
 /// Compact shape/fill/edge sub-pill height for clicked block highlights in logical DIPs.
 const SHAPE_BAR_HEIGHT: f32 = 34.0;
 /// Height of the 9-type colorful callout comment picker sub-pill in logical DIPs.
@@ -156,24 +174,46 @@ const GAP: f32 = 10.0;
 /// Minimum edge inset inside the canvas viewport in logical DIPs.
 const MARGIN: f32 = 8.0;
 /// Width of each circular color swatch button in logical DIPs.
-const SWATCH_SIZE: f32 = 24.0;
+const SWATCH_SIZE: f32 = 25.0;
+/// Gap between circular color swatch buttons in logical DIPs.
+const SWATCH_GAP: f32 = 5.0;
 /// Width and height of each action icon button inside the pill in logical DIPs.
-const ACTION_SIZE: f32 = 34.0;
-/// Gap between adjacent action icon buttons inside the pill in logical DIPs.
+const ACTION_SIZE: f32 = 30.0;
+/// Tight gap between grouped serif `A` text-markup tools in logical DIPs.
+const A_GROUP_GAP: f32 = 2.0;
+/// Gap between adjacent utility action icon buttons inside the pill in logical DIPs.
 const ACTION_GAP: f32 = 4.0;
-/// Rendered box size of SVG action icons inside the pill in logical DIPs (sized so Phosphor
-/// artwork with built-in viewBox padding matches the 24 DIP visual height of the swatch circles).
-const POPUP_SVG_ICON_SIZE: f32 = 27.0;
+/// Rendered box size of full-bleed SVG action icons inside the pill in logical DIPs so their
+/// visual height matches the `25 px` circular swatches 1:1.
+const POPUP_SVG_ICON_SIZE: f32 = 28.0;
+/// Button container size for the 6th custom color picker icon beside the swatches.
+const PICKER_BTN_SIZE: f32 = 26.0;
 /// Visual size of the custom color picker glyph inside the pill in logical DIPs.
-const PICKER_ICON_SIZE: f32 = 24.0;
-/// Default vibrant yellow tint for the Highlight `A` button band.
-const HIGHLIGHT_BAND_YELLOW: u32 = 0xFD_E047;
-/// Dark ink color for the `A` glyph rendered over the yellow highlight band (legible in light and dark themes).
-const HIGHLIGHT_GLYPH_INK: u32 = 0x1F_2937;
-/// Red accent bar color beneath the Underline `A` button.
-const UNDERLINE_RED: u32 = 0xDC_2626;
-/// Warm orange accent wave color beneath the Squiggly `A` button.
-const SQUIGGLY_ORANGE: u32 = 0xEA_580C;
+const PICKER_ICON_SIZE: f32 = 25.0;
+
+/// Crisp hairline bounding border around floating selection pills in Light and Dark themes.
+fn pill_hairline_border() -> AdaptiveColor {
+    AdaptiveColor {
+        light: Hsla::from(rgba(0x0F17_2A38)),
+        dark: Hsla::from(rgba(0xFFFF_FF33)),
+    }
+}
+
+/// Adaptive crimson tint for the Underline `A` bar.
+fn underline_bar_color() -> AdaptiveColor {
+    AdaptiveColor {
+        light: Hsla::from(rgb(0xDC_2626)),
+        dark: Hsla::from(rgb(0xF8_7171)),
+    }
+}
+
+/// Adaptive warm orange tint for the Squiggly `A` wave.
+fn squiggly_wave_color() -> AdaptiveColor {
+    AdaptiveColor {
+        light: Hsla::from(rgb(0xEA_580C)),
+        dark: Hsla::from(rgb(0xFB_923C)),
+    }
+}
 
 /// Which text markup tool the four circular swatch buttons apply when clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -243,31 +283,48 @@ pub(crate) enum PopupItem {
 }
 
 impl PopupItem {
-    /// Default five items shown in the floating pill (Highlight, Underline, Comment, Copy, Dictionary).
-    pub(crate) const DEFAULT: [Self; 5] = [
+    /// Default six items shown in the floating pill: the unified serif `A` markup trio
+    /// (`Highlight`, `Underline`, `Squiggly`) followed by `Copy`, `Dictionary`, and the rounded
+    /// `Comment` icon at the far right edge.
+    pub(crate) const DEFAULT: [Self; 6] = [
         Self::Highlight,
         Self::Underline,
-        Self::Comment,
+        Self::Squiggly,
         Self::Copy,
         Self::Dictionary,
+        Self::Comment,
     ];
 
-    /// Every customizable item in canonical display order.
+    /// Every customizable item in canonical display order (text-markup `A` tools grouped first,
+    /// utility tools next, and the rounded `Comment` bubble last on the far right).
     pub(crate) const ALL: [Self; 13] = [
         Self::Highlight,
         Self::Underline,
-        Self::Comment,
-        Self::Copy,
         Self::Squiggly,
         Self::StrikeOut,
         Self::Replace,
         Self::Insert,
+        Self::Copy,
         Self::Dictionary,
         Self::Translate,
         Self::ReadAloud,
         Self::Bookmark,
         Self::CustomColor,
+        Self::Comment,
     ];
+
+    /// Whether this item belongs to the tight leading text-markup (`A`) tool group.
+    const fn is_text_markup_group(self) -> bool {
+        matches!(
+            self,
+            Self::Highlight
+                | Self::Underline
+                | Self::Squiggly
+                | Self::StrikeOut
+                | Self::Replace
+                | Self::Insert
+        )
+    }
 
     /// Stable identifier stored in `settings.toml` under [`SELECTION_POPUP_ITEMS`].
     pub(crate) const fn id(self) -> &'static str {
@@ -455,8 +512,8 @@ impl SelectionPopupAnchor {
     }
 }
 
-/// Returns the ordered list of enabled selection-popup items from `settings`, falling back to
-/// [`PopupItem::DEFAULT`] when unset or empty.
+/// Returns the ordered list of enabled selection-popup items from `settings`, sorted into
+/// [`PopupItem::ALL`] canonical order and falling back to [`PopupItem::DEFAULT`] when unset.
 pub(crate) fn enabled_items(settings: &Settings) -> Vec<PopupItem> {
     let Some(raw) = settings.text(SELECTION_POPUP_ITEMS) else {
         return PopupItem::DEFAULT.to_vec();
@@ -472,6 +529,12 @@ pub(crate) fn enabled_items(settings: &Settings) -> Vec<PopupItem> {
     if items.is_empty() {
         PopupItem::DEFAULT.to_vec()
     } else {
+        items.sort_by_key(|candidate| {
+            PopupItem::ALL
+                .iter()
+                .position(|&all| all == *candidate)
+                .unwrap_or(usize::MAX)
+        });
         items
     }
 }
@@ -536,36 +599,72 @@ pub(crate) fn set_picker_icon(live: Live, icon: ColorPickerIcon) {
     live.change(|settings| write_picker_icon(settings, icon));
 }
 
-/// Resets the selection-popup items, color picker icon style, and highlight color memory to defaults.
+/// Reads whether semantic jewel colors are enabled for Copy, Dictionary, and Comment icons in the
+/// floating selection popup. When unset, automatically follows the app's `UI icon colors` mode.
+#[must_use]
+pub(crate) fn popup_colored_icons(settings: &Settings) -> bool {
+    match settings.flag(SELECTION_POPUP_COLORED_ICONS) {
+        Some(explicit) => explicit,
+        None => settings
+            .text(UI_ICON_COLORS)
+            .and_then(IconColorMode::from_id)
+            .is_some_and(IconColorMode::is_luminous),
+    }
+}
+
+/// Persists an explicit on/off override for colored selection-popup icons and saves `settings.toml`.
+pub(crate) fn set_popup_colored_icons(live: Live, on: bool) {
+    live.change(|settings| {
+        settings.set_flag(SELECTION_POPUP_COLORED_ICONS, Some(on));
+    });
+}
+
+/// Resolves the live tint color for a utility action icon (`Copy`, `Dictionary`, `Comment`).
+fn popup_action_tint(live: Live, accent: IconAccent) -> AdaptiveColor {
+    if live.read(popup_colored_icons) {
+        accent.adaptive(IconColorState::Normal)
+    } else {
+        theme().popover_foreground
+    }
+}
+
+/// Resets the selection-popup items, color picker icon style, colored-icon toggle, and highlight
+/// color memory to defaults.
 pub(crate) fn reset_defaults(live: Live) {
     live.change(|settings| {
         settings.set_text(SELECTION_POPUP_ITEMS, None);
         settings.set_text(COLOR_PICKER_ICON, None);
+        settings.set_flag(SELECTION_POPUP_COLORED_ICONS, None);
         settings.set_flag(colors::REMEMBER_HIGHLIGHT_COLOR, None);
     });
 }
 
 /// Estimates the floating pill's width in logical DIPs for clamping within the viewport.
 fn estimate_pill_width(editable: bool, item_count: usize) -> f32 {
-    let padding = 28.0;
+    let padding = PILL_INSET_LEFT
+        + if item_count > 0 {
+            PILL_INSET_RIGHT
+        } else {
+            PILL_INSET_LEFT
+        };
     // Five circular swatch dots plus the 6th custom color picker icon button.
-    let swatch_slots = SWATCHES.len() + 1;
     let swatches = if editable {
-        swatch_slots as f32 * SWATCH_SIZE + (swatch_slots.saturating_sub(1) as f32) * 8.0 + 6.0
+        SWATCHES.len() as f32 * SWATCH_SIZE + SWATCHES.len() as f32 * SWATCH_GAP + PICKER_BTN_SIZE
     } else {
         0.0
     };
     let divider = if editable && item_count > 0 {
-        21.0
+        15.0
     } else {
         0.0
     };
+    let soft_sep = if item_count >= 2 { 13.0 } else { 0.0 };
     let actions = if item_count > 0 {
         item_count as f32 * ACTION_SIZE + (item_count.saturating_sub(1) as f32) * ACTION_GAP
     } else {
         0.0
     };
-    padding + swatches + divider + actions
+    padding + swatches + divider + soft_sep + actions
 }
 
 /// Computes `(left, top)` in logical DIPs for a floating popup stack of size `(est_width, height)`,
@@ -612,6 +711,29 @@ fn copy_icon_src() -> String {
 fn dictionary_icon_src() -> String {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| svg_data_uri(POPUP_DICTIONARY_SVG))
+        .clone()
+}
+
+fn highlight_a_icon_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| svg_data_uri(POPUP_HIGHLIGHT_A_SVG))
+        .clone()
+}
+
+fn serif_a_icon_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| svg_data_uri(POPUP_SERIF_A_SVG)).clone()
+}
+
+fn underline_bar_icon_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| svg_data_uri(POPUP_UNDERLINE_BAR_SVG))
+        .clone()
+}
+
+fn squiggly_wave_icon_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| svg_data_uri(POPUP_SQUIGGLY_WAVE_SVG))
         .clone()
 }
 
@@ -1319,16 +1441,17 @@ fn lasso_selection_popup(
         .flex_row()
         .items_center()
         .h(px(PILL_HEIGHT))
-        .px(px(14.0))
-        .gap(px(10.0))
+        .pl(px(PILL_INSET_LEFT))
+        .pr(px(PILL_INSET_RIGHT))
+        .gap(px(7.0))
         .rounded_full()
         .bg(move || theme().popover)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(pill_hairline_border())
         .shadow_lg();
 
     if can_edit {
-        let mut swatches = view().flex_row().items_center().gap(px(8.0));
+        let mut swatches = view().flex_row().items_center().gap(px(SWATCH_GAP));
         for (color, label_key) in LASSO_SWATCHES {
             let label = t!(label_key);
             let btn = button()
@@ -1350,8 +1473,8 @@ fn lasso_selection_popup(
         let custom_btn = button()
             .accessibility_label(custom_label.clone())
             .on_press(move || annotate.pick_for_selection())
-            .w(px(SWATCH_SIZE + 6.0))
-            .h(px(SWATCH_SIZE + 6.0))
+            .w(px(PICKER_BTN_SIZE))
+            .h(px(PICKER_BTN_SIZE))
             .rounded(px(7.0))
             .items_center()
             .justify_center()
@@ -1362,7 +1485,7 @@ fn lasso_selection_popup(
         swatches = swatches.child(crate::toolbar_icons::with_tooltip(custom_label, custom_btn));
         pill = pill
             .child(swatches)
-            .child(view().w(px(1.0)).h(px(26.0)).bg(move || theme().border));
+            .child(view().w(px(1.0)).h(px(24.0)).bg(move || theme().border));
     }
 
     let mut actions = view().flex_row().items_center().gap(px(ACTION_GAP));
@@ -1840,16 +1963,17 @@ fn build_clicked_highlight_pill(
         .flex_row()
         .items_center()
         .h(px(PILL_HEIGHT))
-        .px(px(14.0))
-        .gap(px(10.0))
+        .pl(px(PILL_INSET_LEFT))
+        .pr(px(PILL_INSET_RIGHT))
+        .gap(px(7.0))
         .rounded_full()
         .bg(move || theme().popover)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(pill_hairline_border())
         .shadow_lg();
 
     if can_edit {
-        let mut swatches = view().flex_row().items_center().gap(px(8.0));
+        let mut swatches = view().flex_row().items_center().gap(px(SWATCH_GAP));
         for (color, label_key) in SWATCHES {
             let selected = rgb_near(active_color, color);
             let target_btn = target.clone();
@@ -1913,8 +2037,8 @@ fn build_clicked_highlight_pill(
                 .on_press(move || {
                     annotate.pick_for_target(target_pick.clone(), target_slot, color_tool);
                 })
-                .w(px(SWATCH_SIZE + 6.0))
-                .h(px(SWATCH_SIZE + 6.0))
+                .w(px(PICKER_BTN_SIZE))
+                .h(px(PICKER_BTN_SIZE))
                 .rounded(px(7.0))
                 .items_center()
                 .justify_center()
@@ -1925,9 +2049,10 @@ fn build_clicked_highlight_pill(
         );
         pill = pill
             .child(swatches)
-            .child(view().w(px(1.0)).h(px(26.0)).bg(move || theme().border));
+            .child(view().w(px(1.0)).h(px(24.0)).bg(move || theme().border));
     }
 
+    let live = annotate.live_settings();
     let has_comment = !annotation.contents.trim().is_empty();
     let callout_kind = CommentKind::from_pdf_name(&annotation.icon);
     let comment_glyph: AnyElement = if let Some(kind) = callout_kind {
@@ -1938,7 +2063,7 @@ fn build_clicked_highlight_pill(
             .w(px(POPUP_SVG_ICON_SIZE))
             .h(px(POPUP_SVG_ICON_SIZE))
             .object_fit(ResizeMode::Contain)
-            .tint_color(move || theme().popover_foreground)
+            .tint_color(move || popup_action_tint(live, IconAccent::Emerald))
             .into_element()
     };
     let comment_icon = view()
@@ -1994,7 +2119,7 @@ fn build_clicked_highlight_pill(
                 .w(px(POPUP_SVG_ICON_SIZE))
                 .h(px(POPUP_SVG_ICON_SIZE))
                 .object_fit(ResizeMode::Contain)
-                .tint_color(move || theme().popover_foreground),
+                .tint_color(move || popup_action_tint(live, IconAccent::Blue)),
         ))
         .child(highlight_pill_action(
             "annotate.popup.action.flashcard",
@@ -2531,7 +2656,6 @@ fn build_inline_comment_card(
             let input_ref = element_ref();
             input_ref.on_focus_in(move || input_focused.set(true));
             input_ref.on_focus_out(move || input_focused.set(false));
-            cleanup(move || input_focused.set(false));
 
             let apply_format = move |marker: &'static str, target_fmt: &Target| {
                 let current = untracked(|| draft.get());
@@ -3054,8 +3178,10 @@ fn highlight_menu_row(
         )
 }
 
-/// Builds the floating pill container with five pastel color swatches, the 6th custom color picker
-/// button, a hairline divider, and customizable action buttons.
+/// Builds the floating pill container (Option A: Tight Precision Hairline) with five pastel color
+/// swatches, the 6th custom color picker button, a crisp hairline divider, the tightly grouped
+/// serif `A` markup trio, a soft separator, and utility actions ending with the rounded Comment
+/// icon at the far right edge.
 #[expect(
     clippy::too_many_arguments,
     reason = "selection pill forwards pane controllers and comment picker toggle cleanly"
@@ -3072,24 +3198,30 @@ fn build_pill(
 ) -> View {
     let editable = anchor.editable;
     let selection_kind = anchor.selection_kind();
+    let right_inset = if items.is_empty() {
+        PILL_INSET_LEFT
+    } else {
+        PILL_INSET_RIGHT
+    };
     let mut pill = view()
         .pointer_events(PointerEvents::Auto)
         .flex_row()
         .items_center()
         .h(px(PILL_HEIGHT))
-        .px(px(14.0))
-        .gap(px(10.0))
+        .pl(px(PILL_INSET_LEFT))
+        .pr(px(right_inset))
+        .gap(px(7.0))
         .rounded_full()
         .bg(move || theme().popover)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(pill_hairline_border())
         .shadow_lg();
 
     if editable {
         let swatches = SWATCHES
             .into_iter()
             .fold(
-                view().flex_row().items_center().gap(px(8.0)),
+                view().flex_row().items_center().gap(px(SWATCH_GAP)),
                 |row, (color, label_key)| {
                     row.child(swatch_button(
                         annotate,
@@ -3109,29 +3241,82 @@ fn build_pill(
     }
 
     if editable && !items.is_empty() {
-        pill = pill.child(view().w(px(1.0)).h(px(26.0)).bg(move || theme().border));
+        pill = pill.child(view().w(px(1.0)).h(px(24.0)).bg(move || theme().border));
     }
 
     if !items.is_empty() {
-        let actions = items.iter().copied().fold(
-            view().flex_row().items_center().gap(px(ACTION_GAP)),
-            |row, item| {
-                row.child(action_button(
-                    annotate,
-                    canvas,
-                    study,
-                    bookmarks,
-                    selection_kind,
-                    picker_icon,
-                    comment_picker_open,
-                    item,
-                ))
-            },
-        );
-        pill = pill.child(actions);
+        let markup_items: Vec<PopupItem> = items
+            .iter()
+            .copied()
+            .filter(|item| item.is_text_markup_group())
+            .collect();
+        let utility_items: Vec<PopupItem> = items
+            .iter()
+            .copied()
+            .filter(|item| !item.is_text_markup_group())
+            .collect();
+        let mut action_strip = view().flex_row().items_center();
+
+        if !markup_items.is_empty() {
+            let trio = markup_items.into_iter().fold(
+                view().flex_row().items_center().gap(px(A_GROUP_GAP)),
+                |row, item| {
+                    row.child(action_button(
+                        annotate,
+                        canvas,
+                        study,
+                        bookmarks,
+                        selection_kind,
+                        picker_icon,
+                        comment_picker_open,
+                        item,
+                    ))
+                },
+            );
+            action_strip = action_strip.child(trio);
+        }
+
+        if action_strip_has_gap_needed(items) {
+            action_strip = action_strip.child(
+                view()
+                    .w(px(1.0))
+                    .h(px(20.0))
+                    .mx(px(6.0))
+                    .bg(move || theme().border.opacity(0.68)),
+            );
+        }
+
+        if !utility_items.is_empty() {
+            let utilities = utility_items.into_iter().fold(
+                view().flex_row().items_center().gap(px(ACTION_GAP)),
+                |row, item| {
+                    row.child(action_button(
+                        annotate,
+                        canvas,
+                        study,
+                        bookmarks,
+                        selection_kind,
+                        picker_icon,
+                        comment_picker_open,
+                        item,
+                    ))
+                },
+            );
+            action_strip = action_strip.child(utilities);
+        }
+
+        pill = pill.child(action_strip);
     }
 
     pill
+}
+
+/// Whether the pill displays both leading text-markup items and trailing utility items (so Option A
+/// inserts a soft hairline separator between the two groups).
+fn action_strip_has_gap_needed(items: &[PopupItem]) -> bool {
+    let has_markup = items.iter().any(|item| item.is_text_markup_group());
+    let has_utility = items.iter().any(|item| !item.is_text_markup_group());
+    has_markup && has_utility
 }
 
 /// One pastel circular swatch button on the left side of the floating pill.
@@ -3192,8 +3377,8 @@ fn custom_color_picker_button(
                 annotate.dismiss_selection_popup();
             }));
         })
-        .w(px(SWATCH_SIZE + 6.0))
-        .h(px(SWATCH_SIZE + 6.0))
+        .w(px(PICKER_BTN_SIZE))
+        .h(px(PICKER_BTN_SIZE))
         .rounded(px(7.0))
         .items_center()
         .justify_center()
@@ -3248,14 +3433,14 @@ fn action_button(
         })
         .w(px(ACTION_SIZE))
         .h(px(ACTION_SIZE))
-        .rounded(px(6.0))
+        .rounded(px(7.0))
         .items_center()
         .justify_center()
         .style_when(is_active, |s| s.bg(move || theme().muted))
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.75))
         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-        .child(item_glyph(item, picker_icon))
+        .child(item_glyph(annotate.live_settings(), item, picker_icon))
 }
 
 /// Executes the selected popup item action against the canvas or pane controller.
@@ -3351,74 +3536,75 @@ fn run_item(
     }));
 }
 
-/// Renders the visual icon or typographic glyph for `item`.
-fn item_glyph(item: PopupItem, picker_icon: ColorPickerIcon) -> AnyElement {
+/// Renders the pure-vector visual icon or typographic glyph for `item`.
+fn item_glyph(live: Live, item: PopupItem, picker_icon: ColorPickerIcon) -> AnyElement {
     match item {
-        PopupItem::Highlight => view()
-            .relative()
-            .w(px(28.0))
-            .h(px(26.0))
-            .items_center()
-            .justify_center()
-            .child(
-                view()
-                    .absolute()
-                    .w(px(26.0))
-                    .h(px(12.0))
-                    .rounded(px(2.5))
-                    .bg(Hsla::from(rgb(HIGHLIGHT_BAND_YELLOW))),
-            )
-            .child(
-                text("A")
-                    .text_size(px(21.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Hsla::from(rgb(HIGHLIGHT_GLYPH_INK))),
-            )
+        PopupItem::Highlight => image(highlight_a_icon_src())
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
+            .object_fit(ResizeMode::Contain)
             .into_element(),
         PopupItem::Underline => view()
-            .items_center()
-            .justify_center()
+            .relative()
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
             .child(
-                text("A")
-                    .text_size(px(21.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().popover_foreground),
+                image(serif_a_icon_src())
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(POPUP_SVG_ICON_SIZE))
+                    .h(px(POPUP_SVG_ICON_SIZE))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(move || theme().popover_foreground),
             )
             .child(
-                view()
-                    .w(px(20.0))
-                    .h(px(2.5))
-                    .rounded(px(1.0))
-                    .bg(Hsla::from(rgb(UNDERLINE_RED))),
+                image(underline_bar_icon_src())
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(POPUP_SVG_ICON_SIZE))
+                    .h(px(POPUP_SVG_ICON_SIZE))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(underline_bar_color()),
+            )
+            .into_element(),
+        PopupItem::Squiggly => view()
+            .relative()
+            .w(px(POPUP_SVG_ICON_SIZE))
+            .h(px(POPUP_SVG_ICON_SIZE))
+            .child(
+                image(serif_a_icon_src())
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(POPUP_SVG_ICON_SIZE))
+                    .h(px(POPUP_SVG_ICON_SIZE))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(move || theme().popover_foreground),
+            )
+            .child(
+                image(squiggly_wave_icon_src())
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(POPUP_SVG_ICON_SIZE))
+                    .h(px(POPUP_SVG_ICON_SIZE))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(squiggly_wave_color()),
             )
             .into_element(),
         PopupItem::Comment => image(comment_icon_src())
             .w(px(POPUP_SVG_ICON_SIZE))
             .h(px(POPUP_SVG_ICON_SIZE))
             .object_fit(ResizeMode::Contain)
-            .tint_color(move || theme().popover_foreground)
+            .tint_color(move || popup_action_tint(live, IconAccent::Emerald))
             .into_element(),
         PopupItem::Copy => image(copy_icon_src())
             .w(px(POPUP_SVG_ICON_SIZE))
             .h(px(POPUP_SVG_ICON_SIZE))
             .object_fit(ResizeMode::Contain)
-            .tint_color(move || theme().popover_foreground)
-            .into_element(),
-        PopupItem::Squiggly => view()
-            .items_center()
-            .justify_center()
-            .child(
-                text("A")
-                    .text_size(px(19.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().popover_foreground),
-            )
-            .child(
-                text("~")
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(Hsla::from(rgb(SQUIGGLY_ORANGE))),
-            )
+            .tint_color(move || popup_action_tint(live, IconAccent::Blue))
             .into_element(),
         PopupItem::StrikeOut => text("S")
             .text_size(px(21.0))
@@ -3440,7 +3626,7 @@ fn item_glyph(item: PopupItem, picker_icon: ColorPickerIcon) -> AnyElement {
             .w(px(POPUP_SVG_ICON_SIZE))
             .h(px(POPUP_SVG_ICON_SIZE))
             .object_fit(ResizeMode::Contain)
-            .tint_color(move || theme().popover_foreground)
+            .tint_color(move || popup_action_tint(live, IconAccent::Violet))
             .into_element(),
         PopupItem::Translate => text("文")
             .text_size(px(20.0))
@@ -3632,6 +3818,37 @@ pub(crate) fn selection_popup_settings_rows(live: Live) -> Vec<View> {
                 move |on| colors::set_remember_highlight_color(live, on),
             )),
     );
+    rows.push(
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_t_color(move || theme().border)
+            .child(
+                view()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        text(move || t!("annotate.popup.colored_icons"))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(move || t!("annotate.popup.colored_icons_hint"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .child(on_off(
+                "annotate.popup.colored_icons",
+                move || live.read(popup_colored_icons),
+                move |on| set_popup_colored_icons(live, on),
+            )),
+    );
     for item in PopupItem::ALL {
         let enabled = move || live.read(enabled_items).contains(&item);
         let row = view()
@@ -3709,11 +3926,48 @@ mod tests {
             vec![
                 PopupItem::Highlight,
                 PopupItem::Underline,
-                PopupItem::Comment,
+                PopupItem::Squiggly,
                 PopupItem::Copy,
                 PopupItem::Dictionary,
+                PopupItem::Comment,
             ]
         );
+    }
+
+    #[test]
+    fn legacy_item_order_canonicalizes_with_a_trio_first_and_comment_last() {
+        let mut settings = Settings::default();
+        settings.set_text(
+            SELECTION_POPUP_ITEMS,
+            Some("highlight,underline,comment,copy,squiggly,dictionary"),
+        );
+        assert_eq!(
+            enabled_items(&settings),
+            vec![
+                PopupItem::Highlight,
+                PopupItem::Underline,
+                PopupItem::Squiggly,
+                PopupItem::Copy,
+                PopupItem::Dictionary,
+                PopupItem::Comment,
+            ]
+        );
+    }
+
+    #[test]
+    fn colored_popup_icons_follows_ui_mode_and_supports_explicit_override() {
+        let mut settings = Settings::default();
+        assert!(!popup_colored_icons(&settings));
+
+        settings.set_text(UI_ICON_COLORS, Some("luminous"));
+        assert!(popup_colored_icons(&settings));
+
+        settings.set_flag(SELECTION_POPUP_COLORED_ICONS, Some(false));
+        assert!(!popup_colored_icons(&settings));
+
+        settings.set_text(UI_ICON_COLORS, Some("monochrome"));
+        settings.set_flag(SELECTION_POPUP_COLORED_ICONS, Some(true));
+        assert!(popup_colored_icons(&settings));
     }
 
     #[test]
@@ -3872,10 +4126,10 @@ mod tests {
             block_items,
             vec![
                 PopupItem::Highlight,
-                PopupItem::Comment,
                 PopupItem::Copy,
                 PopupItem::Bookmark,
                 PopupItem::CustomColor,
+                PopupItem::Comment,
             ]
         );
     }

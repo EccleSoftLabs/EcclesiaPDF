@@ -267,8 +267,7 @@ pub fn apply_headers_footers_with_shrink(
     let [r, g, b] = spec.color_rgb.map(|c| c.clamp(0.0, 1.0));
     let alpha = spec.opacity.clamp(0.0, 1.0);
     let margin = spec.margin_pt.max(4.0);
-    let has_top =
-        spec.top_left.is_some() || spec.top_center.is_some() || spec.top_right.is_some();
+    let has_top = spec.top_left.is_some() || spec.top_center.is_some() || spec.top_right.is_some();
     let has_bottom =
         spec.bottom_left.is_some() || spec.bottom_center.is_some() || spec.bottom_right.is_some();
 
@@ -982,22 +981,20 @@ pub(crate) fn inject_ocg_overlays(doc: &ParsedPdf, inj: OverlayInjection<'_>) ->
             "{marker_begin}\n/OC /{} BDC\n{ops}EMC\n{marker_end}\n",
             inj.oc_res_key
         );
-        let wrapped_existing = if let Some(ctm) = inj
-            .existing_content_ctm
-            .and_then(|map| map.get(page_idx))
-        {
-            format!(
-                "q\n{} {} {} {} {} {} cm\n{existing}Q\n",
-                fmt_f32(ctm[0]),
-                fmt_f32(ctm[1]),
-                fmt_f32(ctm[2]),
-                fmt_f32(ctm[3]),
-                fmt_f32(ctm[4]),
-                fmt_f32(ctm[5]),
-            )
-        } else {
-            format!("q\n{existing}Q\n")
-        };
+        let wrapped_existing =
+            if let Some(ctm) = inj.existing_content_ctm.and_then(|map| map.get(page_idx)) {
+                format!(
+                    "q\n{} {} {} {} {} {} cm\n{existing}Q\n",
+                    fmt_f32(ctm[0]),
+                    fmt_f32(ctm[1]),
+                    fmt_f32(ctm[2]),
+                    fmt_f32(ctm[3]),
+                    fmt_f32(ctm[4]),
+                    fmt_f32(ctm[5]),
+                )
+            } else {
+                format!("q\n{existing}Q\n")
+            };
         let combined = match inj.layer {
             WatermarkLayer::Background => format!("{tagged_overlay}{wrapped_existing}"),
             WatermarkLayer::Foreground => format!("{wrapped_existing}{tagged_overlay}"),

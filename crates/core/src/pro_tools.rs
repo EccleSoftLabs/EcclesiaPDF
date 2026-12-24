@@ -451,9 +451,8 @@ fn detect_url_spans(line: &str) -> Vec<(usize, usize, String)> {
             .find(|c: char| !matches!(c, '(' | '[' | '{' | '<' | '"' | '\''))
             .unwrap_or(token.len());
         let after_lead = &token[trimmed_start_delta..];
-        let trimmed = after_lead.trim_end_matches([
-            '.', ',', ';', ':', ')', ']', '}', '>', '"', '\'', '!', '?',
-        ]);
+        let trimmed = after_lead
+            .trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '>', '"', '\'', '!', '?']);
         if trimmed.is_empty() {
             continue;
         }
@@ -984,8 +983,7 @@ pub fn list_article_threads(pdf_path: &Path) -> Result<Vec<ArticleThread>> {
     let Some(catalog) = doc.get_dict(doc.root_id) else {
         return Ok(Vec::new());
     };
-    let Some(PdfVal::Array(threads_arr)) =
-        catalog.get("Threads").and_then(|v| doc.resolve_val(v))
+    let Some(PdfVal::Array(threads_arr)) = catalog.get("Threads").and_then(|v| doc.resolve_val(v))
     else {
         return Ok(Vec::new());
     };
@@ -1244,8 +1242,7 @@ pub fn delete_article_thread(pdf_path: &Path, thread_index: usize, out_path: &Pa
     if !removed_beads.is_empty() {
         for pid in doc.page_objects()? {
             if let Some(mut pdict) = doc.get_dict(pid)
-                && let Some(PdfVal::Array(b_arr)) =
-                    pdict.get("B").and_then(|v| doc.resolve_val(v))
+                && let Some(PdfVal::Array(b_arr)) = pdict.get("B").and_then(|v| doc.resolve_val(v))
             {
                 let before = b_arr.len();
                 let kept: Vec<PdfVal> = b_arr
@@ -1369,10 +1366,9 @@ mod tests {
         let attached_pdf = tmp.join("attached.pdf");
         add_attachment(&corpus_zlib, &payload_path, "Spec note", &attached_pdf).expect("add att");
         let atts = list_attachments(&attached_pdf).expect("list atts");
-        assert!(
-            atts.iter()
-                .any(|a| a.name == "notes.txt" && a.description == "Spec note" && a.size_bytes == payload.len())
-        );
+        assert!(atts.iter().any(|a| a.name == "notes.txt"
+            && a.description == "Spec note"
+            && a.size_bytes == payload.len()));
 
         let extracted = tmp.join("notes_out.txt");
         extract_attachment(&attached_pdf, "notes.txt", &extracted).expect("extract att");
@@ -1420,7 +1416,11 @@ mod tests {
 
         let unthreaded_pdf = tmp.join("unthreaded.pdf");
         delete_article_thread(&threaded_pdf, 0, &unthreaded_pdf).expect("delete thread");
-        assert!(list_article_threads(&unthreaded_pdf).expect("empty").is_empty());
+        assert!(
+            list_article_threads(&unthreaded_pdf)
+                .expect("empty")
+                .is_empty()
+        );
 
         // Ensure MuPDF opens final PDF cleanly.
         let doc = Document::open(&unthreaded_pdf).expect("mupdf opens final");

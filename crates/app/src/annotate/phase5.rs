@@ -9,6 +9,9 @@
 //! - O.4 OCR current page / document to searchable PDF
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use base64::Engine as _;
 
 use ecclesia_core::annot::{Annotation, Shape, Style, page_annotations};
 use ecclesia_core::edit::{Change, Operation};
@@ -23,15 +26,15 @@ use ecclesia_features::handwriting::{
 };
 use ecclesia_features::ocr::{
     AutoOcrEngine, DEFAULT_TESSERACT_ZIP_URL, ExistingTextPolicy, OcrConfig, TesseractStatus,
-    discover_tesseract, download_portable_tesseract, ocr_pdf_file, resolve_tesseract_in_path,
-    standard_language_packs,
+    WindowsOcrEngine, discover_tesseract, download_portable_tesseract, ocr_pdf_file,
+    resolve_tesseract_in_path, standard_language_packs,
 };
 use ecclesia_ink::beautify::{BeautifyOptions, LetterNormalization, beautify_ink};
 use ecclesia_ink::brushes::{PatternBrush, PatternKind, to_pdf_appearance_stream};
 use ecclesia_ink::stroke::InkPoint;
 use ecclesia_ink::symmetry::{RadialMode, SymmetryAxis, guide_segments, mirror_stroke};
 use ecclesia_mupdf::PagePoint;
-use nsh_base::{input, theme};
+use nsh_base::{button, input, theme, toggle};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
@@ -40,7 +43,7 @@ use crate::bookmarks::{caption, field};
 use crate::editing::show_message;
 use crate::list_dialog::{card, list_dialog};
 use crate::settings::{self, Live, write_atomically};
-use crate::settings_window::{segment_of, segment_owned, segmented};
+use crate::settings_window::{on_off, segment_of, segment_owned, segmented};
 use crate::tabs::{Tone, action_button};
 
 fn collect_all_annotations(state: AnnotateState) -> Vec<Annotation> {
@@ -951,19 +954,7 @@ pub(crate) fn current_tesseract_status(live: Live) -> TesseractStatus {
     discover_tesseract(custom.as_deref(), Some(&managed))
 }
 
-/// Builds an [`AutoOcrEngine`] wired to the configured or managed Tesseract binary (with Windows OCR fallback).
-#[must_use]
-pub(crate) fn current_auto_ocr_engine(live: Live) -> AutoOcrEngine {
-    let custom = configured_tesseract_path(live);
-    let managed = managed_tesseract_dir();
-    AutoOcrEngine::with_discovered(custom.as_deref(), Some(&managed))
-}
-
-/// Validates that `picked` (folder or executable) contains a working Tesseract binary and persists it.
-pub(crate) fn save_custom_tesseract_path(
-    live: Live,
-    picked: &Path,
-) -> Result<TesseractStatus, String> {
+fn validate_tesseract_path(picked: &Path) -> Result<TesseractStatus, String> {
     if resolve_tesseract_in_path(picked).is_none() {
         return Err(format!(
             "No tesseract executable found in '{}'. Select the folder containing tesseract.exe (or pick tesseract.exe directly).",
@@ -977,8 +968,6 @@ pub(crate) fn save_custom_tesseract_path(
             picked.display()
         ));
     }
-    let stored = picked.to_string_lossy().into_owned();
-    live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, Some(&stored)));
     Ok(status)
 }
 
@@ -993,9 +982,155 @@ pub(crate) fn format_tesseract_status(status: &TesseractStatus) -> String {
             .unwrap_or_else(|| "tesseract".to_owned());
         let ver = status.version.as_deref().unwrap_or("Tesseract OCR");
         format!("Tesseract ready ({}): {ver} [{exe}]", status.source.label())
+    } else if cfg!(windows) {
+        "Built-in Windows OCR ready. Tesseract is optional for extra language packs.".to_owned()
     } else {
-        "Tesseract OCR not detected (built-in Windows OCR will be used as fallback). Download portable Tesseract from GitHub or locate a folder containing tesseract.exe.".to_owned()
+        "Tesseract OCR not detected. Download portable Tesseract or locate a folder containing tesseract.".to_owned()
     }
+}
+
+const OCR_DISCLOSURE_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-down.svg");
+const OCR_DISCLOSURE_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/triangle-right.svg");
+
+fn ocr_disclosure_down_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| {
+        format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(OCR_DISCLOSURE_DOWN_SVG)
+        )
+    })
+    .clone()
+}
+
+fn ocr_disclosure_right_src() -> String {
+    static SRC: OnceLock<String> = OnceLock::new();
+    SRC.get_or_init(|| {
+        format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(OCR_DISCLOSURE_RIGHT_SVG)
+        )
+    })
+    .clone()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsOcrAvailability {
+    Ready,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrStatusTone {
+    Ready,
+    Pending,
+    Unavailable,
+}
+
+fn ocr_status_dot_color(tone: OcrStatusTone) -> AdaptiveColor {
+    match tone {
+        OcrStatusTone::Ready => AdaptiveColor {
+            light: Hsla::from(rgb(0x10_B981)),
+            dark: Hsla::from(rgb(0x34_D399)),
+        },
+        OcrStatusTone::Pending => theme().muted_foreground,
+        OcrStatusTone::Unavailable => AdaptiveColor {
+            light: Hsla::from(rgb(0xD9_7706)),
+            dark: Hsla::from(rgb(0xFB_BF24)),
+        },
+    }
+}
+
+fn ocr_language_chip_label(code: &str, display_name: &str) -> String {
+    match code {
+        "chi_sim" => "Chinese (Simp.)".to_owned(),
+        "chi_tra" => "Chinese (Trad.)".to_owned(),
+        _ => display_name.to_owned(),
+    }
+}
+
+fn ocr_language_chip(
+    label: String,
+    a11y_label: String,
+    chosen: impl Fn() -> bool + Copy + 'static,
+    choose: impl Fn() + 'static,
+) -> impl IntoElement {
+    toggle()
+        .pressed(chosen)
+        .accessibility_label(a11y_label)
+        .on_change(move |_: &bool| choose())
+        .cursor_pointer()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if chosen() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if chosen() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .items_center()
+        .justify_center()
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if chosen() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn ocr_secondary_button(
+    label: impl Fn() -> String + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .accessibility_label(untracked(label))
+        .disabled(disabled)
+        .busy(disabled)
+        .on_press(on_press)
+        .cursor_pointer()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .items_center()
+        .justify_center()
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if disabled() {
+                        theme().muted_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 /// Dialog: OCR to Searchable PDF (plan O.4).
@@ -1008,9 +1143,49 @@ pub(crate) fn ocr_dialog(
     let lang_idx = signal(0_usize);
     let skip_text = signal(true);
     let status = signal(String::new());
-    let tess_rev = signal(0_u64);
+    let tess_probe: Signal<Option<TesseractStatus>> = signal(None);
+    let win_ocr_probe: Signal<Option<WindowsOcrAvailability>> = signal(if cfg!(windows) {
+        None
+    } else {
+        Some(WindowsOcrAvailability::Unavailable)
+    });
+    let probing = signal(false);
     let downloading = signal(false);
+    let setup_open = signal(false);
     let packs = standard_language_packs();
+
+    let refresh_probe = move || {
+        if probing.get_untracked() {
+            return;
+        }
+        probing.set(true);
+        let custom = configured_tesseract_path(live);
+        let managed = managed_tesseract_dir();
+        spawn(async move {
+            let res = blocking(move || {
+                let tess = discover_tesseract(custom.as_deref(), Some(&managed));
+                let win = if cfg!(windows) {
+                    if tess.available || WindowsOcrEngine::new().is_available() {
+                        WindowsOcrAvailability::Ready
+                    } else {
+                        WindowsOcrAvailability::Unavailable
+                    }
+                } else {
+                    WindowsOcrAvailability::Unavailable
+                };
+                (tess, win)
+            })
+            .await;
+            if let Ok((tess, win)) = res {
+                let _ = tess_probe.try_set(Some(tess));
+                let _ = win_ocr_probe.try_set(Some(win));
+            }
+            let _ = probing.try_set(false);
+        });
+    };
+
+    // Populate the OCR engine status cache asynchronously on first open without blocking UI render.
+    refresh_probe();
 
     let download_tess = move || {
         if downloading.get_untracked() {
@@ -1025,22 +1200,26 @@ pub(crate) fn ocr_dialog(
                     .map_err(|e| e.to_string())
             })
             .await;
-            downloading.set(false);
+            let _ = downloading.try_set(false);
             match res {
                 Ok(Ok(info)) => {
-                    tess_rev.update(|r| *r = r.wrapping_add(1));
-                    status.set(format_tesseract_status(&info));
+                    let msg = format_tesseract_status(&info);
+                    let _ = tess_probe.try_set(Some(info));
+                    let _ = status.try_set(msg);
                 }
-                Ok(Err(err)) => status.set(format!("Tesseract download failed: {err}")),
-                Err(err) => status.set(format!("Tesseract download failed: {err}")),
+                Ok(Err(err)) => {
+                    let _ = status.try_set(format!("Tesseract download failed: {err}"));
+                }
+                Err(err) => {
+                    let _ = status.try_set(format!("Tesseract download failed: {err}"));
+                }
             }
         });
     };
 
     let locate_folder = move || {
-        let pick = pick_paths(
-            OpenDialog::folders().title("Select Folder Containing tesseract.exe"),
-        );
+        let pick =
+            pick_paths(OpenDialog::folders().title("Select Folder Containing tesseract.exe"));
         spawn(async move {
             let Ok(Some(dirs)) = pick.await else {
                 return;
@@ -1048,12 +1227,21 @@ pub(crate) fn ocr_dialog(
             let Some(dir) = dirs.into_iter().next() else {
                 return;
             };
-            match save_custom_tesseract_path(live, &dir) {
-                Ok(info) => {
-                    tess_rev.update(|r| *r = r.wrapping_add(1));
-                    status.set(format_tesseract_status(&info));
+            let probe_dir = dir.clone();
+            match blocking(move || validate_tesseract_path(&probe_dir)).await {
+                Ok(Ok(info)) => {
+                    let stored = dir.to_string_lossy().into_owned();
+                    live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, Some(&stored)));
+                    let msg = format_tesseract_status(&info);
+                    let _ = tess_probe.try_set(Some(info));
+                    let _ = status.try_set(msg);
                 }
-                Err(err) => status.set(err),
+                Ok(Err(err)) => {
+                    let _ = status.try_set(err);
+                }
+                Err(err) => {
+                    let _ = status.try_set(err.to_string());
+                }
             }
         });
     };
@@ -1074,19 +1262,24 @@ pub(crate) fn ocr_dialog(
             ExistingTextPolicy::ForceAllPages
         };
         let out_path = src.with_extension("ocr.pdf");
-        let engine = current_auto_ocr_engine(live);
+        let custom = configured_tesseract_path(live);
+        let managed = managed_tesseract_dir();
         let cfg = OcrConfig {
             languages: vec![lang],
             existing_text: policy,
             ..OcrConfig::default()
         };
-        status.set("Running OCR...".to_owned());
+        status.set(t!("ocr.running"));
         spawn(async move {
             let out_open = out_path.clone();
-            let res = blocking(move || ocr_pdf_file(&src, &out_path, &engine, &cfg)).await;
+            let res = blocking(move || {
+                let engine = AutoOcrEngine::with_discovered(custom.as_deref(), Some(&managed));
+                ocr_pdf_file(&src, &out_path, &engine, &cfg)
+            })
+            .await;
             match res {
                 Ok(Ok(report)) => {
-                    status.set(t!(
+                    let _ = status.try_set(t!(
                         "ocr.done",
                         ocr = report.pages_ocred,
                         skipped = report.page_count.saturating_sub(report.pages_ocred)
@@ -1094,11 +1287,253 @@ pub(crate) fn ocr_dialog(
                     close();
                     reload_path(out_open);
                 }
-                Ok(Err(err)) => status.set(err.to_string()),
-                Err(err) => status.set(err.to_string()),
+                Ok(Err(err)) => {
+                    let _ = status.try_set(err.to_string());
+                }
+                Err(err) => {
+                    let _ = status.try_set(err.to_string());
+                }
             }
         });
     };
+
+    let status_card = dynamic(move || {
+        let probe = tess_probe.get();
+        let win = win_ocr_probe.get();
+
+        let (tone, headline, detail) = match probe {
+            None => (
+                OcrStatusTone::Pending,
+                t!("ocr.status.checking"),
+                t!("ocr.status.checking_detail"),
+            ),
+            Some(ref info) if info.available => {
+                let exe = info
+                    .executable
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "tesseract".to_owned());
+                let ver = info.version.as_deref().unwrap_or("Tesseract OCR");
+                (
+                    OcrStatusTone::Ready,
+                    t!("ocr.status.tesseract_ready", source = info.source.label()),
+                    format!("{ver} [{exe}]"),
+                )
+            }
+            Some(_) if matches!(win, Some(WindowsOcrAvailability::Ready)) => (
+                OcrStatusTone::Ready,
+                t!("ocr.status.windows_ready"),
+                t!("ocr.status.windows_detail"),
+            ),
+            Some(_) => (
+                OcrStatusTone::Unavailable,
+                t!("ocr.status.not_detected"),
+                t!("ocr.status.not_detected_detail"),
+            ),
+        };
+
+        view()
+            .w_full()
+            .p_2p5()
+            .gap_1p5()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().secondary)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(move || ocr_status_dot_color(tone)),
+                            )
+                            .child(
+                                text(headline)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(ocr_secondary_button(
+                        move || {
+                            if probing.get() {
+                                t!("ocr.status.refreshing")
+                            } else {
+                                t!("ocr.status.refresh")
+                            }
+                        },
+                        move || probing.get(),
+                        refresh_probe,
+                    )),
+            )
+            .child(
+                text(detail)
+                    .text_size(px(11.5))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .into_element()
+    });
+
+    let language_grid = packs.iter().enumerate().fold(
+        view().w_full().flex_row().flex_wrap().gap(px(6.0)),
+        |grid, (idx, pack)| {
+            let short_label = ocr_language_chip_label(&pack.code, &pack.display_name);
+            let a11y_label = pack.display_name.clone();
+            grid.child(ocr_language_chip(
+                short_label,
+                a11y_label,
+                move || lang_idx.get() == idx,
+                move || lang_idx.set(idx),
+            ))
+        },
+    );
+
+    let skip_pages_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(move || t!("ocr.skip_text_pages"))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(move || t!("ocr.skip_text_pages_hint"))
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(on_off(
+            "ocr.skip_text_pages",
+            move || skip_text.get(),
+            move |checked| skip_text.set(checked),
+        ));
+
+    let disclosure_icon = dynamic(move || {
+        let open = setup_open.get();
+        let (src, w, h) = if open {
+            (ocr_disclosure_down_src(), 9.0, 7.0)
+        } else {
+            (ocr_disclosure_right_src(), 7.0, 9.0)
+        };
+        view()
+            .w(px(12.0))
+            .h(px(12.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(
+                image(src)
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(ResizeMode::Contain)
+                    .tint_color(move || theme().muted_foreground)
+                    .accessibility_elements_hidden(true),
+            )
+            .into_element()
+    });
+
+    let tesseract_disclosure = view()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().secondary)
+        .overflow_hidden()
+        .child(
+            button()
+                .accessibility_label(t!("ocr.setup.disclosure"))
+                .expanded(move || Some(setup_open.get()))
+                .on_press(move || setup_open.update(|v| *v = !*v))
+                .cursor_pointer()
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.opacity(0.8))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                .child(disclosure_icon)
+                .child(
+                    text(move || t!("ocr.setup.disclosure"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                ),
+        )
+        .child(when(
+            move || setup_open.get(),
+            move || {
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(10.0))
+                    .gap_2()
+                    .border_t_1()
+                    .border_t_color(move || theme().border)
+                    .child(
+                        text(move || t!("ocr.setup.hint"))
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(ocr_secondary_button(
+                                move || {
+                                    if downloading.get() {
+                                        t!("ocr.setup.downloading")
+                                    } else if tess_probe
+                                        .with(|p| p.as_ref().is_some_and(|info| info.available))
+                                    {
+                                        t!("ocr.setup.redownload")
+                                    } else {
+                                        t!("ocr.setup.download")
+                                    }
+                                },
+                                move || downloading.get(),
+                                download_tess,
+                            ))
+                            .child(ocr_secondary_button(
+                                move || t!("ocr.setup.locate_folder"),
+                                move || false,
+                                locate_folder,
+                            )),
+                    )
+            },
+        ));
 
     let body = view()
         .w(px(540.0))
@@ -1110,65 +1545,11 @@ pub(crate) fn ocr_dialog(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().popover_foreground),
         )
-        .child(dynamic(move || {
-            let _rev = tess_rev.get();
-            let info = current_tesseract_status(live);
-            let msg = format_tesseract_status(&info);
-            view()
-                .w_full()
-                .p_2p5()
-                .gap_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().secondary)
-                .child(
-                    text(msg)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(crate::shell::ai_ui::pill_button(
-                            if info.available {
-                                "Re-download Tesseract (GitHub)"
-                            } else {
-                                "Download Tesseract OCR (GitHub)"
-                            },
-                            !info.available,
-                            download_tess,
-                        ))
-                        .child(crate::shell::ai_ui::pill_button(
-                            "Locate Folder with tesseract.exe...",
-                            false,
-                            locate_folder,
-                        )),
-                )
-                .into_element()
-        }))
+        .child(status_card)
         .child(caption("ocr.language"))
-        .child(
-            packs
-                .iter()
-                .take(4)
-                .enumerate()
-                .fold(segmented(), |bar, (idx, pack)| {
-                    let name = pack.display_name.clone();
-                    bar.child(segment_owned(
-                        name,
-                        move || lang_idx.get() == idx,
-                        move || lang_idx.set(idx),
-                    ))
-                }),
-        )
-        .child(segment_of(
-            move || t!("ocr.skip_text_pages"),
-            move || skip_text.get(),
-            move || skip_text.update(|v| *v = !*v),
-        ))
+        .child(language_grid)
+        .child(skip_pages_row)
+        .child(tesseract_disclosure)
         .child(dynamic(move || {
             let s = status.get();
             if s.is_empty() {
@@ -1194,6 +1575,8 @@ pub(crate) fn ocr_dialog(
 
 #[cfg(test)]
 mod tests {
+    use ecclesia_features::ocr::TesseractSource;
+
     use super::*;
 
     #[test]
@@ -1202,5 +1585,63 @@ mod tests {
             oplog_filename_for_canonical_path(Path::new("a")),
             "af63dc4c8601ec8c.oplog"
         );
+    }
+
+    #[test]
+    fn ocr_language_chip_labels_cover_all_14_standard_packs() {
+        let packs = standard_language_packs();
+        assert_eq!(packs.len(), 14);
+        let codes: Vec<&str> = packs.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "eng", "deu", "fra", "spa", "ita", "por", "nld", "pol", "rus", "jpn", "kor",
+                "chi_sim", "chi_tra", "ara"
+            ]
+        );
+        for pack in &packs {
+            let label = ocr_language_chip_label(&pack.code, &pack.display_name);
+            assert!(!label.is_empty(), "empty label for {}", pack.code);
+        }
+        assert_eq!(
+            ocr_language_chip_label("chi_sim", "Chinese (Simplified)"),
+            "Chinese (Simp.)"
+        );
+        assert_eq!(
+            ocr_language_chip_label("chi_tra", "Chinese (Traditional)"),
+            "Chinese (Trad.)"
+        );
+    }
+
+    #[test]
+    fn format_tesseract_status_leads_with_windows_ocr_when_absent() {
+        let absent = TesseractStatus {
+            available: false,
+            executable: None,
+            tessdata_dir: None,
+            source: TesseractSource::NotFound,
+            version: None,
+        };
+        let msg = format_tesseract_status(&absent);
+        if cfg!(windows) {
+            assert!(
+                msg.contains("Built-in Windows OCR ready"),
+                "unexpected status on Windows: {msg}"
+            );
+        } else {
+            assert!(
+                msg.contains("Tesseract OCR not detected"),
+                "unexpected status on non-Windows: {msg}"
+            );
+        }
+
+        let present = TesseractStatus {
+            available: true,
+            executable: Some(PathBuf::from("tesseract")),
+            tessdata_dir: None,
+            source: TesseractSource::SystemPath,
+            version: Some("tesseract 5.4.0".to_owned()),
+        };
+        assert!(format_tesseract_status(&present).contains("Tesseract ready (System PATH)"));
     }
 }

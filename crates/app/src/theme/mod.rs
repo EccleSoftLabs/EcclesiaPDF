@@ -351,9 +351,7 @@ pub(crate) fn ui_font_family_from(settings: &Settings) -> Option<String> {
 /// Syncs the active UI font family override from `settings`; returns `true` if it changed.
 pub(crate) fn sync_ui_font_family(settings: &Settings) -> bool {
     let next = ui_font_family_from(settings);
-    let mut guard = ui_font_override()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = ui_font_override().lock().unwrap_or_else(|e| e.into_inner());
     if *guard == next {
         return false;
     }

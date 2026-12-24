@@ -4,6 +4,8 @@
 //! All three operate purely as canvas overlays (never triggering PDF page tile re-renders),
 //! tracking pointer updates in the exact same frame with clamped laser widths and smooth trail expiry.
 
+use std::fmt;
+
 use ecclesia_mupdf::{PagePoint, PageRect};
 
 /// Maximum points stored across active laser trails.
@@ -27,14 +29,48 @@ pub enum ActivePointerTool {
     Magnifier,
 }
 
-/// Visual rendering mode of the laser dot.
+/// Visual rendering mode of the optical laser pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LaserMode {
-    /// Solid white-hot center inside a glowing colored core.
+    /// Solid round-cap beam and filled single-click dot (default).
     #[default]
     Solid,
-    /// Hollow colored ring around the target point.
+    /// Hollow ring cursor and subtracted hollow beam keeping underlying content legible.
     Hollow,
+    /// Single glowing optical dot at the active position with no lingering trail.
+    Dot,
+}
+
+impl LaserMode {
+    /// All three optical laser modes in UI display order (`Solid` default first).
+    pub const ALL: [Self; 3] = [Self::Solid, Self::Hollow, Self::Dot];
+
+    /// Canonical lowercase serialization token (`"solid"`, `"hollow"`, or `"dot"`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Hollow => "hollow",
+            Self::Dot => "dot",
+        }
+    }
+
+    /// Parses a laser mode token (trimmed, case-insensitive).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "solid" => Some(Self::Solid),
+            "hollow" => Some(Self::Hollow),
+            "dot" => Some(Self::Dot),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LaserMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// Normalizes a laser diameter in points to `[0.1, 32.0]`, falling back to `8.0` for non-finite
@@ -68,8 +104,8 @@ pub struct LaserStroke {
 }
 
 impl LaserStroke {
-    /// Whether this laser trail has expired (matching Enhanced `LaserStrokeExpired`: active strokes
-    /// never expire; finished strokes expire once `now - finished >= lifetime`).
+    /// Whether this laser stroke has expired: held strokes never expire, and finished strokes
+    /// expire once `now_ms - finished_at_ms >= lifetime_ms`.
     #[must_use]
     pub fn is_expired(&self, now_ms: u64, lifetime_ms: u64) -> bool {
         match self.finished_at_ms {
@@ -156,6 +192,19 @@ impl LaserPointer {
         }
     }
 
+    /// Cancels an active in-progress laser stroke cleanly without leaving an unfinished mark.
+    pub fn cancel_trail(&mut self) {
+        self.drawing = false;
+        self.strokes
+            .retain(|stroke| stroke.finished_at_ms.is_some());
+    }
+
+    /// Clears all active and finished laser strokes.
+    pub fn clear_strokes(&mut self) {
+        self.drawing = false;
+        self.strokes.clear();
+    }
+
     /// Updates trail point alphas and prunes expired strokes at `now_ms`.
     pub fn tick(&mut self, now_ms: u64) {
         let lifetime = self.lifetime_ms.max(1) as f32;
@@ -170,6 +219,17 @@ impl LaserPointer {
     }
 
     fn push_trail_point(&mut self, point: PagePoint, now_ms: u64) {
+        if self.mode == LaserMode::Dot {
+            if let Some(last) = self.strokes.last_mut() {
+                last.points.clear();
+                last.points.push(LaserTrailPoint {
+                    point,
+                    time_ms: now_ms,
+                    alpha: 1.0,
+                });
+            }
+            return;
+        }
         let total: usize = self.strokes.iter().map(|s| s.points.len()).sum();
         if total >= LASER_TRAIL_MAX_POINTS {
             return;
@@ -345,6 +405,33 @@ mod tests {
         assert_eq!(laser.strokes.len(), 1);
         laser.tick(52_000);
         assert!(laser.strokes.is_empty(), "expired exactly at lifetime_ms");
+    }
+
+    #[test]
+    fn laser_mode_round_trips_and_dot_mode_keeps_single_point() {
+        assert_eq!(LaserMode::default(), LaserMode::Solid);
+        for mode in LaserMode::ALL {
+            assert_eq!(LaserMode::parse(mode.name()), Some(mode));
+            assert_eq!(
+                LaserMode::parse(&format!("  {}  ", mode.to_string().to_ascii_uppercase())),
+                Some(mode)
+            );
+        }
+        assert_eq!(LaserMode::parse("invalid"), None);
+
+        let mut dot = LaserPointer::new([1.0, 0.2, 0.2], 8.0, LaserMode::Dot, 2_000);
+        dot.begin_trail(PagePoint { x: 10.0, y: 20.0 }, 0);
+        dot.move_pointer(PagePoint { x: 40.0, y: 50.0 }, 16);
+        dot.move_pointer(PagePoint { x: 80.0, y: 90.0 }, 32);
+        assert_eq!(dot.strokes.len(), 1);
+        assert_eq!(dot.strokes[0].points.len(), 1);
+        assert_eq!(
+            dot.strokes[0].points[0].point,
+            PagePoint { x: 80.0, y: 90.0 }
+        );
+
+        dot.cancel_trail();
+        assert!(dot.strokes.is_empty());
     }
 
     #[test]

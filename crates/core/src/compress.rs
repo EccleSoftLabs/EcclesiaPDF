@@ -242,7 +242,13 @@ pub fn audit_space_usage_bytes(pdf_bytes: &[u8]) -> Result<SpaceAuditReport> {
         meta_struct_ids.insert(info_id);
     }
     if let Some(catalog) = doc.get_dict(doc.root_id) {
-        for key in ["Metadata", "Outlines", "StructTreeRoot", "OCProperties", "PageLabels"] {
+        for key in [
+            "Metadata",
+            "Outlines",
+            "StructTreeRoot",
+            "OCProperties",
+            "PageLabels",
+        ] {
             if let Some(v) = catalog.get(key) {
                 collect_ref_ids(v, &mut meta_struct_ids);
             }
@@ -315,7 +321,8 @@ pub fn audit_space_usage_bytes(pdf_bytes: &[u8]) -> Result<SpaceAuditReport> {
                         }
                     }
                 }
-                (Some("Annot"), _) | (_, Some("Widget" | "Link" | "Text" | "FreeText" | "Highlight")) => {
+                (Some("Annot"), _)
+                | (_, Some("Widget" | "Link" | "Text" | "FreeText" | "Highlight")) => {
                     annot_form_ids.insert(id);
                     if let Some(ap) = d.get("AP") {
                         collect_ref_ids(ap, &mut annot_form_ids);
@@ -558,7 +565,8 @@ fn prune_pdf_for_optimize(pdf_bytes: &[u8], opts: &AdvancedOptimizeOptions) -> R
                 page_changed = true;
             }
         } else if (opts.strip_embedded_files || opts.strip_javascript)
-            && let Some(PdfVal::Array(annots)) = pdict.get("Annots").and_then(|v| doc.resolve_val(v))
+            && let Some(PdfVal::Array(annots)) =
+                pdict.get("Annots").and_then(|v| doc.resolve_val(v))
         {
             let mut kept = Vec::with_capacity(annots.len());
             let mut annots_changed = false;
@@ -626,7 +634,11 @@ pub fn optimize_pdf_advanced_bytes(
 ) -> Result<CompressionResult> {
     let original_bytes = pdf_bytes.len();
     let pruned = prune_pdf_for_optimize(pdf_bytes, opts)?;
-    let dpis = [opts.color_image_dpi, opts.gray_image_dpi, opts.mono_image_dpi];
+    let dpis = [
+        opts.color_image_dpi,
+        opts.gray_image_dpi,
+        opts.mono_image_dpi,
+    ];
     let min_dpi = dpis.into_iter().filter(|&d| d > 0).min().unwrap_or(0);
     let max_image_dim = if min_dpi == 0 {
         0

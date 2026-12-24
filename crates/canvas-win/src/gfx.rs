@@ -6,7 +6,8 @@ use std::cell::OnceCell;
 use std::mem::ManuallyDrop;
 
 use ecclesia_canvas::page::host::{
-    InkEffect, TextAlign, TriangleDirection, WASH_OPACITY, Wash, WetInkSpan,
+    InkEffect, LaserCursorStyle, LaserMode, LaserStrokeStyle, TextAlign, TriangleDirection,
+    WASH_OPACITY, Wash, WetInkSpan,
 };
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -19,13 +20,15 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_8BPC_UNORM,
     D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DEFAULT_FLATTENING_TOLERANCE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRIMITIVE_BLEND_MIN,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_QUADRATIC_BEZIER_SEGMENT,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
+    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, ID2D1StrokeStyle1,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -338,6 +341,170 @@ pub(crate) fn rounded_triangle(
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         brush.SetColor(&c);
+        brush.SetOpacity(1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    Ok(())
+}
+
+/// Solid RGB color and opacity (`0.0..=1.0`) for antialiased vector overlay primitives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SolidPaint {
+    pub(crate) rgb: u32,
+    pub(crate) alpha: f32,
+}
+
+/// Fills an antialiased circle centered at `center` (`(cx, cy)` in canvas device pixels) with
+/// `radius` pixels using `paint`, reusing `brush` with zero per-frame allocations.
+pub(crate) fn fill_circle(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    center: (f32, f32),
+    radius: f32,
+    paint: SolidPaint,
+) {
+    let alpha = paint.alpha.clamp(0.0, 1.0);
+    let (cx, cy) = center;
+    if !(cx.is_finite() && cy.is_finite() && radius.is_finite() && radius > 0.0 && alpha > 0.0) {
+        return;
+    }
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(paint.rgb)
+    };
+    let ellipse = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; `brush` belongs to `dc` and `ellipse` lives for the call.
+    unsafe {
+        brush.SetColor(&rgba);
+        brush.SetOpacity(1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.FillEllipse(&ellipse, brush);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+}
+
+/// Strokes an antialiased circle centered at `center` (`(cx, cy)` in canvas device pixels) with
+/// `radius` and stroke `width` pixels using `paint`, reusing `brush` with zero per-frame allocations.
+pub(crate) fn stroke_circle(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    center: (f32, f32),
+    radius: f32,
+    width: f32,
+    paint: SolidPaint,
+) {
+    let alpha = paint.alpha.clamp(0.0, 1.0);
+    let (cx, cy) = center;
+    if !(cx.is_finite()
+        && cy.is_finite()
+        && radius.is_finite()
+        && radius > 0.0
+        && width.is_finite()
+        && width > 0.0
+        && alpha > 0.0)
+    {
+        return;
+    }
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(paint.rgb)
+    };
+    let ellipse = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; `brush` belongs to `dc` and `ellipse` lives for the call.
+    unsafe {
+        brush.SetColor(&rgba);
+        brush.SetOpacity(1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.DrawEllipse(&ellipse, brush, width, None::<&ID2D1StrokeStyle>);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+}
+
+/// Strokes an antialiased line segment between `line[0]` and `line[1]` (in canvas device pixels)
+/// with stroke `width` pixels and round caps using `paint`, reusing `brush` with zero allocations.
+pub(crate) fn stroke_segment(
+    dc: &ID2D1DeviceContext,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    line: [(f32, f32); 2],
+    width: f32,
+    paint: SolidPaint,
+) {
+    let alpha = paint.alpha.clamp(0.0, 1.0);
+    let [(x0, y0), (x1, y1)] = line;
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && x1.is_finite()
+        && y1.is_finite()
+        && width.is_finite()
+        && width > 0.0
+        && alpha > 0.0)
+    {
+        return;
+    }
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(paint.rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; `brush` and `round` belong to `dc`.
+    unsafe {
+        brush.SetColor(&rgba);
+        brush.SetOpacity(1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc.DrawLine(
+            Vector2 { X: x0, Y: y0 },
+            Vector2 { X: x1, Y: y1 },
+            brush,
+            width,
+            round,
+        );
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+}
+
+/// Fills an antialiased closed polygon through `points` (in canvas device pixels) using `paint`,
+/// reusing `brush`.
+pub(crate) fn fill_polygon(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    brush: &ID2D1SolidColorBrush,
+    points: &[(f32, f32)],
+    paint: SolidPaint,
+) -> Result<()> {
+    let alpha = paint.alpha.clamp(0.0, 1.0);
+    if points.len() < 3 || alpha <= 0.0 {
+        return Ok(());
+    }
+    if !points.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+        return Ok(());
+    }
+    let at = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(paint.rgb)
+    };
+    // SAFETY: called inside NSH's active Direct2D draw pass; geometry, sink, and brush live for the calls.
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+        sink.BeginFigure(at(points[0]), D2D1_FIGURE_BEGIN_FILLED);
+        for &pt in &points[1..] {
+            sink.AddLine(at(pt));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        brush.SetColor(&rgba);
         brush.SetOpacity(1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
@@ -1253,6 +1420,409 @@ pub(crate) fn pop_clip(dc: &ID2D1DeviceContext) {
     }
 }
 
+/// Builds a smooth unified Direct2D path geometry through `points` (`points.len() >= 2`), using
+/// midpoint quadratic Bezier curves when three or more samples are present.
+fn build_laser_centerline_path(
+    factory: &ID2D1Factory1,
+    points: &[(f32, f32)],
+) -> Result<ID2D1PathGeometry> {
+    let at = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    // SAFETY: creating and populating a Direct2D path geometry on the live factory.
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.BeginFigure(at(points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+        if points.len() == 2 {
+            sink.AddLine(at(points[1]));
+        } else {
+            let first_mid = (
+                (points[0].0 + points[1].0) * 0.5,
+                (points[0].1 + points[1].1) * 0.5,
+            );
+            sink.AddLine(at(first_mid));
+            for i in 1..points.len() - 1 {
+                let ctrl = points[i];
+                let next = points[i + 1];
+                let mid = ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5);
+                let seg = D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: at(ctrl),
+                    point2: at(mid),
+                };
+                sink.AddQuadraticBezier(&seg);
+            }
+            sink.AddLine(at(points[points.len() - 1]));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        Ok(geometry.into())
+    }
+}
+
+/// Draws a unified optical laser stroke in `Solid`, `Hollow`, or `Dot` mode.
+///
+/// - `Solid`: renders a single smooth `ID2D1PathGeometry` with round caps/joins so joins and
+///   self-intersections never double-blend at translucent opacity.
+/// - `Hollow`: widens outer and inner paths and subtracts the inner cutout via
+///   `CombineWithGeometry(D2D1_COMBINE_MODE_EXCLUDE)` so text and equations stay readable inside
+///   the beam and across self-intersections.
+/// - `Dot`: fills a crisp circle at the latest point only.
+pub(crate) fn draw_laser_stroke(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    round: &ID2D1StrokeStyle1,
+    brush: &ID2D1SolidColorBrush,
+    points: &[(f32, f32)],
+    style: LaserStrokeStyle,
+) -> Result<()> {
+    let alpha = style.alpha.clamp(0.0, 1.0);
+    let diameter = style.diameter_px;
+    if points.is_empty() || alpha <= 0.0 || !diameter.is_finite() || diameter <= 0.0 {
+        return Ok(());
+    }
+    let mut clean: Vec<(f32, f32)> = Vec::with_capacity(points.len());
+    for &(x, y) in points {
+        if !(x.is_finite() && y.is_finite()) {
+            continue;
+        }
+        if clean
+            .last()
+            .is_some_and(|&(lx, ly)| (x - lx).hypot(y - ly) < 0.1)
+        {
+            continue;
+        }
+        clean.push((x, y));
+    }
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let rgba = D2D1_COLOR_F {
+        a: alpha,
+        ..color(style.rgb)
+    };
+    let at = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    let draw_result: Result<()> = (|| {
+        // SAFETY: called inside NSH's active Direct2D draw pass with live COM objects.
+        unsafe {
+            brush.SetColor(&rgba);
+            brush.SetOpacity(1.0);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+            if style.mode == LaserMode::Dot || clean.len() == 1 {
+                let pt = match style.mode {
+                    LaserMode::Dot => clean[clean.len() - 1],
+                    LaserMode::Solid | LaserMode::Hollow => clean[0],
+                };
+                let radius = (diameter * 0.5).max(0.5);
+                if style.mode == LaserMode::Hollow {
+                    let rim = style.hollow_rim_px.clamp(0.5, radius * 2.0);
+                    if diameter > rim * 2.0 + 0.25 {
+                        let center_r = (radius - rim * 0.5).max(0.25);
+                        let ellipse = D2D1_ELLIPSE {
+                            point: at(pt),
+                            radiusX: center_r,
+                            radiusY: center_r,
+                        };
+                        dc.DrawEllipse(&ellipse, brush, rim, None::<&ID2D1StrokeStyle>);
+                    } else {
+                        let ellipse = D2D1_ELLIPSE {
+                            point: at(pt),
+                            radiusX: radius,
+                            radiusY: radius,
+                        };
+                        dc.FillEllipse(&ellipse, brush);
+                    }
+                } else {
+                    let ellipse = D2D1_ELLIPSE {
+                        point: at(pt),
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    dc.FillEllipse(&ellipse, brush);
+                }
+                return Ok(());
+            }
+
+            let centerline = build_laser_centerline_path(factory, &clean)?;
+            match style.mode {
+                LaserMode::Solid => {
+                    dc.DrawGeometry(&centerline, brush, diameter.max(0.5), round);
+                }
+                LaserMode::Hollow => {
+                    let rim = style.hollow_rim_px.max(0.5);
+                    let inner_width = diameter - rim * 2.0;
+                    if inner_width <= 0.25 {
+                        dc.DrawGeometry(&centerline, brush, diameter.max(0.5), round);
+                    } else {
+                        let outer_geom = factory.CreatePathGeometry()?;
+                        {
+                            let outer_sink = outer_geom.Open()?;
+                            centerline.Widen(
+                                diameter.max(0.5),
+                                round,
+                                None,
+                                D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                                &outer_sink,
+                            )?;
+                            outer_sink.Close()?;
+                        }
+                        let inner_geom = factory.CreatePathGeometry()?;
+                        {
+                            let inner_sink = inner_geom.Open()?;
+                            centerline.Widen(
+                                inner_width,
+                                round,
+                                None,
+                                D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                                &inner_sink,
+                            )?;
+                            inner_sink.Close()?;
+                        }
+                        let hollow_geom = factory.CreatePathGeometry()?;
+                        {
+                            let hollow_sink = hollow_geom.Open()?;
+                            outer_geom.CombineWithGeometry(
+                                &inner_geom,
+                                D2D1_COMBINE_MODE_EXCLUDE,
+                                None,
+                                D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                                &hollow_sink,
+                            )?;
+                            hollow_sink.Close()?;
+                        }
+                        dc.FillGeometry(&hollow_geom, brush, None::<&ID2D1Brush>);
+                    }
+                }
+                LaserMode::Dot => {}
+            }
+            Ok(())
+        }
+    })();
+    // SAFETY: restoring default aliased mode on the live Direct2D draw pass.
+    unsafe {
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    draw_result
+}
+
+/// Creates a radial gradient brush centered at `center` with `radius` and premultiplied `stops`.
+fn create_radial_brush(
+    dc: &ID2D1DeviceContext,
+    center: (f32, f32),
+    radius: f32,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Result<ID2D1RadialGradientBrush> {
+    let radial_props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+        center: Vector2 {
+            X: center.0,
+            Y: center.1,
+        },
+        gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let brush_props = D2D1_BRUSH_PROPERTIES {
+        opacity: 1.0,
+        transform: Matrix3x2::identity(),
+    };
+    // SAFETY: creating a gradient stop collection and radial gradient brush on live `dc`.
+    unsafe {
+        let collection = dc.CreateGradientStopCollection(
+            stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        )?;
+        dc.CreateRadialGradientBrush(&radial_props, Some(&brush_props), &collection)
+    }
+}
+
+/// Renders the live optical radial-glow laser cursor at `style.center`.
+///
+/// - `Solid` / `Dot`: white-hot center transitioning into a saturated colored core and a soft
+///   quadratic outer halo glow.
+/// - `Hollow`: transparent center leaving underlying text sharp, encircled by a crisp glowing ring
+///   with subtle specular inner rim and soft quadratic outer halo glow.
+pub(crate) fn draw_laser_cursor(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    style: LaserCursorStyle,
+) -> Result<()> {
+    let (cx, cy) = style.center;
+    if !(cx.is_finite()
+        && cy.is_finite()
+        && style.core_radius_px.is_finite()
+        && style.core_radius_px > 0.0
+        && style.glow_radius_px.is_finite()
+        && style.glow_radius_px > 0.0)
+    {
+        return Ok(());
+    }
+    let core_r = style.core_radius_px;
+    let glow_r = style.glow_radius_px.max(core_r * 1.5);
+    let c = color(style.rgb);
+    let tinted = |alpha: f32| D2D1_COLOR_F { a: alpha, ..c };
+    let core_pos = (core_r / glow_r).clamp(0.05, 0.90);
+    let span = 1.0 - core_pos;
+
+    let draw_result: Result<()> = (|| match style.mode {
+        LaserMode::Solid | LaserMode::Dot => {
+            let halo_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: tinted(0.45),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos,
+                    color: tinted(0.45),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.25,
+                    color: tinted(0.253),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.50,
+                    color: tinted(0.1125),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.75,
+                    color: tinted(0.028),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: tinted(0.0),
+                },
+            ];
+            let core_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.28,
+                    color: D2D1_COLOR_F {
+                        r: 0.6 + 0.4 * c.r,
+                        g: 0.6 + 0.4 * c.g,
+                        b: 0.6 + 0.4 * c.b,
+                        a: 1.0,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.50,
+                    color: tinted(1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.90,
+                    color: tinted(0.98),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: tinted(0.80),
+                },
+            ];
+            let halo_brush = create_radial_brush(dc, (cx, cy), glow_r, &halo_stops)?;
+            let core_brush = create_radial_brush(dc, (cx, cy), core_r, &core_stops)?;
+            let glow_ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: glow_r,
+                radiusY: glow_r,
+            };
+            let core_ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: core_r,
+                radiusY: core_r,
+            };
+            // SAFETY: called inside NSH's active Direct2D draw pass with live radial brushes.
+            unsafe {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.FillEllipse(&glow_ellipse, &halo_brush);
+                dc.FillEllipse(&core_ellipse, &core_brush);
+            }
+            Ok(())
+        }
+        LaserMode::Hollow => {
+            let inner_cut = (core_r * 0.55 / glow_r).clamp(0.02, (core_pos - 0.02).max(0.02));
+            let halo_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: tinted(0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: inner_cut,
+                    color: tinted(0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos,
+                    color: tinted(0.42),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.25,
+                    color: tinted(0.236),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.50,
+                    color: tinted(0.105),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: core_pos + span * 0.75,
+                    color: tinted(0.026),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: tinted(0.0),
+                },
+            ];
+            let halo_brush = create_radial_brush(dc, (cx, cy), glow_r, &halo_stops)?;
+            let glow_ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: glow_r,
+                radiusY: glow_r,
+            };
+            let ring_w = (core_r * 0.45).max(1.25);
+            let ring_r = (core_r - ring_w * 0.5).max(0.75);
+            let ring_ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: ring_r,
+                radiusY: ring_r,
+            };
+            let ring_color = tinted(0.96);
+            let spec_color = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.65,
+            };
+            // SAFETY: called inside NSH's active Direct2D draw pass with live brushes.
+            unsafe {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                dc.FillEllipse(&glow_ellipse, &halo_brush);
+                brush.SetColor(&ring_color);
+                brush.SetOpacity(1.0);
+                dc.DrawEllipse(&ring_ellipse, brush, ring_w, None::<&ID2D1StrokeStyle>);
+                brush.SetColor(&spec_color);
+                dc.DrawEllipse(
+                    &ring_ellipse,
+                    brush,
+                    (ring_w * 0.26).clamp(0.6, 1.4),
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+            Ok(())
+        }
+    })();
+    // SAFETY: restoring default aliased mode on the live Direct2D draw pass.
+    unsafe {
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    draw_result
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1764,5 +2334,319 @@ mod tests {
             drawn_pixels > 40,
             "expected DirectWrite text pixels, got {drawn_pixels}"
         );
+    }
+
+    #[test]
+    fn pen_pointer_primitives_render_visible_pixels() {
+        let dc = create_test_dc();
+        let (factory, round) = factory_and_round(&dc).expect("factory_and_round");
+        let (w, h) = (64u32, 64u32);
+        let size = D2D_SIZE_U {
+            width: w,
+            height: h,
+        };
+        let target_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let read_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        // SAFETY: creating offscreen target and staging bitmaps on the test device context.
+        let (target, read, brush) = unsafe {
+            let t = dc
+                .CreateBitmap(size, None, 0, &target_props)
+                .expect("target bitmap");
+            let r = dc
+                .CreateBitmap(size, None, 0, &read_props)
+                .expect("read bitmap");
+            let b = dc
+                .CreateSolidColorBrush(&color(0), None)
+                .expect("test brush");
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTarget(&t);
+            (t, r, b)
+        };
+        let paint = SolidPaint {
+            rgb: 0x1d_4ed8,
+            alpha: 0.95,
+        };
+        // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
+        unsafe {
+            dc.BeginDraw();
+            let clear = color(0xff_ffff);
+            dc.Clear(Some(&clear));
+            fill_circle(&dc, &brush, (f32::NAN, 10.0), 4.0, paint);
+            fill_circle(&dc, &brush, (16.0, 16.0), 5.0, paint);
+            stroke_circle(&dc, &brush, (44.0, 16.0), 8.0, 2.0, paint);
+            stroke_segment(
+                &dc,
+                &round,
+                &brush,
+                [(10.0, 44.0), (28.0, 44.0)],
+                2.0,
+                paint,
+            );
+            fill_polygon(
+                &dc,
+                &factory,
+                &brush,
+                &[(38.0, 52.0), (48.0, 36.0), (56.0, 48.0)],
+                paint,
+            )
+            .expect("fill_polygon");
+            dc.EndDraw(None, None).expect("EndDraw");
+        }
+        let copy_rect = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        // SAFETY: copying offscreen target to CPU-readable staging bitmap and counting pixels.
+        let drawn_pixels = unsafe {
+            read.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &target,
+                Some(&copy_rect),
+            )
+            .expect("CopyFromBitmap");
+            let mapped = read.Map(D2D1_MAP_OPTIONS_READ).expect("Map");
+            let pitch = mapped.pitch as usize;
+            let bytes = std::slice::from_raw_parts(mapped.bits, pitch * h as usize);
+            let mut drawn = 0usize;
+            for y in 0..h as usize {
+                let row = &bytes[y * pitch..y * pitch + w as usize * 4];
+                for px in row.as_chunks::<4>().0 {
+                    if px[0] != 0xff || px[1] != 0xff || px[2] != 0xff {
+                        drawn += 1;
+                    }
+                }
+            }
+            read.Unmap().expect("Unmap");
+            drawn
+        };
+        assert!(
+            drawn_pixels > 120,
+            "expected pen pointer primitives to draw >120 pixels, got {drawn_pixels}"
+        );
+    }
+
+    #[test]
+    fn laser_stroke_hollow_cutout_and_optical_cursor_render_cleanly() {
+        let dc = create_test_dc();
+        let (factory, round) = factory_and_round(&dc).expect("factory_and_round");
+        let (w, h) = (96u32, 96u32);
+        let size = D2D_SIZE_U {
+            width: w,
+            height: h,
+        };
+        let target_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let read_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        // SAFETY: creating offscreen target and staging bitmaps on the test device context.
+        let (target, read, brush) = unsafe {
+            let t = dc
+                .CreateBitmap(size, None, 0, &target_props)
+                .expect("target bitmap");
+            let r = dc
+                .CreateBitmap(size, None, 0, &read_props)
+                .expect("read bitmap");
+            let b = dc
+                .CreateSolidColorBrush(&color(0), None)
+                .expect("test brush");
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTarget(&t);
+            (t, r, b)
+        };
+        let copy_rect = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+
+        // 1. Hollow polyline across center (y = 48): outer rim pixels draw red while exact center
+        // pixel along the beam axis stays white paper!
+        let hollow_style = LaserStrokeStyle {
+            mode: LaserMode::Hollow,
+            rgb: 0xf4_4336,
+            alpha: 230.0 / 255.0,
+            diameter_px: 16.0,
+            hollow_rim_px: 3.0,
+        };
+        // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
+        unsafe {
+            dc.BeginDraw();
+            let clear = color(0xff_ffff);
+            dc.Clear(Some(&clear));
+            draw_laser_stroke(
+                &dc,
+                &factory,
+                &round,
+                &brush,
+                &[(16.0, 48.0), (48.0, 48.0), (80.0, 48.0)],
+                hollow_style,
+            )
+            .expect("hollow draw_laser_stroke");
+            dc.EndDraw(None, None).expect("EndDraw");
+        }
+        // SAFETY: reading rendered BGRA pixels from CPU-readable staging bitmap.
+        let (center_px, rim_px) = unsafe {
+            read.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &target,
+                Some(&copy_rect),
+            )
+            .expect("CopyFromBitmap");
+            let mapped = read.Map(D2D1_MAP_OPTIONS_READ).expect("Map");
+            let pitch = mapped.pitch as usize;
+            let bytes = std::slice::from_raw_parts(mapped.bits, pitch * h as usize);
+            let sample = |x: usize, y: usize| -> (u8, u8, u8) {
+                let off = y * pitch + x * 4;
+                (bytes[off + 2], bytes[off + 1], bytes[off])
+            };
+            let center_px = sample(48, 48);
+            let rim_px = sample(48, 41);
+            read.Unmap().expect("Unmap");
+            (center_px, rim_px)
+        };
+        assert_eq!(
+            center_px,
+            (255, 255, 255),
+            "hollow beam interior must stay transparent white paper"
+        );
+        assert!(
+            rim_px.0 > 200 && rim_px.1 < 120,
+            "hollow beam rim must render red tint, got {rim_px:?}"
+        );
+
+        // 2. Hollow optical cursor keeps exact center transparent while rendering a glowing ring;
+        // Solid cursor renders a luminous white-hot center + colored halo.
+        let hollow_cursor = LaserCursorStyle {
+            center: (48.0, 48.0),
+            mode: LaserMode::Hollow,
+            rgb: 0x21_96f3,
+            core_radius_px: 10.0,
+            glow_radius_px: 30.0,
+        };
+        // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
+        unsafe {
+            dc.BeginDraw();
+            let clear = color(0xff_ffff);
+            dc.Clear(Some(&clear));
+            draw_laser_cursor(&dc, &brush, hollow_cursor).expect("hollow draw_laser_cursor");
+            dc.EndDraw(None, None).expect("EndDraw");
+        }
+        // SAFETY: reading rendered BGRA pixels from CPU-readable staging bitmap.
+        let (cursor_center, cursor_ring) = unsafe {
+            read.CopyFromBitmap(
+                Some(&D2D_POINT_2U { x: 0, y: 0 }),
+                &target,
+                Some(&copy_rect),
+            )
+            .expect("CopyFromBitmap");
+            let mapped = read.Map(D2D1_MAP_OPTIONS_READ).expect("Map");
+            let pitch = mapped.pitch as usize;
+            let bytes = std::slice::from_raw_parts(mapped.bits, pitch * h as usize);
+            let sample = |x: usize, y: usize| -> (u8, u8, u8) {
+                let off = y * pitch + x * 4;
+                (bytes[off + 2], bytes[off + 1], bytes[off])
+            };
+            let center = sample(48, 48);
+            let ring = sample(48, 39);
+            read.Unmap().expect("Unmap");
+            (center, ring)
+        };
+        assert_eq!(
+            cursor_center,
+            (255, 255, 255),
+            "hollow optical cursor center must stay transparent"
+        );
+        assert!(
+            cursor_ring.2 > 180 && cursor_ring.2 > cursor_ring.0 + 40,
+            "hollow optical cursor ring must render blue glow, got {cursor_ring:?}"
+        );
+
+        // 3. Solid optical cursor + Solid & Dot strokes succeed cleanly.
+        // SAFETY: Direct2D draw pass onto our offscreen `target` bitmap.
+        unsafe {
+            dc.BeginDraw();
+            let clear = color(0xff_ffff);
+            dc.Clear(Some(&clear));
+            draw_laser_stroke(
+                &dc,
+                &factory,
+                &round,
+                &brush,
+                &[(12.0, 20.0), (40.0, 30.0), (70.0, 24.0)],
+                LaserStrokeStyle {
+                    mode: LaserMode::Solid,
+                    rgb: 0x4c_af50,
+                    alpha: 230.0 / 255.0,
+                    diameter_px: 10.0,
+                    hollow_rim_px: 2.2,
+                },
+            )
+            .expect("solid draw_laser_stroke");
+            draw_laser_stroke(
+                &dc,
+                &factory,
+                &round,
+                &brush,
+                &[(24.0, 72.0)],
+                LaserStrokeStyle {
+                    mode: LaserMode::Dot,
+                    rgb: 0xff_c107,
+                    alpha: 230.0 / 255.0,
+                    diameter_px: 12.0,
+                    hollow_rim_px: 2.6,
+                },
+            )
+            .expect("dot draw_laser_stroke");
+            draw_laser_cursor(
+                &dc,
+                &brush,
+                LaserCursorStyle {
+                    center: (68.0, 68.0),
+                    mode: LaserMode::Solid,
+                    rgb: 0xf4_4336,
+                    core_radius_px: 6.0,
+                    glow_radius_px: 18.0,
+                },
+            )
+            .expect("solid draw_laser_cursor");
+            dc.EndDraw(None, None).expect("EndDraw");
+        }
     }
 }

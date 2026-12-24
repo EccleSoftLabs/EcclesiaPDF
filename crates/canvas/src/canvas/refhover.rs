@@ -1566,7 +1566,12 @@ impl<H: Host> PageCanvas<H> {
         }
 
         // 4. Crisp 0.7 pt vivid red (#FF3030) rounded bounding box on top.
-        host.stroke_rounded_rect(&f, border_geom.outer_radius, border_geom.border_px, POPOVER_BORDER)?;
+        host.stroke_rounded_rect(
+            &f,
+            border_geom.outer_radius,
+            border_geom.border_px,
+            POPOVER_BORDER,
+        )?;
         Ok(())
     }
 

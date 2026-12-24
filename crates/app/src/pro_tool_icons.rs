@@ -542,7 +542,9 @@ impl ProToolId {
     pub(crate) const fn search_keywords(self) -> &'static str {
         match self {
             Self::CreatePdf => "create new blank markdown html clipboard images pdf",
-            Self::ExportPdf => "export convert docx word xlsx excel pptx powerpoint rtf html txt markdown png jpeg tiff",
+            Self::ExportPdf => {
+                "export convert docx word xlsx excel pptx powerpoint rtf html txt markdown png jpeg tiff"
+            }
             Self::CombineFiles => "combine merge join stitch append ranges bookmarks multi",
             Self::PdfPortfolio => "portfolio package collection bundle embedded files",
             Self::EditPdf => "edit text images replace rotate flip crop block content",
@@ -554,11 +556,15 @@ impl ProToolId {
             Self::BatesNumbering => "bates numbering legal discovery prefix suffix batch serial",
             Self::Attachments => "attach attachment embedded file paperclip extract",
             Self::ArticleThreads => "article threads beads reading flow columns magazine",
-            Self::OrganizePages => "organize pages reorder split mb replace rotate delete extract thumbnails",
+            Self::OrganizePages => {
+                "organize pages reorder split mb replace rotate delete extract thumbnails"
+            }
             Self::EnhanceScans => "scan enhance deskew despeckle shadow cleanup contrast",
             Self::RecognizeText => "ocr recognize text searchable editable suspect batch",
             Self::FillSign => "fill sign checkmark cross circle initials signature stamp",
-            Self::PrepareForm => "prepare form acroform fields auto detect checkbox radio dropdown tab order",
+            Self::PrepareForm => {
+                "prepare form acroform fields auto detect checkbox radio dropdown tab order"
+            }
             Self::FormData => "form data fdf xfdf csv json import export merge spreadsheet",
             Self::Certificates => "certificate digital signature pkcs12 pades id trust verify",
             Self::RequestEsign => "esign request envelope exsign multi signer audit offline",
@@ -569,12 +575,18 @@ impl ProToolId {
             Self::CommentMarkup => "comment markup annotate highlight sticky note review",
             Self::CompareFiles => "compare diff side by side visual text changes report",
             Self::MeasureTool => "measure distance perimeter area angle ruler scale ortho snap",
-            Self::PrintProduction => "print production cmyk tac output preview preflight fixup marks hairline",
-            Self::Accessibility => "accessibility wcag pdf/ua pdfua autotag alt text reading order lang title",
+            Self::PrintProduction => {
+                "print production cmyk tac output preview preflight fixup marks hairline"
+            }
+            Self::Accessibility => {
+                "accessibility wcag pdf/ua pdfua autotag alt text reading order lang title"
+            }
             Self::CreateCustomTool => "custom tool set bundle group preset toolbar customize",
             Self::ActionWizard => "action wizard batch automate pipeline workflow macro sequence",
             Self::IndexCatalog => "index catalog full text search folder multi pdf inverted",
-            Self::JavaScriptTools => "javascript js script openaction trigger document actions validate strip",
+            Self::JavaScriptTools => {
+                "javascript js script openaction trigger document actions validate strip"
+            }
         }
     }
 

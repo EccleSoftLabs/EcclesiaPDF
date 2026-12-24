@@ -1162,12 +1162,10 @@ fn scale_rgb_image(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
         // Area box-averaging for downscaling.
         for dy in 0..dst_h {
             let sy0 = ((f64::from(dy) * scale_y).floor() as u32).min(src_h - 1);
-            let sy1 = ((f64::from(dy + 1) * scale_y).ceil() as u32)
-                .clamp(sy0 + 1, src_h);
+            let sy1 = ((f64::from(dy + 1) * scale_y).ceil() as u32).clamp(sy0 + 1, src_h);
             for dx in 0..dst_w {
                 let sx0 = ((f64::from(dx) * scale_x).floor() as u32).min(src_w - 1);
-                let sx1 = ((f64::from(dx + 1) * scale_x).ceil() as u32)
-                    .clamp(sx0 + 1, src_w);
+                let sx1 = ((f64::from(dx + 1) * scale_x).ceil() as u32).clamp(sx0 + 1, src_w);
 
                 let mut r_sum = 0u64;
                 let mut g_sum = 0u64;
@@ -1327,7 +1325,8 @@ fn composite_mrc_layers_to_rgb(layers: &DecodedMrcLayers, dst_w: u32, dst_h: u32
                         for x in 0..mw {
                             if mask.get(x, y) {
                                 let fx = ((u64::from(x) * u64::from(fg_w)) / u64::from(w))
-                                    .min(u64::from(fg_w - 1)) as usize;
+                                    .min(u64::from(fg_w - 1))
+                                    as usize;
                                 let src_idx = (fg_row_off + fx) * 3;
                                 let dst_idx = (row_off + (x as usize)) * 3;
                                 rgb[dst_idx..dst_idx + 3]
@@ -1674,9 +1673,10 @@ fn extract_metadata(doc: &DjVuDocument, input: &Path) -> MrcDocMetadata {
 
 fn build_ocr_engine(options: &DjvuConvertOptions) -> Box<dyn OcrEngine> {
     match &options.ocr_backend {
-        DjvuOcrBackend::Auto => {
-            Box::new(AutoOcrEngine::with_discovered(options.ocr_tesseract_path.as_deref(), None))
-        }
+        DjvuOcrBackend::Auto => Box::new(AutoOcrEngine::with_discovered(
+            options.ocr_tesseract_path.as_deref(),
+            None,
+        )),
         DjvuOcrBackend::Tesseract => {
             if let Some(custom) = options.ocr_tesseract_path.as_deref() {
                 if let Some((exe, tessdata)) = resolve_tesseract_in_path(custom) {
@@ -1802,13 +1802,8 @@ fn run_page_ocr(
         );
 
         let (x_pt, y_pt, width_pt, height_pt) = if angle_deg.abs() > 1e-6 {
-            let (bl_x, bl_y) = inverse_rotate_point(
-                word.left_px,
-                word.bottom_px,
-                coord_w,
-                coord_h,
-                applied_skew,
-            );
+            let (bl_x, bl_y) =
+                inverse_rotate_point(word.left_px, word.bottom_px, coord_w, coord_h, applied_skew);
             let w_pt = ((word.right_px - word.left_px).abs() * sx).max(1.0);
             let h_pt = ((word.bottom_px - word.top_px).abs() * sy).max(1.0);
             (
@@ -1995,28 +1990,33 @@ fn build_mrc_page_content(
         None
     };
 
-    let scale_color_layer = |w: u32, h: u32, rgb: &[u8], cap_dpi: Option<u32>| -> (u32, u32, Vec<u8>) {
-        let Some(max_dpi) = cap_dpi else {
-            return (w, h, rgb.to_vec());
+    let scale_color_layer =
+        |w: u32, h: u32, rgb: &[u8], cap_dpi: Option<u32>| -> (u32, u32, Vec<u8>) {
+            let Some(max_dpi) = cap_dpi else {
+                return (w, h, rgb.to_vec());
+            };
+            let eff_dpi = f64::from(native_dpi) * f64::from(w) / f64::from(disp_w);
+            if eff_dpi > f64::from(max_dpi) + 0.5 {
+                let dst_w = ((f64::from(disp_w) * f64::from(max_dpi)) / f64::from(native_dpi))
+                    .round()
+                    .clamp(1.0, f64::from(w)) as u32;
+                let dst_h = ((f64::from(disp_h) * f64::from(max_dpi)) / f64::from(native_dpi))
+                    .round()
+                    .clamp(1.0, f64::from(h)) as u32;
+                (dst_w, dst_h, scale_rgb_image(rgb, w, h, dst_w, dst_h))
+            } else {
+                (w, h, rgb.to_vec())
+            }
         };
-        let eff_dpi = f64::from(native_dpi) * f64::from(w) / f64::from(disp_w);
-        if eff_dpi > f64::from(max_dpi) + 0.5 {
-            let dst_w = ((f64::from(disp_w) * f64::from(max_dpi)) / f64::from(native_dpi))
-                .round()
-                .clamp(1.0, f64::from(w)) as u32;
-            let dst_h = ((f64::from(disp_h) * f64::from(max_dpi)) / f64::from(native_dpi))
-                .round()
-                .clamp(1.0, f64::from(h)) as u32;
-            (dst_w, dst_h, scale_rgb_image(rgb, w, h, dst_w, dst_h))
-        } else {
-            (w, h, rgb.to_vec())
-        }
-    };
 
     match (converted_mask, &layers.bg_rgb, &layers.fg) {
-        (Some(mask), None, DecodedForeground::UniformRgb(ink_rgb)) => {
-            Ok((MrcPageContent::Bilevel { mask, ink_rgb: *ink_rgb }, true))
-        }
+        (Some(mask), None, DecodedForeground::UniformRgb(ink_rgb)) => Ok((
+            MrcPageContent::Bilevel {
+                mask,
+                ink_rgb: *ink_rgb,
+            },
+            true,
+        )),
         (Some(mask), bg_opt, fg_layer) => {
             let (bg_width, bg_height, bg_rgb) = match bg_opt {
                 Some((bw, bh, rgb)) => scale_color_layer(*bw, *bh, rgb, target_bg_dpi),
@@ -2119,8 +2119,12 @@ fn process_single_page(
             DjvuConvertError::Decode("missing decoded page layers for ocr".to_owned())
         })?;
         let ocr_dpi = native_dpi.min(MAX_OCR_DPI);
-        let (ocr_w, ocr_h, _) =
-            compute_target_dimensions(layers.width, layers.height, native_dpi, DpiTarget::Fixed(ocr_dpi));
+        let (ocr_w, ocr_h, _) = compute_target_dimensions(
+            layers.width,
+            layers.height,
+            native_dpi,
+            DpiTarget::Fixed(ocr_dpi),
+        );
         let ocr_rgb = composite_mrc_layers_to_rgb(layers, ocr_w, ocr_h);
         let (words, overlays, full_text) = run_page_ocr(
             engine,
@@ -2137,7 +2141,12 @@ fn process_single_page(
         )?;
         (words, overlays, full_text, true)
     } else if options.preserve_text {
-        (embedded_pdf_words, embedded_overlay_words, embedded_plain, false)
+        (
+            embedded_pdf_words,
+            embedded_overlay_words,
+            embedded_plain,
+            false,
+        )
     } else {
         (Vec::new(), Vec::new(), String::new(), false)
     };
@@ -2167,7 +2176,8 @@ fn process_single_page(
             let layers = decoded_layers.as_ref().ok_or_else(|| {
                 DjvuConvertError::Decode("missing decoded page layers for pdf".to_owned())
             })?;
-            let (content, is_mrc) = build_mrc_page_content(layers, native_dpi, options, ctx.preset)?;
+            let (content, is_mrc) =
+                build_mrc_page_content(layers, native_dpi, options, ctx.preset)?;
             let spec = MrcPageSpec {
                 width_pt: page_width_pt,
                 height_pt: page_height_pt,
@@ -2197,11 +2207,13 @@ fn process_single_page(
                 && layers.bg_rgb.is_none()
                 && matches!(layers.fg, DecodedForeground::UniformRgb([0, 0, 0]));
             let raster = if is_pure_bilevel {
-                let raw_mask = layers.mask.as_ref().ok_or_else(|| {
-                    DjvuConvertError::Decode("missing bilevel mask".to_owned())
-                })?;
-                let bm = BilevelBitmap::try_new(raw_mask.width, raw_mask.height, raw_mask.data.clone())
-                    .map_err(|err| DjvuConvertError::Decode(err.to_string()))?;
+                let raw_mask = layers
+                    .mask
+                    .as_ref()
+                    .ok_or_else(|| DjvuConvertError::Decode("missing bilevel mask".to_owned()))?;
+                let bm =
+                    BilevelBitmap::try_new(raw_mask.width, raw_mask.height, raw_mask.data.clone())
+                        .map_err(|err| DjvuConvertError::Decode(err.to_string()))?;
                 let scaled = scale_bilevel_bitmap(&bm, out_width, out_height)?;
                 PreparedRaster::Bilevel(scaled)
             } else {
@@ -2356,7 +2368,12 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn write_epub_nav_nodes(out: &mut String, nodes: &[MrcOutlineNode], page_prefix: &str, depth: usize) {
+fn write_epub_nav_nodes(
+    out: &mut String,
+    nodes: &[MrcOutlineNode],
+    page_prefix: &str,
+    depth: usize,
+) {
     let indent = "  ".repeat(depth);
     for node in nodes {
         let target_page = node.page_index.unwrap_or(0) + 1;
@@ -2542,12 +2559,15 @@ fn build_epub_bytes(
             for (idx, page) in pages.iter().enumerate() {
                 let page_num = idx + 1;
                 let (img_bytes, ext, mime) = page.encoded_image.as_ref().ok_or_else(|| {
-                    DjvuConvertError::Encode(format!("missing image payload for epub page {page_num}"))
+                    DjvuConvertError::Encode(format!(
+                        "missing image payload for epub page {page_num}"
+                    ))
                 })?;
                 let img_name = format!("page-{page_num:04}.{ext}");
                 let img_zip_path = format!("OEBPS/images/{img_name}");
-                zip.start_file(&img_zip_path, stored)
-                    .map_err(|err| DjvuConvertError::Encode(format!("epub image entry failed: {err}")))?;
+                zip.start_file(&img_zip_path, stored).map_err(|err| {
+                    DjvuConvertError::Encode(format!("epub image entry failed: {err}"))
+                })?;
                 zip.write_all(img_bytes)?;
 
                 let xhtml = build_fixed_epub_page_xhtml(
@@ -2560,8 +2580,9 @@ fn build_epub_bytes(
                 );
                 let xhtml_href = format!("pages/page-{page_num:04}.xhtml");
                 let xhtml_zip_path = format!("OEBPS/{xhtml_href}");
-                zip.start_file(&xhtml_zip_path, deflated)
-                    .map_err(|err| DjvuConvertError::Encode(format!("epub xhtml entry failed: {err}")))?;
+                zip.start_file(&xhtml_zip_path, deflated).map_err(|err| {
+                    DjvuConvertError::Encode(format!("epub xhtml entry failed: {err}"))
+                })?;
                 zip.write_all(xhtml.as_bytes())?;
 
                 let _ = writeln!(
@@ -2584,7 +2605,8 @@ figure.page-scan img { max-width: 100%; height: auto; }\n";
             zip.start_file("OEBPS/style.css", deflated)
                 .map_err(|err| DjvuConvertError::Encode(format!("epub css entry failed: {err}")))?;
             zip.write_all(STYLE_CSS.as_bytes())?;
-            manifest.push_str("    <item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n");
+            manifest
+                .push_str("    <item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n");
 
             for (idx, page) in pages.iter().enumerate() {
                 let page_num = idx + 1;
@@ -2704,9 +2726,7 @@ fn build_cbz_bytes(
         zip.write_all(img_bytes)?;
     }
 
-    let mut comic_info = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ComicInfo>\n",
-    );
+    let mut comic_info = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ComicInfo>\n");
     if let Some(title) = metadata.title.as_deref().filter(|s| !s.is_empty()) {
         let _ = writeln!(comic_info, "  <Title>{}</Title>", xml_escape(title));
     }
@@ -2986,9 +3006,9 @@ pub fn convert_djvu_file(
             check_cancelled(cancel)?;
 
             for slot in slots {
-                let maybe = slot
-                    .into_inner()
-                    .map_err(|_| DjvuConvertError::Encode("worker slot lock poisoned".to_owned()))?;
+                let maybe = slot.into_inner().map_err(|_| {
+                    DjvuConvertError::Encode("worker slot lock poisoned".to_owned())
+                })?;
                 let page_res = maybe.ok_or(DjvuConvertError::Cancelled)?;
                 processed_pages.push(page_res?);
             }
@@ -3038,7 +3058,8 @@ pub fn convert_djvu_file(
             bytes.len() as u64
         }
         DjvuOutputFormat::Epub => {
-            let bytes = build_epub_bytes(&processed_pages, &outlines, &metadata, options.epub_layout)?;
+            let bytes =
+                build_epub_bytes(&processed_pages, &outlines, &metadata, options.epub_layout)?;
             write_file_atomic(output, &bytes, cancel)?;
             bytes.len() as u64
         }
@@ -3195,13 +3216,15 @@ pub fn convert_djvu_batch(
     for (file_idx, input_path) in discovered.into_iter().enumerate() {
         check_cancelled(cancel)?;
 
-        let out_path = allocate_batch_output_path(out_dir, &input_path, options.format, &mut used_names);
+        let out_path =
+            allocate_batch_output_path(out_dir, &input_path, options.format, &mut used_names);
         let file_cb = progress.map(|cb| {
             let p = input_path.clone();
             move |prog: DjvuConvertProgress| cb(file_idx, total_files, &p, prog)
         });
-        let file_cb_ref: Option<&(dyn Fn(DjvuConvertProgress) + Send + Sync)> =
-            file_cb.as_ref().map(|f| f as &(dyn Fn(DjvuConvertProgress) + Send + Sync));
+        let file_cb_ref: Option<&(dyn Fn(DjvuConvertProgress) + Send + Sync)> = file_cb
+            .as_ref()
+            .map(|f| f as &(dyn Fn(DjvuConvertProgress) + Send + Sync));
 
         match convert_djvu_file(&input_path, &out_path, options, file_cb_ref, cancel) {
             Ok(report) => {
@@ -3380,7 +3403,13 @@ mod tests {
             }
         }
 
-        fn encode_context_bits(&mut self, ctx: &mut [u8], ctx_base: usize, val: u32, bit_count: u32) {
+        fn encode_context_bits(
+            &mut self,
+            ctx: &mut [u8],
+            ctx_base: usize,
+            val: u32,
+            bit_count: u32,
+        ) {
             let subtree_offset = ctx_base - 1;
             let mut n = 1usize;
             for shift in (0..bit_count).rev() {
@@ -3494,7 +3523,12 @@ mod tests {
                         for (lo, hi, bits, step) in levels {
                             if mtf_pos >= lo && mtf_pos <= hi {
                                 zp.encode_bit(true, &mut ctx[ctx_offset]);
-                                zp.encode_context_bits(&mut ctx, ctx_offset + 1, mtf_pos - lo, bits);
+                                zp.encode_context_bits(
+                                    &mut ctx,
+                                    ctx_offset + 1,
+                                    mtf_pos - lo,
+                                    bits,
+                                );
                                 encoded = true;
                                 break;
                             }
@@ -3777,10 +3811,7 @@ mod tests {
             ("DjVu", 68, 200, 44, 22),
             ("World", 120, 200, 52, 22),
         ]);
-        let txta2 = build_txta_chunk(&[
-            ("Second", 14, 190, 62, 22),
-            ("Page", 84, 190, 48, 22),
-        ]);
+        let txta2 = build_txta_chunk(&[("Second", 14, 190, 62, 22), ("Page", 84, 190, 48, 22)]);
         let anta = br#"(maparea "https://example.org" "Example" (rect 10 20 80 30))"#;
 
         let page1 = build_single_page_djvu(&[
@@ -3848,7 +3879,10 @@ mod tests {
             );
 
             let pix = p0
-                .render(&ecclesia_mupdf::Matrix::IDENTITY, ecclesia_mupdf::Background::White)
+                .render(
+                    &ecclesia_mupdf::Matrix::IDENTITY,
+                    ecclesia_mupdf::Background::White,
+                )
                 .expect("render page 0");
             assert!(pix.width() > 0 && pix.height() > 0);
 
@@ -4065,8 +4099,10 @@ mod tests {
         )
         .expect("webp");
         {
-            let webp_bytes = fs::read(webp_dir.join("page-0001.webp")).expect("read page-0001.webp");
-            let decoder = image_webp::WebPDecoder::new(Cursor::new(webp_bytes)).expect("decode webp");
+            let webp_bytes =
+                fs::read(webp_dir.join("page-0001.webp")).expect("read page-0001.webp");
+            let decoder =
+                image_webp::WebPDecoder::new(Cursor::new(webp_bytes)).expect("decode webp");
             assert_eq!(decoder.dimensions(), (192, 256));
         }
 
@@ -4342,8 +4378,13 @@ mod tests {
         fs::write(&index_path, build_indirect_djvm(&["page1.djvu"])).expect("write book.djvu");
 
         // discover_djvu_inputs must return ONLY the index, skipping sibling component page1.djvu.
-        let discovered = discover_djvu_inputs(std::slice::from_ref(&book_dir), false).expect("discover");
-        assert_eq!(discovered.len(), 1, "expected only index, got {discovered:?}");
+        let discovered =
+            discover_djvu_inputs(std::slice::from_ref(&book_dir), false).expect("discover");
+        assert_eq!(
+            discovered.len(),
+            1,
+            "expected only index, got {discovered:?}"
+        );
         assert_eq!(discovered[0].file_name(), index_path.file_name());
 
         // convert_djvu_batch converts the indirect book exactly once.
@@ -4403,8 +4444,14 @@ mod tests {
         let corrupt = dir.join("corrupt.djvu");
         fs::write(&corrupt, b"NOT_A_VALID_DJVU_FILE").expect("write corrupt.djvu");
         let corrupt_out = dir.join("corrupt.pdf");
-        let err = convert_djvu_file(&corrupt, &corrupt_out, &DjvuConvertOptions::default(), None, None)
-            .expect_err("corrupt input must fail");
+        let err = convert_djvu_file(
+            &corrupt,
+            &corrupt_out,
+            &DjvuConvertOptions::default(),
+            None,
+            None,
+        )
+        .expect_err("corrupt input must fail");
         assert!(
             matches!(err, DjvuConvertError::Decode(_)),
             "expected Decode error, got {err:?}"
@@ -4414,8 +4461,11 @@ mod tests {
         // 2. Zero-dimension (0x0) INFO chunk page -> Decode error without panicking.
         let zero_dim_info = build_info_chunk(0, 0, 300);
         let zero_dim = dir.join("zero_dim.djvu");
-        fs::write(&zero_dim, build_single_page_djvu(&[(b"INFO", &zero_dim_info)]))
-            .expect("write zero_dim.djvu");
+        fs::write(
+            &zero_dim,
+            build_single_page_djvu(&[(b"INFO", &zero_dim_info)]),
+        )
+        .expect("write zero_dim.djvu");
         let zero_dim_pdf_err = convert_djvu_file(
             &zero_dim,
             &dir.join("zero_dim.pdf"),

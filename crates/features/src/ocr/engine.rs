@@ -14,12 +14,10 @@ use zip::ZipArchive;
 
 /// Default GitHub Releases URL for EcclesiaPDF's self-contained portable Windows x64 Tesseract ZIP
 /// (`tesseract.exe` + companion DLLs + `tessdata/eng.traineddata`).
-pub const DEFAULT_TESSERACT_ZIP_URL: &str =
-    "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/ocr-assets/tesseract-win-x64.zip";
+pub const DEFAULT_TESSERACT_ZIP_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/ocr-assets/tesseract-win-x64.zip";
 
 /// Base URL for official lightweight Tesseract LSTM language models (`tessdata_fast`).
-pub const TESSDATA_FAST_BASE_URL: &str =
-    "https://github.com/tesseract-ocr/tessdata_fast/raw/main";
+pub const TESSDATA_FAST_BASE_URL: &str = "https://github.com/tesseract-ocr/tessdata_fast/raw/main";
 
 /// Safety upper bound (250 MiB) for downloaded portable Tesseract archives.
 const MAX_TESSERACT_ARCHIVE_BYTES: u64 = 250 * 1024 * 1024;
@@ -72,17 +70,34 @@ pub struct TesseractStatus {
     pub version: Option<String>,
 }
 
+/// Suppresses spawning a visible console window on Windows for background subprocesses.
+fn suppress_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// Win32 `CREATE_NO_WINDOW` creation flag (`0x0800_0000`).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(windows)]
+fn powershell_command() -> Command {
+    let mut cmd = Command::new("powershell");
+    suppress_console_window(&mut cmd);
+    cmd
+}
+
 fn probe_tesseract_version(exe: &Path) -> Option<String> {
     let mut cmd = Command::new(exe);
     cmd.arg("--version")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    suppress_console_window(&mut cmd);
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
@@ -302,10 +317,12 @@ pub fn extract_portable_tesseract_zip(
                     entry.name()
                 ))
             })?;
-            if rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-            {
+            if rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
                 return Err(OcrError::InvalidInput(format!(
                     "unsafe component in archive path: {}",
                     rel.display()
@@ -370,9 +387,9 @@ pub fn download_portable_tesseract(
             "Tesseract download URL must use HTTPS".to_owned(),
         ));
     }
-    let response = ureq::get(trimmed)
-        .call()
-        .map_err(|e| OcrError::BackendUnavailable(format!("download failed from {trimmed}: {e}")))?;
+    let response = ureq::get(trimmed).call().map_err(|e| {
+        OcrError::BackendUnavailable(format!("download failed from {trimmed}: {e}"))
+    })?;
     let mut reader = response
         .into_body()
         .into_reader()
@@ -433,9 +450,9 @@ pub fn download_tessdata_language(
 ) -> Result<PathBuf, OcrError> {
     let clean = validate_tessdata_lang_code(lang_code)?;
     let url = format!("{TESSDATA_FAST_BASE_URL}/{clean}.traineddata");
-    let response = ureq::get(&url)
-        .call()
-        .map_err(|e| OcrError::BackendUnavailable(format!("failed downloading {clean}.traineddata: {e}")))?;
+    let response = ureq::get(&url).call().map_err(|e| {
+        OcrError::BackendUnavailable(format!("failed downloading {clean}.traineddata: {e}"))
+    })?;
     let mut reader = response
         .into_body()
         .into_reader()
@@ -609,12 +626,12 @@ impl TesseractCliEngine {
     /// Checks whether `tesseract --version` runs cleanly on this machine.
     #[must_use]
     pub fn is_available(&self) -> bool {
-        Command::new(&self.executable)
-            .arg("--version")
+        let mut cmd = Command::new(&self.executable);
+        cmd.arg("--version")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .stderr(Stdio::null());
+        suppress_console_window(&mut cmd);
+        cmd.status().is_ok_and(|s| s.success())
     }
 }
 
@@ -627,15 +644,15 @@ impl OcrEngine for TesseractCliEngine {
         if let Some(dir) = &self.tessdata_dir {
             return Ok(discover_installed_packs(dir));
         }
-        let output = Command::new(&self.executable)
-            .arg("--list-langs")
-            .output()
-            .map_err(|err| {
-                OcrError::BackendUnavailable(format!(
-                    "failed to invoke {}: {err}",
-                    self.executable.display()
-                ))
-            })?;
+        let mut cmd = Command::new(&self.executable);
+        cmd.arg("--list-langs");
+        suppress_console_window(&mut cmd);
+        let output = cmd.output().map_err(|err| {
+            OcrError::BackendUnavailable(format!(
+                "failed to invoke {}: {err}",
+                self.executable.display()
+            ))
+        })?;
         if !output.status.success() {
             return Err(OcrError::BackendUnavailable(
                 String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -685,6 +702,7 @@ impl OcrEngine for TesseractCliEngine {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        suppress_console_window(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|err| {
             OcrError::BackendUnavailable(format!(
@@ -727,6 +745,20 @@ impl WindowsOcrEngine {
     pub fn new() -> Self {
         Self
     }
+
+    /// Returns whether Windows built-in `Windows.Media.Ocr` has at least one recognizer language available.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        #[cfg(not(windows))]
+        {
+            false
+        }
+        #[cfg(windows)]
+        {
+            self.available_languages()
+                .is_ok_and(|langs| langs.iter().any(|pack| pack.installed))
+        }
+    }
 }
 
 impl OcrEngine for WindowsOcrEngine {
@@ -741,27 +773,25 @@ impl OcrEngine for WindowsOcrEngine {
         }
         #[cfg(windows)]
         {
-            let script = "[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; \
+            let script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+                $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+                [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; \
                 [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }";
-            let output = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            let mut cmd = powershell_command();
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            let output = cmd
                 .output()
                 .map_err(|err| OcrError::BackendUnavailable(err.to_string()))?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let tags: Vec<&str> = stdout.lines().map(str::trim).collect();
-            let mut packs = standard_language_packs();
-            for pack in &mut packs {
-                pack.installed = tags.iter().any(|&t| {
-                    t.eq_ignore_ascii_case(&pack.bcp47)
-                        || t.split('-').next().is_some_and(|prefix| {
-                            pack.bcp47
-                                .split('-')
-                                .next()
-                                .is_some_and(|b| b.eq_ignore_ascii_case(prefix))
-                        })
-                });
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(OcrError::BackendUnavailable(if stderr.is_empty() {
+                    "Windows.Media.Ocr language query failed".to_owned()
+                } else {
+                    stderr
+                }));
             }
-            Ok(packs)
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(parse_windows_available_languages(&stdout))
         }
     }
 
@@ -784,37 +814,136 @@ impl OcrEngine for WindowsOcrEngine {
     }
 }
 
-#[cfg(windows)]
-fn recognize_with_windows_ocr(
-    image: &PageImageInput,
-    config: &OcrConfig,
-    engine_name: &str,
-) -> Result<OcrPageResult, OcrError> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+/// RAII cleanup guard ensuring temporary OCR input/output files are always removed on scope exit.
+#[cfg(any(windows, test))]
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+}
 
-    let (processed, skew) = preprocess_image(image, &config.preprocess);
-    let bmp = encode_bmp_24(&processed)?;
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "ecclesiapdf-winocr-{}-{seq}.bmp",
-        std::process::id()
-    ));
-    fs::write(&tmp_path, &bmp)?;
+#[cfg(any(windows, test))]
+impl TempFilesGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths }
+    }
+}
 
-    let lang = config
-        .languages
-        .first()
-        .and_then(|code| {
-            standard_language_packs()
-                .into_iter()
-                .find(|p| p.code == *code || p.bcp47.eq_ignore_ascii_case(code))
-                .map(|p| p.bcp47)
-        })
-        .unwrap_or_else(|| "en-US".to_owned());
+#[cfg(any(windows, test))]
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
-    let escaped_path = tmp_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
+#[cfg(any(windows, test))]
+fn windows_bcp47_matches(pack_bcp47: &str, os_tag: &str) -> bool {
+    if os_tag.eq_ignore_ascii_case(pack_bcp47) {
+        return true;
+    }
+    let lower_pack = pack_bcp47.to_ascii_lowercase();
+    let lower_os = os_tag.to_ascii_lowercase();
+    if lower_pack == "zh-hans" {
+        return lower_os.starts_with("zh-hans") || lower_os == "zh-cn" || lower_os == "zh-sg";
+    }
+    if lower_pack == "zh-hant" {
+        return lower_os.starts_with("zh-hant")
+            || lower_os == "zh-tw"
+            || lower_os == "zh-hk"
+            || lower_os == "zh-mo";
+    }
+    match (lower_pack.split('-').next(), lower_os.split('-').next()) {
+        (Some(p), Some(o)) if !p.is_empty() => p == o,
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_available_languages(stdout: &str) -> Vec<LanguagePack> {
+    let tags: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut packs = standard_language_packs();
+    for pack in &mut packs {
+        pack.installed = tags
+            .iter()
+            .any(|tag| windows_bcp47_matches(&pack.bcp47, tag));
+    }
+    for &tag in &tags {
+        let known = packs
+            .iter()
+            .any(|pack| windows_bcp47_matches(&pack.bcp47, tag));
+        if !known {
+            packs.push(LanguagePack {
+                code: tag.to_owned(),
+                bcp47: tag.to_owned(),
+                display_name: tag.to_owned(),
+                pack_id: format!("ocr-win-{}", tag.to_ascii_lowercase()),
+                installed: true,
+            });
+        }
+    }
+    packs
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_ocr_languages(config: &OcrConfig) -> Vec<String> {
+    let catalog = standard_language_packs();
+    let mut tags = Vec::new();
+    for code in &config.languages {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = catalog
+            .iter()
+            .find(|p| p.code.eq_ignore_ascii_case(trimmed) || p.bcp47.eq_ignore_ascii_case(trimmed))
+            .map(|p| p.bcp47.clone())
+            .or_else(|| {
+                let valid_tag = trimmed.len() <= 24
+                    && trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                valid_tag.then(|| trimmed.to_owned())
+            });
+        if let Some(tag) = resolved
+            && !tags
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&tag))
+        {
+            tags.push(tag);
+        }
+    }
+    if tags.is_empty() {
+        tags.push("en-US".to_owned());
+    }
+    tags
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_ocr_script(
+    bmp_path: &Path,
+    out_json_path: &Path,
+    bcp47_langs: &[String],
+) -> String {
+    let escaped_bmp = bmp_path.to_string_lossy().replace('\'', "''");
+    let escaped_json = out_json_path.to_string_lossy().replace('\'', "''");
+    let lang_literals = if bcp47_langs.is_empty() {
+        "'en-US'".to_owned()
+    } else {
+        bcp47_langs
+            .iter()
+            .map(|tag| format!("'{}'", tag.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
         "$ErrorActionPreference='Stop'; \
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        $outJsonPath = '{escaped_json}'; \
         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
         $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethodDefinition }})[0]; \
         function Await($op, $t) {{ $m = $asTask.MakeGenericMethod($t); $m.Invoke($null, @($op)).GetAwaiter().GetResult() }}; \
@@ -822,40 +951,55 @@ fn recognize_with_windows_ocr(
         [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null; \
         [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null; \
         [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime] | Out-Null; \
-        $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped_path}')) ([Windows.Storage.StorageFile]); \
+        $stream = $null; \
+        $bmp = $null; \
+        try {{ \
+        $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped_bmp}')) ([Windows.Storage.StorageFile]); \
         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
         $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
         $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
-        $langObj = [Windows.Globalization.Language]::new('{lang}'); \
-        $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj); \
+        $eng = $null; \
+        $avail = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages); \
+        foreach ($tag in @({lang_literals})) {{ \
+        try {{ $langObj = [Windows.Globalization.Language]::new($tag); $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj) }} catch {{ $eng = $null }}; \
+        if ($eng) {{ break }}; \
+        $low = $tag.ToLowerInvariant(); \
+        $matched = $avail | Where-Object {{ $t = $_.LanguageTag.ToLowerInvariant(); if ($low -eq 'zh-hans') {{ $t.StartsWith('zh-hans') -or $t -eq 'zh-cn' -or $t -eq 'zh-sg' }} elseif ($low -eq 'zh-hant') {{ $t.StartsWith('zh-hant') -or $t -eq 'zh-tw' -or $t -eq 'zh-hk' -or $t -eq 'zh-mo' }} else {{ $t -eq $low -or $t.Split('-')[0] -eq $low.Split('-')[0] }} }} | Select-Object -First 1; \
+        if ($matched) {{ $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($matched) }}; \
+        if ($eng) {{ break }}; \
+        }}; \
         if (-not $eng) {{ $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }}; \
+        if (-not $eng -and $avail.Count -gt 0) {{ $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0]) }}; \
         if (-not $eng) {{ throw 'No Windows OCR language available' }}; \
         $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
         $words = @(); \
         foreach ($line in $res.Lines) {{ foreach ($w in $line.Words) {{ $r = $w.BoundingRect; $words += [pscustomobject]@{{ text=$w.Text; left=[double]$r.X; top=[double]$r.Y; right=[double]($r.X+$r.Width); bottom=[double]($r.Y+$r.Height) }} }} }}; \
-        $words | ConvertTo-Json -Compress"
-    );
+        if ($words.Count -eq 0) {{ $json = '[]' }} else {{ $json = ConvertTo-Json -InputObject @($words) -Compress }}; \
+        [System.IO.File]::WriteAllText($outJsonPath, $json, [System.Text.UTF8Encoding]::new($false)); \
+        }} finally {{ \
+        if ($bmp) {{ $bmp.Dispose() }}; \
+        if ($stream) {{ $stream.Dispose() }}; \
+        }}"
+    )
+}
 
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output();
-    let _ = fs::remove_file(&tmp_path);
-
-    let output = output.map_err(|err| OcrError::BackendUnavailable(err.to_string()))?;
-    if !output.status.success() {
-        return Err(OcrError::BackendUnavailable(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
+#[cfg(any(windows, test))]
+fn parse_windows_ocr_json(
+    raw_json: &str,
+    page_index: usize,
+    image_width: u32,
+    image_height: u32,
+    skew_degrees: f32,
+    engine_name: &str,
+) -> Result<OcrPageResult, OcrError> {
+    let trimmed = raw_json.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(OcrPageResult::from_words(
-            image.page_index,
-            processed.width,
-            processed.height,
+            page_index,
+            image_width,
+            image_height,
             Vec::new(),
-            skew,
+            skew_degrees,
             engine_name,
         ));
     }
@@ -898,13 +1042,68 @@ fn recognize_with_windows_ocr(
         });
     }
     Ok(OcrPageResult::from_words(
+        page_index,
+        image_width,
+        image_height,
+        words,
+        skew_degrees,
+        engine_name,
+    ))
+}
+
+#[cfg(windows)]
+fn recognize_with_windows_ocr(
+    image: &PageImageInput,
+    config: &OcrConfig,
+    engine_name: &str,
+) -> Result<OcrPageResult, OcrError> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+    if image.width == 0 || image.height == 0 {
+        return Err(OcrError::InvalidInput("empty image".to_owned()));
+    }
+    let (processed, skew) = preprocess_image(image, &config.preprocess);
+    let bmp = encode_bmp_24(&processed)?;
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+    let bmp_path = temp_dir.join(format!("ecclesiapdf-winocr-{pid}-{seq}.bmp"));
+    let out_json_path = temp_dir.join(format!("ecclesiapdf-winocr-{pid}-{seq}.json"));
+    let _temp_guard = TempFilesGuard::new(vec![bmp_path.clone(), out_json_path.clone()]);
+
+    fs::write(&bmp_path, &bmp)?;
+
+    let langs = resolve_windows_ocr_languages(config);
+    let script = build_windows_ocr_script(&bmp_path, &out_json_path, &langs);
+
+    let mut cmd = powershell_command();
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let output = cmd
+        .output()
+        .map_err(|err| OcrError::BackendUnavailable(err.to_string()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(OcrError::BackendUnavailable(if stderr.is_empty() {
+            "Windows.Media.Ocr recognition failed".to_owned()
+        } else {
+            stderr
+        }));
+    }
+
+    let raw_json = fs::read_to_string(&out_json_path).map_err(|err| {
+        OcrError::Parse(format!(
+            "failed to read Windows OCR UTF-8 output file: {err}"
+        ))
+    })?;
+    parse_windows_ocr_json(
+        &raw_json,
         image.page_index,
         processed.width,
         processed.height,
-        words,
         skew,
         engine_name,
-    ))
+    )
 }
 
 /// Composite OCR engine that tries Tesseract CLI first and falls back to Windows OCR when available.
@@ -936,6 +1135,12 @@ impl AutoOcrEngine {
             windows: WindowsOcrEngine::new(),
         }
     }
+
+    /// Returns whether either Tesseract CLI or built-in Windows OCR is available locally.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.tesseract.is_available() || self.windows.is_available()
+    }
 }
 
 impl OcrEngine for AutoOcrEngine {
@@ -956,7 +1161,16 @@ impl OcrEngine for AutoOcrEngine {
         config: &OcrConfig,
     ) -> Result<OcrPageResult, OcrError> {
         if self.tesseract.is_available() {
-            return self.tesseract.recognize_page(image, config);
+            match self.tesseract.recognize_page(image, config) {
+                Ok(res) => return Ok(res),
+                Err(OcrError::MissingLanguage(lang)) if cfg!(windows) => {
+                    if let Ok(res) = self.windows.recognize_page(image, config) {
+                        return Ok(res);
+                    }
+                    return Err(OcrError::MissingLanguage(lang));
+                }
+                Err(err) => return Err(err),
+            }
         }
         match self.windows.recognize_page(image, config) {
             Ok(res) => Ok(res),
@@ -1338,7 +1552,10 @@ mod tests {
         let (exe, td) =
             extract_portable_tesseract_zip(cursor.get_ref(), &dest).expect("extract valid zip");
         assert!(exe.is_file());
-        assert!(td.as_ref().is_some_and(|p| p.join("eng.traineddata").is_file()));
+        assert!(
+            td.as_ref()
+                .is_some_and(|p| p.join("eng.traineddata").is_file())
+        );
 
         // 2. Zip-slip archive must be rejected
         let mut bad = Cursor::new(Vec::new());
@@ -1364,5 +1581,140 @@ mod tests {
         assert!(validate_tessdata_lang_code("").is_err());
 
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn windows_ocr_script_sets_utf8_encoding_and_writes_json_file() {
+        let bmp = Path::new(r"C:\tmp\scan'1.bmp");
+        let out_json = Path::new(r"C:\tmp\out'1.json");
+        let langs = vec!["fr-FR".to_owned(), "ar-SA".to_owned()];
+
+        let script = build_windows_ocr_script(bmp, out_json, &langs);
+
+        assert!(
+            script.contains("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"),
+            "script must force Console UTF-8 encoding"
+        );
+        assert!(
+            script.contains("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)"),
+            "script must force pipeline UTF-8 encoding"
+        );
+        assert!(
+            script.contains(
+                "[System.IO.File]::WriteAllText($outJsonPath, $json, [System.Text.UTF8Encoding]::new($false))"
+            ),
+            "script must write lossless UTF-8 JSON file directly"
+        );
+        assert!(
+            script.contains(r"scan''1.bmp") && script.contains(r"out''1.json"),
+            "single quotes in paths must be PowerShell-escaped"
+        );
+        assert!(
+            script.contains("'fr-FR', 'ar-SA'"),
+            "requested BCP-47 languages must be passed in priority order"
+        );
+    }
+
+    #[test]
+    fn windows_ocr_json_preserves_latin_accents_arabic_and_cjk() {
+        let payload = concat!(
+            "\u{feff}",
+            r#"["#,
+            r#"{"text":"café","left":10,"top":20,"right":60,"bottom":44},"#,
+            r#"{"text":"résumé","left":68,"top":20,"right":135,"bottom":44},"#,
+            r#"{"text":"naïve","left":142,"top":20,"right":195,"bottom":44},"#,
+            r#"{"text":"مرحبا","left":10,"top":60,"right":85,"bottom":88},"#,
+            r#"{"text":"بالعالم","left":92,"top":60,"right":180,"bottom":88},"#,
+            r#"{"text":"日本語","left":10,"top":100,"right":110,"bottom":128}"#,
+            r#"]"#
+        );
+
+        let res = parse_windows_ocr_json(payload, 2, 800, 1200, 0.0, "windows-media-ocr")
+            .expect("parse multilingual Windows OCR JSON");
+        assert_eq!(res.page_index, 2);
+        assert_eq!(res.words.len(), 6);
+        let texts: Vec<&str> = res.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["café", "résumé", "naïve", "مرحبا", "بالعالم", "日本語"]
+        );
+        assert_eq!(res.full_text, "café résumé naïve مرحبا بالعالم 日本語");
+        assert!(
+            !res.full_text.contains('?'),
+            "multilingual text must never be corrupted to '?': {}",
+            res.full_text
+        );
+
+        // Single-object JSON and empty responses must also parse cleanly.
+        let single = r#"{"text":"日本語","left":4,"top":8,"right":44,"bottom":28}"#;
+        let single_res = parse_windows_ocr_json(single, 0, 200, 200, 0.0, "windows-media-ocr")
+            .expect("parse single-word object");
+        assert_eq!(single_res.words.len(), 1);
+        assert_eq!(single_res.words[0].text, "日本語");
+
+        let empty_res = parse_windows_ocr_json("[]", 0, 200, 200, 0.0, "windows-media-ocr")
+            .expect("parse empty array");
+        assert!(empty_res.words.is_empty());
+    }
+
+    #[test]
+    fn temp_files_guard_removes_both_bmp_and_json_on_drop() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let bmp = std::env::temp_dir().join(format!("ecclesia_guard_{nanos}.bmp"));
+        let json = std::env::temp_dir().join(format!("ecclesia_guard_{nanos}.json"));
+        fs::write(&bmp, b"BM").expect("write temp bmp");
+        fs::write(&json, b"[]").expect("write temp json");
+        assert!(bmp.exists() && json.exists());
+
+        {
+            let _guard = TempFilesGuard::new(vec![bmp.clone(), json.clone()]);
+        }
+
+        assert!(!bmp.exists(), "temp bmp must be removed on guard drop");
+        assert!(!json.exists(), "temp json must be removed on guard drop");
+    }
+
+    #[test]
+    fn windows_bcp47_matching_handles_regional_and_chinese_scripts() {
+        let packs = parse_windows_available_languages("en-GB\nzh-Hans-CN\nar-EG\nel-GR\n");
+        let is_installed = |code: &str| {
+            packs
+                .iter()
+                .find(|p| p.code == code)
+                .is_some_and(|p| p.installed)
+        };
+        assert!(is_installed("eng"), "en-GB should satisfy eng");
+        assert!(is_installed("chi_sim"), "zh-Hans-CN should satisfy chi_sim");
+        assert!(
+            !is_installed("chi_tra"),
+            "zh-Hans-CN must not falsely match chi_tra"
+        );
+        assert!(is_installed("ara"), "ar-EG should satisfy ara");
+        assert!(
+            is_installed("el-GR"),
+            "extra OS OCR languages outside the 14 standard packs should be preserved"
+        );
+    }
+
+    #[test]
+    fn resolve_windows_ocr_languages_maps_all_14_standard_packs() {
+        let packs = standard_language_packs();
+        assert_eq!(packs.len(), 14);
+        for pack in packs {
+            let cfg = OcrConfig {
+                languages: vec![pack.code.clone()],
+                ..OcrConfig::default()
+            };
+            assert_eq!(
+                resolve_windows_ocr_languages(&cfg),
+                vec![pack.bcp47],
+                "pack {} should resolve to its BCP-47 tag",
+                pack.code
+            );
+        }
     }
 }

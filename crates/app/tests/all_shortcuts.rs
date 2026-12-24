@@ -10,11 +10,20 @@
 //! - Study, AI, Forms, Signatures, Page Organizer, Redact, Library, and Mode-cycling shortcuts
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use nsh_core::geometry::{px, size};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
+
+/// Serializes headless tests in this binary because `ecclesia_app::settings::shared()` is
+/// process-global and shortcut tests mutate shared toolbar mode and preferences.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_guard() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -44,6 +53,7 @@ fn assert_dialog_shortcut(app: &mut Headless, key: &str, name: &str) {
 
 #[test]
 fn shell_navigation_and_dialog_shortcuts_all_work() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
 
     // Command palette (both bindings)
@@ -138,6 +148,7 @@ fn shell_navigation_and_dialog_shortcuts_all_work() {
 
 #[test]
 fn present_annotate_write_study_and_pro_pdf_shortcuts_all_work() {
+    let _guard = test_guard();
     let mut app = open_sample_doc();
 
     // --- PRESENT MODE SHORTCUTS ---
@@ -272,6 +283,21 @@ fn present_annotate_write_study_and_pro_pdf_shortcuts_all_work() {
     app.wait_for_gone("Inbox.expdf", WAIT)
         .expect("Quick note tab closes");
 
+    // Page organizer (`Ctrl+Shift+Y`) opens the full-workspace `organizer_workspace` overlay
+    // (not a `role:dialog`) and closes cleanly on `Escape`.
+    app.press_key("mod+shift+y")
+        .expect("press mod+shift+y (Page organizer)");
+    app.wait_for("label:Save Organized PDF…")
+        .expect("mod+shift+y (Page organizer) should open organizer workspace");
+    assert!(
+        app.screen().shows("Organize Pages"),
+        "Page organizer workspace should display the Organize Pages header"
+    );
+    app.press_key("escape")
+        .expect("Escape after mod+shift+y (Page organizer)");
+    app.wait_for_gone("label:Save Organized PDF…", WAIT)
+        .expect("Escape should close Page organizer workspace");
+
     // --- DIALOG-OPENING FEATURE SHORTCUTS ACROSS ALL MODES ---
     for (key, name) in [
         ("shift+c", "Annotation colors"),
@@ -281,7 +307,6 @@ fn present_annotate_write_study_and_pro_pdf_shortcuts_all_work() {
         ("mod+alt+q", "AI panel"),
         ("mod+alt+j", "Forms"),
         ("mod+alt+v", "Signatures"),
-        ("mod+shift+y", "Page organizer"),
         ("mod+shift+u", "Redaction"),
         ("mod+n", "New notebook"),
         ("mod+shift+i", "Insert page"),

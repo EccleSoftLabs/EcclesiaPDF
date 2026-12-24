@@ -382,7 +382,9 @@ pub(crate) fn bookmark_panel(
     run: impl Fn(CommandId) + Copy + 'static,
     pages_focus: ElementRef,
 ) -> impl IntoElement {
-    cleanup(move || state.focused.set(false));
+    cleanup(move || {
+        let _ = state.focused.try_set(false);
+    });
     let holder = element_ref();
     holder.on_focus_in(move || state.focused.set(true));
     holder.on_focus_out(move || state.focused.set(false));

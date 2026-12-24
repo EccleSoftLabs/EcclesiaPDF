@@ -2344,10 +2344,7 @@ mod tests {
             );
         }
         for alias in ["classic", "flat", "v1"] {
-            assert_eq!(
-                PenIconStyle::parse(Some(alias)),
-                PenIconStyle::ClassicFlat
-            );
+            assert_eq!(PenIconStyle::parse(Some(alias)), PenIconStyle::ClassicFlat);
         }
 
         let mut settings = Settings::default();

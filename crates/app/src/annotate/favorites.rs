@@ -1,11 +1,12 @@
 //! Atelier Pen Studio Rack and Write-mode instrument strip (H.7).
 //!
 //! Persists the user's saved pens under `[ink]` in `settings.toml` together with global nib width
-//! bounds (`ink_nib_min_pt` / `ink_nib_max_pt`) and Write-mode shape options (`lock_drawing_mode`,
-//! `snap_to_grid`, `auto_shapes`). Provides the horizontal Atelier toolbar strip (Studio Eraser,
-//! live-recoloring Atelier pen slots with portal customization popovers, Optical Laser Pointer,
-//! `+ Add` instrument picker, Panning Hand, Ruler, Shapes & Coordinate Graphs gallery, Automatic
-//! Shapes toggle, Ink to Text, and Ink to Math) as well as the modal Edit Pen dialog.
+//! bounds (`ink_nib_min_pt` / `ink_nib_max_pt`), customizable 8-stop quick nib presets
+//! (`ink_nib_presets_pt`), and Write-mode shape options (`lock_drawing_mode`, `snap_to_grid`,
+//! `auto_shapes`). Provides the horizontal Atelier toolbar strip (Studio Eraser, live-recoloring
+//! Atelier pen slots with portal customization popovers, Optical Laser Pointer, `+ Add` instrument
+//! picker, Panning Hand, Ruler, Shapes & Coordinate Graphs gallery, Automatic Shapes toggle, Ink
+//! to Text, and Ink to Math) as well as the modal Edit Pen dialog.
 
 use ecclesia_features::annotate::colors::hex;
 use ecclesia_features::annotate::shapes;
@@ -15,8 +16,8 @@ use ecclesia_features::ink::favorites::{
 };
 use ecclesia_ink::pens::{DEFAULT_SIZE, INK, InkEffect, PenKind};
 use nsh_base::{
-    OpenChangeReason, PopoverEvent, TooltipElement, button, context_menu, input, popover, theme,
-    toggle, tooltip,
+    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, button, context_menu, input, menu,
+    menu_item, menu_separator, popover, theme, toggle, tooltip,
 };
 use nsh_core::JsonValue;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -37,7 +38,6 @@ use crate::list_dialog::{card, list_dialog};
 use crate::outline::menu_entry;
 use crate::scroll_bar::popup_scroll;
 use crate::settings::{Live, Settings, write_atomically};
-use crate::settings_window::{segment_of, segmented};
 use crate::shell::app_menu::{check_mark, dropdown_arrow};
 use crate::tabs::{Tone, action_button};
 use crate::toolbar_icons::{bar_tooltip, toolbar_icon_size, with_tooltip};
@@ -50,6 +50,10 @@ pub(crate) const INK_NIB_MIN_PT: &str = "ink_nib_min_pt";
 
 /// `settings.toml` key for the global maximum pen nib width in points.
 pub(crate) const INK_NIB_MAX_PT: &str = "ink_nib_max_pt";
+
+/// `settings.toml` key persisting the user's 8 customized quick pen nib size presets as a
+/// comma-separated list of point widths (omitted when matching the built-in defaults).
+pub(crate) const INK_NIB_PRESETS_PT: &str = "ink_nib_presets_pt";
 
 /// Default global minimum pen nib width, in points.
 pub(crate) const DEFAULT_NIB_MIN_PT: f64 = 0.25;
@@ -69,8 +73,8 @@ pub(crate) const AUTO_SHAPES: &str = "auto_shapes";
 /// Tolerance within which a configured nib bound is treated as matching its default value.
 const BOUND_DEFAULT_EPS: f64 = 1e-4;
 
-/// Default optical red color (`#DC2626`) used for the Write-mode laser pointer barrel and beam.
-const LASER_COLOR_RED: u32 = 0xdc2626;
+/// Tolerance in points used when comparing nib preset widths for equality.
+const PRESET_EPS: f32 = 1e-3;
 
 /// Width in points of the Customize Pen Slot portal popover.
 const CUSTOMIZE_POPOVER_WIDTH: f32 = 316.0;
@@ -78,8 +82,14 @@ const CUSTOMIZE_POPOVER_WIDTH: f32 = 316.0;
 /// Maximum scrollable height in points of the Customize Pen Slot portal popover.
 const CUSTOMIZE_POPOVER_MAX_H: f32 = 560.0;
 
-/// Default quick thickness dot stops, clamped to active global nib bounds.
-const DEFAULT_QUICK_SIZES: [f32; 5] = [0.5, 1.2, 2.4, 4.5, 8.0];
+/// Shared width in points for the right-aligned Kind and Pressure dropdown triggers.
+const DROPDOWN_TRIGGER_WIDTH: f32 = 186.0;
+
+/// Number of predefined quick pen tip size dots shown in the Customize Pen popover.
+const QUICK_PRESET_COUNT: usize = 8;
+
+/// Default 8 quick thickness dot stops in points, clamped to active global nib bounds.
+const DEFAULT_QUICK_SIZES: [f32; QUICK_PRESET_COUNT] = [0.35, 0.7, 1.2, 1.8, 2.6, 3.8, 5.5, 8.0];
 
 /// Curated 16-color Classic Studio ink palette arranged as two rows of eight swatches.
 const STUDIO_SWATCHES: [u32; 16] = [
@@ -103,6 +113,8 @@ const ADD_PEN_ITEMS: [(PenKind, AddMenuIcon); 7] = [
 enum ActivePopover {
     /// Customize Pen Slot popover anchored to saved pen slot `index`.
     Customize(usize),
+    /// Optical Laser Pointer customization popover anchored to the Atelier laser slot.
+    Laser,
     /// `+ Add` instrument picker popover.
     Add,
     /// Shapes and Coordinate Graphs gallery popover.
@@ -401,49 +413,266 @@ fn parse_nib_size_input(raw: &str, bounds: (f32, f32)) -> Option<f32> {
     Some(clamp_size(value, bounds))
 }
 
-/// Formats a nib width in points with up to two decimals and no trailing zeroes.
+/// Rounds a finite nib width in points to two decimal places, normalizing `-0.0` to `0.0`.
 #[must_use]
-fn format_pt(value: f32) -> String {
+fn round_pt(value: f32) -> f32 {
     let safe = if value.is_finite() {
         value
     } else {
         DEFAULT_SIZE
     };
     let rounded = (safe * 100.0).round() / 100.0;
-    let normalized = if rounded == 0.0 { 0.0 } else { rounded };
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// Formats a nib width in points with up to two decimals and no trailing zeroes.
+#[must_use]
+fn format_pt(value: f32) -> String {
+    let normalized = round_pt(value);
     let text = format!("{normalized:.2}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// Computes up to five quick-select nib thickness presets strictly inside `bounds`.
+/// Computes up to eight quick-select nib thickness presets strictly inside `bounds`.
 #[must_use]
 fn quick_thickness_presets(bounds: (f32, f32)) -> Vec<f32> {
     let (lo, hi) = sanitize_size_bounds(bounds.0, bounds.1);
-    let mut presets: Vec<f32> = Vec::with_capacity(DEFAULT_QUICK_SIZES.len());
+    let mut presets: Vec<f32> = Vec::with_capacity(QUICK_PRESET_COUNT);
     for size in DEFAULT_QUICK_SIZES {
-        let clamped = clamp_size(size, (lo, hi));
+        let clamped = round_pt(clamp_size(size, (lo, hi))).clamp(lo, hi);
         if presets
             .last()
-            .is_none_or(|prev| (clamped - *prev).abs() > 1e-3)
+            .is_none_or(|prev| (clamped - *prev).abs() > PRESET_EPS)
         {
             presets.push(clamped);
         }
     }
-    if presets.len() < 3 && (hi - lo) > 0.05 {
+    if presets.len() < QUICK_PRESET_COUNT && (hi - lo) > 0.05 {
         presets.clear();
-        for step in 0..5_usize {
-            let fraction = step as f32 / 4.0;
+        let denom = (QUICK_PRESET_COUNT - 1) as f32;
+        for step in 0..QUICK_PRESET_COUNT {
+            let fraction = step as f32 / denom;
             let raw = lo + (hi - lo) * fraction;
-            let rounded = ((raw * 100.0).round() / 100.0).clamp(lo, hi);
+            let rounded = round_pt(raw).clamp(lo, hi);
             if presets
                 .last()
-                .is_none_or(|prev| (rounded - *prev).abs() > 1e-3)
+                .is_none_or(|prev| (rounded - *prev).abs() > PRESET_EPS)
             {
                 presets.push(rounded);
             }
         }
     }
     presets
+}
+
+/// Expands [`quick_thickness_presets`] into an exact 8-slot array for slot-indexed customization.
+#[must_use]
+fn default_presets_array(bounds: (f32, f32)) -> [f32; QUICK_PRESET_COUNT] {
+    let list = quick_thickness_presets(bounds);
+    let fallback = list
+        .last()
+        .copied()
+        .unwrap_or_else(|| round_pt(clamp_size(DEFAULT_SIZE, bounds)));
+    let mut out = [fallback; QUICK_PRESET_COUNT];
+    for (dst, src) in out.iter_mut().zip(list) {
+        *dst = src;
+    }
+    out
+}
+
+/// Parses comma-separated custom nib presets from `settings.toml`, clamping each entry to `bounds`
+/// and filling any omitted or invalid trailing slots from the bounds-adjusted defaults.
+#[must_use]
+fn parse_custom_presets(raw: &str, bounds: (f32, f32)) -> Option<[f32; QUICK_PRESET_COUNT]> {
+    let sanitized = sanitize_size_bounds(bounds.0, bounds.1);
+    let mut out = default_presets_array(sanitized);
+    let mut parsed_any = false;
+    for (slot, token) in raw.split(',').take(QUICK_PRESET_COUNT).enumerate() {
+        if let Some(value) = parse_nib_size_input(token, sanitized) {
+            out[slot] = round_pt(value).clamp(sanitized.0, sanitized.1);
+            parsed_any = true;
+        }
+    }
+    parsed_any.then_some(out)
+}
+
+/// Formats 8 preset widths as a compact comma-separated string for `settings.toml`.
+#[must_use]
+fn format_presets_csv(presets: &[f32; QUICK_PRESET_COUNT]) -> String {
+    presets
+        .iter()
+        .map(|&size| format_pt(size))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Returns whether all 8 `presets` match the bounds-adjusted default stops within [`PRESET_EPS`].
+#[must_use]
+fn presets_match_defaults(presets: &[f32; QUICK_PRESET_COUNT], bounds: (f32, f32)) -> bool {
+    let defaults = default_presets_array(bounds);
+    presets
+        .iter()
+        .zip(defaults)
+        .all(|(&value, default)| (value - default).abs() <= PRESET_EPS)
+}
+
+/// Reads the active quick nib-thickness presets from `settings`, applying any persisted custom
+/// presets clamped to the active global nib bounds.
+#[must_use]
+pub(crate) fn nib_presets_from_settings(settings: &Settings) -> Vec<f32> {
+    let bounds = nib_size_bounds_from_settings(settings);
+    if let Some(raw) = settings.text(INK_NIB_PRESETS_PT)
+        && let Some(custom) = parse_custom_presets(raw, bounds)
+    {
+        return custom.to_vec();
+    }
+    quick_thickness_presets(bounds)
+}
+
+/// Returns whether `settings` currently stores customized quick nib presets that differ from the
+/// bounds-adjusted defaults.
+#[must_use]
+fn has_custom_nib_presets(settings: &Settings) -> bool {
+    let bounds = nib_size_bounds_from_settings(settings);
+    settings
+        .text(INK_NIB_PRESETS_PT)
+        .and_then(|raw| parse_custom_presets(raw, bounds))
+        .is_some_and(|custom| !presets_match_defaults(&custom, bounds))
+}
+
+/// Pure settings update customizing preset `slot` (`0..8`) to `size_pt`, clamped to active global
+/// nib bounds, and omitting [`INK_NIB_PRESETS_PT`] whenever all 8 slots match defaults.
+fn apply_set_nib_preset(settings: &mut Settings, slot: usize, size_pt: f32) -> Option<f32> {
+    if slot >= QUICK_PRESET_COUNT {
+        return None;
+    }
+    let bounds = nib_size_bounds_from_settings(settings);
+    let mut presets = settings
+        .text(INK_NIB_PRESETS_PT)
+        .and_then(|raw| parse_custom_presets(raw, bounds))
+        .unwrap_or_else(|| default_presets_array(bounds));
+    let clamped = round_pt(clamp_size(size_pt, bounds)).clamp(bounds.0, bounds.1);
+    presets[slot] = clamped;
+    if presets_match_defaults(&presets, bounds) {
+        settings.set_text(INK_NIB_PRESETS_PT, None);
+    } else {
+        let csv = format_presets_csv(&presets);
+        settings.set_text(INK_NIB_PRESETS_PT, Some(&csv));
+    }
+    Some(clamped)
+}
+
+/// Pure settings update clearing customized quick nib presets back to built-in defaults.
+fn apply_reset_nib_presets(settings: &mut Settings) {
+    settings.set_text(INK_NIB_PRESETS_PT, None);
+}
+
+/// Persists a custom width (`size_pt`, clamped to active global nib bounds) for quick preset
+/// `slot` (`0..8`).
+pub(crate) fn set_nib_preset(live: Live, slot: usize, size_pt: f32) {
+    live.change(|settings| {
+        let _ = apply_set_nib_preset(settings, slot, size_pt);
+    });
+}
+
+/// Resets all 8 quick nib size presets back to their defaults, removing [`INK_NIB_PRESETS_PT`]
+/// from `settings.toml`.
+pub(crate) fn reset_nib_presets(live: Live) {
+    live.change(apply_reset_nib_presets);
+}
+
+/// Saves `size_pt` (clamped to active global nib bounds) into quick preset `preset_slot` and
+/// updates saved pen `pen_index` to that width in a single atomic settings write.
+fn set_nib_preset_and_apply_to_slot(
+    live: Live,
+    pen_index: usize,
+    preset_slot: usize,
+    size_pt: f32,
+) -> Option<f32> {
+    let mut saved = None;
+    live.change(|settings| {
+        if let Some(clamped) = apply_set_nib_preset(settings, preset_slot, size_pt) {
+            let live_bounds = nib_size_bounds_from_settings(settings);
+            let mut bar = read(settings);
+            if let Some(mut pen) = bar.pens().get(pen_index).copied() {
+                pen.size = clamped;
+                bar.set_with_bounds(pen_index, pen, live_bounds);
+                bar.choose(pen_index);
+                write(settings, &bar);
+            }
+            saved = Some(clamped);
+        }
+    });
+    saved
+}
+
+/// Computes the circular dot diameter in logical pixels (`5..=18` px) for `preset` relative to
+/// the row's `[min_preset, max_preset]` span on a smooth logarithmic scale.
+#[must_use]
+fn preset_dot_diameter(preset: f32, min_preset: f32, max_preset: f32) -> f32 {
+    const MIN_DOT_PX: f32 = 5.0;
+    const MAX_DOT_PX: f32 = 18.0;
+    if !preset.is_finite()
+        || !min_preset.is_finite()
+        || !max_preset.is_finite()
+        || min_preset <= 0.0
+        || (max_preset - min_preset).abs() <= PRESET_EPS
+    {
+        return ((MIN_DOT_PX + MAX_DOT_PX) * 0.5).round();
+    }
+    let lo = min_preset.ln();
+    let hi = max_preset.ln();
+    let frac = ((preset.max(min_preset).ln() - lo) / (hi - lo)).clamp(0.0, 1.0);
+    (MIN_DOT_PX + frac * (MAX_DOT_PX - MIN_DOT_PX)).round()
+}
+
+/// Returns `resolved` when localization key `key` exists in the active bundle, or `fallback` when
+/// `t!` returned a missing-key placeholder.
+#[must_use]
+fn localized_or_fallback(resolved: String, key: &str, fallback: impl FnOnce() -> String) -> String {
+    let missing = resolved == key
+        || resolved
+            .strip_suffix(key)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    if missing { fallback() } else { resolved }
+}
+
+/// Looks up localization `key`, falling back to `fallback` if `key` is not present in the active
+/// locale bundle.
+#[must_use]
+fn localized_or(key: &'static str, fallback: &'static str) -> String {
+    localized_or_fallback(t!(key), key, || fallback.to_owned())
+}
+
+/// Formats the inline preset editor label naming 1-based preset `slot_number` (`1..=8`).
+#[must_use]
+fn format_preset_slot_label(slot_number: usize) -> String {
+    localized_or_fallback(
+        t!("favorites.preset_slot", slot = slot_number),
+        "favorites.preset_slot",
+        || format!("Preset {slot_number}"),
+    )
+}
+
+/// Formats the preset dot context-menu action setting a preset to the pen's current `size_pt`.
+#[must_use]
+fn format_set_preset_current_label(size_pt: f32) -> String {
+    let formatted = format_pt(size_pt);
+    localized_or_fallback(
+        t!("favorites.set_preset_current", size = formatted),
+        "favorites.set_preset_current",
+        || format!("Set preset to current size ({formatted} pt)"),
+    )
+}
+
+/// Returns the localization key naming a pressure [`Response`].
+#[must_use]
+const fn response_label_key(response: Response) -> &'static str {
+    match response {
+        Response::Light => "favorites.light",
+        Response::Normal => "favorites.normal",
+        Response::Firm => "favorites.firm",
+    }
 }
 
 /// Returns the step increment in points used by the `-` and `+` nib size stepper buttons.
@@ -458,20 +687,6 @@ fn nib_step_for(current: f32, direction: f32) -> f32 {
         1.0
     } else {
         2.0
-    }
-}
-
-/// Maps a [`PenKind`] to its duo-tone horizontal nib [`AddMenuIcon`].
-#[must_use]
-const fn add_icon_for_kind(kind: PenKind) -> AddMenuIcon {
-    match kind {
-        PenKind::Ballpoint => AddMenuIcon::Ballpoint,
-        PenKind::Highlighter => AddMenuIcon::Highlighter,
-        PenKind::Fountain => AddMenuIcon::Fountain,
-        PenKind::Calligraphy => AddMenuIcon::Calligraphy,
-        PenKind::Brush => AddMenuIcon::Brush,
-        PenKind::Marker => AddMenuIcon::Marker,
-        PenKind::Pencil => AddMenuIcon::Pencil,
     }
 }
 
@@ -759,7 +974,7 @@ pub(crate) fn favorites_bar(
                 row = row.child(pen_slot(state, index, pen_style, metrics, active_popover));
             }
 
-            row.child(laser_slot(state, pen_style, metrics))
+            row.child(laser_slot(state, pen_style, metrics, active_popover))
                 .child(add_pen_popover(state, metrics, active_popover))
                 .child(ribbon_divider(metrics))
                 .child(studio_toggle_button(
@@ -856,13 +1071,31 @@ fn eraser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetri
     with_tooltip(t!("favorites.eraser_tooltip"), btn)
 }
 
-/// Optical Laser Pointer slot following the Atelier pen slots.
-fn laser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetrics) -> View {
+/// Optical Laser Pointer slot following the Atelier pen slots: live-recoloring laser icon synced
+/// to the configured `laser_color`, bottom-right customize chevron, and anchored portal popover.
+fn laser_slot(
+    state: AnnotateState,
+    pen_style: PenIconStyle,
+    metrics: SlotMetrics,
+    active_popover: Signal<Option<ActivePopover>>,
+) -> impl IntoElement {
     let active = computed(move || state.is_write_laser());
-    let btn = toggle()
-        .pressed(move || active.get())
+    let is_open = computed(move || active_popover.get() == Some(ActivePopover::Laser));
+    let laser_rgb = computed(move || super::laser::laser_color(state.live));
+
+    let laser_icon = dynamic(move || {
+        laser_icon_element(
+            pen_style,
+            laser_rgb.get(),
+            PenIconLength::Compact,
+            metrics.pen_w,
+            metrics.pen_h,
+        )
+    });
+
+    let trigger = button()
+        .selected(move || active.get() || is_open.get())
         .accessibility_label(t!("favorites.add_laser"))
-        .on_change(move |_: &bool| state.toggle_write_laser())
         .cursor(Cursor::Pointer)
         .w(px(metrics.slot_w))
         .h(px(metrics.slot_h))
@@ -872,14 +1105,14 @@ fn laser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetric
         .pt(px(1.0))
         .border_1()
         .border_color(move || {
-            if active.get() {
+            if active.get() || is_open.get() {
                 theme().primary
             } else {
                 AdaptiveColor::TRANSPARENT
             }
         })
         .bg(move || {
-            if active.get() {
+            if active.get() || is_open.get() {
                 theme().primary.opacity(0.12)
             } else {
                 AdaptiveColor::TRANSPARENT
@@ -887,14 +1120,83 @@ fn laser_slot(state: AnnotateState, pen_style: PenIconStyle, metrics: SlotMetric
         })
         .hover(|s| s.bg(move || theme().accent))
         .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-        .child(laser_icon_element(
-            pen_style,
-            LASER_COLOR_RED,
-            PenIconLength::Compact,
-            metrics.pen_w,
-            metrics.pen_h,
-        ));
-    with_tooltip(t!("favorites.laser_tooltip"), btn)
+        .child(laser_icon);
+
+    let turn_off: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+        state.deactivate_write_laser();
+        active_popover.set(None);
+    });
+
+    let laser_popover = popover()
+        .open(move || Some(is_open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let &PopoverEvent::OpenChange(next, reason) = ev {
+                if next {
+                    if reason == OpenChangeReason::TriggerPress {
+                        if untracked(|| state.is_write_laser()) {
+                            active_popover.set(Some(ActivePopover::Laser));
+                        } else {
+                            state.activate_write_laser();
+                            active_popover.set(None);
+                        }
+                    } else {
+                        active_popover.set(Some(ActivePopover::Laser));
+                    }
+                } else if untracked(|| active_popover.get()) == Some(ActivePopover::Laser) {
+                    active_popover.set(None);
+                }
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::Center)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child(super::laser::laser_popover_card(state.live, Some(turn_off)));
+
+    let chevron_badge = view()
+        .absolute()
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .opacity(move || {
+            if active.get() || is_open.get() {
+                0.95_f32
+            } else {
+                0.48_f32
+            }
+        })
+        .pointer_events(move || {
+            if is_open.get() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        })
+        .child(
+            button()
+                .accessibility_label(t!("laser.customize_title"))
+                .on_press(move || {
+                    state.activate_write_laser();
+                    active_popover.set(Some(ActivePopover::Laser));
+                })
+                .cursor(Cursor::Pointer)
+                .w(px(13.0))
+                .h(px(11.0))
+                .rounded(px(4.0))
+                .items_center()
+                .justify_center()
+                .bg(move || theme().background.opacity(0.82))
+                .hover(|s| s.bg(move || theme().accent))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(dropdown_arrow()),
+        );
+
+    view()
+        .relative()
+        .flex_shrink_0()
+        .tooltip(bar_tooltip(t!("favorites.laser_tooltip")))
+        .child(laser_popover)
+        .child(chevron_badge)
 }
 
 /// One Atelier pen slot: live-tinted vertical pen icon, subtle customize chevron badge, drag to
@@ -1167,8 +1469,8 @@ fn add_pen_popover(
             button()
                 .accessibility_label(t!("favorites.add_laser"))
                 .on_press(move || {
-                    active_popover.set(None);
-                    state.toggle_write_laser();
+                    state.activate_write_laser();
+                    active_popover.set(Some(ActivePopover::Laser));
                 })
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -1551,9 +1853,9 @@ fn customize_pen_popover_card(
 }
 
 /// Shared body for both the Customize Pen Slot portal popover and the modal Edit Pen dialog:
-/// live pen preview, direct nib size stepper, global bounds hint, 5 quick thickness dots, kind and
-/// pressure selectors, 16 Classic Studio Colors, collapsible NSH full color picker, and 6 Atelier
-/// Effect Inks.
+/// live pen preview, direct nib size stepper, global bounds hint, 8 customizable quick thickness
+/// dots, compact single-row Kind and Pressure dropdowns, 16 Classic Studio Colors, collapsible NSH
+/// full color picker, and 6 Atelier Effect Inks.
 fn pen_editor_sections(live: Live, index: usize) -> View {
     let custom_picker_open = signal(false);
 
@@ -1644,9 +1946,9 @@ fn pen_editor_sections(live: Live, index: usize) -> View {
     .text_size(px(11.0))
     .text_color(move || theme().muted_foreground);
 
-    let quick_dots = quick_thickness_dots(live, index);
-    let kind_picker = pen_kind_switcher(live, index);
-    let pressure_picker = pressure_switcher(live, index);
+    let quick_dots = quick_thickness_section(live, index);
+    let kind_row = pen_kind_row(live, index);
+    let pressure_row = pressure_row(live, index);
     let solid_swatches = studio_color_grid(live, index);
 
     let custom_color_row = button()
@@ -1742,18 +2044,7 @@ fn pen_editor_sections(live: Live, index: usize) -> View {
         .gap(px(10.0))
         .child(view().gap(px(4.0)).child(header).child(bounds_hint))
         .child(quick_dots)
-        .child(
-            view()
-                .gap(px(4.0))
-                .child(caption("favorites.kind"))
-                .child(kind_picker),
-        )
-        .child(
-            view()
-                .gap(px(4.0))
-                .child(caption("favorites.pressure"))
-                .child(pressure_picker),
-        )
+        .child(view().gap(px(6.0)).child(kind_row).child(pressure_row))
         .child(
             view()
                 .gap(px(6.0))
@@ -1914,158 +2205,916 @@ fn nib_size_stepper(live: Live, index: usize) -> impl IntoElement {
         )
 }
 
-/// Five quick-select nib thickness dots clamped and scaled to the active global nib bounds.
-fn quick_thickness_dots(live: Live, index: usize) -> AnyElement {
-    let bounds_memo = computed(move || nib_size_bounds(live));
+/// Interaction mode for the row of 8 quick nib-thickness preset dots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PresetEditMode {
+    /// Clicking a preset dot applies its width immediately to the pen.
+    #[default]
+    Select,
+    /// Inline editing mode targeting preset `slot` (`0..QUICK_PRESET_COUNT`).
+    EditingSlot(usize),
+}
+
+/// Shared reactive state passed to each of the 8 quick nib-thickness preset dot buttons.
+#[derive(Clone, Copy)]
+struct PresetDotCtx {
+    live: Live,
+    pen_index: usize,
+    edit_mode: Signal<PresetEditMode>,
+    is_editing: Memo<bool>,
+    is_custom: Memo<bool>,
+}
+
+/// Eight customizable quick-select nib thickness dots with an inline Edit Presets bar, Reset
+/// button when customized, and per-dot right-click context menu.
+fn quick_thickness_section(live: Live, index: usize) -> View {
+    let edit_mode: Signal<PresetEditMode> = signal(PresetEditMode::Select);
+    let presets_memo = computed(move || live.read(nib_presets_from_settings));
+    let is_custom = computed(move || live.read(has_custom_nib_presets));
+    let is_editing = computed(move || matches!(edit_mode.get(), PresetEditMode::EditingSlot(_)));
+
+    let toggle_edit = move || match untracked(|| edit_mode.get()) {
+        PresetEditMode::Select => {
+            let current = untracked(|| {
+                favorites(live)
+                    .pens()
+                    .get(index)
+                    .map_or(DEFAULT_SIZE, |pen| pen.size)
+            });
+            let presets = untracked(|| presets_memo.get());
+            let initial = presets
+                .iter()
+                .position(|&preset| (preset - current).abs() < 0.02)
+                .unwrap_or(0);
+            edit_mode.set(PresetEditMode::EditingSlot(initial));
+        }
+        PresetEditMode::EditingSlot(_) => edit_mode.set(PresetEditMode::Select),
+    };
+
+    let dot_ctx = PresetDotCtx {
+        live,
+        pen_index: index,
+        edit_mode,
+        is_editing,
+        is_custom,
+    };
+
+    let dots_row = dynamic(move || {
+        let presets = presets_memo.get();
+        let min_preset = presets.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_preset = presets.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        presets.into_iter().enumerate().fold(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(3.0))
+                .rounded(px(8.0))
+                .bg(move || theme().muted.opacity(0.6)),
+            |row, (dot_idx, preset)| {
+                let dot_px = preset_dot_diameter(preset, min_preset, max_preset);
+                row.child(quick_preset_dot(dot_ctx, dot_idx, preset, dot_px))
+            },
+        )
+    });
+
+    view()
+        .gap(px(4.0))
+        .child(quick_presets_header(
+            live,
+            is_custom,
+            is_editing,
+            toggle_edit,
+        ))
+        .child(dots_row)
+        .child(inline_preset_editor(live, index, edit_mode, presets_memo))
+}
+
+/// Header strip above the 8 preset dots showing `"Quick sizes"`, `"Reset"` when customized, and
+/// the `"Edit sizes"` / `"Done"` inline editor toggle.
+fn quick_presets_header(
+    live: Live,
+    is_custom: Memo<bool>,
+    is_editing: Memo<bool>,
+    on_toggle_edit: impl Fn() + Copy + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            text(move || localized_or("favorites.preset_sizes", "Quick sizes"))
+                .text_size(px(11.5))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(when(
+                    move || is_custom.get(),
+                    move || {
+                        button()
+                            .accessibility_label(move || {
+                                Some(SharedString::from(localized_or(
+                                    "favorites.reset_all_presets",
+                                    "Reset all 8 presets",
+                                )))
+                            })
+                            .on_press(move || reset_nib_presets(live))
+                            .cursor(Cursor::Pointer)
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(move || theme().accent))
+                            .active(|s| s.opacity(0.75))
+                            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                            .child(
+                                text(move || t!("toolbar.reset"))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    },
+                ))
+                .child(
+                    toggle()
+                        .pressed(move || is_editing.get())
+                        .accessibility_label(move || {
+                            Some(SharedString::from(if is_editing.get() {
+                                t!("favorites.done")
+                            } else {
+                                localized_or("favorites.edit_sizes", "Edit sizes")
+                            }))
+                        })
+                        .on_change(move |_: &bool| on_toggle_edit())
+                        .cursor(Cursor::Pointer)
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(5.0))
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(move || {
+                            if is_editing.get() {
+                                theme().primary
+                            } else {
+                                theme().border
+                            }
+                        })
+                        .bg(move || {
+                            if is_editing.get() {
+                                theme().primary.opacity(0.14)
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            }
+                        })
+                        .hover(|s| s.bg(move || theme().accent))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(
+                            text(move || {
+                                if is_editing.get() {
+                                    t!("favorites.done")
+                                } else {
+                                    localized_or("favorites.edit_sizes", "Edit sizes")
+                                }
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if is_editing.get() {
+                                    theme().primary
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                        ),
+                ),
+        )
+}
+
+/// One circular nib-thickness preset dot with active selection ring, exact `pt` tooltip, and
+/// right-click customization context menu.
+fn quick_preset_dot(
+    ctx: PresetDotCtx,
+    dot_idx: usize,
+    preset: f32,
+    dot_px: f32,
+) -> impl IntoElement {
+    let live = ctx.live;
+    let index = ctx.pen_index;
+    let edit_mode = ctx.edit_mode;
+    let is_editing = ctx.is_editing;
+    let is_custom = ctx.is_custom;
+
     let slot_color = move || {
         favorites(live)
             .pens()
             .get(index)
             .map_or(INK, |pen| pen.color)
     };
+    let slot_size = move || {
+        favorites(live)
+            .pens()
+            .get(index)
+            .map_or(DEFAULT_SIZE, |pen| pen.size)
+    };
+    let active_size = computed(move || {
+        favorites(live)
+            .pens()
+            .get(index)
+            .is_some_and(|pen| (pen.size - preset).abs() < 0.02)
+    });
+    let editing_this = computed(move || edit_mode.get() == PresetEditMode::EditingSlot(dot_idx));
+    let tip = format!("{} {}", format_pt(preset), t!("settings.unit.points"));
 
-    dynamic(move || {
-        let presets = quick_thickness_presets(bounds_memo.get());
-        let count = presets.len().max(1);
-        presets.into_iter().enumerate().fold(
+    let btn = toggle()
+        .pressed(move || {
+            if is_editing.get() {
+                editing_this.get()
+            } else {
+                active_size.get()
+            }
+        })
+        .accessibility_label(tip.clone())
+        .on_change(move |_: &bool| {
+            if matches!(
+                untracked(|| edit_mode.get()),
+                PresetEditMode::EditingSlot(_)
+            ) {
+                edit_mode.set(PresetEditMode::EditingSlot(dot_idx));
+            } else {
+                update_slot(live, index, |pen| pen.size = preset);
+            }
+        })
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(move || {
+            if editing_this.get() || (!is_editing.get() && active_size.get()) {
+                theme().primary
+            } else if is_editing.get() {
+                theme().border.opacity(0.65)
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .bg(move || {
+            if editing_this.get() {
+                theme().primary.opacity(0.14)
+            } else if !is_editing.get() && active_size.get() {
+                theme().background
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .w(px(dot_px))
+                .h(px(dot_px))
+                .rounded_full()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || AdaptiveColor::from(Hsla::from(rgb(slot_color())))),
+        );
+
+    let set_current_label = move || format_set_preset_current_label(slot_size());
+    let edit_this_label =
+        move || localized_or("favorites.edit_this_preset", "Edit this preset size...");
+    let reset_all_label =
+        move || localized_or("favorites.reset_all_presets", "Reset all 8 presets");
+
+    let dot_with_tip = view().w_full().tooltip(bar_tooltip(tip)).child(btn);
+
+    context_menu()
+        .flex_1()
+        .min_w(px(0.0))
+        .trigger(dot_with_tip)
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(224.0, 340.0))
+        .child(
+            menu_item()
+                .accessibility_label(move || Some(SharedString::from(set_current_label())))
+                .on_select(move || {
+                    let current = untracked(slot_size);
+                    set_nib_preset(live, dot_idx, current);
+                })
+                .cursor(Cursor::Pointer)
+                .flex_row()
+                .items_center()
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px_2p5()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .focus(|s| s.bg(move || theme().accent))
+                .child(
+                    text(set_current_label)
+                        .flex_auto()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(
+            menu_item()
+                .accessibility_label(move || Some(SharedString::from(edit_this_label())))
+                .on_select(move || {
+                    edit_mode.set(PresetEditMode::EditingSlot(dot_idx));
+                })
+                .cursor(Cursor::Pointer)
+                .flex_row()
+                .items_center()
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px_2p5()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .focus(|s| s.bg(move || theme().accent))
+                .child(
+                    text(edit_this_label)
+                        .flex_auto()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(
+            menu_separator()
+                .h(px(1.0))
+                .my(px(4.0))
+                .bg(move || theme().border),
+        )
+        .child(
+            menu_item()
+                .disabled(move || !is_custom.get())
+                .accessibility_label(move || Some(SharedString::from(reset_all_label())))
+                .on_select(move || reset_nib_presets(live))
+                .cursor(Cursor::Pointer)
+                .flex_row()
+                .items_center()
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px_2p5()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .focus(|s| s.bg(move || theme().accent))
+                .disabled_style(|s| s.opacity(0.45))
+                .child(
+                    text(reset_all_label)
+                        .flex_auto()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
+/// Compact inline numeric input bar shown beneath the 8 preset dots while editing a preset slot.
+fn inline_preset_editor(
+    live: Live,
+    index: usize,
+    edit_mode: Signal<PresetEditMode>,
+    presets_memo: Memo<Vec<f32>>,
+) -> impl IntoElement {
+    let draft = signal(String::new());
+    let focused = signal(false);
+    let input_ref = element_ref();
+    let last_slot: Stored<Option<usize>> = stored(None);
+
+    let active_slot = move || match edit_mode.get() {
+        PresetEditMode::EditingSlot(slot) => Some(slot),
+        PresetEditMode::Select => None,
+    };
+
+    effect(move || {
+        let Some(slot) = active_slot() else {
+            last_slot.replace(None);
+            return;
+        };
+        let presets = presets_memo.get();
+        let current_val = presets
+            .get(slot)
+            .or_else(|| presets.first())
+            .copied()
+            .unwrap_or(DEFAULT_SIZE);
+        let slot_changed = last_slot.replace(Some(slot)) != Some(slot);
+        if slot_changed || !untracked(|| focused.get()) {
+            let formatted = format_pt(current_val);
+            if untracked(|| draft.get()) != formatted {
+                draft.set(formatted);
+            }
+        }
+        if slot_changed {
+            spawn(async move {
+                next_frame().await;
+                input_ref.focus();
+            });
+        }
+    });
+
+    let apply = move || {
+        let PresetEditMode::EditingSlot(slot) = untracked(|| edit_mode.get()) else {
+            return;
+        };
+        let raw = untracked(|| draft.get());
+        let bounds = untracked(|| nib_size_bounds(live));
+        if let Some(parsed) = parse_nib_size_input(&raw, bounds) {
+            if let Some(saved) = set_nib_preset_and_apply_to_slot(live, index, slot, parsed) {
+                draft.set(format_pt(saved));
+            }
+        } else {
+            let fallback = untracked(|| {
+                presets_memo
+                    .get()
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(DEFAULT_SIZE)
+            });
+            draft.set(format_pt(fallback));
+        }
+    };
+
+    input_ref.on_focus_in(move || focused.set(true));
+    input_ref.on_focus_out(move || focused.set(false));
+
+    when(
+        move || active_slot().is_some(),
+        move || {
+            let slot_label = move || {
+                let slot_number = active_slot().unwrap_or(0) + 1;
+                format_preset_slot_label(slot_number)
+            };
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
-                .p(px(3.0))
+                .justify_between()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(6.0))
                 .rounded(px(8.0))
-                .bg(move || theme().muted.opacity(0.6)),
-            |row, (dot_idx, preset)| {
-                let frac = if count == 1 {
-                    0.5
-                } else {
-                    dot_idx as f32 / (count - 1) as f32
-                };
-                let dot_px = (5.0 + frac * 11.0).round();
-                let selected = computed(move || {
-                    favorites(live)
-                        .pens()
-                        .get(index)
-                        .is_some_and(|pen| (pen.size - preset).abs() < 0.02)
-                });
-                let tip = format!("{} {}", format_pt(preset), t!("settings.unit.points"));
-                let btn = toggle()
-                    .pressed(move || selected.get())
-                    .accessibility_label(tip.clone())
-                    .on_change(move |_: &bool| update_slot(live, index, |pen| pen.size = preset))
-                    .cursor(Cursor::Pointer)
-                    .flex_1()
-                    .h(px(28.0))
-                    .rounded(px(6.0))
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(move || {
-                        if selected.get() {
-                            theme().primary
-                        } else {
-                            AdaptiveColor::TRANSPARENT
-                        }
-                    })
-                    .bg(move || {
-                        if selected.get() {
-                            theme().background
-                        } else {
-                            AdaptiveColor::TRANSPARENT
-                        }
-                    })
-                    .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(
-                        view()
-                            .w(px(dot_px))
-                            .h(px(dot_px))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || AdaptiveColor::from(Hsla::from(rgb(slot_color())))),
-                    );
-                row.child(view().flex_1().tooltip(bar_tooltip(tip)).child(btn))
-            },
+                .bg(move || theme().muted.opacity(0.45))
+                .border_1()
+                .border_color(move || theme().border)
+                .child(
+                    text(slot_label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .h(px(26.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if focused.get() {
+                                        theme().ring
+                                    } else {
+                                        theme().input
+                                    }
+                                })
+                                .bg(move || theme().background)
+                                .overflow_hidden()
+                                .child(
+                                    input()
+                                        .value(move || draft.get())
+                                        .element_ref(&input_ref)
+                                        .on_change(move |raw: &str| draft.set(raw.to_owned()))
+                                        .on_submit(move |_: &str| apply())
+                                        .placeholder(t!("favorites.custom_size_placeholder"))
+                                        .label(slot_label)
+                                        .text_color(move || theme().foreground)
+                                        .placeholder_color(move || color(theme().muted_foreground))
+                                        .caret_color(move || color(theme().foreground))
+                                        .text_size(px(12.0))
+                                        .tabular_nums()
+                                        .w(px(58.0))
+                                        .px(px(6.0)),
+                                )
+                                .child(
+                                    text(move || t!("settings.unit.points"))
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground)
+                                        .pr(px(6.0)),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(t!("ink_tools.apply"))
+                                .on_press(apply)
+                                .cursor(Cursor::Pointer)
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .items_center()
+                                .justify_center()
+                                .bg(move || theme().primary)
+                                .hover(|s| s.opacity(0.9))
+                                .active(|s| s.opacity(0.8))
+                                .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                                .child(
+                                    text(move || t!("ink_tools.apply"))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().primary_foreground),
+                                ),
+                        ),
+                )
+        },
+    )
+}
+
+/// Compact single-row `Kind` selector with muted label on the left and dropdown trigger on the right.
+fn pen_kind_row(live: Live, index: usize) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(move || t!("favorites.kind"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
         )
-    })
+        .child(pen_kind_dropdown(live, index))
 }
 
-/// Compact wrapped selector switching the saved pen's [`PenKind`].
-fn pen_kind_switcher(live: Live, index: usize) -> View {
-    PenKind::ALL
-        .into_iter()
-        .fold(view().flex_row().flex_wrap().gap(px(4.0)), |row, kind| {
-            let selected = computed(move || {
-                favorites(live)
-                    .pens()
-                    .get(index)
-                    .is_some_and(|pen| pen.kind == kind)
-            });
-            let label = commands::label(CommandId::Pen(kind));
-            row.child(
-                toggle()
-                    .pressed(move || selected.get())
-                    .accessibility_label(label.clone())
-                    .on_change(move |_: &bool| update_slot(live, index, |pen| pen.kind = kind))
-                    .cursor(Cursor::Pointer)
-                    .h(px(26.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .border_1()
-                    .border_color(move || {
-                        if selected.get() {
-                            theme().primary
-                        } else {
-                            theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if selected.get() {
-                            theme().primary.opacity(0.14)
-                        } else {
-                            theme().background
-                        }
-                    })
-                    .hover(|s| s.bg(move || theme().accent))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(add_menu_icon_element(add_icon_for_kind(kind), 14.0, 14.0))
-                    .child(text(label).text_size(px(11.5)).text_color(move || {
-                        if selected.get() {
-                            theme().popover_foreground
-                        } else {
-                            theme().muted_foreground
-                        }
-                    })),
-            )
+/// Floating dropdown menu switching the saved pen's [`PenKind`] across all 7 instruments.
+fn pen_kind_dropdown(live: Live, index: usize) -> impl IntoElement {
+    let open = signal(false);
+    let active_kind = move || {
+        favorites(live)
+            .pens()
+            .get(index)
+            .map_or(PenKind::Fountain, |pen| pen.kind)
+    };
+
+    let trigger = button()
+        .selected(move || open.get())
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "{}: {}",
+                t!("favorites.kind"),
+                commands::label(CommandId::Pen(active_kind()))
+            )))
         })
-}
-
-/// Segmented control switching the saved pen's pressure [`Response`].
-fn pressure_switcher(live: Live, index: usize) -> View {
-    Response::ALL
-        .into_iter()
-        .fold(segmented(), |group, response| {
-            group.child(segment_of(
-                move || {
-                    t!(match response {
-                        Response::Light => "favorites.light",
-                        Response::Normal => "favorites.normal",
-                        Response::Firm => "favorites.firm",
-                    })
-                },
-                move || {
-                    favorites(live)
+        .cursor(Cursor::Pointer)
+        .w(px(DROPDOWN_TRIGGER_WIDTH))
+        .h(px(30.0))
+        .px_2()
+        .rounded(px(7.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if open.get() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if open.get() {
+                theme().accent
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(dynamic(move || {
+                    let style = PenIconStyle::from_live(live);
+                    let (kind, color, effect) = favorites(live)
                         .pens()
                         .get(index)
-                        .is_some_and(|pen| pen.response == response)
-                },
-                move || update_slot(live, index, |pen| pen.response = response),
-            ))
+                        .map_or((PenKind::Fountain, INK, InkEffect::Solid), |pen| {
+                            (pen.kind, pen.color, pen.effect)
+                        });
+                    let icon_h = 20.0;
+                    let icon_w = (icon_h * COMPACT_PEN_ASPECT).round();
+                    view()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(pen_icon_element(
+                            style,
+                            kind,
+                            color,
+                            effect,
+                            PenIconLength::Compact,
+                            icon_w,
+                            icon_h,
+                        ))
+                        .into_element()
+                }))
+                .child(
+                    text(move || commands::label(CommandId::Pen(active_kind())))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(view().flex_shrink_0().child(dropdown_arrow()));
+
+    let mut dropdown = menu()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &MenuEvent| {
+            if let MenuEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
         })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(
+            DROPDOWN_TRIGGER_WIDTH,
+            260.0,
+        ))
+        .trigger(trigger);
+
+    for kind in PenKind::ALL {
+        let selected = move || {
+            favorites(live)
+                .pens()
+                .get(index)
+                .is_some_and(|pen| pen.kind == kind)
+        };
+        let label = commands::label(CommandId::Pen(kind));
+        dropdown = dropdown.child(
+            menu_item()
+                .role(Some(AccessibilityRole::MenuItemRadio))
+                .checked(move || Some(selected()))
+                .accessibility_label(label.clone())
+                .on_select(move || update_slot(live, index, |pen| pen.kind = kind))
+                .cursor(Cursor::Pointer)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px_2()
+                .rounded(px(6.0))
+                .bg(move || {
+                    if selected() {
+                        theme().accent
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .hover(|s| s.bg(move || theme().accent))
+                .focus(|s| s.bg(move || theme().accent))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(dynamic(move || {
+                            let style = PenIconStyle::from_live(live);
+                            let (color, effect) = favorites(live)
+                                .pens()
+                                .get(index)
+                                .map_or((INK, InkEffect::Solid), |pen| (pen.color, pen.effect));
+                            let icon_h = 20.0;
+                            let icon_w = (icon_h * COMPACT_PEN_ASPECT).round();
+                            view()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .child(pen_icon_element(
+                                    style,
+                                    kind,
+                                    color,
+                                    effect,
+                                    PenIconLength::Compact,
+                                    icon_w,
+                                    icon_h,
+                                ))
+                                .into_element()
+                        }))
+                        .child(
+                            text(label)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if selected() {
+                                        theme().foreground
+                                    } else {
+                                        theme().popover_foreground
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(when(selected, move || {
+                            check_mark(13.0, move || theme().primary)
+                        })),
+                ),
+        );
+    }
+
+    dropdown
+}
+
+/// Compact single-row `Pressure` selector with muted label on the left and dropdown trigger on the
+/// right.
+fn pressure_row(live: Live, index: usize) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(move || t!("favorites.pressure"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(pressure_dropdown(live, index))
+}
+
+/// Floating dropdown menu switching the saved pen's pressure [`Response`] (`Light`, `Normal`, `Firm`).
+fn pressure_dropdown(live: Live, index: usize) -> impl IntoElement {
+    let open = signal(false);
+    let active_response = move || {
+        favorites(live)
+            .pens()
+            .get(index)
+            .map_or(Response::Normal, |pen| pen.response)
+    };
+
+    let trigger = button()
+        .selected(move || open.get())
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "{}: {}",
+                t!("favorites.pressure"),
+                t!(response_label_key(active_response()))
+            )))
+        })
+        .cursor(Cursor::Pointer)
+        .w(px(DROPDOWN_TRIGGER_WIDTH))
+        .h(px(30.0))
+        .px_2()
+        .rounded(px(7.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if open.get() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if open.get() {
+                theme().accent
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+        .child(
+            text(move || t!(response_label_key(active_response())))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().popover_foreground),
+        )
+        .child(view().flex_shrink_0().child(dropdown_arrow()));
+
+    let mut dropdown = menu()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &MenuEvent| {
+            if let MenuEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(
+            DROPDOWN_TRIGGER_WIDTH,
+            220.0,
+        ))
+        .trigger(trigger);
+
+    for response in Response::ALL {
+        let label_key = response_label_key(response);
+        let selected = move || {
+            favorites(live)
+                .pens()
+                .get(index)
+                .is_some_and(|pen| pen.response == response)
+        };
+        dropdown = dropdown.child(
+            menu_item()
+                .role(Some(AccessibilityRole::MenuItemRadio))
+                .checked(move || Some(selected()))
+                .accessibility_label(move || Some(SharedString::from(t!(label_key))))
+                .on_select(move || update_slot(live, index, |pen| pen.response = response))
+                .cursor(Cursor::Pointer)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .min_h(px(30.0))
+                .py(px(4.0))
+                .px_2()
+                .rounded(px(6.0))
+                .bg(move || {
+                    if selected() {
+                        theme().accent
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .hover(|s| s.bg(move || theme().accent))
+                .focus(|s| s.bg(move || theme().accent))
+                .child(
+                    text(move || t!(label_key))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if selected() {
+                                theme().foreground
+                            } else {
+                                theme().popover_foreground
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(when(selected, move || {
+                            check_mark(13.0, move || theme().primary)
+                        })),
+                ),
+        );
+    }
+
+    dropdown
 }
 
 /// Two-row 2x8 grid of 16 Classic Studio solid ink color swatches.
@@ -2496,10 +3545,107 @@ mod tests {
     fn quick_thickness_presets_respects_default_shifted_and_collapsed_bounds() {
         assert_eq!(
             quick_thickness_presets((0.25, 36.0)),
-            vec![0.5, 1.2, 2.4, 4.5, 8.0]
+            vec![0.35, 0.7, 1.2, 1.8, 2.6, 3.8, 5.5, 8.0]
         );
-        let shifted = quick_thickness_presets((10.0, 50.0));
-        assert_eq!(shifted, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+        let shifted = quick_thickness_presets((10.0, 45.0));
+        assert_eq!(
+            shifted,
+            vec![10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0]
+        );
+        let narrow = quick_thickness_presets((0.25, 2.0));
+        assert_eq!(narrow, vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]);
         assert_eq!(quick_thickness_presets((4.0, 4.0)), vec![4.0]);
+    }
+
+    #[test]
+    fn custom_nib_presets_round_trip_and_omit_defaults() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            nib_presets_from_settings(&settings),
+            DEFAULT_QUICK_SIZES.to_vec()
+        );
+        assert!(!has_custom_nib_presets(&settings));
+        assert_eq!(settings.text(INK_NIB_PRESETS_PT), None);
+
+        assert_eq!(apply_set_nib_preset(&mut settings, 2, 1.5), Some(1.5));
+        assert!(has_custom_nib_presets(&settings));
+        assert_eq!(
+            settings.text(INK_NIB_PRESETS_PT),
+            Some("0.35,0.7,1.5,1.8,2.6,3.8,5.5,8")
+        );
+        assert_eq!(
+            nib_presets_from_settings(&settings),
+            vec![0.35, 0.7, 1.5, 1.8, 2.6, 3.8, 5.5, 8.0]
+        );
+
+        assert_eq!(apply_set_nib_preset(&mut settings, 7, 12.25), Some(12.25));
+        assert_eq!(
+            settings.text(INK_NIB_PRESETS_PT),
+            Some("0.35,0.7,1.5,1.8,2.6,3.8,5.5,12.25")
+        );
+
+        // Out-of-bounds slot index is ignored.
+        assert_eq!(
+            apply_set_nib_preset(&mut settings, QUICK_PRESET_COUNT, 3.0),
+            None
+        );
+
+        // Editing slots back to their defaults omits the TOML key automatically.
+        assert_eq!(apply_set_nib_preset(&mut settings, 2, 1.2), Some(1.2));
+        assert_eq!(apply_set_nib_preset(&mut settings, 7, 8.0), Some(8.0));
+        assert_eq!(settings.text(INK_NIB_PRESETS_PT), None);
+        assert!(!has_custom_nib_presets(&settings));
+
+        // Explicit reset removes the TOML key and restores all 8 defaults.
+        assert_eq!(apply_set_nib_preset(&mut settings, 0, 0.5), Some(0.5));
+        assert!(settings.text(INK_NIB_PRESETS_PT).is_some());
+        apply_reset_nib_presets(&mut settings);
+        assert_eq!(settings.text(INK_NIB_PRESETS_PT), None);
+        assert!(!has_custom_nib_presets(&settings));
+        assert_eq!(
+            nib_presets_from_settings(&settings),
+            DEFAULT_QUICK_SIZES.to_vec()
+        );
+    }
+
+    #[test]
+    fn custom_nib_presets_clamp_to_active_bounds_and_survive_malformed_text() {
+        let mut settings = Settings::default();
+        apply_nib_min_pt(&mut settings, 0.5);
+        apply_nib_max_pt(&mut settings, 10.0);
+
+        assert_eq!(apply_set_nib_preset(&mut settings, 0, 0.1), Some(0.5));
+        assert_eq!(apply_set_nib_preset(&mut settings, 7, 48.0), Some(10.0));
+        let presets = nib_presets_from_settings(&settings);
+        assert_eq!(presets.len(), QUICK_PRESET_COUNT);
+        assert_eq!(presets[0], 0.5);
+        assert_eq!(presets[7], 10.0);
+        assert!(presets.iter().all(|&size| (0.5..=10.0).contains(&size)));
+
+        // Hand-edited out-of-range CSV clamps on read.
+        settings.set_text(INK_NIB_PRESETS_PT, Some("0.1, 0.8, 1.5, 2.5, 4, 6, 8, 99"));
+        assert_eq!(
+            nib_presets_from_settings(&settings),
+            vec![0.5, 0.8, 1.5, 2.5, 4.0, 6.0, 8.0, 10.0]
+        );
+
+        // Completely invalid CSV falls back cleanly to bounds-adjusted defaults.
+        settings.set_text(INK_NIB_PRESETS_PT, Some("not-a-number, ???"));
+        assert_eq!(
+            nib_presets_from_settings(&settings),
+            quick_thickness_presets((0.5, 10.0))
+        );
+
+        // Dot diameters scale smoothly from 5 px to 18 px across defaults and center when collapsed.
+        let min_p = DEFAULT_QUICK_SIZES[0];
+        let max_p = DEFAULT_QUICK_SIZES[QUICK_PRESET_COUNT - 1];
+        let diameters: Vec<f32> = DEFAULT_QUICK_SIZES
+            .iter()
+            .map(|&size| preset_dot_diameter(size, min_p, max_p))
+            .collect();
+        assert_eq!(diameters.first().copied(), Some(5.0));
+        assert_eq!(diameters.last().copied(), Some(18.0));
+        assert!(diameters.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(preset_dot_diameter(4.0, 4.0, 4.0), 12.0);
     }
 }

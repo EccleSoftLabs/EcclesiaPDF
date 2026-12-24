@@ -765,7 +765,10 @@ pub fn default_ecclesia_file_manager_exe() -> Option<std::path::PathBuf> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
     let verb = read_reg_sz(HKEY_CURRENT_USER, r"Software\Classes\Directory\shell", "")?;
-    if !verb.trim().eq_ignore_ascii_case("EcclesiaFileManager.DefaultOpen") {
+    if !verb
+        .trim()
+        .eq_ignore_ascii_case("EcclesiaFileManager.DefaultOpen")
+    {
         return None;
     }
     let cmd = read_reg_sz(
@@ -1021,7 +1024,9 @@ mod tests {
     #[test]
     fn parse_command_exe_path_extracts_quoted_and_unquoted_paths() {
         assert_eq!(
-            parse_command_exe_path(r#""C:\Program Files\EcclesiaFileManager\ecclesia-fm.exe" "%1""#),
+            parse_command_exe_path(
+                r#""C:\Program Files\EcclesiaFileManager\ecclesia-fm.exe" "%1""#
+            ),
             Some(r"C:\Program Files\EcclesiaFileManager\ecclesia-fm.exe")
         );
         assert_eq!(

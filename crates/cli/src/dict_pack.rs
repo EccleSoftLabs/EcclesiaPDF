@@ -724,8 +724,7 @@ fn parse_study_vocab(input: &Path) -> Result<Vec<EdpEntry>, CliError> {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            if path.is_file()
-                && (name.ends_with(".vocab.json.gz") || name.ends_with(".vocab.json"))
+            if path.is_file() && (name.ends_with(".vocab.json.gz") || name.ends_with(".vocab.json"))
             {
                 files.push(path);
             }
@@ -1657,7 +1656,9 @@ fn resolve_xz_executable() -> String {
         candidates.push(home.join(r"miniconda3\Library\bin\xz.exe"));
         candidates.push(home.join(r"scoop\shims\xz.exe"));
     }
-    candidates.push(PathBuf::from(r"C:\ProgramData\anaconda3\Library\bin\xz.exe"));
+    candidates.push(PathBuf::from(
+        r"C:\ProgramData\anaconda3\Library\bin\xz.exe",
+    ));
     candidates.push(PathBuf::from(r"C:\Program Files\Git\usr\bin\xz.exe"));
     for cand in candidates {
         if cand.is_file() {

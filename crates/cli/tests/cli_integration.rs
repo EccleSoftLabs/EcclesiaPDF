@@ -5,7 +5,6 @@ use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ecclesiapdf_cli::{CliExit, build_full_tool_registry, run_cli_with_io};
 use ecclesia_core::tools::McpServer;
 use ecclesia_core::tools::control::{
     ControlCapability, ControlClient, ControlCommand, ControlErrorCode, ControlToken,
@@ -13,6 +12,7 @@ use ecclesia_core::tools::control::{
 };
 use ecclesia_core::tools::{ToolContext, ToolError, validate_json};
 use ecclesia_mupdf::Document as MuDocument;
+use ecclesiapdf_cli::{CliExit, build_full_tool_registry, run_cli_with_io};
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -24,8 +24,10 @@ fn corpus(name: &str) -> PathBuf {
 }
 
 fn temp_dir(label: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("ecclesiapdf-cli-test-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "ecclesiapdf-cli-test-{label}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -679,10 +681,7 @@ fn test_bzz_encode(input: &[u8]) -> Vec<u8> {
                 256
             } else {
                 let b = sym as u8;
-                mtf_order
-                    .iter()
-                    .position(|&x| x == b)
-                    .expect("byte in mtf") as u32
+                mtf_order.iter().position(|&x| x == b).expect("byte in mtf") as u32
             };
             let ctx_id = last_mtf_pos.min(2) as usize;
             let mut ctx_offset = 0usize;

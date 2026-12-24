@@ -300,7 +300,12 @@ impl ReflowPagePreset {
 
     /// Parses a persisted preset identifier, defaulting to [`Self::Auto`].
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).unwrap_or_default().to_ascii_lowercase().as_str() {
+        match raw
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "a4" => Self::A4,
             "a5" => Self::A5,
             "b5" => Self::B5,
@@ -317,13 +322,31 @@ impl ReflowPagePreset {
     pub fn portrait_points(self) -> Option<(f32, f32)> {
         match self {
             Self::Auto | Self::Custom => None,
-            Self::A4 => Some((LengthUnit::Mm.to_points(210.0), LengthUnit::Mm.to_points(297.0))),
-            Self::A5 => Some((LengthUnit::Mm.to_points(148.0), LengthUnit::Mm.to_points(210.0))),
-            Self::B5 => Some((LengthUnit::Mm.to_points(176.0), LengthUnit::Mm.to_points(250.0))),
-            Self::Letter => Some((LengthUnit::In.to_points(8.5), LengthUnit::In.to_points(11.0))),
-            Self::Legal => Some((LengthUnit::In.to_points(8.5), LengthUnit::In.to_points(14.0))),
+            Self::A4 => Some((
+                LengthUnit::Mm.to_points(210.0),
+                LengthUnit::Mm.to_points(297.0),
+            )),
+            Self::A5 => Some((
+                LengthUnit::Mm.to_points(148.0),
+                LengthUnit::Mm.to_points(210.0),
+            )),
+            Self::B5 => Some((
+                LengthUnit::Mm.to_points(176.0),
+                LengthUnit::Mm.to_points(250.0),
+            )),
+            Self::Letter => Some((
+                LengthUnit::In.to_points(8.5),
+                LengthUnit::In.to_points(11.0),
+            )),
+            Self::Legal => Some((
+                LengthUnit::In.to_points(8.5),
+                LengthUnit::In.to_points(14.0),
+            )),
             Self::Trade6x9 => Some((LengthUnit::In.to_points(6.0), LengthUnit::In.to_points(9.0))),
-            Self::Ereader => Some((LengthUnit::Mm.to_points(90.0), LengthUnit::Mm.to_points(122.0))),
+            Self::Ereader => Some((
+                LengthUnit::Mm.to_points(90.0),
+                LengthUnit::Mm.to_points(122.0),
+            )),
         }
     }
 }

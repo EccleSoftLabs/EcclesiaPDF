@@ -1,0 +1,64 @@
+# Windows build, formatting, dependency audit, test suite, and test MSI workflow.
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: fmt and cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  x64:
+    uses: ./.github/workflows/build.yml
+    with:
+      name: windows-x64
+      runner: windows-latest
+      target: x86_64-pc-windows-msvc
+      test: true
+      clippy: true
+
+  budgets:
+    name: release msi and budgets (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release --locked -p ecclesia-app
+      - run: ./platforms/windows/build-msi.ps1 -Release 0
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-installer
+          path: dist/*.msi
+          retention-days: 14
+      - run: ./tests/budgets.ps1 -Exe target/release/ecclesiapdf.exe
+        shell: pwsh
+
+  arm64:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build.yml
+    with:
+      name: windows-arm64
+      runner: windows-11-arm
+      target: aarch64-pc-windows-msvc
+      test: true

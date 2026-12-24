@@ -246,9 +246,7 @@ mod tests {
                         layout: None,
                         panes: vec![Tabs {
                             open: vec![SavedTab {
-                                path: PathBuf::from(
-                                    r"C:\Data\Documents\Papers\attention.pdf",
-                                ),
+                                path: PathBuf::from(r"C:\Data\Documents\Papers\attention.pdf"),
                                 view: "{\"page\":3}".to_owned(),
                                 pinned: true,
                                 group: None,

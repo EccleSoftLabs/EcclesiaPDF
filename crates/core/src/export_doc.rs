@@ -1316,10 +1316,7 @@ pub fn pdf_bytes_to_pptx(pdf_bytes: &[u8], range: &ExportPageRange, dpi: f32) ->
         let png = pix
             .to_png()
             .map_err(|e| PdfDocError::StreamCodec(e.to_string()))?;
-        let notes = page
-            .text(None)
-            .and_then(|s| s.text())
-            .unwrap_or_default();
+        let notes = page.text(None).and_then(|s| s.text()).unwrap_or_default();
         slides_data.push((png, notes, w_emu, h_emu));
     }
 
@@ -1348,7 +1345,10 @@ pub fn pdf_bytes_to_pptx(pdf_bytes: &[u8], range: &ExportPageRange, dpi: f32) ->
              <Override PartName=\"/ppt/notesSlides/notesSlide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
         );
         let sld_id = 255 + i;
-        let _ = write!(pres_sld_ids, "<p:sldId id=\"{sld_id}\" r:id=\"rIdSlide{i}\"/>");
+        let _ = write!(
+            pres_sld_ids,
+            "<p:sldId id=\"{sld_id}\" r:id=\"rIdSlide{i}\"/>"
+        );
         let _ = write!(
             pres_rels,
             "<Relationship Id=\"rIdSlide{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{i}.xml\"/>"
@@ -1424,15 +1424,31 @@ pub fn pdf_bytes_to_pptx(pdf_bytes: &[u8], range: &ExportPageRange, dpi: f32) ->
         };
         write_entry("[Content_Types].xml", content_types.as_bytes(), deflated)?;
         write_entry("_rels/.rels", root_rels.as_bytes(), deflated)?;
-        write_entry("ppt/presentation.xml", presentation_xml.as_bytes(), deflated)?;
-        write_entry("ppt/_rels/presentation.xml.rels", pres_rels.as_bytes(), deflated)?;
-        write_entry("ppt/slideMasters/slideMaster1.xml", slide_master_xml.as_bytes(), deflated)?;
+        write_entry(
+            "ppt/presentation.xml",
+            presentation_xml.as_bytes(),
+            deflated,
+        )?;
+        write_entry(
+            "ppt/_rels/presentation.xml.rels",
+            pres_rels.as_bytes(),
+            deflated,
+        )?;
+        write_entry(
+            "ppt/slideMasters/slideMaster1.xml",
+            slide_master_xml.as_bytes(),
+            deflated,
+        )?;
         write_entry(
             "ppt/slideMasters/_rels/slideMaster1.xml.rels",
             slide_master_rels.as_bytes(),
             deflated,
         )?;
-        write_entry("ppt/slideLayouts/slideLayout1.xml", slide_layout_xml.as_bytes(), deflated)?;
+        write_entry(
+            "ppt/slideLayouts/slideLayout1.xml",
+            slide_layout_xml.as_bytes(),
+            deflated,
+        )?;
         write_entry(
             "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
             slide_layout_rels.as_bytes(),
@@ -1509,7 +1525,11 @@ pub fn pdf_bytes_to_pptx(pdf_bytes: &[u8], range: &ExportPageRange, dpi: f32) ->
                  </Relationships>"
             );
 
-            write_entry(&format!("ppt/slides/slide{n}.xml"), slide_xml.as_bytes(), deflated)?;
+            write_entry(
+                &format!("ppt/slides/slide{n}.xml"),
+                slide_xml.as_bytes(),
+                deflated,
+            )?;
             write_entry(
                 &format!("ppt/slides/_rels/slide{n}.xml.rels"),
                 slide_rels.as_bytes(),
@@ -1606,11 +1626,7 @@ pub fn pdf_bytes_to_rtf(pdf_bytes: &[u8], range: &ExportPageRange) -> Result<Str
                 }
                 DocBlock::ListItem { ordered, text } => {
                     let marker = if *ordered { "1. " } else { "\\bullet  " };
-                    let _ = writeln!(
-                        rtf,
-                        "\\pard\\li360\\sa60 {marker}{}\\par",
-                        rtf_escape(text)
-                    );
+                    let _ = writeln!(rtf, "\\pard\\li360\\sa60 {marker}{}\\par", rtf_escape(text));
                 }
                 DocBlock::Table(rows) => {
                     let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
@@ -1665,7 +1681,11 @@ pub fn pdf_bytes_to_html(pdf_bytes: &[u8], range: &ExportPageRange) -> Result<St
          </style>\n</head>\n<body>\n",
     );
     for (page_idx, blocks) in indices.iter().zip(pages.iter()) {
-        let _ = writeln!(html, "<section class=\"pdf-page\" data-page=\"{}\">", page_idx + 1);
+        let _ = writeln!(
+            html,
+            "<section class=\"pdf-page\" data-page=\"{}\">",
+            page_idx + 1
+        );
         let mut open_list: Option<bool> = None;
         let close_list = |out: &mut String, cur: &mut Option<bool>| {
             if let Some(ordered) = cur.take() {
@@ -1871,10 +1891,7 @@ mod tests {
         let pdf_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
         let range = ExportPageRange::Pages(vec![0, 1]);
-        let tmp = std::env::temp_dir().join(format!(
-            "ecclesia-export-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("ecclesia-export-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).expect("tmp dir");
 
         let xlsx_path = tmp.join("zlib.xlsx");

@@ -361,7 +361,6 @@ pub(crate) fn thumbnail_list(
     let holder = element_ref();
     holder.on_focus_in(move || focused.set(true));
     holder.on_focus_out(move || focused.set(false));
-    cleanup(move || focused.set(false));
     effect(move || {
         if !focused.get() {
             return;

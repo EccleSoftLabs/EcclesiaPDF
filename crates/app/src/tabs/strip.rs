@@ -16,15 +16,16 @@ use nsh_base::{
     tabs, theme,
 };
 use nsh_core::EllipsizeMode;
+use nsh_core::element::desktop::{WindowRef, current_window};
 use nsh_core::prelude::*;
 
 use super::group_dialog::color_name;
 use super::model::Tab;
 use super::{
-    GroupColor, GroupId, TAB_STYLE, TAB_UNSAVED_ICON, TabBorderMode, TabFileIcon, TabId, TabState,
-    TabStyle, Tabs, UnsavedTabIcon, min_width_px, outlined_tab_height_px,
-    resolved_tab_outline_colors, show_tab_file_icons, tab_file_icon_view, tab_font_size_px,
-    tab_height_px, tab_outline_color, title_bar_height_px,
+    GroupColor, GroupId, TAB_BOTTOM_GAP_PX, TAB_STYLE, TAB_TOP_GAP_PX, TAB_UNSAVED_ICON,
+    TabBorderMode, TabFileIcon, TabId, TabState, TabStyle, Tabs, UnsavedTabIcon, min_width_px,
+    rendered_tab_height_px, resolved_tab_outline_colors, show_tab_file_icons, tab_file_icon_view,
+    tab_font_size_px, tab_height_px, tab_outline_color, title_bar_height_px,
 };
 use crate::commands::{self, CommandId};
 use crate::editing::Editing;
@@ -47,6 +48,24 @@ const OUTLINED_TAB_GAP: f32 = 1.0;
 const DRAG_START_THRESHOLD_PX: f32 = 6.0;
 /// Fraction of one tab slot stride the pointer must cross before stepping one slot (prevents ping-pong).
 const DRAG_STEP_THRESHOLD_RATIO: f32 = 0.55;
+/// Minimum comfortable unpinned tab width before horizontal scrolling takes over, preserving space
+/// for the file icon, middle-ellipsized title, and right-hand close button.
+const RESPONSIVE_TAB_FLOOR_PX: f32 = 124.0;
+/// Absolute minimum unpinned tab width on ultra-narrow strips so the close button stays visible.
+const MIN_SAFE_TAB_WIDTH_PX: f32 = 72.0;
+/// Fixed horizontal chrome inside `tab_strip` around `scroller` (Open button 28 px + strip gaps +
+/// IndigoTrack track padding margin).
+const STRIP_FIXED_CHROME_PX: f32 = 46.0;
+/// Extra horizontal width reserved inside `tab_strip` when the `+N` overflow badge is shown.
+const OVERFLOW_PILL_CHROME_PX: f32 = 44.0;
+/// Estimated horizontal width of one tab-group chip when sharing space among multiple open tabs.
+const ESTIMATED_GROUP_CHIP_WIDTH_PX: f32 = 44.0;
+/// Estimated horizontal chrome outside `tab_strip` in the main window title bar (app menu, Home
+/// button, workspace switcher, and right-hand window controls), used only as a fallback before the
+/// strip's first layout callback reports its exact measured width.
+const ESTIMATED_OUTER_TITLEBAR_CHROME_PX: f32 = 520.0;
+/// Fallback window width in logical pixels before platform bounds are available.
+const FALLBACK_WINDOW_WIDTH_PX: f32 = 1280.0;
 
 /// Live state of a tab being horizontally reordered by pointer drag.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,16 +76,80 @@ struct TabDrag {
     anchor_x: f32,
 }
 
-/// Returns the horizontal stride (tab width plus inter-tab gap) for one slot in the strip.
-fn tab_slot_stride(pinned: bool, min_tab_px: f32, style: TabStyle) -> f32 {
-    let width = if pinned { PINNED_TAB_WIDTH } else { min_tab_px };
-    let gap = match style {
+/// Counts of visible items inside the tab strip's horizontal scroller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StripCounts {
+    unpinned: usize,
+    pinned: usize,
+    groups: usize,
+}
+
+/// Returns the inter-tab horizontal gap in logical pixels for `style`.
+#[must_use]
+const fn tab_gap_for_style(style: TabStyle) -> f32 {
+    match style {
         TabStyle::Capsules => CAPSULES_TAB_GAP,
         TabStyle::FloatingLight | TabStyle::FloatingDark => FLOATING_TAB_GAP,
         TabStyle::Outlined => OUTLINED_TAB_GAP,
         TabStyle::Elevated | TabStyle::Fluid | TabStyle::IndigoTrack => BLENDED_TAB_GAP,
-    };
-    width + gap
+    }
+}
+
+/// Live width of `window` in logical pixels (subscribes reactively via [`WindowRef::state`]),
+/// falling back to [`FALLBACK_WINDOW_WIDTH_PX`] until the platform reports window bounds.
+#[must_use]
+fn current_window_width(window: &WindowRef) -> f32 {
+    window
+        .state()
+        .map(|s| {
+            if s.content_bounds.size.width.0 > 1.0 {
+                s.content_bounds.size.width.0
+            } else {
+                s.bounds.size.width.0
+            }
+        })
+        .filter(|w| w.is_finite() && *w > 1.0)
+        .unwrap_or(FALLBACK_WINDOW_WIDTH_PX)
+}
+
+/// Computes the effective logical width of each unpinned tab so wide viewports honor
+/// `configured_px` while narrow and medium windows smoothly shrink tabs to fit inside
+/// `available_scroller_px` without clipping the right-hand close button.
+#[must_use]
+fn responsive_unpinned_tab_width(
+    configured_px: f32,
+    available_scroller_px: f32,
+    counts: StripCounts,
+    style: TabStyle,
+) -> f32 {
+    if !configured_px.is_finite() || configured_px <= 0.0 {
+        return RESPONSIVE_TAB_FLOOR_PX;
+    }
+    if !available_scroller_px.is_finite() || available_scroller_px <= 0.0 {
+        return configured_px;
+    }
+    let gap = tab_gap_for_style(style);
+    // Cap any single unpinned tab to the scroller viewport (down to `MIN_SAFE_TAB_WIDTH_PX`)
+    // so its close button stays reachable even when only one tab is open in a narrow window.
+    let single_tab_cap = available_scroller_px
+        .max(MIN_SAFE_TAB_WIDTH_PX)
+        .min(configured_px);
+    if counts.unpinned <= 1 {
+        return single_tab_cap;
+    }
+    let pinned_budget = counts.pinned as f32 * (PINNED_TAB_WIDTH + gap);
+    let group_budget = counts.groups as f32 * (ESTIMATED_GROUP_CHIP_WIDTH_PX + gap);
+    let total_gaps = counts.unpinned.saturating_sub(1) as f32 * gap;
+    let remaining = (available_scroller_px - pinned_budget - group_budget - total_gaps).max(0.0);
+    let per_tab = remaining / counts.unpinned as f32;
+    let floor = RESPONSIVE_TAB_FLOOR_PX.min(single_tab_cap);
+    per_tab.clamp(floor, single_tab_cap)
+}
+
+/// Returns the horizontal stride (tab width plus inter-tab gap) for one slot in the strip.
+fn tab_slot_stride(pinned: bool, min_tab_px: f32, style: TabStyle) -> f32 {
+    let width = if pinned { PINNED_TAB_WIDTH } else { min_tab_px };
+    width + tab_gap_for_style(style)
 }
 
 /// Computes how many whole tab slots a horizontal drag delta (`delta_x`) should step, together
@@ -147,10 +230,11 @@ struct TabStripCx {
     workspaces: Workspaces,
     drag: Signal<Option<TabDrag>>,
     strip_items: Memo<(Vec<Item>, usize)>,
+    effective_tab_px: Memo<f32>,
 }
 
-/// The strip: always-accessible Home tab, horizontally scrollable O(1) window of tabs sized by
-/// the configured minimum width, the open button, an overflow badge (`+N`), and blank drag space.
+/// The strip: horizontally scrollable O(1) window of tabs sized by the configured minimum width,
+/// the open button, an overflow badge (`+N`), and blank drag space.
 pub(crate) fn tab_strip(
     state: TabState,
     panes: Panes,
@@ -164,6 +248,47 @@ pub(crate) fn tab_strip(
     let strip = computed(move || state.tabs.with(|t| windowed_items(t, MAX_STRIP_TABS)));
     let overflow = move || strip.with(|(_, hidden)| *hidden);
     let drag = signal(None::<TabDrag>);
+    let strip_width = signal(0.0_f32);
+    let window = current_window();
+    let effective_tab_px = computed(move || {
+        let configured = state.live.read(min_width_px);
+        let style = tab_style();
+        let measured = strip_width.get();
+        let strip_w = if measured > 1.0 {
+            measured
+        } else {
+            (current_window_width(&window) - ESTIMATED_OUTER_TITLEBAR_CHROME_PX)
+                .max(MIN_SAFE_TAB_WIDTH_PX + STRIP_FIXED_CHROME_PX)
+        };
+        let (counts, has_overflow) = strip.with(|(items, hidden)| {
+            state.tabs.with(|tabs| {
+                let mut counts = StripCounts::default();
+                for item in items {
+                    match item {
+                        Item::Group(_) => counts.groups += 1,
+                        Item::Tab(id) => {
+                            if let Some(tab) = tabs.get(*id) {
+                                if tab.pinned {
+                                    counts.pinned += 1;
+                                } else {
+                                    counts.unpinned += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (counts, *hidden > 0)
+            })
+        });
+        let reserved = STRIP_FIXED_CHROME_PX
+            + if has_overflow {
+                OVERFLOW_PILL_CHROME_PX
+            } else {
+                0.0
+            };
+        let available_scroller_px = (strip_w - reserved).max(0.0);
+        responsive_unpinned_tab_width(configured, available_scroller_px, counts, style)
+    });
     let cx = TabStripCx {
         state,
         panes,
@@ -173,33 +298,61 @@ pub(crate) fn tab_strip(
         workspaces,
         drag,
         strip_items: strip,
+        effective_tab_px,
     };
+    let title_bar_h = move || state.live.read(title_bar_height_px);
     let list = tabs()
         .orientation(nsh_core::geometry::Axis::Horizontal)
         .flex_row()
         .flex_shrink(0.0)
         .style_when(
             move || tab_style() == TabStyle::Capsules,
-            |s| s.h_full().items_center().gap(px(CAPSULES_TAB_GAP)),
+            |s| {
+                s.h_full()
+                    .pt(px(TAB_TOP_GAP_PX))
+                    .pb(px(TAB_BOTTOM_GAP_PX))
+                    .items_center()
+                    .gap(px(CAPSULES_TAB_GAP))
+            },
         )
         .style_when(
             move || tab_style() == TabStyle::Elevated,
-            |s| s.h_full().items_center().gap(px(BLENDED_TAB_GAP)),
+            |s| {
+                s.h_full()
+                    .pt(px(TAB_TOP_GAP_PX))
+                    .pb(px(TAB_BOTTOM_GAP_PX))
+                    .items_center()
+                    .gap(px(BLENDED_TAB_GAP))
+            },
         )
         .style_when(
             move || tab_style() == TabStyle::Fluid,
-            |s| s.h_full().items_end().gap(px(BLENDED_TAB_GAP)),
+            |s| {
+                s.h_full()
+                    .pt(px(TAB_TOP_GAP_PX))
+                    .pb(px(TAB_BOTTOM_GAP_PX))
+                    .items_center()
+                    .gap(px(BLENDED_TAB_GAP))
+            },
         )
         .style_when(
             move || tab_style() == TabStyle::Outlined,
-            |s| s.h_full().items_end().gap(px(OUTLINED_TAB_GAP)),
+            |s| {
+                s.h_full()
+                    .pt(px(TAB_TOP_GAP_PX))
+                    .pb(px(TAB_BOTTOM_GAP_PX))
+                    .items_center()
+                    .gap(px(OUTLINED_TAB_GAP))
+            },
         )
         .style_when(
             move || tab_style() == TabStyle::IndigoTrack,
             |s| {
-                s.items_center()
+                s.mt(px(TAB_TOP_GAP_PX))
+                    .mb(px(TAB_BOTTOM_GAP_PX))
+                    .h(move || px(rendered_tab_height_px(title_bar_h())))
+                    .items_center()
                     .gap(px(BLENDED_TAB_GAP))
-                    .self_center()
                     .px(px(3.0))
                     .py(px(2.0))
                     .rounded_full()
@@ -213,7 +366,13 @@ pub(crate) fn tab_strip(
                     TabStyle::FloatingLight | TabStyle::FloatingDark
                 )
             },
-            |s| s.h_full().items_center().gap(px(FLOATING_TAB_GAP)),
+            |s| {
+                s.h_full()
+                    .pt(px(TAB_TOP_GAP_PX))
+                    .pb(px(TAB_BOTTOM_GAP_PX))
+                    .items_center()
+                    .gap(px(FLOATING_TAB_GAP))
+            },
         )
         .child(each(
             move || strip.with(|(items, _)| items.clone()),
@@ -239,6 +398,15 @@ pub(crate) fn tab_strip(
         .items_center()
         .gap_1()
         .overflow_hidden()
+        .on_layout(move |frame: &Bounds<Points>| {
+            let w = frame.size.width.0;
+            if w.is_finite()
+                && w > 1.0
+                && untracked(|| strip_width.try_get()).is_some_and(|prev| (prev - w).abs() > 1.0)
+            {
+                let _ = strip_width.try_set(w);
+            }
+        })
         .style_when(
             move || drag.with(Option::is_some),
             |s| s.cursor(Cursor::Grabbing),
@@ -258,7 +426,6 @@ pub(crate) fn tab_strip(
                 drag.set(None);
             }
         })
-        .child(home_tab(state, home_open))
         .child(scroller)
         .child(strip_button(
             CommandId::OpenFile,
@@ -277,16 +444,17 @@ pub(crate) fn tab_strip(
         .child(view().flex_1().min_w(px(0.0)).h_full())
 }
 
-/// Compact icon-only Home button at the start of the strip so users can open or return to the Home page at any time.
-fn home_tab(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
+/// Compact icon-only Home button mounted on the left side of the title bar (between the app menu
+/// and workspace switcher) so users can open or return to the Home page at any time.
+pub(crate) fn home_button(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
     let active = move || !state.has_tabs() || home_open.get();
     let tab_style = move || state.live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
     view().window_drag(false).flex_shrink(0.0).child(
         button()
             .accessibility_label(t!("home.tab"))
             .on_press(move || home_open.set(true))
-            .w(px(32.0))
-            .h(px(30.0))
+            .w(px(24.0))
+            .h(px(26.0))
             .rounded(px(6.0))
             .items_center()
             .justify_center()
@@ -320,8 +488,8 @@ fn home_tab(state: TabState, home_open: Signal<bool>) -> impl IntoElement {
             .focus_visible(|s| s.border_1().border_color(move || theme().ring))
             .child(
                 image(home_icon_src())
-                    .w(px(18.0))
-                    .h(px(18.0))
+                    .w(px(18.5))
+                    .h(px(18.5))
                     .object_fit(ResizeMode::Contain)
                     .tint_color(move || {
                         if let Some(p) = tab_style().floating_palette() {
@@ -549,6 +717,7 @@ fn tab_view(
         workspaces,
         drag,
         strip_items,
+        effective_tab_px,
     } = cx;
     let tab = computed(move || state.tabs.with(|tabs| tabs.get(id).cloned()));
     let tab_style = move || state.live.read(|s| TabStyle::parse(s.text(TAB_STYLE)));
@@ -560,15 +729,17 @@ fn tab_view(
             .live
             .read(|s| UnsavedTabIcon::parse(s.text(TAB_UNSAVED_ICON)))
     };
-    let min_tab_px = move || state.live.read(min_width_px);
-    let tab_h = move || state.live.read(tab_height_px);
+    let tab_width_px = move || effective_tab_px.get();
     let title_bar_h = move || state.live.read(title_bar_height_px);
     let tab_font_px = move || state.live.read(tab_font_size_px);
     let close_pressed = signal(false);
     let is_dragging = move || drag.with(|active| active.is_some_and(|d| d.tab == id));
     cleanup(move || {
-        if drag.get_untracked().is_some_and(|active| active.tab == id) {
-            drag.set(None);
+        if untracked(|| drag.try_get())
+            .flatten()
+            .is_some_and(|active| active.tab == id)
+        {
+            let _ = drag.try_set(None);
         }
     });
     let shown = move || {
@@ -586,7 +757,7 @@ fn tab_view(
             let pinned_before = pos.map_or(0, |p| all[..p].iter().filter(|t| t.pinned).count());
             (pos, pinned_before)
         });
-        Some((pos, pinned_before, min_tab_px().to_bits(), tab_style()))
+        Some((pos, pinned_before, tab_width_px().to_bits(), tab_style()))
     });
     let tab_ref = element_ref();
     effect(move || {
@@ -685,14 +856,15 @@ fn tab_view(
         .items_center()
         .gap(px(6.0))
         .h(move || {
-            let h = tab_h();
+            let h = rendered_tab_height_px(title_bar_h());
             px(match tab_style() {
-                TabStyle::Fluid => h + 3.0,
-                TabStyle::Outlined => outlined_tab_height_px(h, title_bar_h()),
-                TabStyle::IndigoTrack | TabStyle::FloatingLight | TabStyle::FloatingDark => {
-                    (h - 4.0).max(24.0)
-                }
-                TabStyle::Capsules | TabStyle::Elevated => h,
+                TabStyle::IndigoTrack => (h - 4.0).max(20.0),
+                TabStyle::Capsules
+                | TabStyle::Elevated
+                | TabStyle::Fluid
+                | TabStyle::Outlined
+                | TabStyle::FloatingLight
+                | TabStyle::FloatingDark => h,
             })
         })
         // D1: Full-Capsule Rounded Pills (default)
@@ -878,10 +1050,8 @@ fn tab_view(
                                 TabBorderMode::HideAll => Hsla::transparent_black().into(),
                                 TabBorderMode::StyleDefault => {
                                     if shown() {
-                                        custom_outline().map_or(
-                                            indigo_active_border,
-                                            AdaptiveColor::from,
-                                        )
+                                        custom_outline()
+                                            .map_or(indigo_active_border, AdaptiveColor::from)
                                     } else {
                                         Hsla::transparent_black().into()
                                     }
@@ -982,11 +1152,7 @@ fn tab_view(
         .hover(|s| {
             s.bg(move || {
                 if let Some(p) = tab_style().floating_palette() {
-                    if shown() {
-                        p.active_bg
-                    } else {
-                        p.hover_bg
-                    }
+                    if shown() { p.active_bg } else { p.hover_bg }
                 } else if shown() {
                     if tab_style() == TabStyle::IndigoTrack {
                         indigo_active_bg
@@ -1017,9 +1183,8 @@ fn tab_view(
                     .justify_center()
                     .child(dynamic(move || {
                         let kind = tab.with(|t| {
-                            t.as_ref().map_or(TabFileIcon::Generic, |t| {
-                                TabFileIcon::from_path(&t.path)
-                            })
+                            t.as_ref()
+                                .map_or(TabFileIcon::Generic, |t| TabFileIcon::from_path(&t.path))
                         });
                         tab_file_icon_view(kind, move || (tab_font_px() + 3.0).clamp(14.0, 20.0))
                             .into_element()
@@ -1051,6 +1216,7 @@ fn tab_view(
                 .label(t!("tabs.missing"))
                 .w(px(7.0))
                 .h(px(7.0))
+                .flex_shrink(0.0)
                 .rounded_full()
                 .border_1()
                 .border_color(move || theme().muted_foreground)
@@ -1121,7 +1287,9 @@ fn tab_view(
                 return;
             }
             let x = event.page.x.0;
-            let stride = tab_slot_stride(active.pinned, min_tab_px(), tab_style());
+            let tab_w = untracked(|| effective_tab_px.try_get())
+                .unwrap_or_else(|| untracked(|| state.live.read(min_width_px)));
+            let stride = tab_slot_stride(active.pinned, tab_w, tab_style());
             let (steps, consumed_dx) = compute_drag_steps(x - active.anchor_x, stride);
             if steps != 0 {
                 if state.step_tab_by(active.tab, steps) {
@@ -1174,14 +1342,14 @@ fn tab_view(
             if pinned() {
                 px(PINNED_TAB_WIDTH)
             } else {
-                px(min_tab_px())
+                px(tab_width_px())
             }
         })
         .min_w(move || {
             if pinned() {
                 px(PINNED_TAB_WIDTH)
             } else {
-                px(min_tab_px())
+                px(tab_width_px())
             }
         })
         .flex_shrink(0.0)
@@ -1914,5 +2082,94 @@ mod tests {
                 "Unsaved icon {icon:?} must embed valid base64 SVG"
             );
         }
+    }
+
+    #[test]
+    fn responsive_unpinned_tab_width_honors_wide_and_clamps_narrow_viewports() {
+        let one_tab = StripCounts {
+            unpinned: 1,
+            pinned: 0,
+            groups: 0,
+        };
+        let three_tabs = StripCounts {
+            unpinned: 3,
+            pinned: 0,
+            groups: 0,
+        };
+        let ten_tabs = StripCounts {
+            unpinned: 10,
+            pinned: 0,
+            groups: 0,
+        };
+
+        // Wide desktop viewport keeps the full configured 250 px tab width.
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 1200.0, three_tabs, TabStyle::Capsules) - 250.0)
+                .abs()
+                < f32::EPSILON
+        );
+
+        // Medium (~1200 px window, ~610 px scroller): 3 tabs shrink smoothly to fit without clipping.
+        let medium = responsive_unpinned_tab_width(250.0, 610.0, three_tabs, TabStyle::Capsules);
+        assert!(
+            medium > RESPONSIVE_TAB_FLOOR_PX && medium < 250.0,
+            "medium 3-tab width should shrink smoothly between floor and 250 px, got {medium}"
+        );
+        assert!(
+            medium * 3.0 + CAPSULES_TAB_GAP * 2.0 <= 610.0 + 1e-3,
+            "3 medium tabs must fit inside 610 px scroller, got {medium}"
+        );
+
+        // Many tabs on a medium window stop shrinking at the readable floor and rely on scrolling.
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 610.0, ten_tabs, TabStyle::Capsules)
+                - RESPONSIVE_TAB_FLOOR_PX)
+                .abs()
+                < f32::EPSILON
+        );
+
+        // Narrow (~750 px window, ~165 px scroller): a single tab clamps inside the scroller
+        // so the right-hand close button is never clipped off-screen.
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 165.0, one_tab, TabStyle::Capsules) - 165.0)
+                .abs()
+                < f32::EPSILON
+        );
+
+        // Ultra-narrow strip clamps below 124 px down to MIN_SAFE_TAB_WIDTH_PX.
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 96.0, three_tabs, TabStyle::Capsules) - 96.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 40.0, one_tab, TabStyle::Capsules)
+                - MIN_SAFE_TAB_WIDTH_PX)
+                .abs()
+                < f32::EPSILON
+        );
+
+        // User-configured compact tab widths are never inflated beyond their configured size.
+        assert!(
+            (responsive_unpinned_tab_width(90.0, 1200.0, three_tabs, TabStyle::Capsules) - 90.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (responsive_unpinned_tab_width(60.0, 1200.0, one_tab, TabStyle::Capsules) - 60.0).abs()
+                < f32::EPSILON
+        );
+
+        // Invalid inputs fall back cleanly without panicking.
+        assert!(
+            (responsive_unpinned_tab_width(250.0, 0.0, one_tab, TabStyle::Capsules) - 250.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (responsive_unpinned_tab_width(f32::NAN, 600.0, one_tab, TabStyle::Capsules)
+                - RESPONSIVE_TAB_FLOOR_PX)
+                .abs()
+                < f32::EPSILON
+        );
     }
 }

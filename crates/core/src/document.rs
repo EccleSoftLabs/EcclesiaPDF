@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use ecclesia_mupdf::{DisplayList, Layer, MuError, Reflow, ReflowStyle, Save, UndoState};
 
-pub use identity::FileId;
+pub use identity::{DiskVersion, FileId};
 
 use crate::edit::{Change, Operation, Pages};
 use crate::oplog::{self, Log, Record};
@@ -43,6 +43,10 @@ pub enum Error {
     ReadOnly,
     /// The file written didn't read back with the document's pages, so it didn't replace the old one.
     Unverified,
+    /// Another program modified the file on disk since it was last opened, reloaded, or saved.
+    ExternalConflict(PathBuf),
+    /// The PDF is encrypted and requires a password before it can be viewed or edited.
+    PasswordRequired,
 }
 
 impl fmt::Display for Error {
@@ -53,6 +57,8 @@ impl fmt::Display for Error {
             Self::UnsavedChanges => f.write_str("the document has unsaved changes"),
             Self::ReadOnly => f.write_str("only a PDF can be edited"),
             Self::Unverified => f.write_str("the saved file did not read back the same"),
+            Self::ExternalConflict(_) => f.write_str("the file was modified by another program"),
+            Self::PasswordRequired => f.write_str("this PDF requires a password to open"),
         }
     }
 }
@@ -62,7 +68,11 @@ impl std::error::Error for Error {
         match self {
             Self::Io(err) => Some(err),
             Self::Mupdf(err) => Some(err),
-            Self::UnsavedChanges | Self::ReadOnly | Self::Unverified => None,
+            Self::UnsavedChanges
+            | Self::ReadOnly
+            | Self::Unverified
+            | Self::ExternalConflict(_)
+            | Self::PasswordRequired => None,
         }
     }
 }
@@ -263,6 +273,8 @@ impl DisplayListCache {
 struct State {
     /// Which version of the file it is; a save makes a new one.
     id: FileId,
+    /// Full-file on-disk content snapshot recorded at open, reload, or last save to detect external edits.
+    disk_version: Option<DiskVersion>,
     /// `None` while hibernating.
     mupdf: Option<SharedMupdf>,
     /// Bounded LRU of finished display lists by page, each recorded at the page's current revision.
@@ -293,6 +305,11 @@ struct State {
     pending_upgrade: Option<PendingMarkdownUpgrade>,
     /// Whether this Markdown document was opened in interactive progressive mode.
     progressive_markdown: bool,
+    /// `true` while an encrypted PDF still requires a password before pages can be read or edited.
+    locked: bool,
+    /// In-memory password that unlocked this PDF, used solely to re-authenticate MuPDF on wake,
+    /// save-rewrite, revert, or reload. Never logged or persisted.
+    auth_password: Option<String>,
 }
 
 impl State {
@@ -326,6 +343,7 @@ impl fmt::Debug for Document {
         f.debug_struct("Document")
             .field("id", &state.id)
             .field("hibernating", &state.mupdf.is_none())
+            .field("locked", &state.locked)
             .field("lists", &state.lists.len())
             .field("unsaved", &state.unsaved())
             .finish()
@@ -415,8 +433,13 @@ impl Document {
                 None,
             )
         };
+        let locked = mupdf.needs_password();
         let log_path = pdf.then(|| log_dir.join(format!("{:016x}.oplog", id.path_key())));
-        let recovery = log_path.as_deref().and_then(|log| recovery(log, &id));
+        let recovery = if locked {
+            None
+        } else {
+            log_path.as_deref().and_then(|log| recovery(log, &id))
+        };
         let log = log_path.clone().map(|log| Log::new(log, id.fingerprint()));
         let initial_reflow = target_md_size.map(|sz| Reflow {
             width: 0.0,
@@ -428,6 +451,7 @@ impl Document {
         } else {
             ReflowStyle::default()
         };
+        let disk_version = DiskVersion::of(path).ok();
         Ok(Self {
             path: path.to_owned(),
             log_path,
@@ -435,6 +459,7 @@ impl Document {
             layers: Mutex::new(LayersCache::default()),
             state: Mutex::new(State {
                 id,
+                disk_version,
                 mupdf: Some(Arc::new(Mutex::new(mupdf))),
                 lists: DisplayListCache::default(),
                 revisions: HashMap::new(),
@@ -449,6 +474,8 @@ impl Document {
                 markdown_upgrade,
                 pending_upgrade,
                 progressive_markdown: is_md && progressive,
+                locked,
+                auth_password: None,
             }),
         })
     }
@@ -604,7 +631,23 @@ impl Document {
             state.reflow.map(|r| r.font_size),
             &state.reflow_style,
         )?;
-        if let Some(reflow) = state.reflow
+        if document.needs_password() {
+            let unlocked = state
+                .auth_password
+                .as_deref()
+                .is_some_and(|pw| document.authenticate_password(pw));
+            if unlocked {
+                state.locked = false;
+            } else {
+                state.locked = true;
+                state.auth_password = None;
+            }
+        } else {
+            state.locked = false;
+            state.auth_password = None;
+        }
+        if !state.locked
+            && let Some(reflow) = state.reflow
             && document.is_reflowable()?
         {
             document.set_reflow_style(&state.reflow_style)?;
@@ -615,6 +658,7 @@ impl Document {
             log.restart(id.fingerprint());
         }
         state.id = id;
+        state.disk_version = DiskVersion::of(&self.path).ok();
         let mupdf = Arc::new(Mutex::new(document));
         state.mupdf = Some(Arc::clone(&mupdf));
         Ok(mupdf)
@@ -824,9 +868,93 @@ impl Document {
         self.lock().page_changed(page);
     }
 
-    /// Whether it can be edited: it is a PDF.
+    /// Whether this document is encrypted and still awaiting a password to open.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.lock().locked
+    }
+
+    /// Attempts to unlock a password-protected PDF with `password`.
+    ///
+    /// Returns `Ok(true)` when the password is accepted (or the document is already unlocked) and
+    /// `Ok(false)` when `password` is rejected, leaving the document cleanly locked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PDF cannot be reopened from disk or an internal lock is poisoned.
+    pub fn unlock(&self, password: &str) -> Result<bool> {
+        let _edit = self.lock_edit()?;
+        let (locked, id, shared) = {
+            let state = self.lock();
+            (state.locked, state.id.clone(), state.mupdf.clone())
+        };
+        if !locked {
+            return Ok(true);
+        }
+        let mut fresh = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+        if !fresh.authenticate_password(password) {
+            return Ok(false);
+        }
+        let deferred_recovery = self.log_path.as_deref().and_then(|log| recovery(log, &id));
+        // Preserve strict lock ordering (MuPDF mutex before `self.state`) and drop any swapped-out
+        // MuPDF handle outside both locks.
+        let mut replaced = None;
+        match shared {
+            Some(shared) => {
+                let mut mupdf = lock_mupdf(&shared)?;
+                let mut state = self.lock();
+                if state
+                    .mupdf
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &shared))
+                {
+                    std::mem::swap(&mut *mupdf, &mut fresh);
+                    replaced = Some(fresh);
+                } else {
+                    state.mupdf = Some(Arc::new(Mutex::new(fresh)));
+                }
+                Self::finish_unlock(&mut state, password, deferred_recovery);
+            }
+            None => {
+                let mut state = self.lock();
+                if let Some(woken) = state.mupdf.clone() {
+                    drop(state);
+                    let mut mupdf = lock_mupdf(&woken)?;
+                    let mut state = self.lock();
+                    if state
+                        .mupdf
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &woken))
+                    {
+                        std::mem::swap(&mut *mupdf, &mut fresh);
+                        replaced = Some(fresh);
+                    } else {
+                        state.mupdf = Some(Arc::new(Mutex::new(fresh)));
+                    }
+                    Self::finish_unlock(&mut state, password, deferred_recovery);
+                } else {
+                    state.mupdf = Some(Arc::new(Mutex::new(fresh)));
+                    Self::finish_unlock(&mut state, password, deferred_recovery);
+                }
+            }
+        }
+        drop(replaced);
+        self.invalidate_layers();
+        Ok(true)
+    }
+
+    fn finish_unlock(state: &mut State, password: &str, deferred_recovery: Option<oplog::Read>) {
+        state.locked = false;
+        state.auth_password = Some(password.to_owned());
+        state.recovery = deferred_recovery;
+        state.all_pages_changed();
+        state.edits += 1;
+    }
+
+    /// Whether it can be edited: it is an unlocked PDF.
+    #[must_use]
     pub fn is_editable(&self) -> bool {
-        self.log_path.is_some()
+        self.log_path.is_some() && !self.is_locked()
     }
 
     /// A number that goes up with every edit applied, undone, redone or recovered, and with every change to which
@@ -871,9 +999,13 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// [`Error::ReadOnly`] for a document that isn't a PDF; MuPDF couldn't make a change, or the log couldn't be
-    /// written. Either way nothing changed.
+    /// [`Error::PasswordRequired`] while an encrypted PDF is locked; [`Error::ReadOnly`] for a
+    /// document that isn't a PDF; MuPDF couldn't make a change, or the log couldn't be written.
+    /// Either way nothing changed.
     pub fn apply(&self, operation: &Operation) -> Result<()> {
+        if self.is_locked() {
+            return Err(Error::PasswordRequired);
+        }
         if !self.is_editable() {
             return Err(Error::ReadOnly);
         }
@@ -881,6 +1013,9 @@ impl Document {
             return Ok(());
         }
         let _edit = self.lock_edit()?;
+        if self.is_locked() {
+            return Err(Error::PasswordRequired);
+        }
         let shared = self.mupdf()?;
         // Apply to MuPDF under its lock, then release the MuPDF lock immediately before logging
         // so background render workers never block on oplog serialization or dispatch.
@@ -921,7 +1056,8 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// MuPDF couldn't undo it, or the log couldn't be written (then it stays done).
+    /// [`Error::PasswordRequired`] while locked; MuPDF couldn't undo it, or the log couldn't be
+    /// written (then it stays done).
     pub fn undo(&self) -> Result<bool> {
         self.step(Direction::Back)
     }
@@ -930,7 +1066,8 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// MuPDF couldn't redo it, or the log couldn't be written (then it stays undone).
+    /// [`Error::PasswordRequired`] while locked; MuPDF couldn't redo it, or the log couldn't be
+    /// written (then it stays undone).
     pub fn redo(&self) -> Result<bool> {
         self.step(Direction::Forward)
     }
@@ -939,6 +1076,9 @@ impl Document {
         let _edit = self.lock_edit()?;
         let pages = {
             let state = self.lock();
+            if state.locked {
+                return Err(Error::PasswordRequired);
+            }
             let Some(log) = state.log.as_ref() else {
                 return Ok(false);
             };
@@ -1008,37 +1148,79 @@ impl Document {
     ///
     /// # Errors
     ///
+    /// Returns [`Error::ExternalConflict`] if another program modified the file on disk since it was opened,
+    /// reloaded, or last saved (leaving the disk file and recovery log untouched). Also returns an error if the
+    /// file couldn't be written or verified (the old one stays as it was), or the log couldn't record the save.
+    pub fn save(&self) -> Result<()> {
+        self.save_with_mode(SaveConflictMode::CheckExternal)
+    }
+
+    /// Writes its edits over its file like [`Document::save`], overwriting any external on-disk modification and
+    /// refreshing the recorded [`DiskVersion`].
+    ///
+    /// # Errors
+    ///
     /// The file couldn't be written or verified (the old one stays as it was), or the log couldn't record the
     /// save.
-    pub fn save(&self) -> Result<()> {
+    pub fn save_force(&self) -> Result<()> {
+        self.save_with_mode(SaveConflictMode::ForceOverwrite)
+    }
+
+    fn save_with_mode(&self, mode: SaveConflictMode) -> Result<()> {
         let _edit = self.lock_edit()?;
-        let shared = {
+        let (shared, disk_version, auth_password) = {
             let state = self.lock();
+            if state.locked {
+                return Err(Error::PasswordRequired);
+            }
             let Some(shared) = state.mupdf.clone() else {
                 return Ok(()); // Hibernating: nothing is unsaved.
             };
             if !state.unsaved() {
                 return Ok(());
             }
-            // Flush any queued oplog records before modifying the PDF on disk (outside the MuPDF lock).
+            (
+                shared,
+                state.disk_version.clone(),
+                state.auth_password.clone(),
+            )
+        };
+        if mode == SaveConflictMode::CheckExternal
+            && let Some(ref ver) = disk_version
+            && !ver.is_unchanged_on_disk(&self.path)?
+        {
+            return Err(Error::ExternalConflict(self.path.clone()));
+        }
+        // Flush any queued oplog records before modifying the PDF on disk (outside the MuPDF lock).
+        {
+            let state = self.lock();
             if let Some(log) = state.log.as_ref() {
                 log.flush()?;
             }
-            shared
-        };
+        }
         let save = {
             let mut mupdf = lock_mupdf(&shared)?;
             let save = crate::save::replace(&mut mupdf, &self.path)?;
             if matches!(save, Save::Rewritten) {
                 // The log's operations apply to bytes the new file no longer starts with: reopen it.
-                *mupdf = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+                let mut reopened = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+                if reopened.needs_password()
+                    && !auth_password
+                        .as_deref()
+                        .is_some_and(|pw| reopened.authenticate_password(pw))
+                {
+                    return Err(Error::PasswordRequired);
+                }
+                *mupdf = reopened;
             }
             save
         };
         let id = FileId::of(&self.path)?;
+        let fresh_disk_version = DiskVersion::of(&self.path).ok();
         {
             let mut state = self.lock();
             state.id = id.clone();
+            state.disk_version = fresh_disk_version;
             match save {
                 Save::Incremental => {
                     if let Some(log) = state.log.as_mut() {
@@ -1073,16 +1255,23 @@ impl Document {
     /// The file as the log started can't be had back, or the log doesn't replay; the document stays as it was.
     pub fn recover(&self) -> Result<Vec<String>> {
         let _edit = self.lock_edit()?;
+        if self.is_locked() {
+            return Err(Error::PasswordRequired);
+        }
         let (Some(log_path), shared) = (self.log_path.clone(), self.mupdf()?) else {
             return Ok(Vec::new());
         };
         let restored = {
             let mut mupdf = lock_mupdf(&shared)?;
             let mut state = self.lock();
+            if state.locked {
+                return Err(Error::PasswordRequired);
+            }
             let Some(read) = state.recovery.take() else {
                 return Ok(Vec::new());
             };
-            let mut document = replay(&self.path, &log_path, &read)?;
+            let mut document =
+                replay(&self.path, &log_path, &read, state.auth_password.as_deref())?;
             std::mem::swap(&mut *mupdf, &mut document);
             state.log = Some(Log::resume(log_path, &read)?);
             state.all_pages_changed();
@@ -1098,19 +1287,44 @@ impl Document {
     ///
     /// # Errors
     ///
-    /// MuPDF can't open the file again; the document stays as it was.
+    /// [`Error::PasswordRequired`] while locked, or MuPDF can't open the file again; the document
+    /// stays as it was.
     pub fn revert(&self) -> Result<()> {
+        if self.is_locked() {
+            return Err(Error::PasswordRequired);
+        }
         if !self.is_editable() {
             return Ok(());
         }
         let _edit = self.lock_edit()?;
+        let (locked, auth_password) = {
+            let state = self.lock();
+            (state.locked, state.auth_password.clone())
+        };
+        if locked {
+            return Err(Error::PasswordRequired);
+        }
+        let mut reopened = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+        if reopened.needs_password()
+            && !auth_password
+                .as_deref()
+                .is_some_and(|pw| reopened.authenticate_password(pw))
+        {
+            let mut state = self.lock();
+            state.locked = true;
+            state.auth_password = None;
+            return Err(Error::PasswordRequired);
+        }
         let shared = self.mupdf()?;
         {
             let mut mupdf = lock_mupdf(&shared)?;
             let mut state = self.lock();
-            let mut reopened = ecclesia_mupdf::Document::open_pdf(&self.path)?;
+            if state.locked {
+                return Err(Error::PasswordRequired);
+            }
             std::mem::swap(&mut *mupdf, &mut reopened);
             let base = state.id.fingerprint();
+            state.disk_version = DiskVersion::of(&self.path).ok();
             if let Some(log) = state.log.as_mut() {
                 log.restart(base);
             }
@@ -1118,6 +1332,7 @@ impl Document {
             state.all_pages_changed();
             state.edits += 1;
         }
+        drop(reopened);
         self.invalidate_layers();
         Ok(())
     }
@@ -1148,14 +1363,32 @@ impl Document {
     pub fn reload_from_disk(&self) -> Result<()> {
         let _edit = self.lock_edit()?;
         let new_id = FileId::of(&self.path)?;
+        let new_disk_version = DiskVersion::of(&self.path).ok();
         let pdf = is_pdf_file(&self.path)?;
-        let (reflow, reflow_style) = {
+        let (reflow, reflow_style, auth_password) = {
             let state = self.lock();
-            (state.reflow, state.reflow_style.clone())
+            (
+                state.reflow,
+                state.reflow_style.clone(),
+                state.auth_password.clone(),
+            )
         };
         let mut reopened =
             open_mupdf_with_style(&self.path, pdf, reflow.map(|r| r.font_size), &reflow_style)?;
-        if let Some(reflow) = reflow
+        let auth = if reopened.needs_password() {
+            if auth_password
+                .as_deref()
+                .is_some_and(|pw| reopened.authenticate_password(pw))
+            {
+                ReloadAuth::UnlockedWithStoredPassword
+            } else {
+                ReloadAuth::Locked
+            }
+        } else {
+            ReloadAuth::UnlockedNoPassword
+        };
+        if auth != ReloadAuth::Locked
+            && let Some(reflow) = reflow
             && reopened.is_reflowable()?
         {
             reopened.set_reflow_style(&reflow_style)?;
@@ -1176,7 +1409,7 @@ impl Document {
                 {
                     std::mem::swap(&mut *mupdf, &mut reopened);
                 }
-                Self::finish_reload(&mut state, new_id);
+                Self::finish_reload(&mut state, new_id, new_disk_version, auth);
             }
             None => {
                 let mut state = self.lock();
@@ -1191,24 +1424,45 @@ impl Document {
                     {
                         std::mem::swap(&mut *mupdf, &mut reopened);
                     }
-                    Self::finish_reload(&mut state, new_id);
+                    Self::finish_reload(&mut state, new_id, new_disk_version, auth);
                 } else {
-                    Self::finish_reload(&mut state, new_id);
+                    Self::finish_reload(&mut state, new_id, new_disk_version, auth);
                 }
             }
         }
+        drop(reopened);
         self.invalidate_layers();
         Ok(())
     }
 
-    /// Applies the metadata, log, and cache invalidation shared by awake and hibernating reloads.
-    fn finish_reload(state: &mut State, new_id: FileId) {
+    /// Applies the metadata, log, lock state, and cache invalidation shared by awake and
+    /// hibernating reloads.
+    fn finish_reload(
+        state: &mut State,
+        new_id: FileId,
+        new_disk_version: Option<DiskVersion>,
+        auth: ReloadAuth,
+    ) {
         if let Some(prev) = state.markdown_upgrade.take() {
             prev.cancel();
         }
         state.pending_upgrade = None;
+        match auth {
+            ReloadAuth::UnlockedNoPassword => {
+                state.locked = false;
+                state.auth_password = None;
+            }
+            ReloadAuth::UnlockedWithStoredPassword => {
+                state.locked = false;
+            }
+            ReloadAuth::Locked => {
+                state.locked = true;
+                state.auth_password = None;
+            }
+        }
         let fingerprint = new_id.fingerprint();
         state.id = new_id;
+        state.disk_version = new_disk_version;
         if let Some(log) = state.log.as_mut() {
             log.restart(fingerprint);
         }
@@ -1247,6 +1501,26 @@ fn lock_mupdf(shared: &SharedMupdf) -> Result<MutexGuard<'_, ecclesia_mupdf::Doc
 enum Direction {
     Back,
     Forward,
+}
+
+/// Whether [`Document::save_with_mode`] checks for external disk modifications before writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveConflictMode {
+    /// Abort with [`Error::ExternalConflict`] if another program modified the file on disk.
+    CheckExternal,
+    /// Overwrite the file on disk even if another program modified it.
+    ForceOverwrite,
+}
+
+/// Authentication outcome after reopening a document from disk in [`Document::reload_from_disk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadAuth {
+    /// The reloaded file does not require a password.
+    UnlockedNoPassword,
+    /// The reloaded file is encrypted and authenticated with the stored in-memory password.
+    UnlockedWithStoredPassword,
+    /// The reloaded file is encrypted and did not authenticate with any stored password.
+    Locked,
 }
 
 /// Whether the file at `path` is a PDF, by its first bytes.
@@ -1414,7 +1688,12 @@ fn recovery(log: &Path, id: &FileId) -> Option<oplog::Read> {
 
 /// The document `read` describes: the file at `path` as the log started (its first bytes: every save since was
 /// incremental), with every logged operation, undo and redo replayed.
-fn replay(path: &Path, log_path: &Path, read: &oplog::Read) -> Result<ecclesia_mupdf::Document> {
+fn replay(
+    path: &Path,
+    log_path: &Path,
+    read: &oplog::Read,
+    auth_password: Option<&str>,
+) -> Result<ecclesia_mupdf::Document> {
     let base = log_path.with_extension("base.pdf");
     let copied = io::copy(
         &mut File::open(path)?.take(read.base.size),
@@ -1425,6 +1704,11 @@ fn replay(path: &Path, log_path: &Path, read: &oplog::Read) -> Result<ecclesia_m
             return Err(Error::Unverified);
         }
         let mut document = ecclesia_mupdf::Document::open_pdf(&base)?;
+        if document.needs_password()
+            && !auth_password.is_some_and(|pw| document.authenticate_password(pw))
+        {
+            return Err(Error::PasswordRequired);
+        }
         for record in &read.records {
             match record {
                 Record::Operation { operation, .. } => operation.apply(&mut document)?,
@@ -2014,5 +2298,202 @@ mod tests {
         drop(document);
         assert_eq!(handle.join().expect("waiter thread"), None);
         assert!(!upgrade.is_running());
+    }
+
+    #[test]
+    fn save_detects_external_conflict_and_save_force_overwrites() {
+        let scratch = Scratch::new("external-conflict", "base14-outline-annot.pdf");
+        let document = scratch.open();
+
+        document
+            .apply(&add(&document, "Local edit", 0))
+            .expect("apply local edit");
+        assert!(document.has_unsaved_changes());
+        assert_eq!(scratch.logs(), 1);
+
+        // Flush queued oplog records before snapshotting so we can prove save() leaves the oplog untouched.
+        {
+            let state = document.lock();
+            state
+                .log
+                .as_ref()
+                .expect("oplog")
+                .flush()
+                .expect("flush oplog");
+        }
+        let log_file = document.log_path.clone().expect("pdf log path");
+        let oplog_before = fs::read(&log_file).expect("read oplog before");
+
+        // Simulate another program modifying the PDF on disk.
+        let mut external_bytes = fs::read(&scratch.file).expect("read original pdf");
+        external_bytes.extend_from_slice(b"\n% modified externally\n");
+        fs::write(&scratch.file, &external_bytes).expect("write external modification");
+
+        let conflict = document.save();
+        assert!(
+            matches!(conflict, Err(Error::ExternalConflict(ref p)) if p == &scratch.file),
+            "expected ExternalConflict, got {conflict:?}"
+        );
+        assert_eq!(
+            fs::read(&scratch.file).expect("read disk after conflict"),
+            external_bytes,
+            "conflicted save must leave on-disk bytes untouched"
+        );
+        assert!(
+            document.has_unsaved_changes(),
+            "conflicted save must keep unsaved state"
+        );
+        {
+            let state = document.lock();
+            state
+                .log
+                .as_ref()
+                .expect("oplog")
+                .flush()
+                .expect("flush oplog after conflict");
+        }
+        assert_eq!(
+            fs::read(&log_file).expect("read oplog after conflict"),
+            oplog_before,
+            "conflicted save must leave recovery oplog untouched"
+        );
+
+        // Explicit force save overwrites disk cleanly and refreshes disk_version.
+        document.save_force().expect("force save");
+        assert!(!document.has_unsaved_changes());
+        let reopened = Document::open(&scratch.file).expect("reopen after force save");
+        assert_eq!(titles(&reopened), ["Local edit", "Page one", "Page two"]);
+
+        // Subsequent normal save succeeds because save_force refreshed disk_version.
+        document
+            .apply(&add(&document, "Follow-up edit", 1))
+            .expect("apply follow-up");
+        document
+            .save()
+            .expect("normal save after force save must succeed");
+        assert!(!document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn reload_from_disk_refreshes_disk_version_for_subsequent_saves() {
+        let scratch = Scratch::new("reload-disk-version", "base14-outline-annot.pdf");
+        let document = scratch.open();
+
+        // Simulate another program updating the PDF on disk before reload.
+        let mut updated = fs::read(&scratch.file).expect("read original");
+        updated.extend_from_slice(b"\n% externally refreshed\n");
+        fs::write(&scratch.file, &updated).expect("write refreshed pdf");
+
+        document.reload_from_disk().expect("reload from disk");
+        document
+            .apply(&add(&document, "After reload", 0))
+            .expect("apply after reload");
+        document
+            .save()
+            .expect("normal save after reload must see refreshed disk_version");
+        assert!(!document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn password_protected_pdf_locks_edits_until_unlocked() {
+        use crate::crypto::{
+            EncryptionAlgorithm, MetadataEncryption, PdfPermissions, SecurityPolicy, encrypt_pdf,
+        };
+
+        let scratch = Scratch::new("password-lock", "base14-outline-annot.pdf");
+        let plain_bytes = fs::read(&scratch.file).expect("read plain corpus pdf");
+        let policy = SecurityPolicy {
+            algorithm: EncryptionAlgorithm::Aes256,
+            user_password: "right".to_owned(),
+            owner_password: "owner-right".to_owned(),
+            permissions: PdfPermissions::allow_all(),
+            encrypt_metadata: MetadataEncryption::Encrypted,
+        };
+        let encrypted_bytes = encrypt_pdf(&plain_bytes, &policy).expect("encrypt pdf");
+        let encrypted_path = scratch.dir.join("locked.pdf");
+        fs::write(&encrypted_path, &encrypted_bytes).expect("write encrypted pdf");
+
+        let document = Document::open(&encrypted_path).expect("open encrypted pdf");
+        assert!(document.is_locked(), "encrypted PDF must open locked");
+        assert!(
+            !document.is_editable(),
+            "locked PDF must report is_editable() == false"
+        );
+        assert!(
+            matches!(document.save(), Err(Error::PasswordRequired)),
+            "save() must return PasswordRequired while locked"
+        );
+        assert!(
+            matches!(
+                document.apply(&Operation::new("Noop", Vec::new())),
+                Err(Error::PasswordRequired)
+            ),
+            "apply() must return PasswordRequired while locked"
+        );
+        assert!(
+            matches!(document.undo(), Err(Error::PasswordRequired)),
+            "undo() must return PasswordRequired while locked"
+        );
+        assert!(
+            matches!(document.redo(), Err(Error::PasswordRequired)),
+            "redo() must return PasswordRequired while locked"
+        );
+        assert!(
+            matches!(document.revert(), Err(Error::PasswordRequired)),
+            "revert() must return PasswordRequired while locked"
+        );
+
+        assert!(
+            !document.unlock("wrong").expect("wrong password check"),
+            "wrong password must return Ok(false)"
+        );
+        assert!(document.is_locked(), "wrong password must keep PDF locked");
+
+        assert!(
+            document.unlock("right").expect("right password unlock"),
+            "right password must return Ok(true)"
+        );
+        assert!(!document.is_locked(), "PDF must be unlocked");
+        assert!(document.is_editable(), "unlocked PDF must be editable");
+        assert_eq!(
+            page_count(&document),
+            2,
+            "unlocked PDF pages must be readable"
+        );
+
+        // Hibernate and wake must preserve authentication transparently.
+        document.hibernate().expect("hibernate unlocked pdf");
+        assert_eq!(
+            page_count(&document),
+            2,
+            "waking an unlocked PDF must re-authenticate transparently"
+        );
+        assert!(!document.is_locked());
+
+        // Reloading the same file keeps it unlocked; replacing with a different password re-locks.
+        document
+            .reload_from_disk()
+            .expect("reload same encrypted pdf");
+        assert!(!document.is_locked());
+        assert_eq!(page_count(&document), 2);
+
+        let rotated_policy = SecurityPolicy {
+            user_password: "rotated".to_owned(),
+            owner_password: "owner-rotated".to_owned(),
+            ..policy
+        };
+        let rotated_bytes = encrypt_pdf(&plain_bytes, &rotated_policy).expect("encrypt rotated");
+        fs::write(&encrypted_path, &rotated_bytes).expect("overwrite with rotated password");
+        document
+            .reload_from_disk()
+            .expect("reload rotated encrypted pdf");
+        assert!(
+            document.is_locked(),
+            "reloading a PDF whose password changed must re-lock it"
+        );
+        assert!(!document.is_editable());
+        assert!(!document.unlock("right").expect("old password rejected"));
+        assert!(document.unlock("rotated").expect("new password accepted"));
+        assert!(!document.is_locked());
     }
 }

@@ -5,7 +5,7 @@ members = ["crates/*", "vendor/djvu-rs"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.101"
 license = "AGPL-3.0-only"
 publish = false
 repository = "https://github.com/EccleSoftLabs/EcclesiaPDF"
@@ -76,9 +76,14 @@ quick-xml = "0.42"
 jxl-oxide = { version = "0.12.6", default-features = false }
 # Packs (K.21): the signed index and pack files (Ed25519, SHA-256), downloads with resume, the zip inside a pack.
 # Each is the version NSH already builds, with the features it already turns on.
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
+# OS CSPRNG, PBKDF2/AES-GCM key wrapping, constant-time comparison, and secret zeroization.
+getrandom = "0.4"
+ring = "0.17"
 sha2 = "0.10"
+subtle = "2.6"
 ureq = "3.5"
+zeroize = "1.9"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 # DjVu and ebook conversion dependencies (already cached in Cargo.lock).
 djvu-rs = { path = "vendor/djvu-rs", default-features = false, features = ["std", "epub"] }
@@ -108,11 +113,14 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Pipes",
@@ -147,13 +155,21 @@ ecclesia-packs = { path = "crates/packs" }
 ecclesia-ai = { path = "crates/ai" }
 ecclesia-features = { path = "crates/features" }
 
-# Shipping builds (T10): smaller and faster code. Panics stay `unwind`: NSH catches a component's panic
-# (`catch_unwind` in nsh-core) so one broken view doesn't take the window down.
+# Shipping builds (T10): fast parallel ThinLTO (up to 3 cores) with compact size and fast runtime.
+# Panics stay `unwind`: NSH catches a component's panic (`catch_unwind` in nsh-core) so one broken
+# view doesn't take the window down.
 [profile.release]
 opt-level = "z"
+lto = "thin"
+codegen-units = 3
+strip = true
+trim-paths = "object"
+
+# Maximum-compression release profile for final published releases (single-core fat LTO).
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
-strip = true
 
 # Keep hot PDF rendering and ink geometry loops at opt-level = 3 while keeping UI/glue crates at workspace opt-level = "z" (<= 20 MB MSI budget).
 [profile.release.package.ecclesia-mupdf-sys]

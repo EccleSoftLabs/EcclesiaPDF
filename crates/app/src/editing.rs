@@ -37,6 +37,12 @@ pub(crate) struct Editing {
     non_ink_revision: Signal<u64>,
     /// The documents edited since they were last saved: a tab shown no more is still saved.
     unsaved: Stored<Vec<Arc<Document>>>,
+    /// Documents whose save is currently running on a background thread.
+    in_flight: Stored<Vec<Arc<Document>>>,
+    /// Working PDF paths whose PDF saved, but syncing back into their `.expdf` archive has not succeeded yet.
+    expdf_dirty: Stored<Vec<PathBuf>>,
+    /// Paths that currently have a save failure or conflict dialog open, preventing duplicate modals.
+    save_prompt_open: Stored<Vec<PathBuf>>,
     /// The save waiting for the reader to stop editing.
     pending: Stored<Option<Spawned<()>>>,
     /// The files whose unsaved edits from a crash were looked for this run.
@@ -49,6 +55,76 @@ pub(crate) struct Editing {
     /// Long-lived pane owner used to host auto-save timers and background save tasks so closing
     /// transient dialogs or rename bars never cancels a pending save.
     owner: Owner,
+}
+
+/// Whether a failed or conflicted save stopped before writing the PDF or only while syncing `.expdf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveFailureScope {
+    /// Writing the PDF file itself failed or hit an external conflict.
+    Document,
+    /// The working PDF saved, but syncing it back into the `.expdf` archive failed or hit a conflict.
+    ExpdfArchive,
+}
+
+/// Outcome of saving one document on a background thread.
+enum SaveOutcome {
+    Saved {
+        document: Arc<Document>,
+        mtime: SystemTime,
+    },
+    ExternalConflict {
+        document: Arc<Document>,
+        scope: SaveFailureScope,
+    },
+    Failed {
+        document: Arc<Document>,
+        error: String,
+        scope: SaveFailureScope,
+    },
+}
+
+/// High-level category for a failed save so dialogs can show actionable guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveErrorKind {
+    /// Another program holds a lock on the file or the file/folder is read-only.
+    InUseOrReadOnly,
+    /// The target volume ran out of free disk space.
+    DiskFull,
+    /// Any other I/O or MuPDF error shown verbatim.
+    Other,
+}
+
+/// Classifies a raw OS or MuPDF save error string into a user-friendly category.
+fn classify_save_error(raw: &str) -> SaveErrorKind {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("os error 5")
+        || lower.contains("permission denied")
+        || lower.contains("sharing violation")
+        || lower.contains("os error 32")
+        || lower.contains("being used by another process")
+        || lower.contains("read-only file system")
+    {
+        SaveErrorKind::InUseOrReadOnly
+    } else if lower.contains("no space left")
+        || lower.contains("not enough space")
+        || lower.contains("os error 112")
+        || lower.contains("os error 28")
+        || lower.contains("disk full")
+    {
+        SaveErrorKind::DiskFull
+    } else {
+        SaveErrorKind::Other
+    }
+}
+
+/// Translates raw OS or MuPDF save errors into clear, actionable guidance for the reader.
+fn friendly_save_error(raw: &str) -> String {
+    match classify_save_error(raw) {
+        SaveErrorKind::InUseOrReadOnly => t!("save.error.in_use_or_readonly"),
+        SaveErrorKind::DiskFull => t!("save.error.disk_full"),
+        SaveErrorKind::Other => raw.to_owned(),
+    }
 }
 
 /// Whether an edit only creates or updates pure ink strokes (no comments, replies, or callout icons).
@@ -118,6 +194,9 @@ impl Editing {
             revision,
             non_ink_revision: signal(0),
             unsaved: stored(Vec::new()),
+            in_flight: stored(Vec::new()),
+            expdf_dirty: stored(Vec::new()),
+            save_prompt_open: stored(Vec::new()),
             pending: stored(None),
             asked: stored(Vec::new()),
             recovered: signal(Vec::new()),
@@ -149,7 +228,7 @@ impl Editing {
             }
         });
         on_app_quit(move || {
-            editing.save_at_quit();
+            editing.save_sync();
             async {}
         });
         editing
@@ -212,22 +291,35 @@ impl Editing {
         self.bump_all_revisions();
     }
 
-    /// Whether the document at `path` currently has unsaved local edits in memory (including
-    /// unkept crash-recovered edits).
+    /// Whether the document at `path` currently has unsaved local edits in memory, a save in flight,
+    /// an unsynced `.expdf` archive, or unkept crash-recovered edits.
+    #[must_use]
     pub(crate) fn has_unsaved_changes(self, path: &Path) -> bool {
         let in_unsaved = self.unsaved.with(|unsaved| {
-            unsaved.iter().any(|doc| {
-                (doc.path() == path || same_file(doc.path(), path)) && doc.has_unsaved_changes()
-            })
+            unsaved
+                .iter()
+                .any(|doc| path_matches(doc.path(), path) && doc.has_unsaved_changes())
         });
         if in_unsaved {
+            return true;
+        }
+        let in_flight = self
+            .in_flight
+            .with(|in_flight| in_flight.iter().any(|doc| path_matches(doc.path(), path)));
+        if in_flight {
+            return true;
+        }
+        let in_expdf_dirty = self
+            .expdf_dirty
+            .with(|dirty| dirty.iter().any(|entry| path_matches(entry, path)));
+        if in_expdf_dirty {
             return true;
         }
         untracked(|| {
             self.recovered.with(|recovered| {
                 recovered.iter().any(|entry| {
-                    let resolved = crate::expdf::resolve_open_path(&entry.path);
-                    entry.path == path || resolved == path || same_file(&resolved, path)
+                    let resolved = crate::expdf::resolve_open_path_cached(&entry.path);
+                    entry.path == path || path_matches(&resolved, path)
                 })
             })
         })
@@ -271,8 +363,9 @@ impl Editing {
     /// so outline, thumbnails, annotations, and SyncTeX all refresh.
     pub(crate) fn on_external_reload(self, path: &Path) {
         self.unsaved.with(|unsaved| {
-            unsaved.retain(|doc| doc.path() != path && !same_file(doc.path(), path));
+            unsaved.retain(|doc| !path_matches(doc.path(), path));
         });
+        self.clear_expdf_dirty(path);
         self.settle(path);
         self.tabs.set_dirty_resolved(path, false);
         self.redraw();
@@ -357,8 +450,66 @@ impl Editing {
         ));
     }
 
-    /// Saves every edited document now, on a background thread; a file that can't be saved is shown to the reader
-    /// and stays unsaved (its log keeps the edits).
+    /// Re-queues `document` into `self.unsaved` unless the exact same `Arc<Document>` is already queued.
+    fn requeue_unsaved(self, document: Arc<Document>) {
+        self.unsaved.with(|unsaved| {
+            if !unsaved.iter().any(|kept| Arc::ptr_eq(kept, &document)) {
+                unsaved.push(document);
+            }
+        });
+    }
+
+    /// Removes one matching `in_flight` slot per document in `batch`.
+    fn remove_in_flight(self, batch: &[Arc<Document>]) {
+        self.in_flight.with(|in_flight| {
+            for doc in batch {
+                if let Some(pos) = in_flight.iter().position(|entry| Arc::ptr_eq(entry, doc)) {
+                    in_flight.swap_remove(pos);
+                }
+            }
+        });
+    }
+
+    fn mark_expdf_dirty(self, path: &Path) {
+        self.expdf_dirty.with(|dirty| {
+            if !dirty.iter().any(|entry| path_matches(entry, path)) {
+                dirty.push(path.to_path_buf());
+            }
+        });
+    }
+
+    fn clear_expdf_dirty(self, path: &Path) {
+        self.expdf_dirty.with(|dirty| {
+            dirty.retain(|entry| !path_matches(entry, path));
+        });
+    }
+
+    fn is_expdf_dirty(self, path: &Path) -> bool {
+        self.expdf_dirty
+            .with(|dirty| dirty.iter().any(|entry| path_matches(entry, path)))
+    }
+
+    /// Reserves a save failure or conflict prompt slot for `path`; returns `false` if one is already open.
+    fn try_open_save_prompt(self, path: &Path) -> bool {
+        self.save_prompt_open.with(|open| {
+            if open.iter().any(|entry| path_matches(entry, path)) {
+                false
+            } else {
+                open.push(path.to_path_buf());
+                true
+            }
+        })
+    }
+
+    fn clear_save_prompt(self, path: &Path) {
+        self.save_prompt_open.with(|open| {
+            open.retain(|entry| !path_matches(entry, path));
+        });
+    }
+
+    /// Saves every edited document now, on a background thread; a file that fails or hits an external
+    /// modification conflict is re-queued into `unsaved`, kept dirty, and shown an actionable dialog
+    /// (its recovery log keeps the edits).
     pub(crate) fn save_now(self) {
         if let Some(task) = self.pending.replace(None) {
             task.cancel();
@@ -367,46 +518,303 @@ impl Editing {
         if documents.is_empty() {
             return;
         }
+        let batch_docs: Vec<Arc<Document>> = documents.iter().map(Arc::clone).collect();
+        self.in_flight.with(|in_flight| {
+            in_flight.extend(documents.iter().map(Arc::clone));
+        });
         self.owner.run(|| {
             spawn(async move {
                 let saving = blocking(move || {
-                    let (mut saved, mut failures) = (Vec::new(), Vec::new());
+                    let mut outcomes = Vec::with_capacity(documents.len());
                     for document in documents {
                         match document.save() {
                             Ok(()) => {
-                                if let Err(err) =
-                                    crate::expdf::sync_working_pdf_to_expdf(document.path())
-                                {
-                                    failures.push((document.path().to_path_buf(), err));
-                                } else {
-                                    let mtime = std::fs::metadata(document.path())
-                                        .and_then(|meta| meta.modified())
-                                        .unwrap_or_else(|_| SystemTime::now());
-                                    saved.push((document, mtime));
+                                match crate::expdf::sync_working_pdf_to_expdf(document.path()) {
+                                    Ok(()) => {
+                                        let mtime = std::fs::metadata(document.path())
+                                            .and_then(|meta| meta.modified())
+                                            .unwrap_or_else(|_| SystemTime::now());
+                                        outcomes.push(SaveOutcome::Saved { document, mtime });
+                                    }
+                                    Err(crate::expdf::ExpdfSyncError::ExternalConflict(_)) => {
+                                        outcomes.push(SaveOutcome::ExternalConflict {
+                                            document,
+                                            scope: SaveFailureScope::ExpdfArchive,
+                                        });
+                                    }
+                                    Err(crate::expdf::ExpdfSyncError::Failed(error)) => {
+                                        outcomes.push(SaveOutcome::Failed {
+                                            document,
+                                            error,
+                                            scope: SaveFailureScope::ExpdfArchive,
+                                        });
+                                    }
                                 }
                             }
+                            Err(document::Error::ExternalConflict(_)) => {
+                                outcomes.push(SaveOutcome::ExternalConflict {
+                                    document,
+                                    scope: SaveFailureScope::Document,
+                                });
+                            }
                             Err(err) => {
-                                failures.push((document.path().to_path_buf(), err.to_string()));
+                                outcomes.push(SaveOutcome::Failed {
+                                    document,
+                                    error: err.to_string(),
+                                    scope: SaveFailureScope::Document,
+                                });
                             }
                         }
                     }
-                    (saved, failures)
+                    outcomes
                 });
-                match saving.await {
-                    Ok((saved, failures)) => {
-                        for (document, mtime) in &saved {
-                            self.note_saved(document.path(), *mtime);
-                            crate::annotate::tag_index::index(document);
-                            self.tabs.set_dirty_resolved(document.path(), false);
-                        }
-                        for (path, err) in failures {
-                            log::warn!("save: {}: {err}", path.display());
-                            show_message(t!("save.failed", name = file_name(&path)), err);
+                let result = saving.await;
+                self.remove_in_flight(&batch_docs);
+                match result {
+                    Ok(outcomes) => {
+                        for outcome in outcomes {
+                            match outcome {
+                                SaveOutcome::Saved { document, mtime } => {
+                                    self.note_saved(document.path(), mtime);
+                                    self.clear_expdf_dirty(document.path());
+                                    crate::annotate::tag_index::index(&document);
+                                    if !self.has_unsaved_changes(document.path()) {
+                                        self.tabs.set_dirty_resolved(document.path(), false);
+                                    }
+                                }
+                                SaveOutcome::ExternalConflict { document, scope } => {
+                                    log::warn!(
+                                        "save: external conflict on {}",
+                                        document.path().display()
+                                    );
+                                    if scope == SaveFailureScope::ExpdfArchive {
+                                        self.mark_expdf_dirty(document.path());
+                                    }
+                                    self.requeue_unsaved(Arc::clone(&document));
+                                    self.tabs.set_dirty_resolved(document.path(), true);
+                                    self.show_save_conflict(document);
+                                }
+                                SaveOutcome::Failed {
+                                    document,
+                                    error,
+                                    scope,
+                                } => {
+                                    log::warn!("save: {}: {error}", document.path().display());
+                                    if scope == SaveFailureScope::ExpdfArchive {
+                                        self.mark_expdf_dirty(document.path());
+                                    }
+                                    self.requeue_unsaved(Arc::clone(&document));
+                                    self.tabs.set_dirty_resolved(document.path(), true);
+                                    self.show_save_failed(document, error);
+                                }
+                            }
                         }
                     }
-                    Err(err) => log::error!("save: the saving thread failed: {err}"),
+                    Err(err) => {
+                        log::error!("save: the saving thread failed: {err}");
+                        for document in batch_docs {
+                            self.requeue_unsaved(Arc::clone(&document));
+                            self.tabs.set_dirty_resolved(document.path(), true);
+                        }
+                    }
                 }
                 // A file rewritten whole is a new document underneath: views read it again.
+                self.bump_all_revisions();
+            });
+        });
+    }
+
+    /// Shows an actionable save-failure dialog with Try again, Save a copy, and Dismiss, deduplicated
+    /// per file path via `save_prompt_open`.
+    fn show_save_failed(self, document: Arc<Document>, err: String) {
+        let key_path = document.path().to_path_buf();
+        if !self.try_open_save_prompt(&key_path) {
+            return;
+        }
+        let display_path =
+            crate::expdf::expdf_for_working_path(&key_path).unwrap_or_else(|| key_path.clone());
+        let dialog = alert_dialog()
+            .title(t!("save.failed", name = file_name(&display_path)))
+            .description(friendly_save_error(&err))
+            .cancel("dismiss", t!("save.action.dismiss"))
+            .action("copy", t!("save.action.save_copy"))
+            .action("retry", t!("save.action.try_again"))
+            .close_on_backdrop_press(true)
+            .close_on_escape(true);
+        self.owner.run(|| {
+            spawn(async move {
+                let answer = dialog.show().await;
+                self.clear_save_prompt(&key_path);
+                match answer {
+                    Ok(result) => match result.action.as_deref() {
+                        Some("retry") => {
+                            self.requeue_unsaved(document);
+                            self.save_now();
+                        }
+                        Some("copy") => {
+                            self.save_document_as_copy(document);
+                        }
+                        _ => {}
+                    },
+                    Err(dialog_err) => {
+                        log::warn!("save: cannot show failure dialog: {dialog_err}");
+                    }
+                }
+            });
+        });
+    }
+
+    /// Shows an external-modification conflict dialog with Keep mine, Keep theirs, and Save as copy,
+    /// deduplicated per file path via `save_prompt_open`.
+    fn show_save_conflict(self, document: Arc<Document>) {
+        let key_path = document.path().to_path_buf();
+        if !self.try_open_save_prompt(&key_path) {
+            return;
+        }
+        let display_path =
+            crate::expdf::expdf_for_working_path(&key_path).unwrap_or_else(|| key_path.clone());
+        let dialog = alert_dialog()
+            .title(t!("save.conflict.title", name = file_name(&display_path)))
+            .description(t!("save.conflict.detail"))
+            .action("save_copy", t!("save.conflict.save_copy"))
+            .destructive("keep_theirs", t!("save.conflict.keep_theirs"))
+            .action("keep_mine", t!("save.conflict.keep_mine"))
+            .close_on_backdrop_press(true)
+            .close_on_escape(true);
+        self.owner.run(|| {
+            spawn(async move {
+                let answer = dialog.show().await;
+                self.clear_save_prompt(&key_path);
+                match answer {
+                    Ok(result) => match result.action.as_deref() {
+                        Some("keep_mine") => {
+                            self.force_save_document(document);
+                        }
+                        Some("keep_theirs") => {
+                            let reload_path = key_path.clone();
+                            let outcome = blocking(move || -> Result<(), String> {
+                                crate::expdf::reload_working_pdf_from_expdf(&reload_path)?;
+                                registry()
+                                    .reload(&reload_path)
+                                    .map(|_| ())
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await;
+                            match outcome {
+                                Ok(Ok(())) => {
+                                    let mtime = std::fs::metadata(&key_path)
+                                        .and_then(|meta| meta.modified())
+                                        .unwrap_or_else(|_| SystemTime::now());
+                                    self.note_saved(&key_path, mtime);
+                                    self.on_external_reload(&key_path);
+                                }
+                                Ok(Err(err)) => {
+                                    log::warn!(
+                                        "save conflict: reload failed for {}: {err}",
+                                        key_path.display()
+                                    );
+                                    show_message(
+                                        t!(
+                                            "save.conflict.reload_failed",
+                                            name = file_name(&display_path)
+                                        ),
+                                        friendly_save_error(&err),
+                                    );
+                                }
+                                Err(err) => {
+                                    log::error!(
+                                        "save conflict: reload task failed for {}: {err}",
+                                        key_path.display()
+                                    );
+                                }
+                            }
+                        }
+                        Some("save_copy") => {
+                            self.save_document_as_copy(document);
+                        }
+                        _ => {}
+                    },
+                    Err(dialog_err) => {
+                        log::warn!("save: cannot show conflict dialog: {dialog_err}");
+                    }
+                }
+            });
+        });
+    }
+
+    /// Force-writes `document` (and its `.expdf` archive if applicable) off the UI thread after the
+    /// reader explicitly chose "Keep mine" on an external conflict.
+    fn force_save_document(self, document: Arc<Document>) {
+        self.unsaved.with(|unsaved| {
+            unsaved.retain(|kept| !Arc::ptr_eq(kept, &document));
+        });
+        let doc_for_cleanup = Arc::clone(&document);
+        let key_path = document.path().to_path_buf();
+        self.in_flight.with(|in_flight| {
+            in_flight.push(Arc::clone(&document));
+        });
+        self.owner.run(|| {
+            spawn(async move {
+                let saving = blocking(move || match document.save_force() {
+                    Ok(()) => {
+                        match crate::expdf::sync_working_pdf_to_expdf_force(document.path()) {
+                            Ok(()) => {
+                                let mtime = std::fs::metadata(document.path())
+                                    .and_then(|meta| meta.modified())
+                                    .unwrap_or_else(|_| SystemTime::now());
+                                SaveOutcome::Saved { document, mtime }
+                            }
+                            Err(err) => SaveOutcome::Failed {
+                                document,
+                                error: err.to_string(),
+                                scope: SaveFailureScope::ExpdfArchive,
+                            },
+                        }
+                    }
+                    Err(err) => SaveOutcome::Failed {
+                        document,
+                        error: err.to_string(),
+                        scope: SaveFailureScope::Document,
+                    },
+                });
+                let result = saving.await;
+                self.remove_in_flight(std::slice::from_ref(&doc_for_cleanup));
+                match result {
+                    Ok(SaveOutcome::Saved { document, mtime }) => {
+                        self.note_saved(document.path(), mtime);
+                        self.clear_expdf_dirty(document.path());
+                        crate::annotate::tag_index::index(&document);
+                        if !self.has_unsaved_changes(document.path()) {
+                            self.tabs.set_dirty_resolved(document.path(), false);
+                        }
+                    }
+                    Ok(SaveOutcome::Failed {
+                        document,
+                        error,
+                        scope,
+                    }) => {
+                        log::warn!("save_force: {}: {error}", document.path().display());
+                        if scope == SaveFailureScope::ExpdfArchive {
+                            self.mark_expdf_dirty(document.path());
+                        }
+                        self.requeue_unsaved(Arc::clone(&document));
+                        self.tabs.set_dirty_resolved(document.path(), true);
+                        self.show_save_failed(document, error);
+                    }
+                    Ok(SaveOutcome::ExternalConflict { document, scope }) => {
+                        if scope == SaveFailureScope::ExpdfArchive {
+                            self.mark_expdf_dirty(document.path());
+                        }
+                        self.requeue_unsaved(Arc::clone(&document));
+                        self.tabs.set_dirty_resolved(document.path(), true);
+                        self.show_save_conflict(document);
+                    }
+                    Err(err) => {
+                        log::error!("save_force: the saving thread failed: {err}");
+                        self.requeue_unsaved(doc_for_cleanup);
+                        self.tabs.set_dirty_resolved(&key_path, true);
+                    }
+                }
                 self.bump_all_revisions();
             });
         });
@@ -417,8 +825,16 @@ impl Editing {
         let Some(document) = self.document() else {
             return;
         };
+        self.save_document_as_copy(document);
+    }
+
+    /// Asks where to save a copy of `document` (including unsaved edits) and writes it atomically,
+    /// even if the reader has already switched to another tab.
+    pub(crate) fn save_document_as_copy(self, document: Arc<Document>) {
         let original = document.path().to_path_buf();
-        let stem = original
+        let display_path =
+            crate::expdf::expdf_for_working_path(&original).unwrap_or_else(|| original.clone());
+        let stem = display_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -427,47 +843,56 @@ impl Editing {
             .file_name(format!("{stem}.pdf"))
             .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
         let answer = pick_save_path(dialog);
-        spawn(async move {
-            let path = match answer.await {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(err) => {
-                    log::warn!("save_as_copy: the dialog failed: {err}");
+        self.owner.run(|| {
+            spawn(async move {
+                let path = match answer.await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(err) => {
+                        log::warn!("save_as_copy: the dialog failed: {err}");
+                        return;
+                    }
+                };
+                if same_file(&path, &original) {
+                    self.requeue_unsaved(document);
+                    self.save_now();
                     return;
                 }
-            };
-            if same_file(&path, &original) {
-                self.save_now();
-                return;
-            }
-            let mupdf = match document.mupdf() {
-                Ok(mupdf) => mupdf,
-                Err(err) => {
-                    show_message(t!("save.failed", name = file_name(&path)), err.to_string());
-                    return;
+                let mupdf = match document.mupdf() {
+                    Ok(mupdf) => mupdf,
+                    Err(err) => {
+                        show_message(
+                            t!("save.failed", name = file_name(&path)),
+                            friendly_save_error(&err.to_string()),
+                        );
+                        return;
+                    }
+                };
+                let target = path.clone();
+                let written = blocking(move || -> Result<(), String> {
+                    let temp = target.with_extension("pdf.tmp");
+                    let saved = mupdf
+                        .lock()
+                        .map_err(|_| "document lock poisoned".to_owned())?
+                        .save_pdf(&temp);
+                    if let Err(err) = saved {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(err.to_string());
+                    }
+                    std::fs::rename(&temp, &target).map_err(|err| err.to_string())
+                })
+                .await;
+                if let Err(err) = written
+                    .map_err(|err| err.to_string())
+                    .and_then(|result| result)
+                {
+                    log::warn!("save_as_copy: {}: {err}", path.display());
+                    show_message(
+                        t!("save.failed", name = file_name(&path)),
+                        friendly_save_error(&err),
+                    );
                 }
-            };
-            let target = path.clone();
-            let written = blocking(move || -> Result<(), String> {
-                let temp = target.with_extension("pdf.tmp");
-                let saved = mupdf
-                    .lock()
-                    .map_err(|_| "document lock poisoned".to_owned())?
-                    .save_pdf(&temp);
-                if let Err(err) = saved {
-                    let _ = std::fs::remove_file(&temp);
-                    return Err(err.to_string());
-                }
-                std::fs::rename(&temp, &target).map_err(|err| err.to_string())
-            })
-            .await;
-            if let Err(err) = written
-                .map_err(|err| err.to_string())
-                .and_then(|result| result)
-            {
-                log::warn!("save_as_copy: {}: {err}", path.display());
-                show_message(t!("save.failed", name = file_name(&path)), err);
-            }
+            });
         });
     }
 
@@ -482,6 +907,7 @@ impl Editing {
         self.unsaved.with(|unsaved| {
             unsaved.retain(|kept| !Arc::ptr_eq(kept, &document));
         });
+        self.clear_expdf_dirty(document.path());
         self.settle(document.path());
         match document.revert() {
             Ok(()) => {
@@ -492,17 +918,72 @@ impl Editing {
         }
     }
 
-    /// Saves every edited document before the app goes. On the UI thread: the app is going, and a save left to a
-    /// thread could be cut off. One that fails keeps its edits in the log, offered at the next start.
-    fn save_at_quit(self) {
+    /// Synchronously flushes every unsaved document on the current thread (used during window close
+    /// and app quit so pending saves cannot be dropped by a cancelled background task).
+    ///
+    /// External conflicts are skipped without overwriting so both the on-disk file and the `.oplog`
+    /// recovery journal remain intact.
+    pub(crate) fn save_sync(self) {
         if let Some(task) = self.pending.replace(None) {
             task.cancel();
         }
-        for document in self.unsaved.replace(Vec::new()) {
-            if let Err(err) = document.save() {
-                log::error!("save at quit: {}: {err}", document.path().display());
-            } else if let Err(err) = crate::expdf::sync_working_pdf_to_expdf(document.path()) {
-                log::error!("save expdf at quit: {}: {err}", document.path().display());
+        let mut documents = self.unsaved.replace(Vec::new());
+        // Include any documents currently in flight so acquiring `edit_gate` inside `Document::save`
+        // waits for an in-progress background save before exiting.
+        self.in_flight.with(|in_flight| {
+            for doc in in_flight.iter() {
+                if !documents.iter().any(|existing| Arc::ptr_eq(existing, doc)) {
+                    documents.push(Arc::clone(doc));
+                }
+            }
+        });
+        for document in documents {
+            let path = document.path().to_path_buf();
+            let was_expdf_dirty = self.is_expdf_dirty(&path);
+            let needs_pdf_save = document.has_unsaved_changes();
+            if !needs_pdf_save && !was_expdf_dirty {
+                continue;
+            }
+            match document.save() {
+                Ok(()) => match crate::expdf::sync_working_pdf_to_expdf(&path) {
+                    Ok(()) => {
+                        let mtime = std::fs::metadata(&path)
+                            .and_then(|meta| meta.modified())
+                            .unwrap_or_else(|_| SystemTime::now());
+                        self.note_saved(&path, mtime);
+                        self.clear_expdf_dirty(&path);
+                        self.tabs.set_dirty_resolved(&path, false);
+                    }
+                    Err(crate::expdf::ExpdfSyncError::ExternalConflict(_)) => {
+                        log::warn!(
+                            "save_sync: skipped {} because the .expdf archive changed externally",
+                            path.display()
+                        );
+                        self.mark_expdf_dirty(&path);
+                        self.requeue_unsaved(document);
+                        self.tabs.set_dirty_resolved(&path, true);
+                    }
+                    Err(crate::expdf::ExpdfSyncError::Failed(err)) => {
+                        log::error!("save_sync expdf: {}: {err}", path.display());
+                        self.mark_expdf_dirty(&path);
+                        self.requeue_unsaved(document);
+                        self.tabs.set_dirty_resolved(&path, true);
+                    }
+                },
+                Err(document::Error::ExternalConflict(_)) => {
+                    // Leave disk and recovery `.oplog` untouched for crash recovery.
+                    log::warn!(
+                        "save_sync: skipped {} because it changed externally (edits kept in oplog)",
+                        path.display()
+                    );
+                    self.requeue_unsaved(document);
+                    self.tabs.set_dirty_resolved(&path, true);
+                }
+                Err(err) => {
+                    log::error!("save_sync: {}: {err}", path.display());
+                    self.requeue_unsaved(document);
+                    self.tabs.set_dirty_resolved(&path, true);
+                }
             }
         }
     }
@@ -573,6 +1054,7 @@ impl Editing {
         let Some(document) = self.document() else {
             return;
         };
+        self.clear_expdf_dirty(document.path());
         self.settle(document.path());
         match document.revert() {
             Ok(()) => {
@@ -597,6 +1079,19 @@ impl Editing {
                 .update(|all| all.retain(|entry| !matches_path(entry)));
         }
     }
+}
+
+/// Whether `stored` and `query` refer to the same document path (directly or via a cached `.expdf`
+/// working PDF mapping).
+fn path_matches(stored: &Path, query: &Path) -> bool {
+    if stored == query || same_file(stored, query) {
+        return true;
+    }
+    if crate::expdf::is_expdf_path(query) {
+        let resolved = crate::expdf::resolve_open_path_cached(query);
+        return stored == resolved || same_file(stored, &resolved);
+    }
+    false
 }
 
 /// Whether `a` and `b` point to the same file on disk.
@@ -635,4 +1130,180 @@ pub(crate) fn show_message(title: String, detail: String) {
             log::warn!("cannot show a message: {err}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, OnceLock};
+
+    use ecclesia_core::annot::{Annotation, Boxed, Style};
+    use ecclesia_mupdf::PageRect;
+
+    use super::*;
+
+    fn corpus(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus")
+            .join(name)
+    }
+
+    #[test]
+    fn classify_save_error_maps_locked_readonly_and_disk_full_messages() {
+        for raw in [
+            "Access is denied. (os error 5)",
+            "cannot read or write the file: os error 5",
+            "The process cannot access the file because it is being used by another process. (os error 32)",
+            "sharing violation on target",
+            "Permission denied (os error 13)",
+            "Read-only file system (os error 30)",
+        ] {
+            assert_eq!(
+                classify_save_error(raw),
+                SaveErrorKind::InUseOrReadOnly,
+                "expected InUseOrReadOnly for {raw:?}"
+            );
+        }
+        assert_eq!(
+            classify_save_error("No space left on device (os error 28)"),
+            SaveErrorKind::DiskFull
+        );
+        assert_eq!(
+            classify_save_error("the saved file did not read back the same"),
+            SaveErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn failed_save_keeps_unsaved_changes_and_requeues_document() {
+        static TEST_PATHS: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ecclesia-app-editing-fail-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("temp dir");
+        let pdf_path = temp_dir.join("paper.pdf");
+        std::fs::copy(corpus("base14-outline-annot.pdf"), &pdf_path).expect("copy corpus pdf");
+        // Blocking directory at the exact sibling staging path forces `save::replace` to fail reliably
+        // on every OS and privilege level without modifying `paper.pdf` itself.
+        let blocker_dir = temp_dir.join(".paper.pdf.ecclesiapdf-saving");
+        std::fs::create_dir(&blocker_dir).expect("create blocking staging directory");
+
+        *TEST_PATHS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("test paths lock") = Some((pdf_path.clone(), blocker_dir.clone()));
+
+        #[nsh_core::prelude::component]
+        fn Probe() -> impl IntoElement {
+            let (pdf, blocker) = TEST_PATHS
+                .get()
+                .expect("test paths initialized")
+                .lock()
+                .expect("test paths lock")
+                .clone()
+                .expect("test paths set");
+
+            let pages = crate::goto::PageState::new();
+            let live = crate::settings::Live::new();
+            let recent = crate::recent::RecentState::new();
+            let mut initial_tabs = crate::tabs::Tabs::default();
+            initial_tabs.open(pdf.clone(), 0);
+            let tabs = crate::tabs::TabState::new(initial_tabs, pages, live, recent);
+            let revision = signal(0u64);
+            let editing = Editing::new(tabs, revision);
+
+            let note = Annotation::new(
+                0,
+                Shape::Boxed(
+                    Boxed::Note,
+                    PageRect {
+                        x0: 24.0,
+                        y0: 24.0,
+                        x1: 48.0,
+                        y1: 48.0,
+                    },
+                ),
+                Style::default(),
+                "Tester",
+            );
+            let op = Operation::new("Add note", vec![Change::CreateAnnotation(note)]);
+            assert!(editing.apply(&op), "edit must apply cleanly");
+            assert!(
+                editing.has_unsaved_changes(&pdf),
+                "applied edit must mark document unsaved"
+            );
+
+            let rev_before_fail = untracked(|| editing.revision());
+            let phase = stored(0u8);
+            let rev_before_retry = stored(0u64);
+            let status = signal(String::from("pending"));
+
+            editing.save_now();
+
+            effect(move || {
+                let rev = editing.revision();
+                untracked(|| {
+                    let current_phase = phase.with(|p| *p);
+                    if current_phase == 0 && rev > rev_before_fail {
+                        let still_in_flight = editing.in_flight.with(|list| !list.is_empty());
+                        if still_in_flight {
+                            return;
+                        }
+                        let has_unsaved = editing.has_unsaved_changes(&pdf);
+                        let unsaved_len = editing.unsaved.with(|list| list.len());
+                        let in_flight_len = editing.in_flight.with(|list| list.len());
+                        let doc_unsaved = editing
+                            .document_at(&pdf)
+                            .is_some_and(|doc| doc.has_unsaved_changes());
+                        let tab_dirty = tabs.current().active().is_some_and(|tab| tab.dirty);
+                        if has_unsaved
+                            && unsaved_len == 1
+                            && in_flight_len == 0
+                            && doc_unsaved
+                            && tab_dirty
+                        {
+                            phase.replace(1);
+                            rev_before_retry.replace(rev);
+                            // Unblock staging path and verify a subsequent save drains the re-queued doc.
+                            std::fs::remove_dir(&blocker).expect("remove blocker dir");
+                            editing.save_now();
+                        } else {
+                            status.set(format!(
+                                "bad_fail has_unsaved={has_unsaved} unsaved={unsaved_len} in_flight={in_flight_len} doc_unsaved={doc_unsaved} tab_dirty={tab_dirty}"
+                            ));
+                        }
+                    } else if current_phase == 1 && rev > rev_before_retry.with(|r| *r) {
+                        let still_in_flight = editing.in_flight.with(|list| !list.is_empty());
+                        if still_in_flight {
+                            return;
+                        }
+                        phase.replace(2);
+                        let has_unsaved = editing.has_unsaved_changes(&pdf);
+                        let unsaved_len = editing.unsaved.with(|list| list.len());
+                        let in_flight_len = editing.in_flight.with(|list| list.len());
+                        status.set(format!(
+                            "ok has_unsaved={has_unsaved} unsaved={unsaved_len} in_flight={in_flight_len}"
+                        ));
+                    }
+                });
+            });
+
+            view().child(text(move || status.get()))
+        }
+
+        let root = nsh_core::element::Root::of::<Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(400.0), nsh_core::geometry::px(120.0));
+        let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
+        app.wait_for_within(
+            "text:ok has_unsaved=false unsaved=0 in_flight=0",
+            Duration::from_secs(5),
+        )
+        .expect("failed save must keep has_unsaved_changes=true and requeue into unsaved until retry succeeds");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

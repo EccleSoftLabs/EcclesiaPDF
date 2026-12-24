@@ -430,8 +430,8 @@ mod tests {
 
     use super::{clip_rect_to_bounds, compute_regions_in_layout, extract_text_in_rect};
     use crate::Rect;
-    use crate::layout::{Layout, PageSize, Spec};
     use crate::canvas::{Cursor, NoteMode, PageCanvas};
+    use crate::layout::{Layout, PageSize, Spec};
     use crate::page::clicks::ClickLimits;
     use crate::page::host::{Host, InkPixel, Quad as ScreenQuad, Wake, Wash};
 

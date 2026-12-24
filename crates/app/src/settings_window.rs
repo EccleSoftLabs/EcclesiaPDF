@@ -77,11 +77,10 @@ use crate::shell::{
 use crate::study_ui::dict_settings::{
     DEFAULT_DICTIONARY_FONT_SIZE, DEFAULT_DICTIONARY_LINE_SPACING, DICTIONARY_BOOKMARKS_DIR,
     DICTIONARY_COLOR_CODING, DICTIONARY_DOWNLOAD_DIR, DICTIONARY_FONT_FAMILY, DICTIONARY_FONT_SIZE,
-    DICTIONARY_LINE_SPACING, DICTIONARY_PDF_HIGHLIGHTS, DICTIONARY_SHOW_RELATIONS,
-    DICTIONARY_STYLE, DICTIONARY_WORD_WISE, DictionaryStyle, LINE_SPACING_PRESETS,
-    MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, WordWiseDensity, color_coding_enabled,
-    disabled_pack_ids, pdf_highlights_enabled, resolved_bookmarks_dir, resolved_bookmarks_file,
-    resolved_download_dir, show_relations_upfront, toggle_pack_enabled,
+    DICTIONARY_LINE_SPACING, DICTIONARY_SHOW_RELATIONS, DICTIONARY_STYLE, DictionaryStyle,
+    LINE_SPACING_PRESETS, MAX_DICTIONARY_FONT_SIZE, MIN_DICTIONARY_FONT_SIZE, color_coding_enabled,
+    disabled_pack_ids, resolved_bookmarks_dir, resolved_bookmarks_file, resolved_download_dir,
+    show_relations_upfront, toggle_pack_enabled,
 };
 use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
@@ -145,6 +144,137 @@ pub(crate) const SWITCH_TRACK: &str = "w-9 h-5 p-0.5 rounded-full bg-input check
                             focus-visible:ring-2 focus-visible:ring-ring";
 /// Tailwind classes for the switch thumb.
 pub(crate) const SWITCH_THUMB: &str = "size-4 rounded-full bg-background shadow-sm checked:ml-4";
+
+/// `settings.toml` key selecting the Writing-mode pen pointer cursor style
+/// (`"nib_dot_halo"` default when unset, `"drafting_reticle"`, `"stylus_nib"`, or `"true_width_ring"`).
+pub(crate) const PEN_POINTER_STYLE: &str = "pen_pointer_style";
+
+/// `settings.toml` key storing the Writing-mode pen pointer diameter in logical pixels (`6..=32`).
+pub(crate) const PEN_POINTER_SIZE_PX: &str = "pen_pointer_size_px";
+
+/// Default Writing-mode pen pointer size in logical pixels.
+pub(crate) const DEFAULT_PEN_POINTER_SIZE_PX: f64 = 12.0;
+
+/// Minimum Writing-mode pen pointer size in logical pixels.
+pub(crate) const MIN_PEN_POINTER_SIZE_PX: f64 = 6.0;
+
+/// Maximum Writing-mode pen pointer size in logical pixels.
+pub(crate) const MAX_PEN_POINTER_SIZE_PX: f64 = 32.0;
+
+/// Visual cursor style displayed over the document canvas while Writing mode is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PenPointerStyle {
+    /// Ink-colored center nib dot surrounded by a subtle high-contrast halo (default).
+    #[default]
+    NibDotHalo,
+    /// Precision drafting crosshair reticle with an open center target.
+    DraftingReticle,
+    /// Angled stylus nib silhouette pointing to the exact ink tip.
+    StylusNib,
+    /// Live ring scaled to match the active ink stroke width.
+    TrueWidthRing,
+}
+
+impl PenPointerStyle {
+    /// All four selectable pen pointer styles in Settings display order (default first).
+    pub(crate) const ALL: [Self; 4] = [
+        Self::NibDotHalo,
+        Self::DraftingReticle,
+        Self::StylusNib,
+        Self::TrueWidthRing,
+    ];
+
+    /// Parses a persisted `pen_pointer_style` setting value, defaulting to [`Self::NibDotHalo`].
+    #[must_use]
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim) else {
+            return Self::NibDotHalo;
+        };
+        if trimmed.eq_ignore_ascii_case("drafting_reticle")
+            || trimmed.eq_ignore_ascii_case("drafting-reticle")
+        {
+            Self::DraftingReticle
+        } else if trimmed.eq_ignore_ascii_case("stylus_nib")
+            || trimmed.eq_ignore_ascii_case("stylus-nib")
+        {
+            Self::StylusNib
+        } else if trimmed.eq_ignore_ascii_case("true_width_ring")
+            || trimmed.eq_ignore_ascii_case("true-width-ring")
+        {
+            Self::TrueWidthRing
+        } else {
+            Self::NibDotHalo
+        }
+    }
+
+    /// Reads the active [`PenPointerStyle`] from `settings`.
+    #[must_use]
+    pub(crate) fn from_settings(settings: &settings::Settings) -> Self {
+        Self::parse(settings.text(PEN_POINTER_STYLE))
+    }
+
+    /// Persisted `settings.toml` string value (`None` omits the default [`Self::NibDotHalo`]).
+    #[must_use]
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::NibDotHalo => None,
+            Self::DraftingReticle => Some("drafting_reticle"),
+            Self::StylusNib => Some("stylus_nib"),
+            Self::TrueWidthRing => Some("true_width_ring"),
+        }
+    }
+
+    /// Wire token serialized into the `penPointer` canvas prop (`style` field).
+    #[must_use]
+    pub(crate) const fn wire_token(self) -> &'static str {
+        match self {
+            Self::NibDotHalo => "nib_dot_halo",
+            Self::DraftingReticle => "drafting_reticle",
+            Self::StylusNib => "stylus_nib",
+            Self::TrueWidthRing => "true_width_ring",
+        }
+    }
+
+    /// Localization key for this pointer style's label in Settings.
+    #[must_use]
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::NibDotHalo => "settings.pen_pointer_style.nib_dot_halo",
+            Self::DraftingReticle => "settings.pen_pointer_style.drafting_reticle",
+            Self::StylusNib => "settings.pen_pointer_style.stylus_nib",
+            Self::TrueWidthRing => "settings.pen_pointer_style.true_width_ring",
+        }
+    }
+}
+
+/// Reads the clamped Writing-mode pen pointer size in logical pixels (`6..=32`) from `settings`.
+#[must_use]
+fn pen_pointer_size_px_from_settings(settings: &settings::Settings) -> f64 {
+    settings
+        .number(PEN_POINTER_SIZE_PX)
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_PEN_POINTER_SIZE_PX)
+        .clamp(MIN_PEN_POINTER_SIZE_PX, MAX_PEN_POINTER_SIZE_PX)
+}
+
+/// Serializes the `penPointer` canvas prop (`{ "style": ..., "sizePx": ... }`) from `settings`.
+#[must_use]
+fn pen_pointer_prop_from_settings(settings: &settings::Settings) -> nsh_core::JsonValue {
+    let style = PenPointerStyle::from_settings(settings);
+    let size_px = pen_pointer_size_px_from_settings(settings);
+    serde_json::json!({
+        "style": style.wire_token(),
+        "sizePx": size_px,
+    })
+}
+
+/// Reactive `penPointer` canvas prop combining the selected [`PenPointerStyle`] and clamped size.
+#[must_use]
+pub(crate) fn pen_pointer_prop(live: Live) -> nsh_core::JsonValue {
+    live.read(pen_pointer_prop_from_settings)
+}
+
+pub(crate) use crate::annotate::laser::laser_config_prop;
 
 /// Top-level sections listed in the settings sidebar, grouped into everyday reading sections
 /// and a dedicated Advanced section for power-user preferences.
@@ -409,11 +539,6 @@ impl SettingsSection {
                     "settings.dict_color_coding_hint",
                 ),
                 (
-                    "settings.dict_pdf_highlights",
-                    "settings.dict_pdf_highlights_hint",
-                ),
-                ("settings.dict_word_wise", "settings.dict_word_wise_hint"),
-                (
                     "settings.dict_font_family",
                     "settings.dict_font_family_hint",
                 ),
@@ -554,6 +679,18 @@ impl SettingsSection {
                 ("settings.pen_icon_style", "settings.pen_icon_style_hint"),
                 ("settings.ink_nib_min_pt", "settings.ink_nib_min_pt_hint"),
                 ("settings.ink_nib_max_pt", "settings.ink_nib_max_pt_hint"),
+                (
+                    "settings.pen_pointer_style",
+                    "settings.pen_pointer_style_hint",
+                ),
+                (
+                    "settings.pen_pointer_size",
+                    "settings.pen_pointer_size_hint",
+                ),
+                ("settings.laser_mode", "settings.laser_mode_hint"),
+                ("settings.laser_color", "settings.laser_color_hint"),
+                ("settings.laser_width", "settings.laser_width_hint"),
+                ("settings.laser_disappear", "settings.laser_disappear_hint"),
                 ("settings.toolbar_style", "settings.toolbar_style_hint"),
                 (
                     "settings.toolbar_icon_pack",
@@ -584,6 +721,10 @@ impl SettingsSection {
                 (
                     "annotate.popup.remember_color",
                     "annotate.popup.remember_color_hint",
+                ),
+                (
+                    "annotate.popup.colored_icons",
+                    "annotate.popup.colored_icons_hint",
                 ),
             ],
             Self::PrintAndLinks => &[
@@ -641,6 +782,10 @@ impl SettingsSection {
                 ("settings.watch", "settings.watch_hint"),
                 ("settings.workspace_rules", "settings.workspace_rules_hint"),
                 ("settings.control_channel", "settings.control_channel_hint"),
+                (
+                    "settings.control_channel_mode",
+                    "settings.control_channel_mode_hint",
+                ),
                 ("settings.ai.consent", "settings.ai.consent_hint"),
                 ("settings.ai.provider", "settings.ai.provider_hint"),
                 ("settings.ai.endpoint", "settings.ai.endpoint_hint"),
@@ -683,6 +828,7 @@ impl SettingsSection {
                 "settings.section.annotation",
                 "settings.section.selection_popup",
                 "settings.section.modes",
+                "settings.section.laser_pointer",
             ],
             Self::PrintAndLinks => &["settings.section.print", "settings.section.links"],
             Self::Shortcuts => &["settings.section.shortcuts"],
@@ -4030,12 +4176,6 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
         live.change(|s| s.set_text(DICTIONARY_STYLE, style.to_setting()));
     };
 
-    let current_ww =
-        move || live.read(|s| WordWiseDensity::from_setting(s.text(DICTIONARY_WORD_WISE)));
-    let choose_ww = move |ww: WordWiseDensity| {
-        live.change(|s| s.set_text(DICTIONARY_WORD_WISE, ww.to_setting()));
-    };
-
     let current_spacing = move || {
         live.read(|s| {
             s.number(DICTIONARY_LINE_SPACING)
@@ -4205,44 +4345,6 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
                         });
                     },
                 ),
-            ),
-            RowItem::new(
-                "settings.dict_pdf_highlights",
-                "settings.dict_pdf_highlights_hint",
-                on_off(
-                    "settings.dict_pdf_highlights",
-                    move || live.read(pdf_highlights_enabled),
-                    move |on| {
-                        live.change(|s| {
-                            s.set_flag(DICTIONARY_PDF_HIGHLIGHTS, (!on).then_some(false));
-                        });
-                    },
-                ),
-            ),
-            RowItem::new(
-                "settings.dict_word_wise",
-                "settings.dict_word_wise_hint",
-                segmented()
-                    .child(segment(
-                        "settings.dict_word_wise.off",
-                        move || current_ww() == WordWiseDensity::Off,
-                        move || choose_ww(WordWiseDensity::Off),
-                    ))
-                    .child(segment(
-                        "settings.dict_word_wise.rare_c2",
-                        move || current_ww() == WordWiseDensity::RareC2,
-                        move || choose_ww(WordWiseDensity::RareC2),
-                    ))
-                    .child(segment(
-                        "settings.dict_word_wise.academic_c1",
-                        move || current_ww() == WordWiseDensity::AcademicC1,
-                        move || choose_ww(WordWiseDensity::AcademicC1),
-                    ))
-                    .child(segment(
-                        "settings.dict_word_wise.all",
-                        move || current_ww() == WordWiseDensity::All,
-                        move || choose_ww(WordWiseDensity::All),
-                    )),
             ),
         ],
     );
@@ -5116,6 +5218,24 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.pen_pointer_style",
+                "settings.pen_pointer_style_hint",
+                pen_pointer_style_selector(live),
+            ),
+            RowItem::new(
+                "settings.pen_pointer_size",
+                "settings.pen_pointer_size_hint",
+                number_field(
+                    live,
+                    "settings.pen_pointer_size",
+                    PEN_POINTER_SIZE_PX,
+                    DEFAULT_PEN_POINTER_SIZE_PX,
+                    (MIN_PEN_POINTER_SIZE_PX, MAX_PEN_POINTER_SIZE_PX),
+                    2.0,
+                    "settings.unit.px",
+                ),
+            ),
+            RowItem::new(
                 "settings.toolbar_style",
                 "settings.toolbar_style_hint",
                 view()
@@ -5200,6 +5320,8 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
             || matches_query(&t!("annotate.popup.picker_icon_hint"), needle)
             || matches_query(&t!("annotate.popup.remember_color"), needle)
             || matches_query(&t!("annotate.popup.remember_color_hint"), needle)
+            || matches_query(&t!("annotate.popup.colored_icons"), needle)
+            || matches_query(&t!("annotate.popup.colored_icons_hint"), needle)
             || ColorPickerIcon::ALL
                 .iter()
                 .any(|icon| matches_query(&t!(icon.label_key()), needle))
@@ -5214,7 +5336,46 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
         )
     });
 
-    [annotation_card, popup_card, modes_card]
+    let laser_card = card_from_rows(
+        "settings.section.laser_pointer",
+        query,
+        vec![
+            RowItem::new(
+                "settings.laser_mode",
+                "settings.laser_mode_hint",
+                view()
+                    .w(px(340.0))
+                    .child(crate::annotate::laser::laser_mode_selector(live)),
+            ),
+            RowItem::new(
+                "settings.laser_color",
+                "settings.laser_color_hint",
+                crate::annotate::laser::laser_color_settings_control(live),
+            ),
+            RowItem::new(
+                "settings.laser_width",
+                "settings.laser_width_hint",
+                view()
+                    .w(px(280.0))
+                    .child(crate::annotate::laser::laser_width_control(
+                        live,
+                        crate::annotate::laser::LaserControlHeader::Bare,
+                    )),
+            ),
+            RowItem::new(
+                "settings.laser_disappear",
+                "settings.laser_disappear_hint",
+                view()
+                    .w(px(280.0))
+                    .child(crate::annotate::laser::laser_disappear_control(
+                        live,
+                        crate::annotate::laser::LaserControlHeader::Bare,
+                    )),
+            ),
+        ],
+    );
+
+    [annotation_card, popup_card, modes_card, laser_card]
         .into_iter()
         .flatten()
         .collect()
@@ -5575,7 +5736,9 @@ fn packs_card(live: Live, query: Option<&str>) -> Option<View> {
 /// Phase 5 settings: Folder watch (F.9), Workspace rules (W.12), SyncTeX preset (R.27),
 /// Bionic reading (R.22), Neural offline voice (U.6), and UI control channel (E.4).
 fn phase5_card(live: Live, query: Option<&str>) -> Option<View> {
-    use crate::shell::control_channel::CONTROL_CHANNEL_ENABLED;
+    use crate::shell::control_channel::{
+        CONTROL_CHANNEL_ENABLED, CONTROL_CHANNEL_MODE, ControlChannelMode,
+    };
     use crate::shell::reading_extra::{BIONIC_ENABLED, SYNCTEX_PRESET};
     use crate::study_ui::{StudyState, phase5::NEURAL_VOICE_ID};
     use ecclesia_features::library::{Library, WatchDepth};
@@ -5653,6 +5816,27 @@ fn phase5_card(live: Live, query: Option<&str>) -> Option<View> {
         bar
     };
 
+    let current_control_mode =
+        move || live.read(|s| ControlChannelMode::parse(s.text(CONTROL_CHANNEL_MODE)));
+    let control_channel_mode_picker = segmented()
+        .child(segment(
+            "settings.control_channel_mode_read_only",
+            move || current_control_mode() == ControlChannelMode::ReadOnly,
+            move || live.change(|s| s.set_text(CONTROL_CHANNEL_MODE, None)),
+        ))
+        .child(segment(
+            "settings.control_channel_mode_full",
+            move || current_control_mode() == ControlChannelMode::Full,
+            move || {
+                live.change(|s| {
+                    s.set_text(
+                        CONTROL_CHANNEL_MODE,
+                        Some(ControlChannelMode::Full.as_str()),
+                    );
+                });
+            },
+        ));
+
     let effective_query = query.filter(|q| !matches_query(&t!("settings.section.advanced"), q));
     card_from_rows(
         "settings.section.advanced",
@@ -5716,9 +5900,16 @@ fn phase5_card(live: Live, query: Option<&str>) -> Option<View> {
                 "settings.control_channel_hint",
                 on_off(
                     "settings.control_channel",
-                    move || live.read(|s| s.flag(CONTROL_CHANNEL_ENABLED).unwrap_or(true)),
-                    move |on| live.change(|s| s.set_flag(CONTROL_CHANNEL_ENABLED, Some(on))),
+                    move || live.read(|s| s.flag(CONTROL_CHANNEL_ENABLED).unwrap_or(false)),
+                    move |on| {
+                        live.change(|s| s.set_flag(CONTROL_CHANNEL_ENABLED, on.then_some(true)));
+                    },
                 ),
+            ),
+            RowItem::new(
+                "settings.control_channel_mode",
+                "settings.control_channel_mode_hint",
+                control_channel_mode_picker,
             ),
         ],
     )
@@ -5728,8 +5919,8 @@ fn phase5_card(live: Live, query: Option<&str>) -> Option<View> {
 /// online toggle (R.31), CAD drawing view defaults (R.26), and TSA remote consent (O.14/O.20).
 fn phase6_7_card(live: Live, query: Option<&str>) -> Option<View> {
     use crate::shell::ai_ui::{
-        AI_API_KEY, AI_CONSENT_MODE, AI_ENDPOINT_URL, AI_MODEL_NAME, AI_PROVIDER_KIND,
-        AI_REDACTION_MODE, AI_SESSION_BUDGET, LENS_ONLINE_ENABLED,
+        AI_CONSENT_MODE, AI_ENDPOINT_URL, AI_MODEL_NAME, AI_PROVIDER_KIND, AI_REDACTION_MODE,
+        AI_SESSION_BUDGET, LENS_ONLINE_ENABLED, load_ai_api_key, password_field, store_ai_api_key,
     };
     use crate::shell::forms_sign_ui::{TSA_REMOTE_CONSENT, TSA_REMOTE_URL};
     use crate::shell::pro_pdf_ui::{CAD_BACKGROUND_MODE, CAD_ENHANCE_MODE, CAD_LINE_WEIGHTS};
@@ -5825,6 +6016,79 @@ fn phase6_7_card(live: Live, query: Option<&str>) -> Option<View> {
     };
 
     let effective_query = query.filter(|q| !matches_query(&t!("settings.section.ai_pro"), q));
+    let api_key_visible = effective_query.is_none_or(|q| {
+        matches_query(&t!("settings.ai.api_key"), q)
+            || matches_query(&t!("settings.ai.api_key_hint"), q)
+    });
+    let initial_api_key = if api_key_visible {
+        untracked(|| load_ai_api_key(live)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let api_key = signal(initial_api_key);
+    let api_key_error = signal(None::<String>);
+    let save_api_key = move |val: String| {
+        let result = store_ai_api_key(live, &val);
+        api_key.set(val);
+        match result {
+            Ok(()) => api_key_error.set(None),
+            Err(err) => {
+                log::warn!("settings: failed to persist AI API key: {err}");
+                api_key_error.set(Some(err));
+            }
+        }
+    };
+    let api_key_control = view()
+        .w(px(360.0))
+        .gap_1()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(view().flex_1().min_w(px(0.0)).child(password_field(
+                    move || api_key.get(),
+                    save_api_key,
+                    t!("settings.ai.api_key_placeholder"),
+                    t!("settings.ai.api_key"),
+                )))
+                .child(when(
+                    move || api_key.with(|k| !k.is_empty()),
+                    move || {
+                        button()
+                            .accessibility_label(t!("settings.ai.api_key_clear"))
+                            .on_press(move || save_api_key(String::new()))
+                            .h(px(34.0))
+                            .px_2p5()
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().secondary)
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.75))
+                            .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                            .child(
+                                text(move || t!("settings.ai.api_key_clear"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().secondary_foreground),
+                            )
+                    },
+                )),
+        )
+        .child(when(
+            move || api_key_error.with(Option::is_some),
+            move || {
+                text(move || api_key_error.get().unwrap_or_default())
+                    .text_size(px(11.5))
+                    .text_color(move || theme().destructive)
+            },
+        ));
+
     card_from_rows(
         "settings.section.ai_pro",
         effective_query,
@@ -5860,11 +6124,7 @@ fn phase6_7_card(live: Live, query: Option<&str>) -> Option<View> {
             RowItem::new(
                 "settings.ai.api_key",
                 "settings.ai.api_key_hint",
-                text_setting(
-                    AI_API_KEY,
-                    "settings.ai.api_key",
-                    "settings.ai.api_key_placeholder",
-                ),
+                api_key_control,
             ),
             RowItem::new(
                 "settings.ai.redact",
@@ -6093,6 +6353,15 @@ fn security_card(live: Live, query: Option<&str>) -> Option<View> {
 // Advanced Card 3: settings.toml Override Inspector
 // ---------------------------------------------------------------------------
 
+/// Redacts sensitive credential values before rendering them in the `settings.toml` inspector.
+fn redacted_toml_inspector_value(key: &str, value: String) -> String {
+    if key == crate::shell::ai_ui::AI_API_KEY {
+        "******** (stored securely)".to_owned()
+    } else {
+        value
+    }
+}
+
 /// Live inspector listing every non-default key currently stored in `settings.toml` with a
 /// one-click Reset button and direct access to open `settings.toml`.
 fn toml_inspector_card(live: Live, query: Option<&str>) -> Option<View> {
@@ -6151,6 +6420,7 @@ fn toml_inspector_card(live: Live, query: Option<&str>) -> Option<View> {
         entries
             .into_iter()
             .fold(view(), |list, (key, value)| {
+                let display_value = redacted_toml_inspector_value(&key, value);
                 let reset_key = key.clone();
                 let reset_label = t!("settings.toml_inspector_reset_key", key = key.as_str());
                 list.child(
@@ -6174,7 +6444,7 @@ fn toml_inspector_card(live: Live, query: Option<&str>) -> Option<View> {
                                         .text_color(move || theme().foreground),
                                 )
                                 .child(
-                                    text(value)
+                                    text(display_value)
                                         .number_of_lines(1u32)
                                         .text_size(px(12.0))
                                         .tabular_nums()
@@ -8267,6 +8537,23 @@ fn window_caption_colors_selector(live: Live) -> impl IntoElement {
         })
 }
 
+/// Segmented selector for the Writing-mode pen pointer cursor style (`Live Nib Dot` default,
+/// `Drafting Reticle`, `Stylus Nib`, or `True-Width Ring`).
+fn pen_pointer_style_selector(live: Live) -> impl IntoElement {
+    let current = move || live.read(PenPointerStyle::from_settings);
+    PenPointerStyle::ALL
+        .into_iter()
+        .fold(segmented().max_w(px(400.0)), |bar, choice| {
+            bar.child(segment(
+                choice.label_key(),
+                move || current() == choice,
+                move || {
+                    live.change(|s| s.set_text(PEN_POINTER_STYLE, choice.setting_value()));
+                },
+            ))
+        })
+}
+
 /// Segmented selector for the Write-mode pen icon style with live fountain-pen previews.
 fn pen_icon_style_selector(live: Live) -> impl IntoElement {
     use crate::annotate::pen_icons::{self, PenIconStyle};
@@ -8613,5 +8900,155 @@ mod tests {
         assert_eq!(parse_and_clamp_setting_number("NaN", 10.0, 20.0), None);
         assert_eq!(parse_and_clamp_setting_number("inf", 10.0, 20.0), None);
         assert_eq!(parse_and_clamp_setting_number("-inf", 10.0, 20.0), None);
+    }
+
+    #[test]
+    fn pen_pointer_style_defaults_and_round_trips() {
+        assert_eq!(PenPointerStyle::default(), PenPointerStyle::NibDotHalo);
+        assert_eq!(PenPointerStyle::NibDotHalo.setting_value(), None);
+        assert_eq!(PenPointerStyle::parse(None), PenPointerStyle::NibDotHalo);
+        assert_eq!(
+            PenPointerStyle::parse(Some("unknown_cursor")),
+            PenPointerStyle::NibDotHalo
+        );
+        assert_eq!(
+            PenPointerStyle::parse(Some("  DRAFTING_RETICLE  ")),
+            PenPointerStyle::DraftingReticle
+        );
+
+        let mut cfg = settings::Settings::default();
+        assert_eq!(
+            PenPointerStyle::from_settings(&cfg),
+            PenPointerStyle::NibDotHalo
+        );
+
+        for style in PenPointerStyle::ALL {
+            assert_eq!(
+                PenPointerStyle::parse(style.setting_value()),
+                style,
+                "setting_value round-trip for {style:?}"
+            );
+            assert_eq!(
+                PenPointerStyle::parse(Some(style.wire_token())),
+                style,
+                "wire_token round-trip for {style:?}"
+            );
+            assert!(
+                style.label_key().starts_with("settings.pen_pointer_style."),
+                "unexpected label_key for {style:?}: {}",
+                style.label_key()
+            );
+
+            cfg.set_text(PEN_POINTER_STYLE, style.setting_value());
+            assert_eq!(
+                PenPointerStyle::from_settings(&cfg),
+                style,
+                "from_settings round-trip for {style:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pen_pointer_prop_schema_and_size_clamping() {
+        let mut cfg = settings::Settings::default();
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg),
+            serde_json::json!({
+                "style": "nib_dot_halo",
+                "sizePx": DEFAULT_PEN_POINTER_SIZE_PX,
+            })
+        );
+
+        cfg.set_text(
+            PEN_POINTER_STYLE,
+            PenPointerStyle::StylusNib.setting_value(),
+        );
+        cfg.set_number(PEN_POINTER_SIZE_PX, Some(2.0));
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg),
+            serde_json::json!({
+                "style": "stylus_nib",
+                "sizePx": MIN_PEN_POINTER_SIZE_PX,
+            })
+        );
+
+        cfg.set_text(
+            PEN_POINTER_STYLE,
+            PenPointerStyle::TrueWidthRing.setting_value(),
+        );
+        cfg.set_number(PEN_POINTER_SIZE_PX, Some(20.0));
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg),
+            serde_json::json!({
+                "style": "true_width_ring",
+                "sizePx": 20.0,
+            })
+        );
+
+        cfg.set_text(
+            PEN_POINTER_STYLE,
+            PenPointerStyle::DraftingReticle.setting_value(),
+        );
+        cfg.set_number(PEN_POINTER_SIZE_PX, Some(96.0));
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg),
+            serde_json::json!({
+                "style": "drafting_reticle",
+                "sizePx": MAX_PEN_POINTER_SIZE_PX,
+            })
+        );
+
+        cfg.set_number(PEN_POINTER_SIZE_PX, Some(f64::NAN));
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg)["sizePx"],
+            serde_json::json!(DEFAULT_PEN_POINTER_SIZE_PX)
+        );
+        cfg.set_number(PEN_POINTER_SIZE_PX, Some(f64::INFINITY));
+        assert_eq!(
+            pen_pointer_prop_from_settings(&cfg)["sizePx"],
+            serde_json::json!(DEFAULT_PEN_POINTER_SIZE_PX)
+        );
+    }
+
+    #[test]
+    fn toml_inspector_redacts_legacy_ai_api_key() {
+        assert_eq!(
+            redacted_toml_inspector_value(
+                crate::shell::ai_ui::AI_API_KEY,
+                "\"sk-live\"".to_owned()
+            ),
+            "******** (stored securely)"
+        );
+        assert_eq!(
+            redacted_toml_inspector_value("theme", "\"aurora\"".to_owned()),
+            "\"aurora\""
+        );
+    }
+
+    #[test]
+    fn settings_search_index_includes_control_channel_mode_and_pen_pointer_rows() {
+        assert!(SettingsSection::Advanced.row_keys().contains(&(
+            "settings.control_channel_mode",
+            "settings.control_channel_mode_hint",
+        )));
+        assert!(SettingsSection::Annotations.row_keys().contains(&(
+            "settings.pen_pointer_style",
+            "settings.pen_pointer_style_hint",
+        )));
+        assert!(SettingsSection::Annotations.row_keys().contains(&(
+            "settings.pen_pointer_size",
+            "settings.pen_pointer_size_hint",
+        )));
+        for pair in [
+            ("settings.laser_mode", "settings.laser_mode_hint"),
+            ("settings.laser_color", "settings.laser_color_hint"),
+            ("settings.laser_width", "settings.laser_width_hint"),
+            ("settings.laser_disappear", "settings.laser_disappear_hint"),
+        ] {
+            assert!(
+                SettingsSection::Annotations.row_keys().contains(&pair),
+                "missing laser search row {pair:?}"
+            );
+        }
     }
 }

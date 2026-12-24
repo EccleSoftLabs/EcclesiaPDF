@@ -58,7 +58,10 @@ pub fn execute<W: Write>(cli: &ParsedCli, stdout: &mut W) -> Result<(), CliError
         Command::Version => {
             let ver = env!("CARGO_PKG_VERSION");
             if cli.json {
-                write_json(stdout, &json!({ "name": "ecclesiapdf-cli", "version": ver }))?;
+                write_json(
+                    stdout,
+                    &json!({ "name": "ecclesiapdf-cli", "version": ver }),
+                )?;
             } else {
                 writeln!(stdout, "ecclesiapdf-cli {ver}")?;
             }

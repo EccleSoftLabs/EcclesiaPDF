@@ -491,6 +491,9 @@ mod tests {
         // ZP passthrough decodes 0x00 bytes as 1-bits, claiming block_size = 0xFFFFFF (~16 MiB).
         let crafted = [0x00u8; 8];
         let err = bzz_decode(&crafted).expect_err("truncated/crafted BZZ must fail");
-        assert!(matches!(err, BzzError::InvalidBlockSize | BzzError::TooShort));
+        assert!(matches!(
+            err,
+            BzzError::InvalidBlockSize | BzzError::TooShort
+        ));
     }
 }

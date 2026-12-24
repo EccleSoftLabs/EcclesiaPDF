@@ -632,7 +632,9 @@ fn run_djvu_convert_tool(ctx: &ToolContext, args: &Value) -> Result<Value, ToolE
                 .as_u64()
                 .and_then(|v| u8::try_from(v).ok())
                 .ok_or_else(|| {
-                    ToolError::InvalidArguments("'quality' must be an integer in 40..=98".to_owned())
+                    ToolError::InvalidArguments(
+                        "'quality' must be an integer in 40..=98".to_owned(),
+                    )
                 })?;
             if !(40..=98).contains(&q) {
                 return Err(ToolError::InvalidArguments(format!(
@@ -669,9 +671,7 @@ fn run_djvu_convert_tool(ctx: &ToolContext, args: &Value) -> Result<Value, ToolE
 
     let test_text = args.get("test_text").and_then(Value::as_str);
     let ocr_backend = match args.get("ocr_engine").and_then(Value::as_str) {
-        Some(raw) => {
-            parse_djvu_ocr_backend(raw, test_text).map_err(ToolError::InvalidArguments)?
-        }
+        Some(raw) => parse_djvu_ocr_backend(raw, test_text).map_err(ToolError::InvalidArguments)?,
         None => DjvuOcrBackend::Auto,
     };
 
@@ -694,9 +694,7 @@ fn run_djvu_convert_tool(ctx: &ToolContext, args: &Value) -> Result<Value, ToolE
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| {
-                    ToolError::InvalidArguments(
-                        "'threads' must be an integer in 1..=16".to_owned(),
-                    )
+                    ToolError::InvalidArguments("'threads' must be an integer in 1..=16".to_owned())
                 })?;
             if !(1..=16).contains(&n) {
                 return Err(ToolError::InvalidArguments(format!(
@@ -804,10 +802,11 @@ fn run_convert_to_pdf_tool(ctx: &ToolContext, args: &Value) -> Result<Value, Too
         font_family,
         pages,
     };
-    let report = convert_ebook_to_pdf_file(&input, &output, &ebook_opts).map_err(|err| match err {
-        PdfDocError::OutOfRange(msg) => ToolError::InvalidArguments(msg),
-        other => ToolError::Execution(other.to_string()),
-    })?;
+    let report =
+        convert_ebook_to_pdf_file(&input, &output, &ebook_opts).map_err(|err| match err {
+            PdfDocError::OutOfRange(msg) => ToolError::InvalidArguments(msg),
+            other => ToolError::Execution(other.to_string()),
+        })?;
 
     Ok(json!({
         "input": input.to_string_lossy(),

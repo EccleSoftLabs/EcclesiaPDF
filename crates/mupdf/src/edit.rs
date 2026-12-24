@@ -14,11 +14,12 @@ use ecclesia_mupdf_sys::{
     ex_annot_update, ex_begin_operation, ex_compress_flags, ex_compress_stats, ex_end_operation,
     ex_is_pdf, ex_layer_set, ex_link_uri, ex_merge_source, ex_outline_delete, ex_outline_edit,
     ex_outline_insert, ex_outline_move, ex_outline_style, ex_outline_update, ex_page_box_edit,
-    ex_page_label_range, ex_pdf_compress_bytes, ex_pdf_info_entries,
-    ex_pdf_insert_blank_page_bytes, ex_pdf_merge_bytes, ex_pdf_read_page_labels,
-    ex_pdf_rearrange_bytes, ex_pdf_redact_and_save, ex_pdf_rotate_pages_bytes,
-    ex_pdf_set_page_boxes_bytes, ex_pdf_set_page_labels_bytes, ex_redact_flags, ex_redact_rect,
-    ex_redo, ex_save_flattened, ex_save_pdf, ex_undo, ex_undo_state, fz_rect,
+    ex_page_label_range, ex_pdf_compress_bytes, ex_pdf_decrypt_bytes, ex_pdf_encrypt_bytes,
+    ex_pdf_info_entries, ex_pdf_insert_blank_page_bytes, ex_pdf_merge_bytes,
+    ex_pdf_read_page_labels, ex_pdf_rearrange_bytes, ex_pdf_redact_and_save,
+    ex_pdf_rotate_pages_bytes, ex_pdf_set_page_boxes_bytes, ex_pdf_set_page_labels_bytes,
+    ex_redact_flags, ex_redact_rect, ex_redo, ex_save_flattened, ex_save_pdf, ex_undo,
+    ex_undo_state, fz_rect,
 };
 
 use crate::annot::AnnotData;
@@ -1314,6 +1315,87 @@ pub fn uncrop_pdf_pages_bytes(input: &[u8], pages: &[usize]) -> Result<Vec<u8>> 
                 &mut buf,
                 err,
             )
+        })?;
+        // SAFETY: `buf` is a newly allocated MuPDF buffer owned by us.
+        Ok(unsafe { buffer::into_vec(ctx, buf) })
+    })
+}
+
+/// Encrypts `input` PDF bytes with MuPDF's ISO 32000-2 AES-256 Revision 6 writer.
+///
+/// Both passwords must be at most 127 UTF-8 bytes without interior NUL bytes, and at least one
+/// must be non-empty. When `owner_password` is empty and `user_password` is non-empty,
+/// `user_password` is used as the owner password as well.
+///
+/// # Errors
+///
+/// Returns [`MuError`] if both passwords are empty, either password exceeds 127 UTF-8 bytes or
+/// contains a NUL byte, `input` is invalid or already encrypted, or MuPDF fails while writing.
+pub fn encrypt_pdf_bytes_aes256(
+    input: &[u8],
+    user_password: &str,
+    owner_password: &str,
+    permissions: i32,
+) -> Result<Vec<u8>> {
+    if user_password.is_empty() && owner_password.is_empty() {
+        return Err(MuError::argument("at least one password must be non-empty"));
+    }
+    if user_password.len() > 127 || owner_password.len() > 127 {
+        return Err(MuError::argument("password exceeds 127 UTF-8 bytes"));
+    }
+    let effective_owner = if owner_password.is_empty() {
+        user_password
+    } else {
+        owner_password
+    };
+    let upwd = c_text(user_password)?;
+    let opwd = c_text(effective_owner)?;
+    let data_ptr = if input.is_empty() {
+        ptr::null()
+    } else {
+        input.as_ptr()
+    };
+    with_context(|ctx| {
+        let mut buf = ptr::null_mut();
+        // SAFETY: `data_ptr`/`input.len()` is valid for the call, `upwd` and `opwd` are NUL-terminated UTF-8 strings, and `buf` receives an owned MuPDF buffer.
+        check(|err| unsafe {
+            ex_pdf_encrypt_bytes(
+                ctx,
+                data_ptr,
+                input.len(),
+                upwd.as_ptr(),
+                opwd.as_ptr(),
+                permissions,
+                &mut buf,
+                err,
+            )
+        })?;
+        // SAFETY: `buf` is a newly allocated MuPDF buffer owned by us.
+        Ok(unsafe { buffer::into_vec(ctx, buf) })
+    })
+}
+
+/// Decrypts `input` PDF bytes with `password` through MuPDF and writes an unencrypted copy.
+///
+/// Handles standard PDF security handlers (R2 through R6). An empty `password` only succeeds when
+/// it authenticates with owner privileges.
+///
+/// # Errors
+///
+/// Returns [`MuError`] if `password` contains a NUL byte, `input` is invalid or not encrypted,
+/// `password` does not authenticate, or MuPDF fails while writing.
+pub fn decrypt_pdf_bytes(input: &[u8], password: &str) -> Result<Vec<u8>> {
+    let pwd = c_text(password)?;
+    let data_ptr = if input.is_empty() {
+        ptr::null()
+    } else {
+        input.as_ptr()
+    };
+    with_context(|ctx| {
+        let mut buf = ptr::null_mut();
+        // SAFETY: `data_ptr`/`input.len()` is valid for the call, `pwd` is a NUL-terminated UTF-8 string, and `buf` receives an owned MuPDF buffer.
+        check(|err| unsafe {
+            ex_pdf_decrypt_bytes(ctx, data_ptr, input.len(), pwd.as_ptr(), &mut buf, err)
         })?;
         // SAFETY: `buf` is a newly allocated MuPDF buffer owned by us.
         Ok(unsafe { buffer::into_vec(ctx, buf) })

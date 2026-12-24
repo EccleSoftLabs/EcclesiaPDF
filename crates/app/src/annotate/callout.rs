@@ -1455,11 +1455,6 @@ pub(crate) fn comment_margin_icons_overlay(annotate: AnnotateState) -> impl Into
     let active_drag: Signal<Option<ActiveDrag>> = signal(None);
     let drag_delta: Signal<(f32, f32)> = signal((0.0, 0.0));
     let last_click: Signal<Option<(Target, Instant)>> = signal(None);
-    cleanup(move || {
-        active_drag.set(None);
-        drag_delta.set((0.0, 0.0));
-        last_click.set(None);
-    });
 
     let finish_drag = move |release_x: f32, release_y: f32| {
         let Some(active) = untracked(|| active_drag.get()) else {

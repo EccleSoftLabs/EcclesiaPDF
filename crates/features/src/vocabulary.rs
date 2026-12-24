@@ -811,10 +811,12 @@ impl VocabularyLibrary {
             let existing_pos = self
                 .words
                 .iter()
-                .position(|w| {
-                    same_word(&w.word, &entry.word) && w.dictionary_id == "study-decks"
-                })
-                .or_else(|| self.words.iter().position(|w| same_word(&w.word, &entry.word)));
+                .position(|w| same_word(&w.word, &entry.word) && w.dictionary_id == "study-decks")
+                .or_else(|| {
+                    self.words
+                        .iter()
+                        .position(|w| same_word(&w.word, &entry.word))
+                });
 
             if let Some(pos) = existing_pos {
                 let existing = &mut self.words[pos];
@@ -2356,7 +2358,9 @@ mod tests {
     fn match_pairs_rotates_across_deck_and_prefers_unlearned() {
         let mut lib = VocabularyLibrary::new();
         lib.set_rng_seed(7);
-        let deck_id = lib.create_deck("Rotation", "More than six words").expect("deck");
+        let deck_id = lib
+            .create_deck("Rotation", "More than six words")
+            .expect("deck");
         let mut ids = Vec::new();
         for i in 0..12 {
             let id = lib
@@ -2401,7 +2405,9 @@ mod tests {
         for id in &ids[..9] {
             assert!(lib.set_learned(id, true, 1_700_000_100));
         }
-        let prioritized = lib.make_match_pairs(&deck_id, 6).expect("prioritized board");
+        let prioritized = lib
+            .make_match_pairs(&deck_id, 6)
+            .expect("prioritized board");
         assert_eq!(prioritized.pairs.len(), 6);
         let picked: HashSet<&str> = prioritized
             .pairs
@@ -2625,22 +2631,24 @@ mod tests {
 
         // Near-capacity atomicity for install_study_deck and overlapping ImportMode::Merge.
         let mut full_lib = VocabularyLibrary::new();
-        full_lib.words.extend((0..MAX_VOCAB_WORDS - 1).map(|i| VocabularyWord {
-            id: format!("id-{i}"),
-            word: format!("word{i}"),
-            definition: "Def.".to_owned(),
-            dictionary_id: "test".to_owned(),
-            context: String::new(),
-            source_path: String::new(),
-            page: 0,
-            deck_id: "ws1".to_owned(),
-            deck_ids: vec!["ws1".to_owned()],
-            srs: CardState::new_at(1_700_000_000),
-            added_time: 1_700_000_000,
-            legacy_box: 0,
-            legacy_ease: 2.5,
-            rich: VocabRichMeta::default(),
-        }));
+        full_lib
+            .words
+            .extend((0..MAX_VOCAB_WORDS - 1).map(|i| VocabularyWord {
+                id: format!("id-{i}"),
+                word: format!("word{i}"),
+                definition: "Def.".to_owned(),
+                dictionary_id: "test".to_owned(),
+                context: String::new(),
+                source_path: String::new(),
+                page: 0,
+                deck_id: "ws1".to_owned(),
+                deck_ids: vec!["ws1".to_owned()],
+                srs: CardState::new_at(1_700_000_000),
+                added_time: 1_700_000_000,
+                legacy_box: 0,
+                legacy_ease: 2.5,
+                rich: VocabRichMeta::default(),
+            }));
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "ecclesia_vocab_atomic_test_{}_{}",
@@ -2692,11 +2700,7 @@ mod tests {
             ]
         }"#;
         let merged = full_lib
-            .import_enhanced_json(
-                overlap_backup.as_bytes(),
-                ImportMode::Merge,
-                1_700_000_010,
-            )
+            .import_enhanced_json(overlap_backup.as_bytes(), ImportMode::Merge, 1_700_000_010)
             .expect("overlapping merge within capacity should succeed");
         assert_eq!(merged, 3);
         assert_eq!(full_lib.words().len(), MAX_VOCAB_WORDS);

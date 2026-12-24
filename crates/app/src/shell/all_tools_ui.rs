@@ -8,7 +8,7 @@
 //! - Responsive 3-column tool card grid with custom 24x24 pure-vector SVG icons.
 //! - Focused interactive workspace panels for every single tool `[1..=30]` in [`super::all_tools_panels`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -24,6 +24,7 @@ use ecclesia_features::djvu_convert::{
     EpubLayout,
 };
 use ecclesia_features::measure::{LengthUnit, MeasureTool};
+use ecclesia_features::redact_pro::RedactionCandidate;
 use nsh_base::{button, input, theme};
 use nsh_core::color::{transparent_black, white};
 use nsh_core::element::AdaptiveColor;
@@ -31,6 +32,7 @@ use nsh_core::prelude::*;
 
 use super::all_tools_panels;
 use super::app_menu::close_x_button;
+use super::security_ui::SecurityUiState;
 use crate::bookmarks::field;
 use crate::commands::CommandId;
 use crate::panes::Panes;
@@ -260,13 +262,7 @@ pub(crate) enum PageBoxTarget {
 
 impl PageBoxTarget {
     /// All five ISO 32000 page boxes.
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Crop,
-        Self::Media,
-        Self::Bleed,
-        Self::Trim,
-        Self::Art,
-    ];
+    pub(crate) const ALL: [Self; 5] = [Self::Crop, Self::Media, Self::Bleed, Self::Trim, Self::Art];
 
     /// Short label for UI selector.
     #[must_use]
@@ -409,37 +405,6 @@ impl FormFieldKindChoice {
             Self::Button => "Button",
             Self::Date => "Date",
             Self::Signature => "Signature",
-        }
-    }
-}
-
-/// Reusable encryption policy preset for Tool 22 (Protect PDF).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SecurityPresetChoice {
-    /// High-security AES-256 requiring open password and restricting edits.
-    #[default]
-    HighSecurityAes256,
-    /// Read-only distribution allowing printing while locking edits and copy.
-    ReadOnlyDistribution,
-    /// Confidential internal policy allowing print and accessibility.
-    ConfidentialInternal,
-}
-
-impl SecurityPresetChoice {
-    /// All security policy presets.
-    pub(crate) const ALL: [Self; 3] = [
-        Self::HighSecurityAes256,
-        Self::ReadOnlyDistribution,
-        Self::ConfidentialInternal,
-    ];
-
-    /// Display label.
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::HighSecurityAes256 => "AES-256 Lock",
-            Self::ReadOnlyDistribution => "Read-Only",
-            Self::ConfidentialInternal => "Confidential",
         }
     }
 }
@@ -690,17 +655,16 @@ pub(crate) struct AllToolsUiState {
     pub(crate) esign_recipient_email: Signal<String>,
     pub(crate) esign_summary: Signal<String>,
 
-    // Tool 22: Protect / Encrypt PDF
-    pub(crate) protect_user_pw: Signal<String>,
-    pub(crate) protect_owner_pw: Signal<String>,
-    pub(crate) protect_preset: Signal<SecurityPresetChoice>,
-    pub(crate) protect_info_summary: Signal<String>,
+    // Tool 22: Protect / Encrypt PDF (shared AES-256 security UI state)
+    pub(crate) security: SecurityUiState,
 
     // Tool 23: Redact & Sanitize
     pub(crate) redact_preset: Signal<RedactPresetChoice>,
     pub(crate) redact_custom: Signal<String>,
     pub(crate) redact_overlay: Signal<String>,
     pub(crate) redact_summary: Signal<String>,
+    pub(crate) redact_candidates: Stored<BTreeMap<PathBuf, Vec<RedactionCandidate>>>,
+    pub(crate) redact_candidates_rev: Signal<u64>,
     pub(crate) hidden_info_summary: Signal<String>,
 
     // Tool 24: Optimize & Space Audit
@@ -786,9 +750,7 @@ impl AllToolsUiState {
             create_mode: signal(CreateSourceKind::Blank),
             create_pages: signal("1".to_owned()),
             create_title: signal("Untitled Document".to_owned()),
-            create_body: signal(
-                "# New Document\n\nCreated with EcclesiaPDF Pro Tools.".to_owned(),
-            ),
+            create_body: signal("# New Document\n\nCreated with EcclesiaPDF Pro Tools.".to_owned()),
 
             converter_mode: signal(ConverterSourceMode::ActivePdf),
             export_format: signal(ExportFormatChoice::Docx),
@@ -914,15 +876,14 @@ impl AllToolsUiState {
             esign_recipient_email: signal("reviewer@local.invalid".to_owned()),
             esign_summary: signal(String::new()),
 
-            protect_user_pw: signal(String::new()),
-            protect_owner_pw: signal(String::new()),
-            protect_preset: signal(SecurityPresetChoice::HighSecurityAes256),
-            protect_info_summary: signal(String::new()),
+            security: SecurityUiState::new(),
 
             redact_preset: signal(RedactPresetChoice::Ssn),
             redact_custom: signal(String::new()),
             redact_overlay: signal("REDACTED".to_owned()),
             redact_summary: signal(String::new()),
+            redact_candidates: stored(BTreeMap::new()),
+            redact_candidates_rev: signal(0),
             hidden_info_summary: signal(String::new()),
 
             optimize_profile: signal(CompressionProfile::Ebook),
@@ -1013,8 +974,10 @@ impl AllToolsUiState {
         self.open.set(true);
     }
 
-    /// Closes the All Tools Hub overlay.
+    /// Closes the All Tools Hub overlay and clears sensitive password inputs.
     pub(crate) fn close(self) {
+        self.security.clear_secrets();
+        self.cert_password.set(String::new());
         self.open.set(false);
         self.active_tool.set(None);
         self.banner.set(BannerState::Idle);
@@ -1213,11 +1176,7 @@ pub(crate) fn parse_pinned_slugs(raw: Option<&str>) -> Vec<ProToolId> {
 /// Serializes pinned tools into the `settings.toml` string value.
 #[must_use]
 pub(crate) fn serialize_pinned_slugs(tools: &[ProToolId]) -> String {
-    tools
-        .iter()
-        .map(|t| t.slug())
-        .collect::<Vec<_>>()
-        .join(",")
+    tools.iter().map(|t| t.slug()).collect::<Vec<_>>().join(",")
 }
 
 /// Reads the user's pinned Quick Access tools from live settings.
@@ -1299,6 +1258,7 @@ pub(crate) fn all_tools_workspace(
     };
     on_key_with("escape", always, move |_| {
         if state.active_tool.get_untracked().is_some() {
+            state.security.clear_secrets();
             state.active_tool.set(None);
             state.banner.set(BannerState::Idle);
         } else {
@@ -1367,6 +1327,7 @@ fn hub_header_bar(state: AllToolsUiState, panes: Panes, live: Live) -> impl Into
                         button()
                             .accessibility_label(t!("pro_tools.hub.back"))
                             .on_press(move || {
+                                state.security.clear_secrets();
                                 state.active_tool.set(None);
                                 state.banner.set(BannerState::Idle);
                             })
@@ -1560,9 +1521,8 @@ fn category_rail_button(
         None => t!("pro_tools.hub.all_categories"),
     };
     let dot_color = category.map(ProToolCategory::accent_hsla);
-    let active = move || {
-        state.selected_category.get() == category && state.active_tool.get().is_none()
-    };
+    let active =
+        move || state.selected_category.get() == category && state.active_tool.get().is_none();
 
     button()
         .accessibility_label(label.clone())
@@ -1823,16 +1783,20 @@ fn tool_card(
                                 })
                                 .hover(|s| s.opacity(0.85))
                                 .child(
-                                    text(if is_pinned { "Pinned" } else { "Pin" })
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_pinned {
-                                                AdaptiveColor::from(accent)
-                                            } else {
-                                                theme().muted_foreground
-                                            }
-                                        }),
+                                    text(if is_pinned {
+                                        t!("pro_tools.hub.pinned_badge")
+                                    } else {
+                                        t!("pro_tools.hub.pin_short")
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if is_pinned {
+                                            AdaptiveColor::from(accent)
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
                                 ),
                         ),
                 )
@@ -1957,10 +1921,14 @@ fn tool_workspace_frame(
                 .bg(move || theme().secondary)
                 .hover(|s| s.opacity(0.88))
                 .child(
-                    text(if is_pinned { "Pinned" } else { "Pin to Rail" })
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().secondary_foreground),
+                    text(if is_pinned {
+                        t!("pro_tools.hub.pinned_badge")
+                    } else {
+                        t!("pro_tools.hub.pin_to_rail")
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().secondary_foreground),
                 )
                 .into_element()
         }));
@@ -2160,10 +2128,8 @@ mod tests {
 
         let root = nsh_core::element::Root::of::<Probe>();
         let mut config = nsh_engine::EngineConfig::new(root);
-        config.viewport = nsh_core::geometry::size(
-            nsh_core::geometry::px(360.0),
-            nsh_core::geometry::px(160.0),
-        );
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(360.0), nsh_core::geometry::px(160.0));
         let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
         app.wait_for_within(
             "text:mode=ActivePdf fmt=Pdf epub=Fixed preset=Balanced ocr=Off paper=A4 orient=Portrait font=11",

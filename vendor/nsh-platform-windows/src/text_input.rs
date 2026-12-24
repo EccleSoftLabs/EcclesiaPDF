@@ -101,12 +101,14 @@ use windows::{
             },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TEXT_ALIGNMENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-                DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
+                DWRITE_FONT_WEIGHT, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+                DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat, IDWriteTextFormat1,
+                IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::ANSI_CHARSET,
@@ -675,6 +677,14 @@ impl InputState {
                 )
             };
         }
+        // SAFETY: a COM call on the new format.
+        let _ = unsafe {
+            format.SetReadingDirection(if config.rtl {
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            })
+        };
         *self.format.borrow_mut() = Some((generation, format.clone()));
         Some(format)
     }
@@ -685,6 +695,7 @@ impl InputState {
         text: &[u16],
         align: DWRITE_TEXT_ALIGNMENT,
         multiline: bool,
+        rtl: bool,
     ) -> Option<IDWriteTextLayout> {
         let format = self.format()?;
         let width = self.size.get().0.max(1.0);
@@ -699,6 +710,11 @@ impl InputState {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = layout.SetTextAlignment(align);
+            let _ = layout.SetReadingDirection(if rtl {
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            });
             Some(layout)
         }
     }
@@ -711,8 +727,9 @@ impl InputState {
         {
             return height;
         }
+        let rtl = self.config.borrow().rtl;
         let height = self
-            .make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
+            .make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false, rtl)
             .map_or(self.config.borrow().style.font_size.0 * 1.3, |l| {
                 metrics(&l).height
             });
@@ -726,15 +743,16 @@ impl InputState {
         if let Some((l, h)) = &*self.placeholder.borrow() {
             return Some((l.clone(), *h));
         }
-        let (text, align, multiline, style) = {
+        let (text, align, multiline, rtl, style) = {
             let c = self.config.borrow();
             if c.placeholder.is_empty() {
                 return None;
             }
+            let rtl = placeholder_rtl(&c);
             let text: Vec<u16> = c.placeholder.encode_utf16().collect();
-            (text, dwrite_align(&c), c.multiline, c.style)
+            (text, dwrite_align(&c, rtl), c.multiline, rtl, c.style)
         };
-        let layout = self.make_layout(&text, align, multiline)?;
+        let layout = self.make_layout(&text, align, multiline, rtl)?;
         crate::text::apply_placeholder_typography(&layout, &style, text.len() as u32);
         if !multiline {
             let width = self.size.get().0.max(1.0);
@@ -1757,14 +1775,55 @@ fn xalign(config: &InputConfig) -> f32 {
     }
 }
 
-fn dwrite_align(config: &InputConfig) -> DWRITE_TEXT_ALIGNMENT {
+/// The first strong direction of `s`: right to left for Hebrew and Arabic
+/// letters, left to right for other letters.
+fn first_strong_rtl(s: &str) -> Option<bool> {
+    s.chars().find_map(|c| {
+        let u = c as u32;
+        if matches!(
+            u,
+            0x0590..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFF
+                | 0x10800..=0x10FFF
+                | 0x1E800..=0x1EFFF
+        ) {
+            Some(true)
+        } else if c.is_alphabetic() {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Paragraph reading direction for a field's placeholder text, mirroring `crate::text`.
+fn placeholder_rtl(config: &InputConfig) -> bool {
+    first_strong_rtl(&config.placeholder).unwrap_or(config.rtl)
+}
+
+/// DirectWrite text alignment for `config` under paragraph reading direction `rtl`.
+///
+/// Mirrors `crate::text`: under right-to-left reading direction, DirectWrite's `LEADING`
+/// edge is the visual right edge and `TRAILING` is the visual left edge.
+fn dwrite_align(config: &InputConfig, rtl: bool) -> DWRITE_TEXT_ALIGNMENT {
+    let (left, right) = if rtl {
+        (
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )
+    } else {
+        (
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )
+    };
     match config.align {
+        TextAlign::Auto if config.rtl || rtl => right,
+        TextAlign::Auto | TextAlign::Left => left,
+        TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        TextAlign::Right => right,
         TextAlign::Justify => DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
-        _ => match xalign(config) {
-            a if a > 0.75 => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            a if a > 0.25 => DWRITE_TEXT_ALIGNMENT_CENTER,
-            _ => DWRITE_TEXT_ALIGNMENT_LEADING,
-        },
     }
 }
 
@@ -2386,22 +2445,24 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = input_of(view) else {
         return;
     };
-    let (font_changed, editable_changed, secure_changed) = {
+    let (font_changed, editable_changed, secure_changed, rtl_changed) = {
         let old = input.config.borrow();
         (
             old.style != config.style
                 || old.multiline != config.multiline
                 || old.locale != config.locale
+                || old.rtl != config.rtl
                 || input.font_generation.get() != crate::text::font_generation(),
             old.editable != config.editable || old.secure != config.secure,
             old.secure != config.secure,
+            old.rtl != config.rtl,
         )
     };
     if font_changed {
         input.format.borrow_mut().take();
         input.line_height.set(None);
     }
-    if secure_changed {
+    if secure_changed || rtl_changed {
         input.drawn.borrow_mut().take();
     }
     input.record_retries.set(0);
@@ -4322,14 +4383,57 @@ mod tests {
     fn alignment() {
         let mut c = InputConfig::default();
         assert_eq!(xalign(&c), 0.0);
+        assert_eq!(dwrite_align(&c, false), DWRITE_TEXT_ALIGNMENT_LEADING);
         c.rtl = true;
         assert_eq!(xalign(&c), 1.0);
-        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        assert_eq!(dwrite_align(&c, true), DWRITE_TEXT_ALIGNMENT_LEADING);
+        c.align = TextAlign::Right;
+        assert_eq!(dwrite_align(&c, true), DWRITE_TEXT_ALIGNMENT_LEADING);
+        c.align = TextAlign::Left;
+        assert_eq!(dwrite_align(&c, true), DWRITE_TEXT_ALIGNMENT_TRAILING);
         c.align = TextAlign::Center;
         assert_eq!(xalign(&c), 0.5);
-        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_CENTER);
+        assert_eq!(dwrite_align(&c, true), DWRITE_TEXT_ALIGNMENT_CENTER);
         c.align = TextAlign::Justify;
-        assert_eq!(dwrite_align(&c), DWRITE_TEXT_ALIGNMENT_JUSTIFIED);
+        assert_eq!(dwrite_align(&c, true), DWRITE_TEXT_ALIGNMENT_JUSTIFIED);
+    }
+
+    #[test]
+    fn rtl_placeholder_reading_direction_and_alignment() {
+        let mut c = InputConfig {
+            rtl: true,
+            placeholder: "ابحث في الإعدادات...".to_owned(),
+            ..Default::default()
+        };
+        assert!(placeholder_rtl(&c));
+        assert_eq!(
+            dwrite_align(&c, placeholder_rtl(&c)),
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        );
+
+        // Neutral/numeric text falls back to config.rtl.
+        c.placeholder = "64 محرفًا".to_owned();
+        assert!(placeholder_rtl(&c));
+        c.placeholder = "...".to_owned();
+        assert!(placeholder_rtl(&c));
+
+        // Explicit LTR placeholder in an RTL container keeps LTR reading direction
+        // while staying right-aligned under TextAlign::Auto.
+        c.placeholder = "https://example.org/packs/index.json".to_owned();
+        assert!(!placeholder_rtl(&c));
+        assert_eq!(
+            dwrite_align(&c, placeholder_rtl(&c)),
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        );
+
+        // Arabic placeholder inside an LTR container adopts RTL reading direction.
+        c.rtl = false;
+        c.placeholder = "ابحث...".to_owned();
+        assert!(placeholder_rtl(&c));
+        assert_eq!(
+            dwrite_align(&c, placeholder_rtl(&c)),
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        );
     }
 
     /// Replaces the 8-byte family name `"Pacifico"` inside a copy of the

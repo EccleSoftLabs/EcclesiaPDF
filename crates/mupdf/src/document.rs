@@ -5,10 +5,11 @@ use std::ffi::CString;
 use std::path::Path;
 
 use ecclesia_mupdf_sys::{
-    ex_count_pages, ex_drop_document, ex_has_page_labels, ex_hyphenate_word, ex_is_reflowable,
-    ex_load_page, ex_open_document, ex_open_document_from_bytes, ex_open_pdf, ex_page_box,
-    ex_page_label, ex_pdf_document_properties, ex_reads_right_to_left, ex_reflow,
-    ex_style_document, fz_document, fz_rect,
+    ex_count_pages, ex_doc_authenticate_password, ex_doc_needs_password, ex_drop_document,
+    ex_has_page_labels, ex_hyphenate_word, ex_is_reflowable, ex_load_page, ex_open_document,
+    ex_open_document_from_bytes, ex_open_pdf, ex_page_box, ex_page_label,
+    ex_pdf_document_properties, ex_reads_right_to_left, ex_reflow, ex_style_document, fz_document,
+    fz_rect,
 };
 
 use crate::buffer;
@@ -156,6 +157,7 @@ pub struct PdfDocumentProperties {
 #[derive(Debug)]
 pub struct Document {
     raw: NonNull<fz_document>,
+    authenticated: bool,
 }
 
 // SAFETY: an fz_document may be used from any thread, one at a time, with that thread's context of the same family.
@@ -179,6 +181,7 @@ impl Document {
         })?;
         Ok(Self {
             raw: NonNull::new(raw).expect("ex_open_document succeeded with a document"),
+            authenticated: false,
         })
     }
 
@@ -197,13 +200,17 @@ impl Document {
         })?;
         Ok(Self {
             raw: NonNull::new(raw).expect("ex_open_pdf succeeded with a document"),
+            authenticated: false,
         })
     }
 
     /// The MuPDF document, for this crate's other modules.
     /// Takes ownership of a document the shim made.
     pub(crate) fn from_raw(raw: NonNull<fz_document>) -> Self {
-        Self { raw }
+        Self {
+            raw,
+            authenticated: false,
+        }
     }
 
     pub(crate) fn raw(&self) -> NonNull<fz_document> {
@@ -235,7 +242,53 @@ impl Document {
         })?;
         Ok(Self {
             raw: NonNull::new(raw).expect("ex_open_document_from_bytes succeeded with a document"),
+            authenticated: false,
         })
+    }
+
+    /// Reports whether the document is encrypted and requires a non-empty password before its
+    /// pages can be read.
+    ///
+    /// Returns `false` once [`Document::authenticate_password`] has succeeded so querying the lock
+    /// state never clears MuPDF's authenticated decryption key.
+    #[must_use]
+    pub fn needs_password(&self) -> bool {
+        if self.authenticated {
+            return false;
+        }
+        let mut needed = 0;
+        with_context(|ctx| {
+            // SAFETY: the document is live and used by this thread only (it is not `Sync`).
+            check(|err| unsafe { ex_doc_needs_password(ctx, self.raw.as_ptr(), &mut needed, err) })
+        })
+        .is_ok_and(|()| needed != 0)
+    }
+
+    /// Attempts to unlock the document with `password`.
+    ///
+    /// Returns `true` when authentication succeeds (or when no password is required) and `false`
+    /// when `password` is rejected or contains an interior NUL byte.
+    #[must_use]
+    pub fn authenticate_password(&mut self, password: &str) -> bool {
+        let Ok(password) = CString::new(password) else {
+            return false;
+        };
+        let mut auth = 0;
+        let ok = with_context(|ctx| {
+            // SAFETY: the document is live and exclusively borrowed (`&mut self`); `password` is NUL-terminated.
+            check(|err| unsafe {
+                ex_doc_authenticate_password(
+                    ctx,
+                    self.raw.as_ptr(),
+                    password.as_ptr(),
+                    &mut auth,
+                    err,
+                )
+            })
+        })
+        .is_ok_and(|()| auth != 0);
+        self.authenticated = ok;
+        ok
     }
 
     /// The number of pages.

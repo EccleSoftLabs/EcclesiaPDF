@@ -6,11 +6,18 @@
 //! came is not written, so a later version's defaults reach it. A mode is offered in the switcher once its toolbar has
 //! a tool: Write and Study come with their tags' tools (H.*, S.*), or when the reader puts commands on them.
 
+use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::OnceLock;
 
 use ecclesia_features::modes::{Item, Mode, Preset, PresetError, Toolbar, after_pen_contact};
-use nsh_base::{button, input, theme, toggle, toggle_group, toolbar, toolbar_separator};
+use nsh_base::{
+    MenuItemElement, button, input, menu, menu_item, menu_separator, theme, toggle, toggle_group,
+    toolbar, toolbar_separator,
+};
 use nsh_core::element::AdaptiveColor;
+use nsh_core::element::desktop::{WindowRef, current_window};
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
@@ -38,6 +45,106 @@ pub(crate) const PEN_TO_WRITE: &str = "pen_switches_to_write";
 pub(crate) const FINGER_DRAWS: &str = "finger_draws";
 /// The height of a row in the customize dialog's list: dragging a row moves it one place per row height.
 const ROW_HEIGHT: f32 = 36.0;
+
+/// Window width (in points) below which the `All Tools` bar button collapses to a crisp icon-only
+/// button (preserving its tooltip and accessibility label) so more active-mode tools stay visible.
+const COMPACT_ALL_TOOLS_WIDTH_PX: f32 = 860.0;
+
+/// Minimum window width (in points) at which all mode tools render inline directly with no
+/// overflow menu (preserving wide-screen and `2800 px` headless toolbar layouts).
+const WIDE_INLINE_TOOLS_WIDTH_PX: f32 = 2400.0;
+
+/// Horizontal gap between adjacent items inside the mode tools strip (`gap_1()` = 4 pt).
+const TOOL_ITEM_GAP_PX: f32 = 4.0;
+
+/// Horizontal footprint of a toolbar separator (`w(1)` + `mx_1()`).
+const RULE_WIDTH_PX: f32 = 9.0;
+
+/// Safety margin subtracted from measured host width so DPI rounding never clips the last button.
+const OVERFLOW_SAFETY_PX: f32 = 4.0;
+
+/// Monochrome horizontal three-dots SVG for the `"More"` toolbar overflow menu trigger.
+const DOTS_THREE_SVG: &[u8] = include_bytes!("../assets/icons/dots-three.svg");
+
+/// Cached base64 SVG data URI for the `"More"` toolbar overflow trigger icon.
+#[must_use]
+fn dots_more_icon_src() -> String {
+    use base64::Engine as _;
+
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(DOTS_THREE_SVG)
+            )
+        })
+        .clone()
+}
+
+/// Visual density of the mode bar's `All Tools` button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllToolsDensity {
+    /// Icon alongside the `"All Tools"` label (`>= 860 px` windows).
+    IconAndLabel,
+    /// Compact icon-only square button with tooltip and accessibility label (`< 860 px` windows).
+    IconOnly,
+}
+
+/// Whether mode tools should render every item inline or partition overflow into a `"More"` menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OverflowPolicy {
+    /// Render all commands inline with no overflow button (wide `>= 2400 px` viewports).
+    InlineAll,
+    /// Partition into whole fitting tools plus a `"More"` menu using the measured host width.
+    FitMeasured(Signal<f32>),
+}
+
+/// One atomic visual unit in a toolbar strip for overflow layout calculation.
+#[derive(Debug, Clone, PartialEq)]
+struct MeasuredUnit {
+    /// Index range inside `toolbar.items()`.
+    range: Range<usize>,
+    /// Whether this unit is a visual separator rather than a command or control cluster.
+    is_separator: bool,
+    /// Conservative rendered width of this unit in logical points.
+    width_px: f32,
+}
+
+/// Partition point returned by [`compute_visible_prefix`]: leading inline slice end and overflow
+/// start inside `toolbar.items()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToolbarPartition {
+    /// Exclusive end index in `toolbar.items()` rendered inline (trailing separators trimmed).
+    inline_end: usize,
+    /// Start index in `toolbar.items()` placed in the `"More"` overflow menu (`== items.len()`
+    /// when all commands fit inline).
+    overflow_start: usize,
+}
+
+/// Reactive logical width of `win` in points, preferring desktop content bounds and falling back
+/// to the ambient viewport size (used in headless tests) or a generous wide fallback before layout.
+#[must_use]
+fn effective_window_width(win: &WindowRef) -> f32 {
+    if let Some(w) = win
+        .state()
+        .map(|s| {
+            if s.content_bounds.size.width.0 > 1.0 {
+                s.content_bounds.size.width.0
+            } else {
+                s.bounds.size.width.0
+            }
+        })
+        .filter(|w| w.is_finite() && *w > 1.0)
+    {
+        return w;
+    }
+    let surface_w = window().width.0;
+    if surface_w.is_finite() && surface_w > 1.0 {
+        return surface_w;
+    }
+    WIDE_INLINE_TOOLS_WIDTH_PX + 400.0
+}
 
 fn toolbar_key(mode: Mode) -> String {
     format!("toolbar_{}", mode.id())
@@ -565,32 +672,101 @@ where
     G: Fn(f32) + Copy + 'static,
 {
     let (left_open, right_open) = sidebars;
+    let win = current_window();
+    let win_for_all_tools = win.clone();
+    let all_tools_density = computed(move || {
+        if effective_window_width(&win_for_all_tools) < COMPACT_ALL_TOOLS_WIDTH_PX {
+            AllToolsDensity::IconOnly
+        } else {
+            AllToolsDensity::IconAndLabel
+        }
+    });
+    let win_for_wide = win.clone();
+    let wide_inline =
+        computed(move || effective_window_width(&win_for_wide) >= WIDE_INLINE_TOOLS_WIDTH_PX);
+    let tools_host_width = signal(0.0_f32);
+    let write_tools_width = signal(0.0_f32);
+
     let shown_tools = dynamic(move || {
         let mode = modes.current();
-        let toolbar = modes.toolbar(mode);
-        let style = modes.display_style();
-        let pack = modes.icon_pack();
+        let is_wide = wide_inline.try_get().unwrap_or(true);
         let icon_px = modes.icon_size();
-        let visuals = ToolVisuals {
-            live: modes.live,
-            style,
-            pack,
-            icon_px,
-        };
         untracked(move || {
-            let tools = tools(&toolbar, visuals, has_document, zoom, on, run);
-            // The Write mode starts with the favourite pens (H.7), before its own tools.
             if mode == Mode::Write {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(pens())
-                    .child(rule(icon_px))
-                    .child(tools)
-                    .into_element()
+                if is_wide {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(pens())
+                        .child(rule(icon_px))
+                        .child(partitioned_tools_view(
+                            modes,
+                            Mode::Write,
+                            OverflowPolicy::InlineAll,
+                            has_document,
+                            zoom,
+                            on,
+                            run,
+                        ))
+                        .into_element()
+                } else {
+                    let more_min_w = (icon_px + 10.0).max(30.0);
+                    view()
+                        .w_full()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden()
+                        .child(
+                            scroll()
+                                .horizontal()
+                                .scrollbar(false)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(pens()),
+                        )
+                        .child(view().flex_shrink_0().child(rule(icon_px)))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(more_min_w))
+                                .flex_row()
+                                .items_center()
+                                .overflow_hidden()
+                                .on_layout(move |frame: &Bounds<Points>| {
+                                    let w = frame.size.width.0;
+                                    if w.is_finite()
+                                        && w > 1.0
+                                        && untracked(|| write_tools_width.try_get())
+                                            .is_some_and(|prev| (prev - w).abs() > 1.0)
+                                    {
+                                        let _ = write_tools_width.try_set(w);
+                                    }
+                                })
+                                .child(partitioned_tools_view(
+                                    modes,
+                                    Mode::Write,
+                                    OverflowPolicy::FitMeasured(write_tools_width),
+                                    has_document,
+                                    zoom,
+                                    on,
+                                    run,
+                                )),
+                        )
+                        .into_element()
+                }
             } else {
-                tools.into_element()
+                let policy = if is_wide {
+                    OverflowPolicy::InlineAll
+                } else {
+                    OverflowPolicy::FitMeasured(tools_host_width)
+                };
+                partitioned_tools_view(modes, mode, policy, has_document, zoom, on, run)
+                    .into_element()
             }
         })
     });
@@ -608,14 +784,14 @@ where
         .border_b(px(2.0))
         .border_b_color(move || accent(modes.current()))
         .style_when(hidden, |s| s.hidden())
-        .child(sidebar_toggle_button(
+        .child(view().flex_shrink_0().child(sidebar_toggle_button(
             modes,
             SidebarSide::Left,
             "command.toggle_sidebar",
             CommandId::ToggleSidebar,
             move || left_open.get(),
             run,
-        ))
+        )))
         .child(
             toolbar()
                 .accessibility_label(t!("modes.toolbar"))
@@ -624,92 +800,133 @@ where
                 .items_center()
                 .gap_1()
                 .overflow_hidden()
-                .child(switcher(modes, run))
-                .child(all_tools_bar_button(modes, on, run))
-                .child(dynamic(move || rule(modes.icon_size()).into_element()))
-                // A narrow window scrolls the tools sideways rather than clipping the last ones.
+                .child(view().flex_shrink_0().child(switcher(modes, run)))
+                .child(view().flex_shrink_0().child(all_tools_bar_button(
+                    modes,
+                    move || {
+                        all_tools_density
+                            .try_get()
+                            .unwrap_or(AllToolsDensity::IconAndLabel)
+                    },
+                    on,
+                    run,
+                )))
                 .child(
-                    scroll()
-                        .horizontal()
-                        .scrollbar(false)
+                    view()
+                        .flex_shrink_0()
+                        .child(dynamic(move || rule(modes.icon_size()).into_element())),
+                )
+                .child(
+                    view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
                         .overflow_hidden()
+                        .on_layout(move |frame: &Bounds<Points>| {
+                            let w = frame.size.width.0;
+                            if w.is_finite()
+                                && w > 1.0
+                                && untracked(|| tools_host_width.try_get())
+                                    .is_some_and(|prev| (prev - w).abs() > 1.0)
+                            {
+                                let _ = tools_host_width.try_set(w);
+                            }
+                        })
                         .child(shown_tools),
                 ),
         )
         .child(trailing())
-        .child(day_night_button(modes, toggle_day_night))
-        .child(customize_bar_button(modes, run))
-        .child(sidebar_toggle_button(
+        .child(
+            view()
+                .flex_shrink_0()
+                .child(day_night_button(modes, toggle_day_night)),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .child(customize_bar_button(modes, run)),
+        )
+        .child(view().flex_shrink_0().child(sidebar_toggle_button(
             modes,
             SidebarSide::Right,
             "command.toggle_inspector",
             CommandId::ToggleInspector,
             move || right_open.get(),
             run,
-        ))
+        )))
 }
 
 /// Quick button on the mode bar that opens the unified 34-tool All Tools Hub.
 fn all_tools_bar_button(
     modes: Modes,
+    density: impl Fn() -> AllToolsDensity + Copy + 'static,
     on: impl Fn(CommandId) -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     dynamic(move || {
         let icon_px = (modes.icon_size() * 0.82).clamp(15.0, 22.0);
         let btn_h = (modes.icon_size() + 10.0).max(28.0);
+        let btn_w = (modes.icon_size() + 10.0).max(30.0);
+        let current_density = density();
         let pro_pack = ProToolIconPack::from_live(modes.live);
         let label = t!("command.all_tools");
         let tip = commands::label_with_shortcut(CommandId::AllTools);
         untracked(move || {
-            with_tooltip(
-                tip,
-                button()
-                    .accessibility_label(label.clone())
-                    .on_press(move || run(CommandId::AllTools))
-                    .h(px(btn_h))
-                    .px_2p5()
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(move || {
-                        if on(CommandId::AllTools) {
-                            theme().primary
-                        } else {
-                            theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if on(CommandId::AllTools) {
-                            theme().primary
-                        } else {
-                            theme().secondary
-                        }
-                    })
-                    .hover(|s| s.opacity(0.9))
-                    .active(|s| s.opacity(0.75))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(ProToolId::OrganizePages.icon_element_for(pro_pack, icon_px))
-                    .child(
-                        text(label)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .text_color(move || {
-                                if on(CommandId::AllTools) {
-                                    theme().primary_foreground
-                                } else {
-                                    theme().secondary_foreground
-                                }
-                            }),
-                    ),
-            )
-            .into_element()
+            let mut btn = button()
+                .accessibility_label(label.clone())
+                .on_press(move || run(CommandId::AllTools))
+                .h(px(btn_h))
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    if on(CommandId::AllTools) {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if on(CommandId::AllTools) {
+                        theme().primary
+                    } else {
+                        theme().secondary
+                    }
+                })
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75))
+                .focus_visible(|s| s.border_2().border_color(move || theme().ring));
+            match current_density {
+                AllToolsDensity::IconOnly => {
+                    btn = btn
+                        .w(px(btn_w))
+                        .child(ProToolId::OrganizePages.icon_element_for(pro_pack, icon_px));
+                }
+                AllToolsDensity::IconAndLabel => {
+                    btn = btn
+                        .px_2p5()
+                        .gap(px(6.0))
+                        .child(ProToolId::OrganizePages.icon_element_for(pro_pack, icon_px))
+                        .child(
+                            text(label)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .text_color(move || {
+                                    if on(CommandId::AllTools) {
+                                        theme().primary_foreground
+                                    } else {
+                                        theme().secondary_foreground
+                                    }
+                                }),
+                        );
+                }
+            }
+            with_tooltip(tip, btn).into_element()
         })
     })
 }
@@ -901,12 +1118,15 @@ fn switcher(modes: Modes, run: impl Fn(CommandId) + Copy + 'static) -> impl Into
         untracked(move || {
             Mode::ALL
                 .into_iter()
-                .fold(toggle_group().flex_row().gap_1(), |group, mode| {
-                    group.child(when(
-                        move || modes.offered(mode),
-                        move || mode_toggle(modes, mode, style, pack, icon_px, run),
-                    ))
-                })
+                .fold(
+                    toggle_group().flex_row().flex_shrink_0().gap_1(),
+                    |group, mode| {
+                        group.child(when(
+                            move || modes.offered(mode),
+                            move || mode_toggle(modes, mode, style, pack, icon_px, run),
+                        ))
+                    },
+                )
                 .into_element()
         })
     })
@@ -946,6 +1166,7 @@ fn mode_toggle(
         .accessibility_label(label.clone())
         .on_change(move |_: &bool| run(CommandId::Mode(mode)))
         .h(px(btn_h))
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
@@ -959,6 +1180,7 @@ fn mode_toggle(
                 text(move || mode_name(mode))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
                     .text_color(move || {
                         if chosen() {
                             on_accent(mode)
@@ -985,6 +1207,7 @@ fn mode_toggle(
                 text(move || mode_name(mode))
                     .text_size(px(13.0))
                     .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
                     .text_color(move || {
                         if chosen() {
                             on_accent(mode)
@@ -1015,9 +1238,331 @@ struct ToolVisuals {
     icon_px: f32,
 }
 
-/// `toolbar`'s tools, or a line saying it has none and how to add some.
-fn tools<F, G>(
+/// Whether `id` represents a stateful toggle / pointer-tool choice on the mode toolbar.
+#[must_use]
+fn is_choice_command(id: CommandId) -> bool {
+    matches!(
+        id,
+        CommandId::Pen(_)
+            | CommandId::Eraser(_)
+            | CommandId::Lasso
+            | CommandId::Tape
+            | CommandId::Ruler
+            | CommandId::Protractor
+            | CommandId::Compass
+            | CommandId::ZoomPad
+            | CommandId::Eyedropper
+            | CommandId::PresentLaser
+            | CommandId::PresentSpotlight
+            | CommandId::PresentMagnifier
+            | CommandId::PresentBlankBlack
+            | CommandId::PresentBlankWhite
+            | CommandId::PresentFadingInk
+            | CommandId::PresentWhiteboard
+            | CommandId::PresentCurtain
+            | CommandId::ExamMode
+            | CommandId::ReadAloud
+            | CommandId::ReflowMode
+            | CommandId::BionicReading
+            | CommandId::Snapshot
+            | CommandId::BlockSelect
+            | CommandId::Canvas(
+                "highlight"
+                    | "underline"
+                    | "squiggly"
+                    | "strikeOut"
+                    | "replaceText"
+                    | "insertText"
+                    | "noteSelection"
+                    | "toggleRuler"
+                    | "toggleAutoScroll"
+                    | "toggleContinuous"
+                    | "toggleFocus",
+            )
+            | CommandId::ChooseReadingTheme
+            | CommandId::AnnotationList
+            | CommandId::Find(FindAction::Open)
+            | CommandId::StickyNote
+            | CommandId::TextBox
+            | CommandId::Typewriter
+            | CommandId::Callout
+            | CommandId::Line
+            | CommandId::Arrow
+            | CommandId::Rectangle
+            | CommandId::Ellipse
+            | CommandId::Polygon
+            | CommandId::PolyLine
+            | CommandId::Cloud
+            | CommandId::RegularPolygon
+            | CommandId::Star
+            | CommandId::Stamp
+            | CommandId::MarginNotes
+            | CommandId::CadView
+            | CommandId::MeasureTool
+            | CommandId::ScreencastRecord
+            | CommandId::Markdown(
+                MarkdownCommand::ModeRead | MarkdownCommand::ModeSplit | MarkdownCommand::ModeEdit,
+            )
+    )
+}
+
+/// Conservative rendered width in logical points of a single command button on the mode bar.
+#[must_use]
+fn estimate_command_button_width(
+    id: CommandId,
+    name: &str,
+    visuals: ToolVisuals,
+    scale: f32,
+) -> f32 {
+    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let has_icon = visuals.style.shows_icons()
+        && crate::toolbar_icons::svg_data_uri(visuals.pack, name).is_some();
+    let show_text = visuals.style.shows_text() || !has_icon;
+    if !show_text {
+        return btn_w;
+    }
+    let glyph_px = if visuals.style.shows_text() {
+        (visuals.icon_px - 2.0).max(12.0)
+    } else {
+        visuals.icon_px
+    };
+    let label = short_label(name).map_or_else(|| commands::label(id), |key| t!(key));
+    let icon_part = if has_icon { glyph_px + 5.0 } else { 0.0 };
+    let text_part = (label.chars().count() as f32 * 7.8 * scale).ceil() + 6.0;
+    (16.0 + icon_part + text_part).max(btn_w)
+}
+
+/// Conservative rendered width in logical points of the inline editable zoom percentage box.
+#[must_use]
+fn estimate_zoom_box_width(icon_px: f32, scale: f32) -> f32 {
+    let btn_h = (icon_px + 10.0).max(28.0);
+    let font_px = (icon_px * 0.54).clamp(11.5, 14.0);
+    let pad_x = ((btn_h - font_px * 1.25) * 0.5).clamp(4.5, 7.0);
+    let base_w = (font_px * 3.8 + pad_x * 2.0).clamp(48.0, 62.0);
+    (base_w * scale + 4.0).ceil()
+}
+
+/// Conservative rendered width in logical points of the trailing `"More"` overflow button.
+#[must_use]
+fn estimate_more_button_width(visuals: ToolVisuals, scale: f32) -> f32 {
+    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    if !visuals.style.shows_text() {
+        return btn_w;
+    }
+    let icon_side = (visuals.icon_px * 0.78).clamp(15.0, 20.0);
+    let icon_part = if visuals.style.shows_icons() {
+        icon_side + 5.0
+    } else {
+        0.0
+    };
+    let label = t!("toolbar.more_tools");
+    let text_part = (label.chars().count() as f32 * 7.8 * scale).ceil() + 6.0;
+    (16.0 + icon_part + text_part).max(btn_w)
+}
+
+/// Groups `items` into atomic visual units (keeping `view.zoom_out`, the inline zoom box, and
+/// `view.zoom_in` together so the zoom cluster never splits across the overflow boundary).
+#[must_use]
+fn measure_toolbar_units(items: &[Item], visuals: ToolVisuals, scale: f32) -> Vec<MeasuredUnit> {
+    let mut units = Vec::with_capacity(items.len());
+    let mut idx = 0usize;
+    while idx < items.len() {
+        match &items[idx] {
+            Item::Separator => {
+                units.push(MeasuredUnit {
+                    range: idx..(idx + 1),
+                    is_separator: true,
+                    width_px: RULE_WIDTH_PX,
+                });
+                idx += 1;
+            }
+            Item::Command(name) => {
+                let Some(id) = commands::find(name) else {
+                    idx += 1;
+                    continue;
+                };
+                let next_is_zoom_in = name == "view.zoom_out"
+                    && matches!(
+                        items.get(idx + 1),
+                        Some(Item::Command(next)) if next == "view.zoom_in"
+                    );
+                if next_is_zoom_in && let Some(zoom_in_id) = commands::find("view.zoom_in") {
+                    let zoom_out_w = estimate_command_button_width(id, name, visuals, scale);
+                    let box_w = estimate_zoom_box_width(visuals.icon_px, scale);
+                    let zoom_in_w =
+                        estimate_command_button_width(zoom_in_id, "view.zoom_in", visuals, scale);
+                    units.push(MeasuredUnit {
+                        range: idx..(idx + 2),
+                        is_separator: false,
+                        width_px: zoom_out_w
+                            + TOOL_ITEM_GAP_PX
+                            + box_w
+                            + TOOL_ITEM_GAP_PX
+                            + zoom_in_w,
+                    });
+                    idx += 2;
+                } else {
+                    units.push(MeasuredUnit {
+                        range: idx..(idx + 1),
+                        is_separator: false,
+                        width_px: estimate_command_button_width(id, name, visuals, scale),
+                    });
+                    idx += 1;
+                }
+            }
+        }
+    }
+    units
+}
+
+/// Total horizontal width in logical points of `units` separated by [`TOOL_ITEM_GAP_PX`].
+#[must_use]
+fn units_total_width(units: &[MeasuredUnit]) -> f32 {
+    let sum: f32 = units.iter().map(|unit| unit.width_px).sum();
+    let gaps = units.len().saturating_sub(1) as f32 * TOOL_ITEM_GAP_PX;
+    sum + gaps
+}
+
+/// Computes how many leading whole units fit inside `available_px` without clipping any button.
+///
+/// When every command fits, returns `inline_end == overflow_start == total_items` (no `"More"`
+/// button). Otherwise reserves space for the trailing `"More"` button, trims any trailing
+/// separator right before `"More"`, and returns the overflow slice start index.
+#[must_use]
+fn compute_visible_prefix(
+    units: &[MeasuredUnit],
+    total_items: usize,
+    available_px: f32,
+    more_button_px: f32,
+) -> ToolbarPartition {
+    if units.is_empty() || !available_px.is_finite() {
+        return ToolbarPartition {
+            inline_end: total_items,
+            overflow_start: total_items,
+        };
+    }
+
+    let mut effective_len = units.len();
+    while effective_len > 0 && units[effective_len - 1].is_separator {
+        effective_len -= 1;
+    }
+    let effective = &units[..effective_len];
+    if effective.is_empty() {
+        return ToolbarPartition {
+            inline_end: total_items,
+            overflow_start: total_items,
+        };
+    }
+
+    if units_total_width(effective) <= available_px {
+        return ToolbarPartition {
+            inline_end: total_items,
+            overflow_start: total_items,
+        };
+    }
+
+    let prefix_budget = (available_px - more_button_px - TOOL_ITEM_GAP_PX).max(0.0);
+    let mut used_px = 0.0_f32;
+    let mut fit_units = 0usize;
+    for (idx, unit) in effective.iter().enumerate() {
+        let next_w = if idx == 0 {
+            unit.width_px
+        } else {
+            used_px + TOOL_ITEM_GAP_PX + unit.width_px
+        };
+        if next_w <= prefix_budget {
+            used_px = next_w;
+            fit_units = idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    // Never leave a trailing separator directly before the `"More"` overflow button.
+    let mut inline_units = fit_units;
+    while inline_units > 0 && effective[inline_units - 1].is_separator {
+        inline_units -= 1;
+    }
+
+    let has_overflow_command = effective[fit_units..].iter().any(|unit| !unit.is_separator);
+    let inline_end = if inline_units == 0 {
+        0
+    } else {
+        effective[inline_units - 1].range.end
+    };
+    let overflow_start = if has_overflow_command {
+        effective[fit_units].range.start
+    } else {
+        total_items
+    };
+    ToolbarPartition {
+        inline_end,
+        overflow_start,
+    }
+}
+
+/// Reactive host rendering `mode`'s tools, memoizing the whole-item partition so smooth window
+/// resizes only rebuild buttons when an icon actually crosses the `"More"` overflow boundary.
+fn partitioned_tools_view<F, G>(
+    modes: Modes,
+    mode: Mode,
+    policy: OverflowPolicy,
+    has_document: impl Fn() -> bool + Copy + 'static,
+    zoom: ZoomControl<F, G>,
+    on: impl Fn(CommandId) -> bool + Copy + 'static,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement
+where
+    F: Fn() -> f32 + Copy + 'static,
+    G: Fn(f32) + Copy + 'static,
+{
+    let partition = computed(move || {
+        let OverflowPolicy::FitMeasured(avail_signal) = policy else {
+            return None;
+        };
+        let avail = avail_signal.try_get().unwrap_or(0.0);
+        if !avail.is_finite() || avail <= 1.0 {
+            return None;
+        }
+        let toolbar = modes.toolbar(mode);
+        let visuals = ToolVisuals {
+            live: modes.live,
+            style: modes.display_style(),
+            pack: modes.icon_pack(),
+            icon_px: modes.icon_size(),
+        };
+        let scale = font_scale().clamp(1.0, 2.0);
+        let units = measure_toolbar_units(toolbar.items(), visuals, scale);
+        let more_w = estimate_more_button_width(visuals, scale);
+        Some(compute_visible_prefix(
+            &units,
+            toolbar.items().len(),
+            (avail - OVERFLOW_SAFETY_PX).max(0.0),
+            more_w,
+        ))
+    });
+
+    dynamic(move || {
+        let toolbar = modes.toolbar(mode);
+        let visuals = ToolVisuals {
+            live: modes.live,
+            style: modes.display_style(),
+            pack: modes.icon_pack(),
+            icon_px: modes.icon_size(),
+        };
+        let part = partition.try_get().flatten();
+        untracked(move || {
+            tools_with_partition(&toolbar, part, visuals, has_document, zoom, on, run)
+                .into_element()
+        })
+    })
+}
+
+/// Renders `toolbar`'s leading inline tools and, when `partition` overflows, appends a floating
+/// `"More"` menu containing every remaining tool so zero icons are ever half-clipped.
+fn tools_with_partition<F, G>(
     toolbar: &Toolbar,
+    partition: Option<ToolbarPartition>,
     visuals: ToolVisuals,
     has_document: impl Fn() -> bool + Copy + 'static,
     zoom: ZoomControl<F, G>,
@@ -1037,68 +1582,20 @@ where
         );
     }
     let items = toolbar.items();
-    items.iter().enumerate().fold(
+    let (inline_items, overflow_items): (&[Item], &[Item]) = match partition {
+        None => (items, &[]),
+        Some(part) => (
+            &items[..part.inline_end.min(items.len())],
+            &items[part.overflow_start.min(items.len())..],
+        ),
+    };
+    let mut row = inline_items.iter().enumerate().fold(
         view().flex_row().items_center().gap_1(),
         |row, (idx, item)| match item {
             Item::Separator => row.child(rule(visuals.icon_px)),
             Item::Command(name) => {
                 let row = match commands::find(name) {
-                    Some(
-                        id @ (CommandId::Pen(_)
-                        | CommandId::Eraser(_)
-                        | CommandId::Lasso
-                        | CommandId::Tape
-                        | CommandId::Ruler
-                        | CommandId::Protractor
-                        | CommandId::Compass
-                        | CommandId::ZoomPad
-                        | CommandId::Eyedropper
-                        | CommandId::PresentLaser
-                        | CommandId::PresentSpotlight
-                        | CommandId::PresentMagnifier
-                        | CommandId::PresentBlankBlack
-                        | CommandId::PresentBlankWhite
-                        | CommandId::PresentFadingInk
-                        | CommandId::PresentWhiteboard
-                        | CommandId::PresentCurtain
-                        | CommandId::ExamMode
-                        | CommandId::ReadAloud
-                        | CommandId::ReflowMode
-                        | CommandId::BionicReading
-                        | CommandId::Snapshot
-                        | CommandId::BlockSelect
-                        | CommandId::Canvas(
-                            "highlight" | "underline" | "squiggly" | "strikeOut" | "replaceText"
-                            | "insertText" | "noteSelection" | "toggleRuler" | "toggleAutoScroll"
-                            | "toggleContinuous" | "toggleFocus",
-                        )
-                        | CommandId::ChooseReadingTheme
-                        | CommandId::AnnotationList
-                        | CommandId::Find(FindAction::Open)
-                        | CommandId::StickyNote
-                        | CommandId::TextBox
-                        | CommandId::Typewriter
-                        | CommandId::Callout
-                        | CommandId::Line
-                        | CommandId::Arrow
-                        | CommandId::Rectangle
-                        | CommandId::Ellipse
-                        | CommandId::Polygon
-                        | CommandId::PolyLine
-                        | CommandId::Cloud
-                        | CommandId::RegularPolygon
-                        | CommandId::Star
-                        | CommandId::Stamp
-                        | CommandId::MarginNotes
-                        | CommandId::CadView
-                        | CommandId::MeasureTool
-                        | CommandId::ScreencastRecord
-                        | CommandId::Markdown(
-                            MarkdownCommand::ModeRead
-                            | MarkdownCommand::ModeSplit
-                            | MarkdownCommand::ModeEdit,
-                        )),
-                    ) => row.child(choice_button(
+                    Some(id) if is_choice_command(id) => row.child(choice_button(
                         id,
                         name,
                         short_label(name),
@@ -1118,7 +1615,7 @@ where
                     None => row,
                 };
                 let next_is_zoom_in = matches!(
-                    items.get(idx + 1),
+                    inline_items.get(idx + 1),
                     Some(Item::Command(next)) if next == "view.zoom_in"
                 );
                 if name == "view.zoom_out" && next_is_zoom_in {
@@ -1128,7 +1625,234 @@ where
                 }
             }
         },
-    )
+    );
+    let has_overflow_cmd = overflow_items
+        .iter()
+        .any(|item| matches!(item, Item::Command(name) if commands::find(name).is_some()));
+    if has_overflow_cmd {
+        row = row.child(overflow_tools_menu(
+            overflow_items,
+            visuals,
+            has_document,
+            on,
+            run,
+        ));
+    }
+    row
+}
+
+/// Floating `"More"` overflow menu hosting every toolbar command that does not fit cleanly inline.
+fn overflow_tools_menu(
+    items: &[Item],
+    visuals: ToolVisuals,
+    has_document: impl Fn() -> bool + Copy + 'static,
+    on: impl Fn(CommandId) -> bool + Copy + 'static,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> impl IntoElement {
+    let btn_h = (visuals.icon_px + 10.0).max(28.0);
+    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let icon_side = (visuals.icon_px * 0.78).clamp(15.0, 20.0);
+    let label = t!("toolbar.more_tools");
+    let choice_ids: Rc<[CommandId]> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Command(name) => commands::find(name).filter(|&id| is_choice_command(id)),
+            Item::Separator => None,
+        })
+        .collect();
+    let make_active = || {
+        let ids = Rc::clone(&choice_ids);
+        move || {
+            let doc = has_document();
+            ids.iter().any(|&id| id.is_available(doc) && on(id))
+        }
+    };
+
+    let mut trigger = view()
+        .label(label.clone())
+        .h(px(btn_h))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .style_when(make_active(), |s| s.bg(move || theme().sidebar_accent))
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.7))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring));
+    if visuals.style.shows_text() {
+        trigger = trigger.px_2().gap(px(5.0));
+    } else {
+        trigger = trigger.w(px(btn_w));
+    }
+    if visuals.style.shows_icons() || !visuals.style.shows_text() {
+        let is_active = make_active();
+        trigger = trigger.child(
+            image(dots_more_icon_src())
+                .w(px(icon_side))
+                .h(px(icon_side))
+                .flex_shrink_0()
+                .object_fit(ResizeMode::Contain)
+                .tint_color(move || {
+                    if is_active() {
+                        theme().primary
+                    } else {
+                        theme().foreground
+                    }
+                })
+                .accessibility_elements_hidden(true),
+        );
+    }
+    if visuals.style.shows_text() {
+        let is_active = make_active();
+        trigger = trigger.child(
+            text(label.clone())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(move || {
+                    if is_active() {
+                        theme().primary
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        );
+    }
+
+    let mut dropdown = menu()
+        .align(Align::End)
+        .offset(px(4.0))
+        .popup_class(crate::shell::app_menu::MENU_POPUP_CLASS)
+        .popup_style(crate::shell::app_menu::menu_popup_style(220.0, 360.0))
+        .trigger(trigger);
+
+    let mut pending_separator = false;
+    let mut emitted_any = false;
+    for item in items {
+        match item {
+            Item::Separator => {
+                if emitted_any {
+                    pending_separator = true;
+                }
+            }
+            Item::Command(name) => {
+                let Some(id) = commands::find(name) else {
+                    continue;
+                };
+                if pending_separator {
+                    dropdown = dropdown.child(
+                        menu_separator()
+                            .h(px(1.0))
+                            .my_1()
+                            .mx_1()
+                            .bg(move || theme().border),
+                    );
+                    pending_separator = false;
+                }
+                dropdown =
+                    dropdown.child(overflow_menu_item(id, name, visuals, has_document, on, run));
+                emitted_any = true;
+            }
+        }
+    }
+
+    with_tooltip(label, dropdown)
+}
+
+/// One row inside [`overflow_tools_menu`], showing the tool icon, label, active check, and shortcut.
+fn overflow_menu_item(
+    id: CommandId,
+    name: &str,
+    visuals: ToolVisuals,
+    has_document: impl Fn() -> bool + Copy + 'static,
+    on: impl Fn(CommandId) -> bool + Copy + 'static,
+    run: impl Fn(CommandId) + Copy + 'static,
+) -> MenuItemElement {
+    let is_choice = is_choice_command(id);
+    let off = move || !id.is_available(has_document());
+    let active = move || !off() && is_choice && on(id);
+    let shortcut = commands::shortcut_label(id);
+    let jewel_normal = semantic_toolbar_icon_color(name, IconColorState::Normal);
+    let jewel_disabled = semantic_toolbar_icon_color(name, IconColorState::Disabled);
+    let live = visuals.live;
+    let icon = toolbar_icon(visuals.pack, name, 15.0, move || {
+        if off() {
+            if active_color_mode(live).is_luminous() {
+                jewel_disabled
+            } else {
+                theme().muted_foreground
+            }
+        } else if active() {
+            theme().primary
+        } else if active_color_mode(live).is_luminous() {
+            jewel_normal
+        } else {
+            theme().popover_foreground
+        }
+    });
+    let mut item = menu_item()
+        .on_select(move || run(id))
+        .disabled(off)
+        .accessibility_label(commands::label_with_shortcut(id))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(px(30.0))
+        .py(px(5.0))
+        .px_2()
+        .rounded(px(6.0))
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .disabled_style(|s| s.opacity(0.45));
+    if let Some(el) = icon {
+        item = item.child(
+            view()
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(el),
+        );
+    }
+    item = item.child(
+        text(commands::label(id))
+            .flex_auto()
+            .min_w(px(0.0))
+            .text_size(px(13.0))
+            .text_color(move || theme().popover_foreground),
+    );
+    if is_choice {
+        item = item.child(
+            view()
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(when(active, move || {
+                    crate::shell::app_menu::check_mark(13.0, move || theme().primary)
+                })),
+        );
+    }
+    if !shortcut.is_empty() {
+        item = item.child(
+            text(shortcut)
+                .ml(px(8.0))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .number_of_lines(1u32)
+                .text_size(px(12.0))
+                .tabular_nums()
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    if is_choice {
+        item.checked(move || Some(active()))
+    } else {
+        item
+    }
 }
 
 /// Compact inline editable zoom percentage box rendered directly between Zoom Out and Zoom In.
@@ -2361,5 +3085,96 @@ mod tests {
         assert!(study.contains("study.daily_review") && !study.contains("view.zoom_in"));
         let markdown = default_toolbar(Mode::Markdown);
         assert!(markdown.contains("markdown.mode.read") && !markdown.contains("view.zoom_in"));
+    }
+
+    #[test]
+    fn compute_visible_prefix_keeps_all_inline_when_width_fits() {
+        let units = vec![
+            MeasuredUnit {
+                range: 0..1,
+                is_separator: false,
+                width_px: 34.0,
+            },
+            MeasuredUnit {
+                range: 1..2,
+                is_separator: false,
+                width_px: 34.0,
+            },
+            MeasuredUnit {
+                range: 2..3,
+                is_separator: false,
+                width_px: 34.0,
+            },
+        ];
+        // 3 * 34 + 2 * 4 = 110 pt fits inside 110 pt with no overflow menu.
+        let part = compute_visible_prefix(&units, 3, 110.0, 34.0);
+        assert_eq!(
+            part,
+            ToolbarPartition {
+                inline_end: 3,
+                overflow_start: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn compute_visible_prefix_reserves_more_button_and_trims_trailing_separator() {
+        let units = vec![
+            MeasuredUnit {
+                range: 0..2,
+                is_separator: false,
+                width_px: 132.0,
+            },
+            MeasuredUnit {
+                range: 2..3,
+                is_separator: true,
+                width_px: RULE_WIDTH_PX,
+            },
+            MeasuredUnit {
+                range: 3..4,
+                is_separator: false,
+                width_px: 34.0,
+            },
+            MeasuredUnit {
+                range: 4..5,
+                is_separator: false,
+                width_px: 34.0,
+            },
+        ];
+        // Available = 190 pt -> prefix_budget = 190 - 34 - 4 = 152 pt.
+        // Unit 0 (132) + gap (4) + Unit 1 sep (9) = 145 <= 152, Unit 2 (145 + 4 + 34 = 183) overflows.
+        // Trailing separator at index 1 must be trimmed before the More button.
+        let part = compute_visible_prefix(&units, 5, 190.0, 34.0);
+        assert_eq!(
+            part,
+            ToolbarPartition {
+                inline_end: 2,
+                overflow_start: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn compute_visible_prefix_handles_ultra_narrow_host_cleanly() {
+        let units = vec![
+            MeasuredUnit {
+                range: 0..2,
+                is_separator: false,
+                width_px: 132.0,
+            },
+            MeasuredUnit {
+                range: 2..3,
+                is_separator: false,
+                width_px: 34.0,
+            },
+        ];
+        let part = compute_visible_prefix(&units, 3, 60.0, 34.0);
+        assert_eq!(
+            part,
+            ToolbarPartition {
+                inline_end: 0,
+                overflow_start: 0,
+            }
+        );
     }
 }

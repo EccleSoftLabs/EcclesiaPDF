@@ -17,6 +17,7 @@ mod flatten;
 pub(crate) mod guides;
 pub(crate) mod ink_tools;
 mod inspector;
+pub(crate) mod laser;
 mod lasso;
 mod layers;
 mod list;
@@ -792,19 +793,24 @@ impl AnnotateState {
         self.write_laser.get()
     }
 
-    /// Toggles the Write-mode optical laser pointer on or off, disarming conflicting tools when enabled.
-    pub(crate) fn toggle_write_laser(self) {
-        if untracked(|| self.write_laser.get()) {
-            self.write_laser.set(false);
-        } else {
+    /// Activates the Write-mode optical laser pointer without toggling it off if already active.
+    pub(crate) fn activate_write_laser(self) {
+        if !untracked(|| self.write_laser.get()) {
             self.clear_pointer_tools();
             self.write_laser.set(true);
         }
     }
 
+    /// Disarms the Write-mode optical laser pointer if currently active.
+    pub(crate) fn deactivate_write_laser(self) {
+        if untracked(|| self.write_laser.get()) {
+            self.write_laser.set(false);
+        }
+    }
+
     /// Updates whether the inline Atelier pen customization popover is open.
     pub(crate) fn set_pen_popover_open(self, open: bool) {
-        self.pen_popover_open.set(open);
+        let _ = self.pen_popover_open.try_set(open);
     }
 
     /// Whether the inline Atelier pen customization popover is currently open (tracked).

@@ -15,21 +15,23 @@ use std::time::Duration;
 use base64::Engine as _;
 use ecclesia_core::edit::Change;
 use ecclesia_features::present::{
-    ActivePointerTool, ClickerKey, CurtainDirection, CurtainReveal, InkPersistence, LaserPointer,
-    MagnifierLens, PresentAction, PresentSession, PresenterNotes, PresenterTimer, ScreenBlank,
-    SlideInkLayer, Spotlight, WhiteboardBackground, WhiteboardDeck,
+    ActivePointerTool, ClickerKey, CurtainDirection, CurtainReveal, InkPersistence, LaserMode,
+    LaserPointer, MagnifierLens, PresentAction, PresentSession, PresenterNotes, PresenterTimer,
+    ScreenBlank, SlideInkLayer, Spotlight, WhiteboardBackground, WhiteboardDeck,
 };
 use ecclesia_mupdf::{Background, Matrix, PagePoint};
-use nsh_base::{button, theme};
+use nsh_base::{PopoverEvent, button, popover, theme};
 use nsh_core::JsonValue;
 use nsh_core::element::desktop::{OpenChange, open_window};
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::annotate::AnnotateState;
+use crate::annotate::laser as laser_ui;
 use crate::commands::CommandId;
 use crate::editing::show_message;
 use crate::list_dialog::{card, list_dialog};
+use crate::shell::app_menu::dropdown_arrow;
 use crate::tabs::{Tone, action_button};
 
 /// Presentation & Classroom session state attached to a pane.
@@ -610,6 +612,21 @@ fn hud_pill() -> View {
 /// Mounted inside the canvas's relative container with `PointerEvents::BoxNone` so clicks pass
 /// straight through to the PDF canvas everywhere except on the floating HUD buttons.
 pub(crate) fn present_overlays(state: PresentState, canvas: ElementRef) -> impl IntoElement {
+    let laser_options_open = signal(false);
+    effect(move || {
+        if state.pointer_tool() != ActivePointerTool::Laser
+            && untracked(|| laser_options_open.get())
+        {
+            laser_options_open.set(false);
+            state.annotate.set_pen_popover_open(false);
+        }
+    });
+    cleanup(move || {
+        if untracked(|| laser_options_open.get()) {
+            state.annotate.set_pen_popover_open(false);
+        }
+    });
+
     view()
         .absolute()
         .inset_0()
@@ -755,7 +772,139 @@ pub(crate) fn present_overlays(state: PresentState, canvas: ElementRef) -> impl 
             }
 
             // Active pointer / fading slide ink pill (G.2–G.5)
-            if tool != ActivePointerTool::None || fading {
+            if tool == ActivePointerTool::Laser {
+                let live = state.annotate.live_settings();
+                let hud_sep = || view().w(px(1.0)).h(px(16.0)).bg(move || theme().border);
+
+                let mut pill = hud_pill()
+                    .child(
+                        view()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || {
+                                AdaptiveColor::from(Hsla::from(rgb(laser_ui::laser_color(live))))
+                            }),
+                    )
+                    .child(
+                        text(move || t!("command.present.laser"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().popover_foreground),
+                    );
+
+                for mode in LaserMode::ALL {
+                    let short_key = laser_ui::laser_mode_short_key(mode);
+                    let full_key = laser_ui::laser_mode_label_key(mode);
+                    let active_mode = move || laser_ui::laser_mode(live) == mode;
+                    pill = pill.child(
+                        button()
+                            .selected(active_mode)
+                            .accessibility_label(move || Some(SharedString::from(t!(full_key))))
+                            .on_press(move || laser_ui::set_laser_mode(live, mode))
+                            .cursor(Cursor::Pointer)
+                            .h(px(26.0))
+                            .px_2p5()
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .bg(move || {
+                                if active_mode() {
+                                    theme().primary
+                                } else {
+                                    theme().secondary
+                                }
+                            })
+                            .hover(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.7))
+                            .child(
+                                text(move || t!(short_key))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if active_mode() {
+                                            theme().primary_foreground
+                                        } else {
+                                            theme().secondary_foreground
+                                        }
+                                    }),
+                            ),
+                    );
+                }
+
+                let options_trigger = button()
+                    .selected(move || laser_options_open.get())
+                    .accessibility_label(t!("laser.popover_title"))
+                    .cursor(Cursor::Pointer)
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .bg(move || {
+                        if laser_options_open.get() {
+                            theme().accent
+                        } else {
+                            theme().secondary
+                        }
+                    })
+                    .hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.75))
+                    .child(
+                        text(move || {
+                            let w_str =
+                                laser_ui::format_laser_number(laser_ui::laser_width_px(live));
+                            let s_str =
+                                laser_ui::format_laser_number(laser_ui::laser_disappear_secs(live));
+                            format!(
+                                "{w_str} {} | {s_str} {}",
+                                t!("settings.unit.px"),
+                                t!("settings.unit.seconds")
+                            )
+                        })
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().secondary_foreground),
+                    )
+                    .child(dropdown_arrow());
+
+                let turn_off: Rc<dyn Fn()> = Rc::new(move || {
+                    laser_options_open.set(false);
+                    state.annotate.set_pen_popover_open(false);
+                    state.select_pointer_tool(ActivePointerTool::None);
+                });
+
+                let options_popover = popover()
+                    .open(move || Some(laser_options_open.get()))
+                    .on_open_change(move |ev: &PopoverEvent| {
+                        if let &PopoverEvent::OpenChange(next, _) = ev {
+                            laser_options_open.set(next);
+                            state.annotate.set_pen_popover_open(next);
+                        }
+                    })
+                    .placement(Placement::Top)
+                    .align(Align::Center)
+                    .offset(px(8.0))
+                    .margin(px(8.0))
+                    .trigger(options_trigger)
+                    .child(laser_ui::laser_popover_card(live, Some(turn_off)));
+
+                pill = pill
+                    .child(hud_sep())
+                    .child(laser_ui::laser_preset_swatch_row(live, 18.0, 5.0))
+                    .child(hud_sep())
+                    .child(options_popover)
+                    .child(hud_chip("×", false, move || {
+                        laser_options_open.set(false);
+                        state.annotate.set_pen_popover_open(false);
+                        state.select_pointer_tool(ActivePointerTool::None);
+                    }));
+                stack = stack.child(pill);
+            } else if tool != ActivePointerTool::None || fading {
                 let label = match tool {
                     ActivePointerTool::Laser => t!("command.present.laser"),
                     ActivePointerTool::Spotlight => t!("command.present.spotlight"),

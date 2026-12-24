@@ -1,0 +1,53 @@
+# Weekly AddressSanitizer and libFuzzer run over PDF parsing, rendering, and text paths.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CC: clang
+  CXX: clang++
+
+jobs:
+  asan:
+    name: corpus tests under AddressSanitizer
+    runs-on: ubuntu-24.04
+    env:
+      CFLAGS: -fsanitize=address -fno-omit-frame-pointer
+      CXXFLAGS: -fsanitize=address -fno-omit-frame-pointer
+      RUSTFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libssl-dev
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: asan
+      - run: cargo +nightly test -p ecclesia-mupdf -p ecclesia-core --target x86_64-unknown-linux-gnu --locked
+
+  fuzz:
+    name: fuzz open_render
+    runs-on: ubuntu-24.04
+    env:
+      CFLAGS: -fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer
+      CXXFLAGS: -fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libssl-dev
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly install cargo-fuzz --locked
+      - name: Seed with the test corpus
+        run: mkdir -p tests/fuzz/corpus/open_render && cp tests/corpus/*.pdf tests/fuzz/corpus/open_render/
+      - run: cargo +nightly fuzz run --fuzz-dir tests/fuzz open_render -- -max_total_time=300 -rss_limit_mb=4096
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash
+          path: tests/fuzz/artifacts/

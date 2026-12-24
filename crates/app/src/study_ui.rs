@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::edit::Operation;
-use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex, word_key};
+use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex};
 use ecclesia_features::read_aloud::{PlaybackState as ReadAloudPlayState, ReadAloudSession};
 use ecclesia_features::study::anki::{export_apkg, import_apkg};
 use ecclesia_features::study::cards::{
@@ -307,65 +307,11 @@ impl StudyState {
         }
     }
 
-    /// Reactive JSON payload driving live PDF page 1-5 word mastery highlights and Word Wise glosses.
-    pub(crate) fn dictionary_overlay_prop(self) -> nsh_core::JsonValue {
-        let _ = self.dict_overlay_rev.get();
-        let _ = self.vocab_rev.get();
-        self.ensure_dict_bookmarks_loaded();
-        self.ensure_vocabulary_loaded();
-        let highlights = self.live.read(dict_settings::pdf_highlights_enabled);
-        let word_wise = self.live.read(|s| {
-            dict_settings::WordWiseDensity::from_setting(s.text(dict_settings::DICTIONARY_WORD_WISE))
-        });
-        if !highlights && word_wise == dict_settings::WordWiseDensity::Off {
-            return nsh_core::JsonValue::Null;
-        }
-        let entries: Vec<nsh_core::JsonValue> = self.dict_bookmarks.with(|store| {
-            let mut by_key: std::collections::BTreeMap<String, (u8, String)> =
-                std::collections::BTreeMap::new();
-            for (k, lvl) in store.familiarity_entries() {
-                by_key.insert(k.to_owned(), (lvl, String::new()));
-            }
-            for bm in store.list_recent() {
-                by_key.insert(bm.key.clone(), (bm.familiarity, bm.definition.clone()));
-            }
-            self.vocabulary.with(|vocab| {
-                for w in vocab.words() {
-                    if let Some(key) = word_key(&w.word)
-                        && let Some((_, gloss)) = by_key.get_mut(&key)
-                        && gloss.is_empty()
-                        && !w.definition.is_empty()
-                    {
-                        *gloss = w.definition.clone();
-                    }
-                }
-            });
-            by_key
-                .into_iter()
-                .map(|(key, (level, gloss))| {
-                    serde_json::json!({
-                        "key": key,
-                        "level": level,
-                        "gloss": gloss,
-                    })
-                })
-                .collect()
-        });
-        serde_json::json!({
-            "highlightsEnabled": highlights,
-            "wordWise": word_wise.overlay_token(),
-            "entries": entries,
-        })
-    }
-
     /// Cleans a raw highlighted selection into a dictionary lookup term, trimming outer
     /// whitespace/punctuation, collapsing internal whitespace, and capping very long selections.
     #[must_use]
     pub(crate) fn clean_dictionary_query(raw: &str) -> Option<String> {
-        let collapsed: String = raw
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let trimmed = collapsed.trim_matches(|c: char| {
             c.is_whitespace()
                 || matches!(
@@ -564,9 +510,9 @@ impl StudyState {
         if let Some(store) = library::store() {
             let snapshot = self.vocabulary.with(|v| v.clone());
             let _ = store.write(move |tx| {
-                snapshot.save_to_store(tx).map_err(|e| {
-                    ecclesia_store::Error::Io(std::io::Error::other(e.to_string()))
-                })
+                snapshot
+                    .save_to_store(tx)
+                    .map_err(|e| ecclesia_store::Error::Io(std::io::Error::other(e.to_string())))
             });
         }
         self.vocab_rev.update(|r| *r = r.wrapping_add(1));
@@ -578,9 +524,8 @@ impl StudyState {
             let owned = outcome.clone();
             let _ = store.write(move |tx| {
                 study::ensure_schema(tx)?;
-                VocabularyLibrary::record_review_in_store(tx, &owned).map_err(|e| {
-                    ecclesia_store::Error::Io(std::io::Error::other(e.to_string()))
-                })?;
+                VocabularyLibrary::record_review_in_store(tx, &owned)
+                    .map_err(|e| ecclesia_store::Error::Io(std::io::Error::other(e.to_string())))?;
                 Ok(())
             });
         }

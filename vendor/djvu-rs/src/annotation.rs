@@ -708,7 +708,8 @@ mod tests {
 
     #[test]
     fn test_parse_utf8_quoted_maparea_without_mojibake() {
-        let input = "(maparea \"https://example.org/café\" \"Θεώρημα\" (rect 0 0 10 10))".as_bytes();
+        let input =
+            "(maparea \"https://example.org/café\" \"Θεώρημα\" (rect 0 0 10 10))".as_bytes();
         let (_, areas) = parse_annotations(input).unwrap();
         assert_eq!(areas.len(), 1);
         assert_eq!(areas[0].url, "https://example.org/café");

@@ -8,7 +8,7 @@
 //! A4 PDF export and printing.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
@@ -18,15 +18,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ecclesia_core::darkmode::themes::{contrast as wcag_contrast, is_dark as rgb_is_dark};
+use ecclesia_core::document::DiskVersion;
 use ecclesia_core::markdown_pdf::{is_markdown_path, render_markdown_to_a4_pdf_with_style};
 use nsh_base::text_view::PartStyle;
 use nsh_base::{
-    CodeHighlighter, Editor, EditorApi, TextViewLinks, TextViewPart, TextViewParts,
-    TextViewStyles, editor, h_resizable, resizable_panel, text_view, theme,
+    CodeHighlighter, Editor, EditorApi, TextViewLinks, TextViewPart, TextViewParts, TextViewStyles,
+    alert_dialog, editor, h_resizable, resizable_panel, text_view, theme,
 };
 use nsh_core::LineHeight;
-use nsh_core::element::{Style, StyleRefinement};
 use nsh_core::element::desktop::on_app_quit;
+use nsh_core::element::{Style, StyleRefinement};
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
@@ -71,9 +72,261 @@ const LIVE_PREVIEW_DEBOUNCE_THRESHOLD: usize = 32 * 1024;
 /// Debounce interval for live preview re-chunking and stats on large Markdown files.
 const LIVE_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(220);
 
+/// Leading bytes probed before choosing demand-paged disk-backed streaming on large (`> 2 MB`)
+/// Markdown files so non-UTF-8 or binary files never bypass encoding protection.
+const ENCODING_PROBE_BYTES: usize = 8 * 1024;
+
+/// Exact Windows-1252 / Latin-1 mapping table for high bytes `0x80..=0xFF`.
+///
+/// The five undefined CP1252 positions (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`) follow the WHATWG
+/// encoding standard and map to their ISO-8859-1 C1 code points.
+const CP1252_HIGH_BYTES: [char; 128] = [
+    // 0x80..=0x8F
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    // 0x90..=0x9F
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    // 0xA0..=0xAF
+    '\u{00A0}', '\u{00A1}', '\u{00A2}', '\u{00A3}', '\u{00A4}', '\u{00A5}', '\u{00A6}', '\u{00A7}',
+    '\u{00A8}', '\u{00A9}', '\u{00AA}', '\u{00AB}', '\u{00AC}', '\u{00AD}', '\u{00AE}', '\u{00AF}',
+    // 0xB0..=0xBF
+    '\u{00B0}', '\u{00B1}', '\u{00B2}', '\u{00B3}', '\u{00B4}', '\u{00B5}', '\u{00B6}', '\u{00B7}',
+    '\u{00B8}', '\u{00B9}', '\u{00BA}', '\u{00BB}', '\u{00BC}', '\u{00BD}', '\u{00BE}', '\u{00BF}',
+    // 0xC0..=0xCF
+    '\u{00C0}', '\u{00C1}', '\u{00C2}', '\u{00C3}', '\u{00C4}', '\u{00C5}', '\u{00C6}', '\u{00C7}',
+    '\u{00C8}', '\u{00C9}', '\u{00CA}', '\u{00CB}', '\u{00CC}', '\u{00CD}', '\u{00CE}', '\u{00CF}',
+    // 0xD0..=0xDF
+    '\u{00D0}', '\u{00D1}', '\u{00D2}', '\u{00D3}', '\u{00D4}', '\u{00D5}', '\u{00D6}', '\u{00D7}',
+    '\u{00D8}', '\u{00D9}', '\u{00DA}', '\u{00DB}', '\u{00DC}', '\u{00DD}', '\u{00DE}', '\u{00DF}',
+    // 0xE0..=0xEF
+    '\u{00E0}', '\u{00E1}', '\u{00E2}', '\u{00E3}', '\u{00E4}', '\u{00E5}', '\u{00E6}', '\u{00E7}',
+    '\u{00E8}', '\u{00E9}', '\u{00EA}', '\u{00EB}', '\u{00EC}', '\u{00ED}', '\u{00EE}', '\u{00EF}',
+    // 0xF0..=0xFF
+    '\u{00F0}', '\u{00F1}', '\u{00F2}', '\u{00F3}', '\u{00F4}', '\u{00F5}', '\u{00F6}', '\u{00F7}',
+    '\u{00F8}', '\u{00F9}', '\u{00FA}', '\u{00FB}', '\u{00FC}', '\u{00FD}', '\u{00FE}', '\u{00FF}',
+];
+
+/// Non-UTF-8 text encoding decoded losslessly for read-only viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyEncoding {
+    Utf16Le,
+    Utf16Be,
+    Windows1252,
+}
+
+impl LegacyEncoding {
+    /// Localization key for the read-only notice shown for this legacy encoding.
+    const fn notice_key(self) -> &'static str {
+        match self {
+            Self::Utf16Le | Self::Utf16Be => "markdown.encoding.utf16_read_only",
+            Self::Windows1252 => "markdown.encoding.legacy_read_only",
+        }
+    }
+}
+
+/// Reason raw bytes cannot be opened as Markdown text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryReason {
+    /// Contains NUL bytes without a UTF-16 BOM.
+    BinaryFile,
+    /// Starts with a UTF-16 BOM but has an odd byte length.
+    InvalidUtf16,
+    /// UTF-16 file exceeds the in-memory decoding cap.
+    Utf16TooLarge,
+}
+
+impl BinaryReason {
+    /// Localization key for the error banner shown for this failure.
+    const fn error_key(self) -> &'static str {
+        match self {
+            Self::BinaryFile => "markdown.error.binary_file",
+            Self::InvalidUtf16 => "markdown.error.invalid_utf16",
+            Self::Utf16TooLarge => "markdown.error.utf16_too_large",
+        }
+    }
+}
+
+/// Result of decoding raw Markdown file bytes into text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecodedMarkdown {
+    /// Valid UTF-8 (with any leading UTF-8 BOM stripped); safe to edit and save in place.
+    Utf8(String),
+    /// Decoded from UTF-16 or Windows-1252 / Latin-1; must remain strictly read-only.
+    ReadOnlyLegacy {
+        text: String,
+        encoding: LegacyEncoding,
+    },
+    /// Binary or malformed byte stream; must stay locked read-only with a load error.
+    BinaryOrUnreadable(BinaryReason),
+}
+
+/// Byte order used when decoding UTF-16 code units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Utf16Endian {
+    Little,
+    Big,
+}
+
+/// Result of probing the first 8 KiB of a large (`> 2 MB`) Markdown file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeEncoding {
+    Utf8,
+    Legacy(LegacyEncoding),
+    Binary(BinaryReason),
+}
+
+/// Byte encoding used by demand-paged [`DiskBackedMarkdown`] chunk reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskEncoding {
+    Utf8,
+    Windows1252,
+}
+
+fn decode_utf16_bytes(payload: &[u8], endian: Utf16Endian) -> Result<String, BinaryReason> {
+    if !payload.len().is_multiple_of(2) {
+        return Err(BinaryReason::InvalidUtf16);
+    }
+    let units = payload.as_chunks::<2>().0.iter().map(|&pair| match endian {
+        Utf16Endian::Little => u16::from_le_bytes(pair),
+        Utf16Endian::Big => u16::from_be_bytes(pair),
+    });
+    let mut out = String::with_capacity(payload.len() / 2);
+    for decoded in char::decode_utf16(units) {
+        match decoded {
+            Ok('\0') => return Err(BinaryReason::BinaryFile),
+            Ok(ch) => out.push(ch),
+            Err(_) => out.push(char::REPLACEMENT_CHARACTER),
+        }
+    }
+    Ok(out)
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 {
+            out.push(char::from(b));
+        } else {
+            out.push(CP1252_HIGH_BYTES[usize::from(b - 0x80)]);
+        }
+    }
+    out
+}
+
+/// Pure-Rust decoder for raw Markdown bytes that handles BOMs, UTF-8, UTF-16 LE/BE, binary NUL
+/// detection, and Windows-1252 / Latin-1 read-only fallback without losing source text.
+fn decode_markdown_bytes(bytes: &[u8]) -> DecodedMarkdown {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if rest.contains(&0x00) {
+            return DecodedMarkdown::BinaryOrUnreadable(BinaryReason::BinaryFile);
+        }
+        return match std::str::from_utf8(rest) {
+            Ok(s) => DecodedMarkdown::Utf8(s.to_owned()),
+            Err(_) => DecodedMarkdown::ReadOnlyLegacy {
+                text: decode_windows_1252(rest),
+                encoding: LegacyEncoding::Windows1252,
+            },
+        };
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return match decode_utf16_bytes(rest, Utf16Endian::Little) {
+            Ok(text) => DecodedMarkdown::ReadOnlyLegacy {
+                text,
+                encoding: LegacyEncoding::Utf16Le,
+            },
+            Err(reason) => DecodedMarkdown::BinaryOrUnreadable(reason),
+        };
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return match decode_utf16_bytes(rest, Utf16Endian::Big) {
+            Ok(text) => DecodedMarkdown::ReadOnlyLegacy {
+                text,
+                encoding: LegacyEncoding::Utf16Be,
+            },
+            Err(reason) => DecodedMarkdown::BinaryOrUnreadable(reason),
+        };
+    }
+    if bytes.contains(&0x00) {
+        return DecodedMarkdown::BinaryOrUnreadable(BinaryReason::BinaryFile);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => DecodedMarkdown::Utf8(s.to_owned()),
+        Err(_) => DecodedMarkdown::ReadOnlyLegacy {
+            text: decode_windows_1252(bytes),
+            encoding: LegacyEncoding::Windows1252,
+        },
+    }
+}
+
+fn is_valid_utf8_prefix(slice: &[u8], reached_eof: bool) -> bool {
+    match std::str::from_utf8(slice) {
+        Ok(_) => true,
+        Err(err) => !reached_eof && err.error_len().is_none(),
+    }
+}
+
+fn probe_markdown_prefix(prefix: &[u8], reached_eof: bool) -> ProbeEncoding {
+    if let Some(rest) = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if rest.contains(&0x00) {
+            return ProbeEncoding::Binary(BinaryReason::BinaryFile);
+        }
+        return if is_valid_utf8_prefix(rest, reached_eof) {
+            ProbeEncoding::Utf8
+        } else {
+            ProbeEncoding::Legacy(LegacyEncoding::Windows1252)
+        };
+    }
+    if prefix.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || prefix.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
+        return ProbeEncoding::Binary(BinaryReason::BinaryFile);
+    }
+    if prefix.starts_with(&[0xFF, 0xFE]) {
+        return ProbeEncoding::Legacy(LegacyEncoding::Utf16Le);
+    }
+    if prefix.starts_with(&[0xFE, 0xFF]) {
+        return ProbeEncoding::Legacy(LegacyEncoding::Utf16Be);
+    }
+    if prefix.contains(&0x00) {
+        return ProbeEncoding::Binary(BinaryReason::BinaryFile);
+    }
+    if is_valid_utf8_prefix(prefix, reached_eof) {
+        ProbeEncoding::Utf8
+    } else {
+        ProbeEncoding::Legacy(LegacyEncoding::Windows1252)
+    }
+}
+
+fn probe_markdown_file(path: &Path, file_len: u64) -> io::Result<ProbeEncoding> {
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0u8; ENCODING_PROBE_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let reached_eof = (filled as u64) >= file_len;
+    Ok(probe_markdown_prefix(&buf[..filled], reached_eof))
+}
+
+fn read_markdown_text_for_export(path: &Path) -> io::Result<String> {
+    let bytes = fs::read(path)?;
+    match decode_markdown_bytes(&bytes) {
+        DecodedMarkdown::Utf8(text) | DecodedMarkdown::ReadOnlyLegacy { text, .. } => Ok(text),
+        DecodedMarkdown::BinaryOrUnreadable(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file is binary or not valid text",
+        )),
+    }
+}
+
 struct DiskMarkdownIo {
     file: Option<fs::File>,
-    /// Bounded LRU of raw UTF-8 chunk slices (`(start, end) -> SharedString`).
+    /// Bounded LRU of raw chunk slices (`(start, end) -> SharedString`).
     cache: Vec<((u64, u64), SharedString)>,
 }
 
@@ -81,14 +334,21 @@ struct DiskMarkdownIo {
 struct DiskBackedMarkdown {
     path: PathBuf,
     file_len: u64,
+    encoding: DiskEncoding,
     io: Mutex<DiskMarkdownIo>,
 }
 
 impl DiskBackedMarkdown {
+    #[cfg(test)]
     fn new(path: PathBuf, file_len: u64) -> Self {
+        Self::with_encoding(path, file_len, DiskEncoding::Utf8)
+    }
+
+    fn with_encoding(path: PathBuf, file_len: u64, encoding: DiskEncoding) -> Self {
         Self {
             path,
             file_len,
+            encoding,
             io: Mutex::new(DiskMarkdownIo {
                 file: None,
                 cache: Vec::new(),
@@ -101,7 +361,9 @@ impl DiskBackedMarkdown {
             return SharedString::default();
         }
         let key = (range.start, range.end);
-        let mut guard = self.io.lock().expect("disk markdown lock poisoned");
+        let Ok(mut guard) = self.io.lock() else {
+            return SharedString::default();
+        };
         if let Some(pos) = guard.cache.iter().position(|(k, _)| *k == key) {
             let entry = guard.cache.remove(pos);
             let text = entry.1.clone();
@@ -129,9 +391,12 @@ impl DiskBackedMarkdown {
             guard.file = None;
             return SharedString::default();
         }
-        let text = match String::from_utf8(buf) {
-            Ok(s) => SharedString::from(s),
-            Err(err) => SharedString::from(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        let text = match self.encoding {
+            DiskEncoding::Utf8 => match String::from_utf8(buf) {
+                Ok(s) => SharedString::from(s),
+                Err(err) => SharedString::from(decode_windows_1252(err.as_bytes())),
+            },
+            DiskEncoding::Windows1252 => SharedString::from(decode_windows_1252(&buf)),
         };
         if guard.cache.len() >= DISK_CHUNK_LRU_CAP {
             guard.cache.remove(0);
@@ -256,6 +521,7 @@ struct MarkdownDraft {
     path: PathBuf,
     source: SharedString,
     saved_source: SharedString,
+    disk_version: Option<DiskVersion>,
 }
 
 impl MarkdownDraft {
@@ -264,10 +530,64 @@ impl MarkdownDraft {
     }
 }
 
+/// Controls whether a save verifies [`DiskVersion`] before overwriting disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveMode {
+    /// Refuse to overwrite if another process modified the file on disk since `expected`.
+    Checked,
+    /// Overwrite unconditionally after the user explicitly confirmed "Keep mine".
+    ForceOverwrite,
+}
+
+/// Outcome of checking on-disk modifications and writing a Markdown file atomically.
+#[derive(Debug)]
+enum MarkdownSaveOutcome {
+    /// File was written atomically and refreshed to the returned [`DiskVersion`].
+    Saved(DiskVersion),
+    /// Another process modified the file on disk since it was loaded or last saved.
+    Conflict,
+    /// Reading metadata or writing the file failed.
+    Io(io::Error),
+}
+
 /// Process-wide store of unsaved Markdown drafts keyed by normalized path.
 fn drafts() -> &'static Mutex<HashMap<String, MarkdownDraft>> {
     static DRAFTS: OnceLock<Mutex<HashMap<String, MarkdownDraft>>> = OnceLock::new();
     DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-wide set of normalized paths locked strictly read-only due to load errors or non-UTF-8
+/// encodings. Any path in this set is barred from storing drafts or being written in place.
+fn locked_read_only() -> &'static Mutex<HashSet<String>> {
+    static LOCKED_READ_ONLY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LOCKED_READ_ONLY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Marks `path` strictly read-only and discards any in-memory draft for it.
+fn lock_path_read_only(path: &Path) {
+    discard_draft(path);
+    let key = draft_key(path);
+    if let Ok(mut set) = locked_read_only().lock() {
+        set.insert(key);
+    }
+}
+
+/// Clears any process-wide read-only lock for `path` after a clean editable UTF-8 load.
+fn unlock_path_read_only(path: &Path) {
+    let key = draft_key(path);
+    if let Ok(mut set) = locked_read_only().lock() {
+        set.remove(&key);
+    }
+}
+
+/// Returns whether `path` is barred from in-place writes in the process-wide read-only lock set.
+fn is_path_locked_read_only(path: &Path) -> bool {
+    let key = draft_key(path);
+    match locked_read_only().lock() {
+        Ok(set) => set.contains(&key),
+        // Fail closed: if the lock is ever poisoned, refuse to overwrite disk files.
+        Err(_) => true,
+    }
 }
 
 /// Normalized lookup key for `path` (case-insensitive on Windows, exact elsewhere).
@@ -294,18 +614,36 @@ fn shared_str_eq(a: &SharedString, b: &SharedString) -> bool {
 }
 
 /// Stores or removes the unsaved draft for `path` based on whether `source` differs from `saved_source`.
-fn upsert_draft(path: &Path, source: &SharedString, saved_source: &SharedString) {
+///
+/// Paths in the process-wide read-only lock set never accept drafts and have any existing draft discarded.
+fn upsert_draft(
+    path: &Path,
+    source: &SharedString,
+    saved_source: &SharedString,
+    disk_version: Option<DiskVersion>,
+) {
+    if is_path_locked_read_only(path) {
+        discard_draft(path);
+        return;
+    }
     let key = draft_key(path);
-    let mut map = drafts().lock().expect("markdown drafts lock poisoned");
+    let Ok(mut map) = drafts().lock() else {
+        return;
+    };
     if shared_str_eq(source, saved_source) {
         map.remove(&key);
     } else {
+        let preserved_version = disk_version.or_else(|| {
+            map.get(&key)
+                .and_then(|existing| existing.disk_version.clone())
+        });
         map.insert(
             key,
             MarkdownDraft {
                 path: path.to_path_buf(),
                 source: source.clone(),
                 saved_source: saved_source.clone(),
+                disk_version: preserved_version,
             },
         );
     }
@@ -314,46 +652,120 @@ fn upsert_draft(path: &Path, source: &SharedString, saved_source: &SharedString)
 /// Returns the stored unsaved draft for `path`, if any.
 fn get_draft(path: &Path) -> Option<MarkdownDraft> {
     let key = draft_key(path);
-    drafts()
-        .lock()
-        .expect("markdown drafts lock poisoned")
-        .get(&key)
-        .cloned()
+    drafts().lock().ok()?.get(&key).cloned()
 }
 
 /// Updates the shared draft store after `written` has been persisted to `path`.
-fn mark_draft_saved(path: &Path, written: &SharedString) {
+fn mark_draft_saved(path: &Path, written: &SharedString, new_version: DiskVersion) {
     let key = draft_key(path);
-    let mut map = drafts().lock().expect("markdown drafts lock poisoned");
+    let Ok(mut map) = drafts().lock() else {
+        return;
+    };
     if let Some(entry) = map.get_mut(&key) {
         if shared_str_eq(&entry.source, written) {
             map.remove(&key);
         } else {
             // Newer edits arrived while the background save was in flight.
             entry.saved_source = written.clone();
+            entry.disk_version = Some(new_version);
         }
     }
 }
 
+/// Verifies `expected` against disk (when `mode` is [`SaveMode::Checked`]) and writes `content`
+/// atomically to `path`, returning the refreshed [`DiskVersion`].
+fn write_markdown_checked(
+    path: &Path,
+    content: &str,
+    expected: Option<&DiskVersion>,
+    mode: SaveMode,
+) -> MarkdownSaveOutcome {
+    if mode == SaveMode::Checked
+        && let Some(version) = expected
+    {
+        match version.is_unchanged_on_disk(path) {
+            Ok(true) => {}
+            Ok(false) => return MarkdownSaveOutcome::Conflict,
+            Err(err) => return MarkdownSaveOutcome::Io(err),
+        }
+    }
+    match write_markdown_atomic(path, content) {
+        Ok(()) => MarkdownSaveOutcome::Saved(DiskVersion::from_bytes(path, content.as_bytes())),
+        Err(err) => MarkdownSaveOutcome::Io(err),
+    }
+}
+
+/// Writes `content` to a unique sibling `<stem>.conflict.<ext>` copy without overwriting any
+/// existing file so neither external disk edits nor unsaved drafts are lost on close/quit.
+fn write_conflict_sibling(original: &Path, content: &str) -> io::Result<PathBuf> {
+    let parent = original
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = file_stem_or_default(original);
+    let ext = original
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("md");
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            parent.join(format!("{stem}.conflict.{ext}"))
+        } else {
+            parent.join(format!("{stem}.conflict-{attempt}.{ext}"))
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file
+                    .write_all(content.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many existing conflict copies",
+    ))
+}
+
 /// Returns whether `path` currently has an unsaved Markdown draft in memory.
+#[must_use]
 pub(crate) fn has_unsaved_draft(path: &Path) -> bool {
-    get_draft(path).is_some_and(|draft| draft.is_dirty())
+    !is_path_locked_read_only(path) && get_draft(path).is_some_and(|draft| draft.is_dirty())
 }
 
 /// Discards any unsaved Markdown draft stored for `path`.
 pub(crate) fn discard_draft(path: &Path) {
     let key = draft_key(path);
-    drafts()
-        .lock()
-        .expect("markdown drafts lock poisoned")
-        .remove(&key);
+    if let Ok(mut map) = drafts().lock() {
+        map.remove(&key);
+    }
 }
 
 /// Synchronously saves the unsaved Markdown draft for `path` (if any) atomically to disk.
 ///
-/// Returns `true` when the path is clean or was saved successfully, and `false` on I/O error
-/// (keeping the draft in memory so edits are not lost).
+/// Refuses to overwrite paths locked read-only or modified externally on disk (writing a sibling
+/// `.conflict.md` copy on external modification so neither version is lost).
+///
+/// Returns `true` when the path is clean or was saved to `path` successfully, and `false` on
+/// read-only lock, external conflict, or I/O error.
 pub(crate) fn save_draft_sync(path: &Path) -> bool {
+    if is_path_locked_read_only(path) {
+        discard_draft(path);
+        return false;
+    }
     let Some(draft) = get_draft(path) else {
         return true;
     };
@@ -361,12 +773,36 @@ pub(crate) fn save_draft_sync(path: &Path) -> bool {
         discard_draft(path);
         return true;
     }
-    match write_markdown_atomic(&draft.path, &draft.source) {
-        Ok(()) => {
-            mark_draft_saved(&draft.path, &draft.source);
+    match write_markdown_checked(
+        &draft.path,
+        &draft.source,
+        draft.disk_version.as_ref(),
+        SaveMode::Checked,
+    ) {
+        MarkdownSaveOutcome::Saved(new_version) => {
+            mark_draft_saved(&draft.path, &draft.source, new_version);
             true
         }
-        Err(err) => {
+        MarkdownSaveOutcome::Conflict => {
+            match write_conflict_sibling(&draft.path, &draft.source) {
+                Ok(conflict_path) => {
+                    log::warn!(
+                        "markdown: external change detected on {}; preserved unsaved draft at {}",
+                        draft.path.display(),
+                        conflict_path.display()
+                    );
+                    discard_draft(&draft.path);
+                }
+                Err(err) => {
+                    log::error!(
+                        "markdown: external change detected on {} and failed to write conflict copy: {err}",
+                        draft.path.display()
+                    );
+                }
+            }
+            false
+        }
+        MarkdownSaveOutcome::Io(err) => {
             log::error!(
                 "markdown: cannot flush draft {}: {err}",
                 draft.path.display()
@@ -377,25 +813,18 @@ pub(crate) fn save_draft_sync(path: &Path) -> bool {
 }
 
 /// Synchronously flushes every unsaved Markdown draft in the process to disk (used on app quit).
+///
+/// Skips locked read-only files and preserves externally modified files by writing a sibling
+/// `.conflict.md` copy rather than silently overwriting external changes.
 pub(crate) fn save_all_drafts_sync() {
-    let snapshot: Vec<MarkdownDraft> = {
-        let map = drafts().lock().expect("markdown drafts lock poisoned");
-        map.values().cloned().collect()
+    let paths: Vec<PathBuf> = {
+        let Ok(map) = drafts().lock() else {
+            return;
+        };
+        map.values().map(|draft| draft.path.clone()).collect()
     };
-    for draft in snapshot {
-        if !draft.is_dirty() {
-            discard_draft(&draft.path);
-            continue;
-        }
-        match write_markdown_atomic(&draft.path, &draft.source) {
-            Ok(()) => mark_draft_saved(&draft.path, &draft.source),
-            Err(err) => {
-                log::error!(
-                    "markdown: cannot save draft at quit {}: {err}",
-                    draft.path.display()
-                );
-            }
-        }
+    for path in paths {
+        let _ = save_draft_sync(&path);
     }
 }
 
@@ -556,9 +985,12 @@ pub(crate) struct MarkdownState {
     full_width: Signal<bool>,
     editor_rev: Signal<u64>,
     loading: Signal<bool>,
+    read_only: Signal<bool>,
+    read_only_notice: Signal<Option<String>>,
     exporting: Signal<bool>,
     notice: Signal<Option<String>>,
     load_error: Signal<Option<String>>,
+    disk_version: Stored<Option<DiskVersion>>,
     load_gen: Stored<u64>,
     load_cancel: Stored<Option<Arc<AtomicBool>>>,
     load_task: Stored<Option<Spawned<()>>>,
@@ -592,9 +1024,12 @@ impl MarkdownState {
             full_width: signal(false),
             editor_rev: signal(0),
             loading: signal(false),
+            read_only: signal(false),
+            read_only_notice: signal(None),
             exporting: signal(false),
             notice: signal(None),
             load_error: signal(None),
+            disk_version: stored(None),
             load_gen: stored(0),
             load_cancel: stored(None),
             load_task: stored(None),
@@ -625,11 +1060,20 @@ impl MarkdownState {
         state
     }
 
+    /// Whether interactive edits and in-place saves are locked for the active Markdown buffer.
+    #[must_use]
+    pub(crate) fn is_edit_locked(self) -> bool {
+        self.load_error.with(Option::is_some)
+            || self.loading.get()
+            || self.read_only.get()
+            || self.backing.with(MarkdownBacking::is_disk_backed)
+    }
+
     /// Returns a zero-copy clone of the active Markdown buffer (including unsaved edits), reading
     /// from disk on demand when the document is opened in large-file disk-backed Read mode.
     pub(crate) fn current_source(self) -> SharedString {
         if let Some(disk) = untracked(|| self.backing.with(MarkdownBacking::disk_backing)) {
-            return match fs::read_to_string(&disk.path) {
+            return match read_markdown_text_for_export(&disk.path) {
                 Ok(text) => SharedString::from(text),
                 Err(err) => {
                     log::warn!("markdown: cannot read {}: {err}", disk.path.display());
@@ -641,8 +1085,9 @@ impl MarkdownState {
     }
 
     /// Whether the active Markdown buffer has unsaved edits compared to disk.
+    #[must_use]
     pub(crate) fn is_dirty(self) -> bool {
-        if self.path.with(Option::is_none) || self.backing.with(MarkdownBacking::is_disk_backed) {
+        if self.path.with(Option::is_none) || self.is_edit_locked() {
             return false;
         }
         self.source
@@ -725,7 +1170,9 @@ impl MarkdownState {
             "screenDown" | "autoScrollPause" => {
                 let step = self
                     .v_scroll
-                    .try_with(|m| (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL))
+                    .try_with(|m| {
+                        (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL)
+                    })
                     .unwrap_or(MD_MIN_SCREEN_SCROLL);
                 self.scroll_vertical_by(step);
                 true
@@ -733,7 +1180,9 @@ impl MarkdownState {
             "screenUp" => {
                 let step = self
                     .v_scroll
-                    .try_with(|m| (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL))
+                    .try_with(|m| {
+                        (m.viewport * MD_SCREEN_SCROLL_FRACTION).max(MD_MIN_SCREEN_SCROLL)
+                    })
                     .unwrap_or(MD_MIN_SCREEN_SCROLL);
                 self.scroll_vertical_by(-step);
                 true
@@ -838,9 +1287,11 @@ impl MarkdownState {
         if mode != MarkdownMode::Read
             && let Some(disk) = untracked(|| self.backing.with(MarkdownBacking::disk_backing))
         {
-            if disk.file_len > MAX_IN_MEMORY_EDIT_BYTES {
+            if disk.file_len > MAX_IN_MEMORY_EDIT_BYTES || untracked(|| self.read_only.get()) {
                 self.mode.set(MarkdownMode::Read);
-                self.flash_notice(t!("markdown.status.too_large_to_edit"));
+                let msg = untracked(|| self.read_only_notice.get())
+                    .unwrap_or_else(|| t!("markdown.status.too_large_to_edit"));
+                self.flash_notice(msg);
                 return;
             }
             self.mode.set(mode);
@@ -856,10 +1307,46 @@ impl MarkdownState {
             self.loading.set(true);
             let task = self.owner.run(|| {
                 spawn(async move {
-                    let loaded = blocking(move || -> io::Result<(SharedString, Vec<Range<u64>>)> {
-                        let content = fs::read_to_string(&path_bg)?;
-                        let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
-                        Ok((SharedString::from(content), ranges))
+                    enum EditLoad {
+                        Utf8 {
+                            shared: SharedString,
+                            ranges: Vec<Range<u64>>,
+                            disk_version: DiskVersion,
+                        },
+                        Legacy {
+                            shared: SharedString,
+                            ranges: Vec<Range<u64>>,
+                            encoding: LegacyEncoding,
+                            disk_version: DiskVersion,
+                        },
+                        Binary(BinaryReason),
+                    }
+
+                    let loaded = blocking(move || -> io::Result<EditLoad> {
+                        let raw_bytes = fs::read(&path_bg)?;
+                        let disk_version = DiskVersion::from_bytes(&path_bg, &raw_bytes);
+                        match decode_markdown_bytes(&raw_bytes) {
+                            DecodedMarkdown::Utf8(content) => {
+                                let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
+                                Ok(EditLoad::Utf8 {
+                                    shared: SharedString::from(content),
+                                    ranges,
+                                    disk_version,
+                                })
+                            }
+                            DecodedMarkdown::ReadOnlyLegacy { text, encoding } => {
+                                let ranges = split_markdown_ranges(&text, VIRTUAL_CHUNK_BYTES);
+                                Ok(EditLoad::Legacy {
+                                    shared: SharedString::from(text),
+                                    ranges,
+                                    encoding,
+                                    disk_version,
+                                })
+                            }
+                            DecodedMarkdown::BinaryOrUnreadable(reason) => {
+                                Ok(EditLoad::Binary(reason))
+                            }
+                        }
                     })
                     .await;
                     if self.load_gen.with(|cur| *cur) != load_seq {
@@ -867,9 +1354,18 @@ impl MarkdownState {
                     }
                     self.load_task.replace(None);
                     match loaded {
-                        Ok(Ok((shared, ranges))) => {
+                        Ok(Ok(EditLoad::Utf8 {
+                            shared,
+                            ranges,
+                            disk_version,
+                        })) => {
+                            unlock_path_read_only(&path);
+                            let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
                             batch(|| {
                                 self.loading.set(false);
+                                self.read_only.set(false);
+                                self.read_only_notice.set(None);
+                                self.load_error.set(None);
                                 self.backing.set(MarkdownBacking::InMemory(shared.clone()));
                                 self.source.set(shared.clone());
                                 self.saved_source.set(shared);
@@ -879,15 +1375,72 @@ impl MarkdownState {
                                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
                             });
                         }
+                        Ok(Ok(EditLoad::Legacy {
+                            shared,
+                            ranges,
+                            encoding,
+                            disk_version,
+                        })) => {
+                            lock_path_read_only(&path);
+                            let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
+                            let ro_notice = t!(encoding.notice_key());
+                            batch(|| {
+                                self.loading.set(false);
+                                self.read_only.set(true);
+                                self.read_only_notice.set(Some(ro_notice));
+                                self.load_error.set(None);
+                                self.backing.set(MarkdownBacking::InMemory(shared.clone()));
+                                self.source.set(shared.clone());
+                                self.saved_source.set(shared);
+                                self.chunk_ranges.set(Arc::new(ranges));
+                                self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                                self.chunks_dirty.replace(false);
+                                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                            });
+                            self.tabs.set_dirty_resolved(&path, false);
+                        }
+                        Ok(Ok(EditLoad::Binary(reason))) => {
+                            lock_path_read_only(&path);
+                            let _ = self.disk_version.try_with(|v| *v = None);
+                            let err_msg = t!(reason.error_key());
+                            batch(|| {
+                                self.loading.set(false);
+                                self.read_only.set(true);
+                                self.read_only_notice.set(None);
+                                self.load_error.set(Some(err_msg));
+                                self.mode.set(MarkdownMode::Read);
+                                self.backing.set(MarkdownBacking::Empty);
+                                self.source.set(SharedString::default());
+                                self.saved_source.set(SharedString::default());
+                                self.chunk_ranges.set(Arc::new(Vec::new()));
+                                self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                                self.stats.set((0, 0));
+                                self.chunks_dirty.replace(false);
+                                self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                            });
+                            self.tabs.set_dirty_resolved(&path, false);
+                        }
                         Ok(Err(err)) => {
                             log::warn!("markdown: cannot load {} for edit: {err}", path.display());
-                            self.loading.set(false);
-                            self.mode.set(MarkdownMode::Read);
+                            lock_path_read_only(&path);
+                            let _ = self.disk_version.try_with(|v| *v = None);
+                            batch(|| {
+                                self.loading.set(false);
+                                self.read_only.set(true);
+                                self.load_error.set(Some(err.to_string()));
+                                self.mode.set(MarkdownMode::Read);
+                            });
                         }
                         Err(err) => {
                             log::warn!("markdown: edit load task failed: {err}");
-                            self.loading.set(false);
-                            self.mode.set(MarkdownMode::Read);
+                            lock_path_read_only(&path);
+                            let _ = self.disk_version.try_with(|v| *v = None);
+                            batch(|| {
+                                self.loading.set(false);
+                                self.read_only.set(true);
+                                self.load_error.set(Some(err.to_string()));
+                                self.mode.set(MarkdownMode::Read);
+                            });
                         }
                     }
                 })
@@ -942,13 +1495,20 @@ impl MarkdownState {
             | M::FormatMath
             | M::FormatLink
             | M::FormatTable => {
-                if untracked(|| self.path.with(Option::is_none)) {
+                if untracked(|| self.path.with(Option::is_none))
+                    || untracked(|| self.is_edit_locked())
+                {
+                    if let Some(msg) = untracked(|| self.read_only_notice.get()) {
+                        self.flash_notice(msg);
+                    }
                     return;
                 }
                 if untracked(|| self.mode.get()) == MarkdownMode::Read {
                     self.set_mode(MarkdownMode::Split);
                 }
-                if untracked(|| self.mode.get()) == MarkdownMode::Read {
+                if untracked(|| self.mode.get()) == MarkdownMode::Read
+                    || untracked(|| self.is_edit_locked())
+                {
                     return;
                 }
                 self.apply_markdown_format(cmd);
@@ -959,6 +1519,9 @@ impl MarkdownState {
     /// Attempts to apply `cmd` directly through the mounted NSH `EditorApi`, returning `false`
     /// when the editor component has not finished mounting yet.
     fn try_apply_editor_format(self, cmd: MarkdownCommand) -> bool {
+        if untracked(|| self.is_edit_locked()) {
+            return true;
+        }
         let Some(api) = untracked(|| self.editor_ref.api::<EditorApi>()) else {
             return false;
         };
@@ -974,20 +1537,24 @@ impl MarkdownState {
     /// Inserts or wraps Markdown formatting at the editor selection, retrying across frames if
     /// the editor was just mounted from `Read -> Split`.
     fn apply_markdown_format(self, cmd: MarkdownCommand) {
-        if self.try_apply_editor_format(cmd) {
+        if untracked(|| self.is_edit_locked()) || self.try_apply_editor_format(cmd) {
             return;
         }
         self.owner.run(|| {
             spawn(async move {
                 next_frame().await;
-                if untracked(|| self.path.with(Option::is_none)) {
+                if untracked(|| self.path.with(Option::is_none))
+                    || untracked(|| self.is_edit_locked())
+                {
                     return;
                 }
                 if self.try_apply_editor_format(cmd) {
                     return;
                 }
                 next_frame().await;
-                if untracked(|| self.path.with(Option::is_none)) {
+                if untracked(|| self.path.with(Option::is_none))
+                    || untracked(|| self.is_edit_locked())
+                {
                     return;
                 }
                 if self.try_apply_editor_format(cmd) {
@@ -1009,8 +1576,9 @@ impl MarkdownState {
     /// Loads `path` (or clears state when `None`).
     ///
     /// When `ignore_draft` is `false`, any unsaved in-memory draft for `path` is restored
-    /// immediately without touching disk. Otherwise, disk reading and chunking run on a background
-    /// thread guarded by a monotonic generation counter so rapid tab switches drop stale results.
+    /// immediately without touching disk. Otherwise, disk reading, encoding verification, and
+    /// chunking run on a background thread guarded by a monotonic generation counter so rapid tab
+    /// switches drop stale results.
     fn load_path(self, path: Option<PathBuf>, ignore_draft: bool, flash_reloaded: bool) {
         let load_seq = self.load_gen.with(|g| {
             *g = g.wrapping_add(1);
@@ -1025,8 +1593,11 @@ impl MarkdownState {
         self.cancel_debounce_timer();
         self.notice.set(None);
         self.load_error.set(None);
+        self.read_only.set(false);
+        self.read_only_notice.set(None);
 
         let Some(path) = path else {
+            let _ = self.disk_version.try_with(|v| *v = None);
             batch(|| {
                 self.loading.set(false);
                 self.path.set(None);
@@ -1036,16 +1607,22 @@ impl MarkdownState {
                 self.chunk_ranges.set(Arc::new(Vec::new()));
                 self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set((0, 0));
+                self.read_only.set(false);
+                self.read_only_notice.set(None);
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
             });
             return;
         };
 
-        if !ignore_draft && let Some(draft) = get_draft(&path) {
+        if !ignore_draft
+            && !is_path_locked_read_only(&path)
+            && let Some(draft) = get_draft(&path)
+        {
             let ranges = Arc::new(split_markdown_ranges(&draft.source, VIRTUAL_CHUNK_BYTES));
             let stats = compute_stats(&draft.source);
             let dirty = draft.is_dirty();
+            let _ = self.disk_version.try_with(|v| *v = draft.disk_version);
             batch(|| {
                 self.loading.set(false);
                 self.path.set(Some(path.clone()));
@@ -1056,6 +1633,8 @@ impl MarkdownState {
                 self.chunk_ranges.set(ranges);
                 self.doc_gen.update(|g| *g = g.wrapping_add(1));
                 self.stats.set(stats);
+                self.read_only.set(false);
+                self.read_only_notice.set(None);
                 self.chunks_dirty.replace(false);
                 self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
             });
@@ -1067,6 +1646,7 @@ impl MarkdownState {
         let switching_file = untracked(|| self.path.get())
             .as_deref()
             .is_none_or(|prev| !same_draft_path(prev, &path));
+        let _ = self.disk_version.try_with(|v| *v = None);
         batch(|| {
             self.loading.set(true);
             self.path.set(Some(path.clone()));
@@ -1091,22 +1671,35 @@ impl MarkdownState {
         let task = self.owner.run(|| {
             spawn(async move {
                 enum StageOneDoc {
-                    InMemory {
+                    InMemoryUtf8 {
                         shared: SharedString,
                         ranges: Vec<Range<u64>>,
                         stats: (usize, usize),
+                        disk_version: DiskVersion,
+                    },
+                    InMemoryLegacy {
+                        shared: SharedString,
+                        ranges: Vec<Range<u64>>,
+                        stats: (usize, usize),
+                        encoding: LegacyEncoding,
+                        disk_version: DiskVersion,
+                    },
+                    BinaryOrUnreadable {
+                        reason: BinaryReason,
                     },
                     DiskComplete {
                         disk: Arc<DiskBackedMarkdown>,
                         ranges: Vec<Range<u64>>,
                         stats: (usize, usize),
                         force_read_only: bool,
+                        legacy: Option<LegacyEncoding>,
                     },
                     DiskPrefix {
                         disk: Arc<DiskBackedMarkdown>,
                         prefix_ranges: Vec<Range<u64>>,
                         prefix_stats: (usize, usize),
                         force_read_only: bool,
+                        legacy: Option<LegacyEncoding>,
                     },
                 }
 
@@ -1114,63 +1707,126 @@ impl MarkdownState {
                 let cancel_stage1 = Arc::clone(&cancel_flag);
                 let loaded = blocking(move || -> io::Result<StageOneDoc> {
                     let file_len = fs::metadata(&path_stage1)?.len();
-                    let use_disk = file_len > MAX_IN_MEMORY_EDIT_BYTES
+                    let consider_disk = file_len > MAX_IN_MEMORY_EDIT_BYTES
                         || (file_len > DISK_BACKED_THRESHOLD_BYTES
                             && cur_mode == MarkdownMode::Read);
-                    if use_disk {
-                        if file_len > STREAMING_PREFIX_BYTES * 2 {
-                            // Stage 1: scan only the leading 256 KB (< 5 ms even on a 1 GB file)
-                            // so Page 1 mounts immediately while Stage 2 indexes the full file.
-                            let prefix = scan_markdown_file_streaming_bounded(
+                    if consider_disk {
+                        let disk_mode = match probe_markdown_file(&path_stage1, file_len)? {
+                            ProbeEncoding::Binary(reason) => {
+                                return Ok(StageOneDoc::BinaryOrUnreadable { reason });
+                            }
+                            ProbeEncoding::Legacy(_) if file_len <= MAX_IN_MEMORY_EDIT_BYTES => {
+                                // Decode 2..16 MB legacy-encoded files in memory strictly read-only.
+                                None
+                            }
+                            ProbeEncoding::Legacy(
+                                LegacyEncoding::Utf16Le | LegacyEncoding::Utf16Be,
+                            ) => {
+                                return Ok(StageOneDoc::BinaryOrUnreadable {
+                                    reason: BinaryReason::Utf16TooLarge,
+                                });
+                            }
+                            ProbeEncoding::Legacy(LegacyEncoding::Windows1252) => Some((
+                                DiskEncoding::Windows1252,
+                                Some(LegacyEncoding::Windows1252),
+                                true,
+                            )),
+                            ProbeEncoding::Utf8 => Some((
+                                DiskEncoding::Utf8,
+                                None,
+                                file_len > MAX_IN_MEMORY_EDIT_BYTES,
+                            )),
+                        };
+                        if let Some((disk_enc, legacy, force_read_only)) = disk_mode {
+                            if file_len > STREAMING_PREFIX_BYTES * 2 {
+                                // Stage 1: scan only the leading 256 KB (< 5 ms even on a 1 GB file)
+                                // so Page 1 mounts immediately while Stage 2 indexes the full file.
+                                let prefix = scan_markdown_file_streaming_bounded(
+                                    &path_stage1,
+                                    VIRTUAL_CHUNK_BYTES,
+                                    Some(STREAMING_PREFIX_BYTES),
+                                    Some(&cancel_stage1),
+                                )?;
+                                let disk = Arc::new(DiskBackedMarkdown::with_encoding(
+                                    path_stage1,
+                                    file_len,
+                                    disk_enc,
+                                ));
+                                return Ok(StageOneDoc::DiskPrefix {
+                                    disk,
+                                    prefix_ranges: prefix.ranges,
+                                    prefix_stats: prefix.stats,
+                                    force_read_only,
+                                    legacy,
+                                });
+                            }
+                            let scanned = scan_markdown_file_streaming_bounded(
                                 &path_stage1,
                                 VIRTUAL_CHUNK_BYTES,
-                                Some(STREAMING_PREFIX_BYTES),
+                                None,
                                 Some(&cancel_stage1),
                             )?;
-                            let disk = Arc::new(DiskBackedMarkdown::new(path_stage1, file_len));
-                            return Ok(StageOneDoc::DiskPrefix {
+                            let disk = Arc::new(DiskBackedMarkdown::with_encoding(
+                                path_stage1,
+                                scanned.file_len,
+                                disk_enc,
+                            ));
+                            return Ok(StageOneDoc::DiskComplete {
                                 disk,
-                                prefix_ranges: prefix.ranges,
-                                prefix_stats: prefix.stats,
-                                force_read_only: file_len > MAX_IN_MEMORY_EDIT_BYTES,
+                                ranges: scanned.ranges,
+                                stats: scanned.stats,
+                                force_read_only,
+                                legacy,
                             });
                         }
-                        let scanned = scan_markdown_file_streaming_bounded(
-                            &path_stage1,
-                            VIRTUAL_CHUNK_BYTES,
-                            None,
-                            Some(&cancel_stage1),
-                        )?;
-                        let disk = Arc::new(DiskBackedMarkdown::new(path_stage1, scanned.file_len));
-                        return Ok(StageOneDoc::DiskComplete {
-                            disk,
-                            ranges: scanned.ranges,
-                            stats: scanned.stats,
-                            force_read_only: scanned.file_len > MAX_IN_MEMORY_EDIT_BYTES,
-                        });
                     }
-                    let content = fs::read_to_string(&path_stage1)?;
-                    let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
-                    let stats = compute_stats(&content);
-                    Ok(StageOneDoc::InMemory {
-                        shared: SharedString::from(content),
-                        ranges,
-                        stats,
-                    })
+                    let raw_bytes = fs::read(&path_stage1)?;
+                    let disk_version = DiskVersion::from_bytes(&path_stage1, &raw_bytes);
+                    match decode_markdown_bytes(&raw_bytes) {
+                        DecodedMarkdown::Utf8(content) => {
+                            let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
+                            let stats = compute_stats(&content);
+                            Ok(StageOneDoc::InMemoryUtf8 {
+                                shared: SharedString::from(content),
+                                ranges,
+                                stats,
+                                disk_version,
+                            })
+                        }
+                        DecodedMarkdown::ReadOnlyLegacy { text, encoding } => {
+                            let ranges = split_markdown_ranges(&text, VIRTUAL_CHUNK_BYTES);
+                            let stats = compute_stats(&text);
+                            Ok(StageOneDoc::InMemoryLegacy {
+                                shared: SharedString::from(text),
+                                ranges,
+                                stats,
+                                encoding,
+                                disk_version,
+                            })
+                        }
+                        DecodedMarkdown::BinaryOrUnreadable(reason) => {
+                            Ok(StageOneDoc::BinaryOrUnreadable { reason })
+                        }
+                    }
                 })
                 .await;
                 if self.load_gen.with(|cur| *cur) != load_seq {
                     return;
                 }
                 match loaded {
-                    Ok(Ok(StageOneDoc::InMemory {
+                    Ok(Ok(StageOneDoc::InMemoryUtf8 {
                         shared,
                         ranges,
                         stats,
+                        disk_version,
                     })) => {
                         self.load_task.replace(None);
+                        unlock_path_read_only(&path);
+                        let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
                         batch(|| {
                             self.loading.set(false);
+                            self.read_only.set(false);
+                            self.read_only_notice.set(None);
                             self.backing.set(MarkdownBacking::InMemory(shared.clone()));
                             self.source.set(shared.clone());
                             self.saved_source.set(shared);
@@ -1186,18 +1842,82 @@ impl MarkdownState {
                             self.flash_notice(t!("markdown.status.reloaded"));
                         }
                     }
+                    Ok(Ok(StageOneDoc::InMemoryLegacy {
+                        shared,
+                        ranges,
+                        stats,
+                        encoding,
+                        disk_version,
+                    })) => {
+                        self.load_task.replace(None);
+                        lock_path_read_only(&path);
+                        let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
+                        let ro_notice = t!(encoding.notice_key());
+                        batch(|| {
+                            self.loading.set(false);
+                            self.read_only.set(true);
+                            self.read_only_notice.set(Some(ro_notice));
+                            self.backing.set(MarkdownBacking::InMemory(shared.clone()));
+                            self.source.set(shared.clone());
+                            self.saved_source.set(shared);
+                            self.chunk_ranges.set(Arc::new(ranges));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                            self.stats.set(stats);
+                            self.load_error.set(None);
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                        self.tabs.set_dirty_resolved(&path, false);
+                        if flash_reloaded {
+                            self.flash_notice(t!("markdown.status.reloaded"));
+                        }
+                    }
+                    Ok(Ok(StageOneDoc::BinaryOrUnreadable { reason })) => {
+                        self.load_task.replace(None);
+                        lock_path_read_only(&path);
+                        let _ = self.disk_version.try_with(|v| *v = None);
+                        let err_msg = t!(reason.error_key());
+                        batch(|| {
+                            self.loading.set(false);
+                            self.read_only.set(true);
+                            self.read_only_notice.set(None);
+                            self.backing.set(MarkdownBacking::Empty);
+                            self.source.set(SharedString::default());
+                            self.saved_source.set(SharedString::default());
+                            self.chunk_ranges.set(Arc::new(Vec::new()));
+                            self.doc_gen.update(|g| *g = g.wrapping_add(1));
+                            self.stats.set((0, 0));
+                            self.load_error.set(Some(err_msg));
+                            self.chunks_dirty.replace(false);
+                            self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
+                        });
+                        self.tabs.set_dirty_resolved(&path, false);
+                    }
                     Ok(Ok(StageOneDoc::DiskComplete {
                         disk,
                         ranges,
                         stats,
                         force_read_only,
+                        legacy,
                     })) => {
                         self.load_task.replace(None);
+                        let _ = self.disk_version.try_with(|v| *v = None);
+                        let locked = force_read_only || legacy.is_some();
+                        if locked {
+                            lock_path_read_only(&path);
+                        } else {
+                            unlock_path_read_only(&path);
+                        }
+                        let ro_notice = legacy.map(|enc| t!(enc.notice_key())).or_else(|| {
+                            force_read_only.then(|| t!("markdown.status.too_large_to_edit"))
+                        });
                         batch(|| {
                             self.loading.set(false);
-                            if force_read_only {
+                            if locked {
                                 self.mode.set(MarkdownMode::Read);
                             }
+                            self.read_only.set(locked);
+                            self.read_only_notice.set(ro_notice);
                             self.backing.set(MarkdownBacking::DiskBacked(disk));
                             self.source.set(SharedString::default());
                             self.saved_source.set(SharedString::default());
@@ -1218,12 +1938,25 @@ impl MarkdownState {
                         prefix_ranges,
                         prefix_stats,
                         force_read_only,
+                        legacy,
                     })) => {
+                        let _ = self.disk_version.try_with(|v| *v = None);
+                        let locked = force_read_only || legacy.is_some();
+                        if locked {
+                            lock_path_read_only(&path);
+                        } else {
+                            unlock_path_read_only(&path);
+                        }
+                        let ro_notice = legacy.map(|enc| t!(enc.notice_key())).or_else(|| {
+                            force_read_only.then(|| t!("markdown.status.too_large_to_edit"))
+                        });
                         batch(|| {
                             self.loading.set(false);
-                            if force_read_only {
+                            if locked {
                                 self.mode.set(MarkdownMode::Read);
                             }
+                            self.read_only.set(locked);
+                            self.read_only_notice.set(ro_notice);
                             self.backing.set(MarkdownBacking::DiskBacked(disk));
                             self.source.set(SharedString::default());
                             self.saved_source.set(SharedString::default());
@@ -1266,9 +1999,13 @@ impl MarkdownState {
                     }
                     Ok(Err(err)) => {
                         self.load_task.replace(None);
+                        lock_path_read_only(&path);
+                        let _ = self.disk_version.try_with(|v| *v = None);
                         log::warn!("markdown: cannot read {}: {err}", path.display());
                         batch(|| {
                             self.loading.set(false);
+                            self.read_only.set(true);
+                            self.read_only_notice.set(None);
                             self.backing.set(MarkdownBacking::Empty);
                             self.source.set(SharedString::default());
                             self.saved_source.set(SharedString::default());
@@ -1279,14 +2016,20 @@ impl MarkdownState {
                             self.chunks_dirty.replace(false);
                             self.editor_rev.update(|rev| *rev = rev.wrapping_add(1));
                         });
+                        self.tabs.set_dirty_resolved(&path, false);
                     }
                     Err(err) => {
                         self.load_task.replace(None);
+                        lock_path_read_only(&path);
+                        let _ = self.disk_version.try_with(|v| *v = None);
                         log::warn!("markdown: load task failed for {}: {err}", path.display());
                         batch(|| {
                             self.loading.set(false);
+                            self.read_only.set(true);
+                            self.read_only_notice.set(None);
                             self.load_error.set(Some(err.to_string()));
                         });
+                        self.tabs.set_dirty_resolved(&path, false);
                     }
                 }
             })
@@ -1298,12 +2041,20 @@ impl MarkdownState {
     /// in both reactive state and the shared draft map, and updating chunks/stats (debounced on
     /// large files with prior timer cancellation).
     fn apply_edit(self, next: SharedString) {
+        if untracked(|| self.is_edit_locked()) {
+            return;
+        }
+        let active_path = untracked(|| self.path.get());
+        if active_path.as_deref().is_some_and(is_path_locked_read_only) {
+            return;
+        }
         let len = next.len();
         self.backing.set(MarkdownBacking::InMemory(next.clone()));
         self.source.set(next.clone());
-        if let Some(path) = untracked(|| self.path.get()) {
+        if let Some(path) = active_path {
             let saved = untracked(|| self.saved_source.get());
-            upsert_draft(&path, &next, &saved);
+            let version = self.disk_version.try_with(|v| v.clone()).flatten();
+            upsert_draft(&path, &next, &saved, version);
         }
         let mode = untracked(|| self.mode.get());
         if len <= LIVE_PREVIEW_DEBOUNCE_THRESHOLD {
@@ -1332,8 +2083,10 @@ impl MarkdownState {
                 self.stats.set(compute_stats(&latest));
                 if untracked(|| self.mode.get()) != MarkdownMode::Edit {
                     batch(|| {
-                        self.chunk_ranges
-                            .set(Arc::new(split_markdown_ranges(&latest, VIRTUAL_CHUNK_BYTES)));
+                        self.chunk_ranges.set(Arc::new(split_markdown_ranges(
+                            &latest,
+                            VIRTUAL_CHUNK_BYTES,
+                        )));
                         self.doc_gen.update(|g| *g = g.wrapping_add(1));
                     });
                     self.chunks_dirty.replace(false);
@@ -1356,15 +2109,27 @@ impl MarkdownState {
         true
     }
 
-    /// Saves the Markdown buffer for `path` (active or stored draft) asynchronously via atomic write.
+    /// Saves the Markdown buffer for `path` (active or stored draft) asynchronously via atomic
+    /// write after verifying the file was not externally modified on disk.
     pub(crate) fn save_path(self, path: PathBuf) {
         let is_active = untracked(|| self.path.get())
             .as_deref()
             .is_some_and(|cur| same_draft_path(cur, &path));
-        let (content, saved) = if is_active {
-            untracked(|| (self.source.get(), self.saved_source.get()))
+        if is_path_locked_read_only(&path) || (is_active && untracked(|| self.is_edit_locked())) {
+            if is_path_locked_read_only(&path) {
+                discard_draft(&path);
+                self.tabs.set_dirty_resolved(&path, false);
+            }
+            if is_active && let Some(msg) = untracked(|| self.read_only_notice.get()) {
+                self.flash_notice(msg);
+            }
+            return;
+        }
+        let (content, saved, expected_version) = if is_active {
+            let version = self.disk_version.try_with(|v| v.clone()).flatten();
+            untracked(|| (self.source.get(), self.saved_source.get(), version))
         } else if let Some(draft) = get_draft(&path) {
-            (draft.source, draft.saved_source)
+            (draft.source, draft.saved_source, draft.disk_version)
         } else {
             self.tabs.set_dirty_resolved(&path, false);
             return;
@@ -1376,18 +2141,34 @@ impl MarkdownState {
             }
             return;
         }
+        self.run_save(path, content, expected_version, SaveMode::Checked);
+    }
+
+    /// Executes an asynchronous atomic write of `content` to `path` under `mode`, refreshing
+    /// [`DiskVersion`] on success or presenting a conflict resolution dialog when externally modified.
+    fn run_save(
+        self,
+        path: PathBuf,
+        content: SharedString,
+        expected_version: Option<DiskVersion>,
+        mode: SaveMode,
+    ) {
         let path_bg = path.clone();
         let content_bg = content.clone();
         self.owner.run(|| {
             spawn(async move {
-                let written = blocking(move || write_markdown_atomic(&path_bg, &content_bg)).await;
-                match flatten_task_result(written) {
-                    Ok(()) => {
-                        mark_draft_saved(&path, &content);
+                let outcome = blocking(move || {
+                    write_markdown_checked(&path_bg, &content_bg, expected_version.as_ref(), mode)
+                })
+                .await;
+                match outcome {
+                    Ok(MarkdownSaveOutcome::Saved(fresh_version)) => {
+                        mark_draft_saved(&path, &content, fresh_version.clone());
                         let still_active = untracked(|| self.path.get())
                             .as_deref()
                             .is_some_and(|cur| same_draft_path(cur, &path));
                         if still_active {
+                            let _ = self.disk_version.try_with(|v| *v = Some(fresh_version));
                             self.saved_source.set(content.clone());
                             let still_dirty =
                                 untracked(|| !shared_str_eq(&self.source.get(), &content));
@@ -1398,10 +2179,74 @@ impl MarkdownState {
                                 .set_dirty_resolved(&path, has_unsaved_draft(&path));
                         }
                     }
-                    Err(err) => {
+                    Ok(MarkdownSaveOutcome::Conflict) => {
+                        self.prompt_save_conflict(path, content);
+                    }
+                    Ok(MarkdownSaveOutcome::Io(err)) => {
                         log::warn!("markdown: cannot save {}: {err}", path.display());
                         self.flash_notice(t!("markdown.status.save_failed", error = err));
                     }
+                    Err(err) => {
+                        log::warn!("markdown: save task failed for {}: {err}", path.display());
+                        self.flash_notice(t!("markdown.status.save_failed", error = err));
+                    }
+                }
+            });
+        });
+    }
+
+    /// Shows a native alert dialog when `path` was modified externally on disk, offering
+    /// Keep mine, Keep theirs, and Save as copy without silently overwriting external changes.
+    fn prompt_save_conflict(self, path: PathBuf, fallback_content: SharedString) {
+        let name = file_name_or_empty(&path);
+        let answer = alert_dialog()
+            .title(t!("markdown.conflict.title", name = name))
+            .description(t!("markdown.conflict.description"))
+            .action("keep_theirs", t!("markdown.conflict.keep_theirs"))
+            .destructive("keep_mine", t!("markdown.conflict.keep_mine"))
+            .action("save_as_copy", t!("markdown.conflict.save_as_copy"))
+            .close_on_backdrop_press(true)
+            .close_on_escape(true)
+            .show();
+        self.owner.run(|| {
+            spawn(async move {
+                let Ok(reply) = answer.await else {
+                    return;
+                };
+                match reply.action.as_deref() {
+                    Some("keep_mine") => {
+                        if is_path_locked_read_only(&path) {
+                            return;
+                        }
+                        let still_active = untracked(|| self.path.get())
+                            .as_deref()
+                            .is_some_and(|cur| same_draft_path(cur, &path));
+                        if still_active && untracked(|| self.is_edit_locked()) {
+                            return;
+                        }
+                        let latest = if still_active {
+                            untracked(|| self.source.get())
+                        } else {
+                            get_draft(&path)
+                                .map(|draft| draft.source)
+                                .unwrap_or(fallback_content)
+                        };
+                        self.run_save(path, latest, None, SaveMode::ForceOverwrite);
+                    }
+                    Some("keep_theirs") => {
+                        discard_draft(&path);
+                        self.tabs.set_dirty_resolved(&path, false);
+                        let still_active = untracked(|| self.path.get())
+                            .as_deref()
+                            .is_some_and(|cur| same_draft_path(cur, &path));
+                        if still_active {
+                            self.load_path(Some(path), true, true);
+                        }
+                    }
+                    Some("save_as_copy") => {
+                        self.save_as_copy_path(path);
+                    }
+                    _ => {}
                 }
             });
         });
@@ -1416,22 +2261,29 @@ impl MarkdownState {
         true
     }
 
-    /// Saves a copy of `original` (using live unsaved edits if any) to a user-chosen `.md` path.
+    /// Saves a copy of `original` (using live unsaved edits or decoded read-only text) to a
+    /// user-chosen `.md` path as UTF-8.
     pub(crate) fn save_as_copy_path(self, original: PathBuf) {
+        let is_active = untracked(|| self.path.get())
+            .as_deref()
+            .is_some_and(|cur| same_draft_path(cur, &original));
+        if is_active && untracked(|| self.load_error.with(Option::is_some)) {
+            if let Some(err) = untracked(|| self.load_error.get()) {
+                self.flash_notice(err);
+            }
+            return;
+        }
         let stem = file_stem_or_default(&original);
         let dialog = SaveDialog::new()
             .title(t!("markdown.save_as.title"))
             .file_name(format!("{stem}.md"))
             .filter(FileFilter::new("Markdown", ["md", "markdown"]));
-        let in_memory = if untracked(|| self.path.get())
-            .as_deref()
-            .is_some_and(|cur| same_draft_path(cur, &original))
-            && !untracked(|| self.backing.with(MarkdownBacking::is_disk_backed))
-        {
-            Some(untracked(|| self.source.get()))
-        } else {
-            get_draft(&original).map(|draft| draft.source)
-        };
+        let in_memory =
+            if is_active && !untracked(|| self.backing.with(MarkdownBacking::is_disk_backed)) {
+                Some(untracked(|| self.source.get()))
+            } else {
+                get_draft(&original).map(|draft| draft.source)
+            };
         let answer = pick_save_path(dialog);
         self.owner.run(|| {
             spawn(async move {
@@ -1443,7 +2295,7 @@ impl MarkdownState {
                     match in_memory {
                         Some(content) => write_markdown_atomic(&target_bg, &content),
                         None => {
-                            let content = fs::read_to_string(&original)?;
+                            let content = read_markdown_text_for_export(&original)?;
                             write_markdown_atomic(&target_bg, &content)
                         }
                     }
@@ -1499,7 +2351,8 @@ impl MarkdownState {
     /// Exports the current Markdown buffer (including any unsaved edits) to a paginated ISO A4
     /// PDF using `ecclesia_core::markdown_pdf` on a background thread.
     pub(crate) fn export_to_pdf(self, reading: Reading) {
-        if untracked(|| self.exporting.get()) {
+        if untracked(|| self.exporting.get()) || untracked(|| self.load_error.with(Option::is_some))
+        {
             return;
         }
         let Some(original) = untracked(|| self.path.get()) else {
@@ -1527,7 +2380,8 @@ impl MarkdownState {
                     let content = match in_memory_content {
                         Some(shared) => shared,
                         None => SharedString::from(
-                            fs::read_to_string(&original).map_err(|err| err.to_string())?,
+                            read_markdown_text_for_export(&original)
+                                .map_err(|err| err.to_string())?,
                         ),
                     };
                     let pdf = render_markdown_to_a4_pdf_with_style(&content, font_size, &style)
@@ -1822,7 +2676,11 @@ pub(crate) fn markdown_table_grid_tracks(chunk: &str) -> Option<String> {
     }
     let mut col_max_chars = vec![6usize; col_count];
     let mut measure_row = |line: &str| {
-        for (i, cell) in split_table_row_cells(line.trim()).into_iter().take(col_count).enumerate() {
+        for (i, cell) in split_table_row_cells(line.trim())
+            .into_iter()
+            .take(col_count)
+            .enumerate()
+        {
             let len = cell.chars().count();
             if len > col_max_chars[i] {
                 col_max_chars[i] = len;
@@ -1843,7 +2701,11 @@ pub(crate) fn markdown_table_grid_tracks(chunk: &str) -> Option<String> {
         .iter()
         .map(|&n| (n.clamp(6, 120) as f32).sqrt())
         .collect();
-    let min_w = weights.iter().copied().fold(f32::INFINITY, f32::min).max(1.0);
+    let min_w = weights
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min)
+        .max(1.0);
     let min_track = if col_count <= 6 { "0px" } else { "96px" };
     let tracks = weights
         .into_iter()
@@ -2586,6 +3448,25 @@ pub(crate) fn markdown_panel(state: MarkdownState, reading: Reading) -> impl Int
                 )
             },
         ))
+        .child(when(
+            move || {
+                state.load_error.with(Option::is_none)
+                    && state.read_only_notice.with(Option::is_some)
+            },
+            move || {
+                view()
+                    .px_4()
+                    .py_2()
+                    .bg(move || theme().accent)
+                    .border_b_1()
+                    .border_b_color(move || theme().border)
+                    .child(
+                        text(move || state.read_only_notice.get().unwrap_or_default())
+                            .text_size(px(12.5))
+                            .text_color(move || theme().accent_foreground),
+                    )
+            },
+        ))
         .child(
             view()
                 .flex_1()
@@ -2739,13 +3620,22 @@ fn parse_css_color(raw: &str) -> Option<[u8; 3]> {
 
 fn parse_css_length_px(raw: &str, base_px: f32) -> Option<f32> {
     let val = raw.trim().trim_end_matches("!important").trim();
-    if let Some(v) = val.strip_suffix("rem").and_then(|n| n.trim().parse::<f32>().ok()) {
+    if let Some(v) = val
+        .strip_suffix("rem")
+        .and_then(|n| n.trim().parse::<f32>().ok())
+    {
         return (v.is_finite() && v > 0.0).then_some(v * base_px);
     }
-    if let Some(v) = val.strip_suffix("em").and_then(|n| n.trim().parse::<f32>().ok()) {
+    if let Some(v) = val
+        .strip_suffix("em")
+        .and_then(|n| n.trim().parse::<f32>().ok())
+    {
         return (v.is_finite() && v > 0.0).then_some(v * base_px);
     }
-    if let Some(v) = val.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+    if let Some(v) = val
+        .strip_suffix('%')
+        .and_then(|n| n.trim().parse::<f32>().ok())
+    {
         return (v.is_finite() && v > 0.0).then_some(base_px * (v / 100.0));
     }
     ecclesia_core::formats::parse_length_to_points(val, ecclesia_core::formats::LengthUnit::Px)
@@ -2874,7 +3764,9 @@ pub(crate) fn parse_markdown_user_css(css: &str) -> MarkdownUserCss {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let is_page = selectors.iter().any(|s| s == "@page" || s.starts_with("@page "));
+        let is_page = selectors
+            .iter()
+            .any(|s| s == "@page" || s.starts_with("@page "));
         let is_body = selectors
             .iter()
             .any(|s| matches!(s.as_str(), "body" | "html" | "*" | ":root"));
@@ -3209,7 +4101,10 @@ fn hyphenate_inline_markdown_line(line: &str, out: &mut String) {
             || rest.starts_with("ftp://")
         {
             let mut j = i;
-            while j < len && !bytes[j].is_ascii_whitespace() && !matches!(bytes[j], b')' | b']' | b'>') {
+            while j < len
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b')' | b']' | b'>')
+            {
                 j += 1;
             }
             out.push_str(&line[i..j]);
@@ -3253,8 +4148,7 @@ fn apply_text_align(s: StyleRefinement, align: Option<CssTextAlign>) -> StyleRef
 }
 
 fn chunk_table_column_count(chunk: &str) -> usize {
-    markdown_table_grid_tracks(chunk)
-        .map_or(0, |tracks| tracks.matches("minmax(").count())
+    markdown_table_grid_tracks(chunk).map_or(0, |tracks| tracks.matches("minmax(").count())
 }
 
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
@@ -3368,13 +4262,12 @@ impl MarkdownSurfacePalette {
             [0x09, 0x69, 0xda]
         });
         let link = crate::theme::readable(raw_link, &[paper, surface_muted], ink);
-        let on_link = if wcag_contrast(link, [0xff, 0xff, 0xff])
-            >= wcag_contrast(link, [0x11, 0x11, 0x11])
-        {
-            [0xff, 0xff, 0xff]
-        } else {
-            [0x11, 0x11, 0x11]
-        };
+        let on_link =
+            if wcag_contrast(link, [0xff, 0xff, 0xff]) >= wcag_contrast(link, [0x11, 0x11, 0x11]) {
+                [0xff, 0xff, 0xff]
+            } else {
+                [0x11, 0x11, 0x11]
+            };
 
         let heading_ink =
             heading_override.map_or(ink, |c| crate::theme::readable(c, &[paper], ink));
@@ -3786,9 +4679,7 @@ pub(crate) fn tokenize_code_for_highlight(
                 out.push((start..i, CodeTokenKind::Keyword));
             } else if i < len && bytes[i] == b'(' {
                 out.push((start..i, CodeTokenKind::Function));
-            } else if b.is_ascii_uppercase()
-                && word.bytes().any(|c| c.is_ascii_lowercase())
-            {
+            } else if b.is_ascii_uppercase() && word.bytes().any(|c| c.is_ascii_lowercase()) {
                 out.push((start..i, CodeTokenKind::TypeName));
             }
             continue;
@@ -3864,9 +4755,8 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
     let strong_border_col = move || surface_palette.get().strong_border_color();
     let highlight_bg = move || surface_palette.get().highlight_bg_color();
     let cross_polarity_code = computed(move || {
-        let app_scheme_is_dark = rgb_is_dark(crate::theme::rgb(AdaptiveColor::rgb(
-            0xffffff, 0x000000,
-        )));
+        let app_scheme_is_dark =
+            rgb_is_dark(crate::theme::rgb(AdaptiveColor::rgb(0xffffff, 0x000000)));
         let paper_is_dark = surface_palette.with(|p| p.is_dark);
         paper_is_dark != app_scheme_is_dark
     });
@@ -3899,9 +4789,8 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
     let h1_font_size = move || px((body_font_px() * 1.80).max(14.0));
     let h2_font_size = move || px((body_font_px() * 1.33).max(12.0));
     let h3_font_size = move || px((body_font_px() * 1.13).max(11.0));
-    let body_line_height = move || {
-        LineHeight::Multiple(user_css.with(|c| c.line_height_multiple).unwrap_or(1.65))
-    };
+    let body_line_height =
+        move || LineHeight::Multiple(user_css.with(|c| c.line_height_multiple).unwrap_or(1.65));
     let body_font_family = move || {
         if let Some(fam) = user_css.with(|c| c.body_font.clone()) {
             return Some(fam);
@@ -3974,13 +4863,9 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
             apply_text_align(s, align)
         })
         .part(TextViewPart::ListMarker, move |s| s.text_color(muted_fg))
-        .part(TextViewPart::TaskMarker, move |s| {
-            s.border_color(muted_fg)
-        })
+        .part(TextViewPart::TaskMarker, move |s| s.border_color(muted_fg))
         .part(TextViewPart::TaskMarkerChecked, move |s| {
-            s.bg(link_fg)
-                .border_color(link_fg)
-                .text_color(on_link_fg)
+            s.bg(link_fg).border_color(link_fg).text_color(on_link_fg)
         })
         .part(TextViewPart::Blockquote, move |s| {
             let (justify_doc, justify_para, _, _, _) = typography_flags.get();
@@ -4146,9 +5031,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                 .font_family(mono_font_for_parts)
         })
         .part(TextViewPart::Summary, move |s| s.text_color(ink_fg))
-        .part(TextViewPart::SummaryMarker, move |s| {
-            s.text_color(muted_fg)
-        })
+        .part(TextViewPart::SummaryMarker, move |s| s.text_color(muted_fg))
         .part(TextViewPart::MathBlock, move |s| s.text_color(ink_fg))
         .part(TextViewPart::Footnotes, move |s| {
             s.text_color(muted_fg)
@@ -4160,9 +5043,8 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
     let effective_margins_px = computed(move || {
         let m = md_margins.get();
         let css_m = user_css.with(|c| c.page_margins_pt);
-        let to_px = |opt: Option<f32>, fallback_px: f32| {
-            opt.map_or(fallback_px, |pt| pt * (96.0 / 72.0))
-        };
+        let to_px =
+            |opt: Option<f32>, fallback_px: f32| opt.map_or(fallback_px, |pt| pt * (96.0 / 72.0));
         let top_opt = m.top_pt.or(css_m.top_pt);
         let right_opt = m.right_pt.or(css_m.right_pt);
         let bottom_opt = m.bottom_pt.or(css_m.bottom_pt);
@@ -4260,9 +5142,8 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
             if cross_polarity {
                 provide_context(cross_polarity_code_highlighter(surface_palette));
             }
-            let is_framed_sheet = move || {
-                state.layout.get() != MarkdownLayout::Single || !state.continuous.get()
-            };
+            let is_framed_sheet =
+                move || state.layout.get() != MarkdownLayout::Single || !state.continuous.get();
             let list_ref = state.list_ref;
             let hscroll_ref = state.hscroll_ref;
             watch_scroll(
@@ -4321,13 +5202,11 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                 let col2 = slot_chunk(2);
                 let has_col1 = move || col1.with(Option::is_some);
                 let has_col2 = move || col2.with(Option::is_some);
-                let is_framed = move || {
-                    state.layout.get() != MarkdownLayout::Single || !state.continuous.get()
-                };
+                let is_framed =
+                    move || state.layout.get() != MarkdownLayout::Single || !state.continuous.get();
                 let page_cell = move |chunk: Memo<Option<SharedString>>| {
-                    let styles = computed(move || {
-                        chunk.with(|c| markdown_table_styles(c.as_deref()))
-                    });
+                    let styles =
+                        computed(move || chunk.with(|c| markdown_table_styles(c.as_deref())));
                     view()
                         .flex_1()
                         .min_w(px(0.0))
@@ -4547,6 +5426,7 @@ fn markdown_editor(state: MarkdownState, live: crate::settings::Live) -> impl In
                 .component_ref(&state.editor_ref)
                 .default_value(Some(initial))
                 .language(Some(SharedString::from("markdown")))
+                .read_only(move || state.is_edit_locked())
                 .soft_wrap(true)
                 .line_numbers(true)
                 .font_family(editor_font)
@@ -4707,8 +5587,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn draft_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn shared_draft_store_preserves_saves_and_discards() {
+        let _guard = draft_test_lock();
         let dir =
             std::env::temp_dir().join(format!("ecclesiapdf-md-draft-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -4718,7 +5606,8 @@ mod tests {
 
         let saved = SharedString::from("original");
         let edited = SharedString::from("edited content");
-        upsert_draft(&path, &edited, &saved);
+        let ver1 = DiskVersion::of(&path).expect("version");
+        upsert_draft(&path, &edited, &saved, Some(ver1));
         assert!(has_unsaved_draft(&path));
         assert_eq!(
             get_draft(&path).expect("draft").source.as_str(),
@@ -4733,11 +5622,252 @@ mod tests {
         );
 
         let edited2 = SharedString::from("discard me");
-        upsert_draft(&path, &edited2, &edited);
+        let ver2 = DiskVersion::of(&path).expect("version 2");
+        upsert_draft(&path, &edited2, &edited, Some(ver2));
         assert!(has_unsaved_draft(&path));
         discard_draft(&path);
         assert!(!has_unsaved_draft(&path));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latin1_markdown_decodes_read_only_and_cannot_overwrite_original() {
+        let _guard = draft_test_lock();
+        static TEST_LATIN1_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+        let dir =
+            std::env::temp_dir().join(format!("ecclesiapdf-md-latin1-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let raw_latin1: &[u8] = b"caf\xe9 r\xe9sum\xe9\nline 2";
+        let file = dir.join("latin1.md");
+        fs::write(&file, raw_latin1).expect("seed latin-1 markdown");
+        discard_draft(&file);
+        unlock_path_read_only(&file);
+
+        // Pure-Rust decoder verifies exact Latin-1 / CP1252 output and read-only classification.
+        assert_eq!(
+            decode_markdown_bytes(raw_latin1),
+            DecodedMarkdown::ReadOnlyLegacy {
+                text: "café résumé\nline 2".to_owned(),
+                encoding: LegacyEncoding::Windows1252,
+            }
+        );
+        // CP1252 high bytes (euro sign, smart quotes, em dash) decode accurately too.
+        assert_eq!(
+            decode_markdown_bytes(b"\x80\x93hi\x94\x97ok"),
+            DecodedMarkdown::ReadOnlyLegacy {
+                text: "\u{20AC}\u{201C}hi\u{201D}\u{2014}ok".to_owned(),
+                encoding: LegacyEncoding::Windows1252,
+            }
+        );
+        // UTF-8 BOM strips cleanly as editable UTF-8; NUL bytes are rejected as binary.
+        assert_eq!(
+            decode_markdown_bytes(b"\xEF\xBB\xBF# Title\n"),
+            DecodedMarkdown::Utf8("# Title\n".to_owned())
+        );
+        assert_eq!(
+            decode_markdown_bytes(b"abc\x00def"),
+            DecodedMarkdown::BinaryOrUnreadable(BinaryReason::BinaryFile)
+        );
+
+        // Full MarkdownState headless check: opens read-only, blocks edits and saves, preserves disk.
+        *TEST_LATIN1_PATH
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("latin1 path lock") = Some(file.clone());
+
+        #[nsh_core::prelude::component]
+        fn Latin1Probe() -> impl IntoElement {
+            let path = TEST_LATIN1_PATH
+                .get()
+                .expect("latin1 path initialized")
+                .lock()
+                .expect("latin1 path lock")
+                .clone()
+                .expect("latin1 path set");
+            let live = crate::settings::Live::new();
+            let recent = crate::recent::RecentState::new();
+            let pages = crate::goto::PageState::new();
+            let tabs = TabState::new(crate::tabs::Tabs::default(), pages, live, recent);
+            let md = MarkdownState::new(tabs);
+            tabs.open_at(path, 0);
+
+            let attempted = signal(false);
+            effect(move || {
+                if !md.loading.get() && md.read_only.get() && !untracked(|| attempted.get()) {
+                    md.apply_edit(SharedString::from("MUST NOT OVERWRITE"));
+                    let _ = md.save_now();
+                    attempted.set(true);
+                }
+            });
+
+            view().child(text(move || {
+                let done = attempted.get();
+                let ro = md.read_only.get();
+                let locked = md.is_edit_locked();
+                let dirty = md.is_dirty();
+                let has_notice = md.read_only_notice.with(Option::is_some);
+                let flat = md.source.get().replace('\n', "|");
+                format!(
+                    "verified={done} ro={ro} locked={locked} dirty={dirty} notice={has_notice} text={flat}"
+                )
+            }))
+        }
+
+        let root =
+            nsh_core::element::Root::of::<Latin1Probe>().translations(crate::l10n::translations());
+        let mut config = nsh_engine::EngineConfig::new(root);
+        config.viewport =
+            nsh_core::geometry::size(nsh_core::geometry::px(400.0), nsh_core::geometry::px(120.0));
+        let mut app = nsh_testing::Headless::start(config).expect("headless runtime starts");
+        app.wait_for_within(
+            "text:verified=true ro=true locked=true dirty=false notice=true text=café résumé|line 2",
+            Duration::from_secs(5),
+        )
+        .expect("Latin-1 markdown should open read-only with decoded text and block edits");
+        drop(app);
+
+        // Process-wide read-only lock prevents draft injection and quit/close flushes from clobbering.
+        assert!(is_path_locked_read_only(&file));
+        upsert_draft(
+            &file,
+            &SharedString::from("CLOBBER"),
+            &SharedString::from("café résumé\nline 2"),
+            None,
+        );
+        assert!(!has_unsaved_draft(&file));
+        assert!(!save_draft_sync(&file));
+        save_all_drafts_sync();
+        assert_eq!(
+            fs::read(&file).expect("read latin1 bytes after blocked saves"),
+            raw_latin1,
+            "original non-UTF-8 bytes must remain 100% identical"
+        );
+
+        unlock_path_read_only(&file);
+        discard_draft(&file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_le_bom_decodes_cleanly_as_read_only() {
+        let expected = "# Résumé\n\nLine 2 with Ω\n";
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in expected.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            decode_markdown_bytes(&utf16_le),
+            DecodedMarkdown::ReadOnlyLegacy {
+                text: expected.to_owned(),
+                encoding: LegacyEncoding::Utf16Le,
+            }
+        );
+        assert_eq!(
+            probe_markdown_prefix(&utf16_le, false),
+            ProbeEncoding::Legacy(LegacyEncoding::Utf16Le)
+        );
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in expected.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(
+            decode_markdown_bytes(&utf16_be),
+            DecodedMarkdown::ReadOnlyLegacy {
+                text: expected.to_owned(),
+                encoding: LegacyEncoding::Utf16Be,
+            }
+        );
+
+        // Odd-length UTF-16 stream is rejected cleanly rather than panicking.
+        assert_eq!(
+            decode_markdown_bytes(&[0xFF, 0xFE, b'a']),
+            DecodedMarkdown::BinaryOrUnreadable(BinaryReason::InvalidUtf16)
+        );
+        // Trailing split multi-byte UTF-8 sequence at the 8 KiB probe boundary stays valid UTF-8,
+        // while an invalid continuation byte or trailing non-UTF-8 byte at EOF flags Windows-1252.
+        assert_eq!(
+            probe_markdown_prefix(b"hello \xE2\x82", false),
+            ProbeEncoding::Utf8
+        );
+        assert_eq!(
+            probe_markdown_prefix(b"caf\xe9 ", false),
+            ProbeEncoding::Legacy(LegacyEncoding::Windows1252)
+        );
+        assert_eq!(
+            probe_markdown_prefix(b"caf\xe9", true),
+            ProbeEncoding::Legacy(LegacyEncoding::Windows1252)
+        );
+    }
+
+    #[test]
+    fn external_modification_triggers_conflict_and_preserves_disk_bytes() {
+        let _guard = draft_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-md-conflict-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("notes.md");
+
+        let original = "# Original\n\nInitial body.\n";
+        fs::write(&path, original).expect("seed original");
+        discard_draft(&path);
+        unlock_path_read_only(&path);
+
+        let loaded_ver = DiskVersion::from_bytes(&path, original.as_bytes());
+        let local_edit = SharedString::from("# Original\n\nMy local edits.\n");
+        let saved_buf = SharedString::from(original);
+        upsert_draft(&path, &local_edit, &saved_buf, Some(loaded_ver.clone()));
+
+        // Simulate an external editor modifying the file on disk before we save.
+        let external_disk = b"# External Update\n\nWritten by another process on disk.\n";
+        fs::write(&path, external_disk).expect("external write");
+
+        // Checked save must detect the conflict and leave disk bytes untouched.
+        assert!(matches!(
+            write_markdown_checked(&path, &local_edit, Some(&loaded_ver), SaveMode::Checked),
+            MarkdownSaveOutcome::Conflict
+        ));
+        assert_eq!(
+            fs::read(&path).expect("disk after checked save"),
+            external_disk
+        );
+
+        // Sync flush (close/quit) must also refuse to clobber disk and preserve the draft in a sibling file.
+        assert!(!save_draft_sync(&path));
+        assert_eq!(
+            fs::read(&path).expect("disk after sync flush"),
+            external_disk,
+            "external disk bytes must be preserved on conflict"
+        );
+        let conflict_copy = dir.join("notes.conflict.md");
+        assert_eq!(
+            fs::read_to_string(&conflict_copy).expect("sibling conflict copy"),
+            local_edit.as_str(),
+            "local edits must be preserved in sibling conflict copy"
+        );
+
+        // Explicit ForceOverwrite ("Keep mine") writes the file and refreshes DiskVersion.
+        let forced = "Keep mine final text\n";
+        match write_markdown_checked(&path, forced, None, SaveMode::ForceOverwrite) {
+            MarkdownSaveOutcome::Saved(refreshed) => {
+                assert!(
+                    refreshed
+                        .is_unchanged_on_disk(&path)
+                        .expect("refreshed version matches")
+                );
+                assert_eq!(fs::read_to_string(&path).expect("read forced"), forced);
+            }
+            other => panic!("expected Saved on ForceOverwrite, got {other:?}"),
+        }
+
+        discard_draft(&path);
+        unlock_path_read_only(&path);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4937,7 +6067,11 @@ mod tests {
             "Closing paragraph after the table.\n"
         );
         let chunks = split_markdown_for_reader(md, VIRTUAL_CHUNK_BYTES);
-        assert_eq!(chunks.len(), 3, "expected intro, isolated table, and outro: {chunks:?}");
+        assert_eq!(
+            chunks.len(),
+            3,
+            "expected intro, isolated table, and outro: {chunks:?}"
+        );
         assert!(!chunk_has_gfm_table(chunks[0]));
         assert!(chunk_has_gfm_table(chunks[1]));
         assert!(!chunk_has_gfm_table(chunks[2]));
@@ -4948,7 +6082,11 @@ mod tests {
         // Ultra-wide 8-column table gets 96px floor so horizontal scrolling stays readable.
         let wide_8 = "| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| a | b | c | d | e | f | g | h |\n";
         let tracks_8 = markdown_table_grid_tracks(wide_8).expect("8-col tracks");
-        assert_eq!(tracks_8.matches("minmax(96px,").count(), 8, "tracks_8={tracks_8}");
+        assert_eq!(
+            tracks_8.matches("minmax(96px,").count(),
+            8,
+            "tracks_8={tracks_8}"
+        );
     }
 
     #[test]
@@ -5026,7 +6164,10 @@ mod tests {
         let mut checked = 0usize;
 
         for family in &crate::theme::FAMILIES {
-            for contrast in [crate::theme::Contrast::Standard, crate::theme::Contrast::High] {
+            for contrast in [
+                crate::theme::Contrast::Standard,
+                crate::theme::Contrast::High,
+            ] {
                 let app_theme = crate::theme::theme_of(family, contrast);
                 for (side, is_dark_side) in [("light", false), ("dark", true)] {
                     let pick = |c: AdaptiveColor| -> [u8; 3] {
@@ -5107,9 +6248,7 @@ mod tests {
                         // Checked task box glyph must pass AA on link fill.
                         let on_link_ratio = wcag_contrast(surface.on_link, surface.link);
                         if on_link_ratio < 4.5 {
-                            failures.push(format!(
-                                "{tag}: on_link on link = {on_link_ratio:.2}:1"
-                            ));
+                            failures.push(format!("{tag}: on_link on link = {on_link_ratio:.2}:1"));
                         }
 
                         // Elevated surfaces must visibly separate from paper (including OLED black).
@@ -5133,7 +6272,8 @@ mod tests {
 
     #[test]
     fn tokenize_code_for_highlight_emits_ordered_valid_ranges() {
-        let rust_src = "// comment\npub fn demo(x: usize) -> Vec<String> {\n    let s = \"hi\";\n    42\n}\n";
+        let rust_src =
+            "// comment\npub fn demo(x: usize) -> Vec<String> {\n    let s = \"hi\";\n    42\n}\n";
         let tokens = tokenize_code_for_highlight(rust_src, Some("rust"));
         assert!(!tokens.is_empty());
         let mut prev_end = 0usize;
@@ -5187,10 +6327,8 @@ mod tests {
 
     #[test]
     fn streaming_scan_matches_in_memory_ranges_and_disk_backing_reads_on_demand() {
-        let dir = std::env::temp_dir().join(format!(
-            "ecclesiapdf-md-stream-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ecclesiapdf-md-stream-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("sample.md");
@@ -5208,7 +6346,10 @@ mod tests {
         let scanned = scan_markdown_file_streaming(&path, 1024).expect("streaming scan");
         assert_eq!(scanned.file_len, md.len() as u64);
         assert_eq!(scanned.ranges, in_mem);
-        assert_eq!(scanned.stats, compute_stats(md.strip_prefix('\u{feff}').unwrap()));
+        assert_eq!(
+            scanned.stats,
+            compute_stats(md.strip_prefix('\u{feff}').unwrap())
+        );
 
         let disk = DiskBackedMarkdown::new(path.clone(), scanned.file_len);
         let backing = MarkdownBacking::DiskBacked(Arc::new(disk));

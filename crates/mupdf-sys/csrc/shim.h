@@ -93,6 +93,12 @@ int ex_open_document_from_bytes(fz_context *ctx, const char *magic, const unsign
 void ex_drop_document(fz_context *ctx, fz_document *doc);
 int ex_count_pages(fz_context *ctx, fz_document *doc, int *out, ex_error *err);
 
+/* 1 when `doc` is encrypted and requires a non-empty password before its pages can be read, else 0. */
+int ex_doc_needs_password(fz_context *ctx, fz_document *doc, int *out, ex_error *err);
+/* Attempts to unlock `doc` with UTF-8 `password`. Sets `*out` to MuPDF's authentication bitmask (0 on failure;
+ * bit 0 = no password required, bit 1 = user password matched, bit 2 = owner password matched). */
+int ex_doc_authenticate_password(fz_context *ctx, fz_document *doc, const char *password, int *out, ex_error *err);
+
 /* Page `number`'s `box` (an fz_box_type) in page points, with the page's rotation applied: what ex_page_bounds
  * reports for the crop box. A PDF page is read from the page tree without loading the page (K.6: never load every
  * page to lay a document out); other formats load it. */
@@ -663,6 +669,17 @@ int ex_pdf_set_page_labels_bytes(fz_context *ctx, const unsigned char *data, siz
 int ex_pdf_set_page_boxes_bytes(fz_context *ctx, const unsigned char *data, size_t len,
 	int box_kind, const ex_page_box_edit *edits, int edit_count, int uncrop,
 	fz_buffer **out, ex_error *err);
+
+/* Encrypts an unencrypted PDF in `data[0..len]` using MuPDF's ISO 32000-2 AES-256 Revision 6 writer
+ * and writes the result into `*out`. Passwords are UTF-8 (<= 127 bytes each, at least one non-empty). */
+int ex_pdf_encrypt_bytes(fz_context *ctx, const unsigned char *data, size_t len,
+	const char *upwd_utf8, const char *opwd_utf8, int permissions,
+	fz_buffer **out, ex_error *err);
+
+/* Decrypts an encrypted PDF in `data[0..len]` with UTF-8 `pwd_utf8` using MuPDF and writes an
+ * unencrypted copy into `*out`. When `pwd_utf8` is empty, owner authentication (bit 2) is required. */
+int ex_pdf_decrypt_bytes(fz_context *ctx, const unsigned char *data, size_t len,
+	const char *pwd_utf8, fz_buffer **out, ex_error *err);
 
 /* Hyphenates a UTF-8 word using MuPDF's built-in Typst-parity Liang-Knuth English hyphenator,
  * writing UTF-8 with U+00AD soft hyphens into `out_buf` (NUL-terminated). */
