@@ -25,6 +25,10 @@ const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down.
 const CHEVRON_DOWN_BOLD_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down-bold.svg");
 const SIDEBAR_LEFT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-left.svg");
 const SIDEBAR_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/sidebar-right.svg");
+const SIDEBAR_LEFT_CLASSIC_SVG: &[u8] =
+    include_bytes!("../../assets/icons/sidebar-left-classic.svg");
+const SIDEBAR_RIGHT_CLASSIC_SVG: &[u8] =
+    include_bytes!("../../assets/icons/sidebar-right-classic.svg");
 const RAIL_PAGES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-pages.svg");
 const RAIL_OUTLINE_SVG: &[u8] = include_bytes!("../../assets/icons/rail-outline.svg");
 const RAIL_BOOKMARKS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-bookmarks.svg");
@@ -42,10 +46,14 @@ const THEME_MOON_SVG: &[u8] = include_bytes!("../../assets/icons/theme-moon.svg"
 /// Monochrome white-on-transparent shell icons tinted to the active theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellIcon {
-    /// Top-left toolbar toggle for the left vertical sidebar.
+    /// Top-left toolbar toggle for the left vertical sidebar (crisp square split style).
     SidebarLeft,
-    /// Top-right toolbar toggle for the right vertical sidebar.
+    /// Top-right toolbar toggle for the right vertical sidebar (crisp square split style).
     SidebarRight,
+    /// Top-left toolbar toggle for the left vertical sidebar (classic rounded chevron style).
+    SidebarLeftClassic,
+    /// Top-right toolbar toggle for the right vertical sidebar (classic rounded chevron style).
+    SidebarRightClassic,
     /// Left rail icon for page thumbnails.
     RailPages,
     /// Left rail icon for the document outline / PDF bookmarks list.
@@ -75,8 +83,28 @@ pub(crate) enum ShellIcon {
 }
 
 impl ShellIcon {
+    /// Returns the left-sidebar toggle icon matching `style`.
+    #[must_use]
+    pub(crate) const fn sidebar_left(style: SidebarIconStyle) -> Self {
+        match style {
+            SidebarIconStyle::CrispSplit => Self::SidebarLeft,
+            SidebarIconStyle::ClassicChevron => Self::SidebarLeftClassic,
+        }
+    }
+
+    /// Returns the right-sidebar toggle icon matching `style`.
+    #[must_use]
+    pub(crate) const fn sidebar_right(style: SidebarIconStyle) -> Self {
+        match style {
+            SidebarIconStyle::CrispSplit => Self::SidebarRight,
+            SidebarIconStyle::ClassicChevron => Self::SidebarRightClassic,
+        }
+    }
+
     fn uri(self) -> String {
-        static CACHE: [OnceLock<String>; 15] = [
+        static CACHE: [OnceLock<String>; 17] = [
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -109,10 +137,70 @@ impl ShellIcon {
             Self::ThemeMoon => (12, THEME_MOON_SVG),
             Self::RailFavorites => (13, RAIL_FAVORITES_SVG),
             Self::BookmarkFilled => (14, BOOKMARK_FILLED_SVG),
+            Self::SidebarLeftClassic => (15, SIDEBAR_LEFT_CLASSIC_SVG),
+            Self::SidebarRightClassic => (16, SIDEBAR_RIGHT_CLASSIC_SVG),
         };
         CACHE[slot]
             .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", bytes))
             .clone()
+    }
+}
+
+/// `settings.toml` key for the left/right sidebar toggle icon style:
+/// `"crisp_split"` (default, absent in TOML) or `"classic_chevron"`.
+pub(crate) const SIDEBAR_ICON_STYLE: &str = "sidebar_icon_style";
+
+/// Visual style for the top-left and top-right sidebar toggle icons on the mode bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SidebarIconStyle {
+    /// Default: square `1:1` frame with crisp `rx=2.3` corners, shaded smaller pane, and upper 3-bar list.
+    #[default]
+    CrispSplit,
+    /// Optional: previous rounded `rx=4.5` silhouette with an inner directional chevron.
+    ClassicChevron,
+}
+
+impl SidebarIconStyle {
+    /// All selectable sidebar icon styles in Settings display order (default first).
+    pub(crate) const ALL: [Self; 2] = [Self::CrispSplit, Self::ClassicChevron];
+
+    /// Parses a persisted setting string into a [`SidebarIconStyle`], defaulting to [`Self::CrispSplit`].
+    #[must_use]
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("classic_chevron") => Self::ClassicChevron,
+            _ => Self::CrispSplit,
+        }
+    }
+
+    /// Reads the active [`SidebarIconStyle`] from `settings`.
+    #[must_use]
+    pub(crate) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self::parse(settings.text(SIDEBAR_ICON_STYLE))
+    }
+
+    /// Reads the active [`SidebarIconStyle`] reactively from `live`.
+    #[must_use]
+    pub(crate) fn from_live(live: crate::settings::Live) -> Self {
+        live.read(Self::from_settings)
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::CrispSplit`]).
+    #[must_use]
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::CrispSplit => None,
+            Self::ClassicChevron => Some("classic_chevron"),
+        }
+    }
+
+    /// Localization key for this style's short Settings label.
+    #[must_use]
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::CrispSplit => "settings.sidebar_icon_style.crisp_split",
+            Self::ClassicChevron => "settings.sidebar_icon_style.classic_chevron",
+        }
     }
 }
 
@@ -1042,6 +1130,8 @@ mod tests {
         let uris = [
             ShellIcon::SidebarLeft.uri(),
             ShellIcon::SidebarRight.uri(),
+            ShellIcon::SidebarLeftClassic.uri(),
+            ShellIcon::SidebarRightClassic.uri(),
             ShellIcon::RailPages.uri(),
             ShellIcon::RailOutline.uri(),
             ShellIcon::RailBookmarks.uri(),
@@ -1212,6 +1302,31 @@ mod tests {
         );
         assert_eq!(lum.border.dark.a, 1.0);
         assert!(lum.bg.dark.a > 0.0 && lum.bg.dark.a < 0.10);
+
+        for style in SidebarIconStyle::ALL {
+            assert_eq!(SidebarIconStyle::parse(style.setting_value()), style);
+        }
+        assert_eq!(SidebarIconStyle::parse(None), SidebarIconStyle::CrispSplit);
+        assert_eq!(
+            SidebarIconStyle::parse(Some("unknown")),
+            SidebarIconStyle::CrispSplit
+        );
+        assert_eq!(
+            ShellIcon::sidebar_left(SidebarIconStyle::CrispSplit),
+            ShellIcon::SidebarLeft
+        );
+        assert_eq!(
+            ShellIcon::sidebar_right(SidebarIconStyle::CrispSplit),
+            ShellIcon::SidebarRight
+        );
+        assert_eq!(
+            ShellIcon::sidebar_left(SidebarIconStyle::ClassicChevron),
+            ShellIcon::SidebarLeftClassic
+        );
+        assert_eq!(
+            ShellIcon::sidebar_right(SidebarIconStyle::ClassicChevron),
+            ShellIcon::SidebarRightClassic
+        );
 
         let frost = title_bar_keycap_colors(
             TitleBarKeycapStyle::PrecisionMiter,

@@ -504,7 +504,11 @@ pub(crate) fn semantic_shell_icon_color(
 ) -> AdaptiveColor {
     use crate::shell::app_menu::ShellIcon;
     let accent = match icon {
-        ShellIcon::SidebarLeft | ShellIcon::SidebarRight | ShellIcon::RailPages => IconAccent::Blue,
+        ShellIcon::SidebarLeft
+        | ShellIcon::SidebarRight
+        | ShellIcon::SidebarLeftClassic
+        | ShellIcon::SidebarRightClassic
+        | ShellIcon::RailPages => IconAccent::Blue,
         ShellIcon::RailBookmarks
         | ShellIcon::BookmarkFilled
         | ShellIcon::CloseX
@@ -849,6 +853,8 @@ mod tests {
         let all_icons = [
             ShellIcon::SidebarLeft,
             ShellIcon::SidebarRight,
+            ShellIcon::SidebarLeftClassic,
+            ShellIcon::SidebarRightClassic,
             ShellIcon::RailPages,
             ShellIcon::RailOutline,
             ShellIcon::RailBookmarks,

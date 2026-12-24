@@ -238,12 +238,12 @@ impl SettingsSection {
     }
 
     /// Monochrome shell icon representing this section in the sidebar.
-    const fn icon(self) -> ShellIcon {
+    const fn icon(self, sidebar_style: crate::shell::app_menu::SidebarIconStyle) -> ShellIcon {
         match self {
             Self::Appearance => ShellIcon::RailSettings,
             Self::Reading => ShellIcon::RailLibrary,
             Self::Dictionary => ShellIcon::RailBookmarks,
-            Self::TabsAndPanes => ShellIcon::SidebarLeft,
+            Self::TabsAndPanes => ShellIcon::sidebar_left(sidebar_style),
             Self::HomePage => ShellIcon::RailPages,
             Self::Annotations => ShellIcon::RailAnnotations,
             Self::PrintAndLinks => ShellIcon::RailBookmarks,
@@ -451,6 +451,10 @@ impl SettingsSection {
                     "settings.tab_show_file_icons_hint",
                 ),
                 (
+                    "settings.sidebar_icon_style",
+                    "settings.sidebar_icon_style_hint",
+                ),
+                (
                     "settings.title_bar_keycap_style",
                     "settings.title_bar_keycap_style_hint",
                 ),
@@ -563,6 +567,10 @@ impl SettingsSection {
                 (
                     "settings.sidebar_icon_size",
                     "settings.sidebar_icon_size_hint",
+                ),
+                (
+                    "settings.sidebar_icon_style",
+                    "settings.sidebar_icon_style_hint",
                 ),
                 ("settings.toolbar", "settings.toolbar_hint"),
                 (
@@ -1003,6 +1011,7 @@ fn sidebar(
 ) -> View {
     let nav_list = dynamic(move || {
         let icon_px = crate::toolbar_icons::sidebar_icon_size(live);
+        let sidebar_style = crate::shell::app_menu::SidebarIconStyle::from_live(live);
         untracked(move || {
             let mut list = view()
                 .gap(px(2.0))
@@ -1016,6 +1025,7 @@ fn sidebar(
                     active_section,
                     search_query,
                     icon_px,
+                    sidebar_style,
                 ));
             }
             list = list
@@ -1034,6 +1044,7 @@ fn sidebar(
                     active_section,
                     search_query,
                     icon_px,
+                    sidebar_style,
                 ));
             }
             list.into_element()
@@ -1154,6 +1165,7 @@ fn sidebar_row(
     active_section: Signal<SettingsSection>,
     search_query: Signal<String>,
     icon_px: f32,
+    sidebar_style: crate::shell::app_menu::SidebarIconStyle,
 ) -> View {
     let active =
         move || search_query.with(|q| q.trim().is_empty()) && active_section.get() == section;
@@ -1184,15 +1196,19 @@ fn sidebar_row(
             active_section.set(section);
             search_query.set(String::new());
         })
-        .child(shell_icon(section.icon(), icon_px, move || {
-            if crate::toolbar_icons::active_color_mode(live).is_luminous() {
-                if active() { jewel_active } else { jewel_rest }
-            } else if active() {
-                theme().foreground
-            } else {
-                theme().muted_foreground
-            }
-        }))
+        .child(shell_icon(
+            section.icon(sidebar_style),
+            icon_px,
+            move || {
+                if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                    if active() { jewel_active } else { jewel_rest }
+                } else if active() {
+                    theme().foreground
+                } else {
+                    theme().muted_foreground
+                }
+            },
+        ))
         .child(
             text(move || t!(section.title_key()))
                 .flex_1()
@@ -3669,6 +3685,11 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.sidebar_icon_style",
+                "settings.sidebar_icon_style_hint",
+                sidebar_icon_style_selector(live),
+            ),
+            RowItem::new(
                 "settings.title_bar_keycap_style",
                 "settings.title_bar_keycap_style_hint",
                 title_bar_keycap_style_selector(live),
@@ -5144,6 +5165,11 @@ fn annotations_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     2.0,
                     "settings.unit.px",
                 ),
+            ),
+            RowItem::new(
+                "settings.sidebar_icon_style",
+                "settings.sidebar_icon_style_hint",
+                sidebar_icon_style_selector(live),
             ),
             RowItem::new(
                 "settings.toolbar",
@@ -8087,6 +8113,73 @@ fn number_field_with_default(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
+}
+
+/// Segmented selector for the top-left and top-right sidebar toggle icon style with live vector
+/// icon previews (`Crisp Split` default vs `Classic Chevron`).
+fn sidebar_icon_style_selector(live: Live) -> impl IntoElement {
+    use crate::shell::app_menu::{SIDEBAR_ICON_STYLE, SidebarIconStyle};
+    use crate::toolbar_icons::{IconColorState, active_color_mode, semantic_shell_icon_color};
+
+    SidebarIconStyle::ALL
+        .into_iter()
+        .fold(segmented(), |row, choice| {
+            let label_key = choice.label_key();
+            let chosen = move || live.read(SidebarIconStyle::from_settings) == choice;
+            let left_icon = ShellIcon::sidebar_left(choice);
+            let right_icon = ShellIcon::sidebar_right(choice);
+            let icon_tint = move || {
+                if active_color_mode(live).is_luminous() {
+                    let state = if chosen() {
+                        IconColorState::Normal
+                    } else {
+                        IconColorState::Subtle
+                    };
+                    semantic_shell_icon_color(left_icon, state)
+                } else if chosen() {
+                    theme().popover_foreground
+                } else {
+                    theme().muted_foreground
+                }
+            };
+            row.child(
+                toggle()
+                    .pressed(chosen)
+                    .accessibility_label(t!(label_key))
+                    .on_change(move |_: &bool| {
+                        live.change(|s| s.set_text(SIDEBAR_ICON_STYLE, choice.setting_value()));
+                    })
+                    .h(px(34.0))
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(CONTROL_RADIUS))
+                    .pressed_style(|s| s.bg(move || theme().background).shadow_sm())
+                    .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .accessibility_elements_hidden(true)
+                            .child(shell_icon(left_icon, 16.0, icon_tint))
+                            .child(shell_icon(right_icon, 16.0, icon_tint)),
+                    )
+                    .child(
+                        text(move || t!(label_key))
+                            .text_size(px(12.5))
+                            .text_color(move || {
+                                if chosen() {
+                                    theme().popover_foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    ),
+            )
+        })
 }
 
 /// Segmented selector for the top-right tab-list & boxed window-control keycap style with live

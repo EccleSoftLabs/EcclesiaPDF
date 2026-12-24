@@ -20,7 +20,7 @@ use crate::links::{Tone, dialog_button};
 use crate::list_dialog::{card, list_dialog};
 use crate::pro_tool_icons::{ProToolIconPack, ProToolId};
 use crate::settings::{self, Live};
-use crate::shell::app_menu::{ShellIcon, shell_icon};
+use crate::shell::app_menu::{ShellIcon, SidebarIconStyle, shell_icon};
 use crate::toolbar_icons::{
     DEFAULT_TOOLBAR_ICON_SIZE_PX, IconAccent, IconColorMode, IconColorState, IconPack,
     MAX_TOOLBAR_ICON_SIZE_PX, MIN_TOOLBAR_ICON_SIZE_PX, ToolbarDisplayStyle, active_color_mode,
@@ -349,6 +349,11 @@ impl Modes {
         active_color_mode(self.live)
     }
 
+    /// Visual style for the top-left and top-right sidebar toggle icons.
+    pub(crate) fn sidebar_icon_style(self) -> SidebarIconStyle {
+        SidebarIconStyle::from_live(self.live)
+    }
+
     /// `mode`'s toolbar: the reader's, else as it comes.
     pub(crate) fn toolbar(self, mode: Mode) -> Toolbar {
         self.live
@@ -605,7 +610,7 @@ where
         .style_when(hidden, |s| s.hidden())
         .child(sidebar_toggle_button(
             modes,
-            ShellIcon::SidebarLeft,
+            SidebarSide::Left,
             "command.toggle_sidebar",
             CommandId::ToggleSidebar,
             move || left_open.get(),
@@ -638,7 +643,7 @@ where
         .child(customize_bar_button(modes, run))
         .child(sidebar_toggle_button(
             modes,
-            ShellIcon::SidebarRight,
+            SidebarSide::Right,
             "command.toggle_inspector",
             CommandId::ToggleInspector,
             move || right_open.get(),
@@ -757,10 +762,26 @@ fn day_night_button(
     })
 }
 
+/// Which side of the mode bar a sidebar toggle button controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarSide {
+    Left,
+    Right,
+}
+
+impl SidebarSide {
+    const fn icon(self, style: SidebarIconStyle) -> ShellIcon {
+        match self {
+            Self::Left => ShellIcon::sidebar_left(style),
+            Self::Right => ShellIcon::sidebar_right(style),
+        }
+    }
+}
+
 /// Top-left / top-right sidebar toggle icon button on the mode bar.
 fn sidebar_toggle_button(
     modes: Modes,
-    icon: ShellIcon,
+    side: SidebarSide,
     label_key: &'static str,
     command_id: CommandId,
     active: impl Fn() -> bool + Copy + 'static,
@@ -768,6 +789,7 @@ fn sidebar_toggle_button(
 ) -> impl IntoElement {
     dynamic(move || {
         let icon_px = modes.icon_size();
+        let icon = side.icon(modes.sidebar_icon_style());
         let btn_h = (icon_px + 10.0).max(28.0);
         let btn_w = (icon_px + 10.0).max(30.0);
         untracked(move || {
