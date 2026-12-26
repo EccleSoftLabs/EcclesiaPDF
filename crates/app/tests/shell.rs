@@ -300,7 +300,7 @@ fn a_document_is_read_from_the_keyboard_alone() {
     let mut app = start();
     let file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-    app.on_pick_paths(vec![file])
+    app.on_open_dialog(vec![file])
         .expect("the open dialog answers");
     app.press_key("mod+o").expect("Ctrl+O");
     app.wait_for("zlib-manual.pdf")
@@ -442,7 +442,7 @@ fn page_shortcuts_work_immediately_after_clicking_toolbar_and_shell_buttons() {
     let mut app = start();
     let file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-    app.on_pick_paths(vec![file])
+    app.on_open_dialog(vec![file])
         .expect("the open dialog answers");
     app.press_key("mod+o").expect("Ctrl+O");
     app.wait_for("zlib-manual.pdf")
@@ -495,7 +495,7 @@ fn find_bar_text_input_keeps_plain_keys_and_closes_on_escape() {
     let mut app = start();
     let file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-    app.on_pick_paths(vec![file])
+    app.on_open_dialog(vec![file])
         .expect("the open dialog answers");
     app.press_key("mod+o").expect("Ctrl+O");
     app.wait_for("zlib-manual.pdf")
@@ -524,7 +524,7 @@ fn palette_alias_and_tab_switching_shortcuts_work() {
     let wait = std::time::Duration::from_secs(5);
     let mut app = start();
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
-    app.on_pick_paths(vec![
+    app.on_open_dialog(vec![
         corpus.join("zlib-manual.pdf"),
         corpus.join("ten-page-paper.pdf"),
     ])
@@ -557,7 +557,7 @@ fn default_shortcuts_and_page_keys_work_end_to_end() {
     let mut app = start();
     let file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-    app.on_pick_paths(vec![file])
+    app.on_open_dialog(vec![file])
         .expect("the open dialog answers");
     app.press_key("mod+o").expect("Ctrl+O");
     app.wait_for("zlib-manual.pdf")

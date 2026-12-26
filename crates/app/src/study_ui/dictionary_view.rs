@@ -19,7 +19,6 @@ use ecclesia_features::dictionary::{
 };
 use ecclesia_features::vocabulary::NewVocabularyWord;
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::StudyState;
@@ -1067,10 +1066,10 @@ pub(crate) fn dictionary_studio_content(
     };
 
     let export_bookmarks_backup = move || {
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("settings.dict_export_backup"))
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await {
                 let res = state
@@ -1087,14 +1086,12 @@ pub(crate) fn dictionary_studio_content(
     };
 
     let import_bookmarks_backup = move || {
-        let dlg = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("settings.dict_import_backup"))
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_paths(dlg);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(src) = paths.into_iter().next()
-            {
+            if let Ok(Some(src)) = answer.await {
                 let res = state
                     .dict_bookmarks
                     .with(|store| store.import_merge_file(&src));
@@ -1113,15 +1110,12 @@ pub(crate) fn dictionary_studio_content(
     };
 
     let import_tsv = move || {
-        let dlg = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("study.dict.import"))
-            .filter(FileFilter::new(t!("study.dict.filter"), ["tsv", "txt"]));
-        let answer = pick_paths(dlg);
+            .filter(FileFilter::new(t!("study.dict.filter"), ["tsv", "txt"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(raw) = std::fs::read(&path) else {

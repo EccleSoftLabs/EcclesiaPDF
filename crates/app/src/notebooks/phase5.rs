@@ -20,7 +20,6 @@ use ecclesia_features::notebook::versions::{
 };
 use ecclesia_features::study::assignments::AssignmentStore;
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::NotebooksState;
@@ -137,13 +136,13 @@ pub(crate) fn planner_dialog(
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.planner"))
             .filter(FileFilter::new(
                 t!("notebooks.planner.expdf_filter"),
                 ["expdf"],
-            ));
-        let answer = pick_save_path(dialog);
+            ))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await {
                 let path = if dest.extension().is_none() {
@@ -251,16 +250,15 @@ pub(crate) fn template_packs_dialog(state: NotebooksState) -> impl IntoElement {
     refresh();
 
     let install_zip = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("command.template_packs"))
             .filter(FileFilter::new(
                 t!("command.template_packs"),
                 ["zip", "expack"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(src) = paths.into_iter().next()
+            if let Ok(Some(src)) = answer.await
                 && let Ok(bytes) = std::fs::read(&src)
                 && let Ok(mut cat) = TemplatePackCatalog::open(packs_dir())
             {
@@ -550,17 +548,16 @@ pub(crate) fn audio_transcript_dialog(state: NotebooksState) -> impl IntoElement
     let import_srt_vtt = {
         let did = doc_id.clone();
         move || {
-            let dlg = OpenDialog::files()
+            let answer = file_dialog()
                 .title(t!("command.audio_transcript"))
                 .filter(FileFilter::new(
                     t!("command.audio_transcript"),
                     ["srt", "vtt"],
-                ));
-            let answer = pick_paths(dlg);
+                ))
+                .open_file();
             let did2 = did.clone();
             spawn(async move {
-                if let Ok(Some(paths)) = answer.await
-                    && let Some(p) = paths.into_iter().next()
+                if let Ok(Some(p)) = answer.await
                     && let Ok(raw) = std::fs::read_to_string(&p)
                 {
                     let parsed = if p.extension().is_some_and(|e| e == "vtt") {
@@ -589,10 +586,10 @@ pub(crate) fn audio_transcript_dialog(state: NotebooksState) -> impl IntoElement
         let list = untracked(|| segments.get());
         let srt = to_srt(&list);
         let _vtt = to_vtt(&list);
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.audio_transcript"))
-            .filter(FileFilter::new(t!("command.audio_transcript"), ["srt"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new(t!("command.audio_transcript"), ["srt"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await {
                 let _ = write_atomically(&dest, srt.as_bytes());

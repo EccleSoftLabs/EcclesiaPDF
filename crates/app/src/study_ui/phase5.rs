@@ -28,7 +28,6 @@ use ecclesia_features::translate::{
 };
 use ecclesia_store::study::{CardRecord, DeckRecord, upsert_card, upsert_deck};
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::StudyState;
@@ -179,10 +178,10 @@ pub(crate) fn highlight_summaries_dialog(state: StudyState) -> impl IntoElement 
 
     let export_md = move || {
         let body_md = untracked(|| markdown_out.get());
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.highlight_summary"))
-            .filter(FileFilter::new(t!("command.highlight_summary"), ["md"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new(t!("command.highlight_summary"), ["md"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await {
                 let _ = write_atomically(&dest, body_md.as_bytes());

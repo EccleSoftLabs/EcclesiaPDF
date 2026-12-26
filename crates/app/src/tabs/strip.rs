@@ -7,13 +7,14 @@
 //! names the group and, while it is collapsed, counts its hidden tabs; pressing it collapses or expands the group, a
 //! right click opens its edit dialog.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
 use ecclesia_store::workspaces::Workspace;
 use nsh_base::{
-    MenuItemElement, SubmenuElement, button, context_menu, menu_item, menu_separator, submenu,
-    tabs, theme,
+    MenuItemElement, SubmenuElement, TooltipElement, button, context_menu, menu_item,
+    menu_separator, submenu, tabs, theme, tooltip,
 };
 use nsh_core::EllipsizeMode;
 use nsh_core::element::desktop::{WindowRef, current_window};
@@ -23,9 +24,10 @@ use super::group_dialog::color_name;
 use super::model::Tab;
 use super::{
     GroupColor, GroupId, TAB_BOTTOM_GAP_PX, TAB_STYLE, TAB_TOP_GAP_PX, TAB_UNSAVED_ICON,
-    TabBorderMode, TabFileIcon, TabId, TabState, TabStyle, Tabs, UnsavedTabIcon, min_width_px,
-    rendered_tab_height_px, resolved_tab_outline_colors, show_tab_file_icons, tab_file_icon_view,
-    tab_font_size_px, tab_height_px, tab_outline_color, title_bar_height_px,
+    TabBorderMode, TabFileIcon, TabHoverPopupStyle, TabId, TabState, TabStyle, Tabs,
+    UnsavedTabIcon, min_width_px, rendered_tab_height_px, resolved_tab_outline_colors,
+    show_tab_file_icons, tab_file_icon_view, tab_font_size_px, tab_height_px,
+    tab_hover_popup_style, tab_outline_color, title_bar_height_px,
 };
 use crate::commands::{self, CommandId};
 use crate::editing::Editing;
@@ -385,6 +387,7 @@ pub(crate) fn tab_strip(
     let scroller = scroll()
         .horizontal()
         .scrollbar(nsh_core::ScrollbarSetting::Hidden)
+        .fading_edge_length(Reactive::Static(nsh_core::FadingEdge::both(px(16.0))))
         .flex_shrink(1.0)
         .min_w(px(0.0))
         .h_full()
@@ -701,6 +704,287 @@ fn group_chip(state: TabState, id: GroupId) -> impl IntoElement {
         .child(chip)
 }
 
+/// Removes the Windows verbatim `\\?\` or `\\?\UNC\` prefix from a path string for compact
+/// human-readable display inside tab hover popups.
+#[must_use]
+fn clean_display_path(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Returns the cleaned parent directory path of `path` for the Editorial Pill tab hover popup,
+/// or `None` when `path` has no non-empty parent directory.
+#[must_use]
+fn tab_hover_parent_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let raw = parent.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = clean_display_path(trimmed);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Returns the immediate parent folder name of `path` for the Precision Ribbon tab hover popup,
+/// falling back to the cleaned parent root (for example `C:\`) when a file sits directly at root.
+#[must_use]
+fn tab_hover_short_folder(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if let Some(leaf) = parent.file_name().and_then(|n| n.to_str()) {
+        let trimmed = leaf.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    tab_hover_parent_path(path)
+}
+
+/// Returns the adaptive filetype-tinted status orb color (light-surface ink, dark-surface glow)
+/// displayed inside [`TabHoverPopupStyle::LuminousCapsule`].
+#[must_use]
+fn tab_filetype_glow_color(kind: TabFileIcon) -> AdaptiveColor {
+    let pair = |light_hex: u32, dark_hex: u32| AdaptiveColor {
+        light: Hsla::from(rgb(light_hex)),
+        dark: Hsla::from(rgb(dark_hex)),
+    };
+    match kind {
+        TabFileIcon::Pdf => pair(0xDC_2626, 0xF8_7171),
+        TabFileIcon::Epub | TabFileIcon::Mobi | TabFileIcon::Fb2 => pair(0x05_9669, 0x34_D399),
+        TabFileIcon::Djvu | TabFileIcon::Xps | TabFileIcon::Notebook => pair(0x7C_3AED, 0xA7_8BFA),
+        TabFileIcon::Comic | TabFileIcon::Chm => pair(0xD9_7706, 0xFB_BF24),
+        TabFileIcon::Html | TabFileIcon::Svg => pair(0xEA_580C, 0xFB_923C),
+        TabFileIcon::Image => pair(0x0D_9488, 0x2D_D4BF),
+        TabFileIcon::Markdown | TabFileIcon::PlainText | TabFileIcon::Generic => {
+            pair(0x02_84C7, 0x7D_D3FC)
+        }
+    }
+}
+
+/// Builds the full-filename hover popup attached to a tab in the strip, supporting
+/// [`TabHoverPopupStyle::LuminousCapsule`] (default), [`TabHoverPopupStyle::PrecisionRibbon`]
+/// (curved capsule edges), and [`TabHoverPopupStyle::EditorialPill`], all adapting natively to
+/// Light and Dark mode with compact insets.
+fn tab_hover_tooltip(
+    tab: Memo<Option<Tab>>,
+    hover_style: impl Fn() -> TabHoverPopupStyle + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> TooltipElement {
+    let mono_font = move || {
+        theme()
+            .font_mono
+            .clone()
+            .unwrap_or_else(|| SharedString::from("Consolas"))
+    };
+    tooltip()
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .offset(px(3.0))
+        .margin(px(8.0))
+        .delay(280.0)
+        .disabled(move || disabled() || hover_style() == TabHoverPopupStyle::Off)
+        .child(dynamic(move || {
+            let style = hover_style();
+            if style == TabHoverPopupStyle::Off {
+                return view().into_element();
+            }
+            let Some((full_name, kind, parent_path, short_folder, dirty)) = tab.with(|entry| {
+                let entry = entry.as_ref()?;
+                let full_name = entry.title();
+                let kind = TabFileIcon::from_path(&entry.path);
+                let parent_path = tab_hover_parent_path(&entry.path);
+                let short_folder = tab_hover_short_folder(&entry.path);
+                Some((full_name, kind, parent_path, short_folder, entry.dirty))
+            }) else {
+                return view().into_element();
+            };
+
+            match style {
+                TabHoverPopupStyle::LuminousCapsule => {
+                    let orb = tab_filetype_glow_color(kind);
+                    let orb_halo = AdaptiveColor {
+                        light: orb.light.alpha(0.22),
+                        dark: orb.dark.alpha(0.28),
+                    };
+                    view()
+                        .test_id("tab-hover-popup-capsule")
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .max_w(px(440.0))
+                        .py(px(4.0))
+                        .pl(px(8.0))
+                        .pr(px(11.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().popover)
+                        .shadow_md()
+                        .child(
+                            view()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .flex_shrink(0.0)
+                                .items_center()
+                                .justify_center()
+                                .bg(orb_halo)
+                                .child(view().w(px(5.5)).h(px(5.5)).rounded_full().bg(orb)),
+                        )
+                        .child(
+                            text(full_name)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1u32)
+                                .text_overflow(EllipsizeMode::Middle)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .when(dirty, |row| {
+                            row.child(
+                                view()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .flex_shrink(0.0)
+                                    .bg(Hsla::from(rgb(0xF5_9E0B))),
+                            )
+                        })
+                        .into_element()
+                }
+                TabHoverPopupStyle::PrecisionRibbon => view()
+                    .test_id("tab-hover-popup-ribbon")
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.5))
+                    .max_w(px(480.0))
+                    .py(px(3.5))
+                    .pl(px(8.0))
+                    .pr(px(10.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().popover)
+                    .shadow_md()
+                    .child(
+                        view()
+                            .flex_shrink(0.0)
+                            .items_center()
+                            .justify_center()
+                            .child(tab_file_icon_view(kind, || 13.0)),
+                    )
+                    .child(
+                        text(full_name)
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .number_of_lines(1u32)
+                            .text_overflow(EllipsizeMode::Middle)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .when_some(short_folder, |row, folder| {
+                        row.child(
+                            view()
+                                .w(px(1.0))
+                                .h(px(10.0))
+                                .flex_shrink(0.0)
+                                .bg(move || theme().muted_foreground.opacity(0.32)),
+                        )
+                        .child(
+                            text(folder)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1u32)
+                                .text_overflow(EllipsizeMode::Tail)
+                                .text_size(px(10.5))
+                                .font_family(mono_font)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                    })
+                    .when(dirty, |row| {
+                        row.child(
+                            view()
+                                .w(px(5.5))
+                                .h(px(5.5))
+                                .rounded_full()
+                                .flex_shrink(0.0)
+                                .bg(Hsla::from(rgb(0xF5_9E0B))),
+                        )
+                    })
+                    .into_element(),
+                TabHoverPopupStyle::EditorialPill => {
+                    let row1 = view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w(px(0.0))
+                        .child(
+                            view()
+                                .flex_shrink(0.0)
+                                .items_center()
+                                .justify_center()
+                                .child(tab_file_icon_view(kind, || 13.5)),
+                        )
+                        .child(
+                            text(full_name)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1u32)
+                                .text_overflow(EllipsizeMode::Middle)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .when(dirty, |row| {
+                            row.child(
+                                view()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .flex_shrink(0.0)
+                                    .bg(Hsla::from(rgb(0xF5_9E0B))),
+                            )
+                        });
+
+                    view()
+                        .test_id("tab-hover-popup-editorial")
+                        .flex_col()
+                        .gap(px(1.5))
+                        .max_w(px(420.0))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().popover)
+                        .shadow_md()
+                        .child(row1)
+                        .when_some(parent_path, |col, path| {
+                            col.child(
+                                text(path)
+                                    .pl(px(18.5))
+                                    .min_w(px(0.0))
+                                    .number_of_lines(1u32)
+                                    .text_overflow(EllipsizeMode::Middle)
+                                    .text_size(px(10.5))
+                                    .font_family(mono_font)
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                        })
+                        .into_element()
+                }
+                TabHoverPopupStyle::Off => view().into_element(),
+            }
+        }))
+}
+
 /// One tab: pill or browser-tab style sized by `tab_min_width_px` and `tab_height_px`, with
 /// drag-to-reorder and a full right-click context menu.
 fn tab_view(
@@ -724,6 +1008,7 @@ fn tab_view(
     let border_mode = move || state.live.read(TabBorderMode::from_settings);
     let custom_outline = move || state.live.read(tab_outline_color);
     let show_file_icons = move || state.live.read(show_tab_file_icons);
+    let hover_popup_style = move || state.live.read(tab_hover_popup_style);
     let unsaved_icon = move || {
         state
             .live
@@ -1317,6 +1602,9 @@ fn tab_view(
     let trigger = view()
         .element_ref(&tab_ref)
         .window_drag(false)
+        .tooltip(tab_hover_tooltip(tab, hover_popup_style, move || {
+            is_dragging() || state.is_menu_open()
+        }))
         .on_press_down(move |event: &PressEvent| {
             modifier_press
                 .set(event.modifiers.ctrl || event.modifiers.cmd || event.modifiers.shift);
@@ -2171,5 +2459,72 @@ mod tests {
                 .abs()
                 < f32::EPSILON
         );
+    }
+
+    #[test]
+    fn tab_hover_popup_paths_and_style_round_trip() {
+        assert_eq!(
+            TabHoverPopupStyle::default(),
+            TabHoverPopupStyle::LuminousCapsule
+        );
+        assert_eq!(
+            TabHoverPopupStyle::parse(None),
+            TabHoverPopupStyle::LuminousCapsule
+        );
+        assert_eq!(
+            TabHoverPopupStyle::parse(Some("precision_ribbon")),
+            TabHoverPopupStyle::PrecisionRibbon
+        );
+        assert_eq!(
+            TabHoverPopupStyle::parse(Some("editorial_pill")),
+            TabHoverPopupStyle::EditorialPill
+        );
+        assert_eq!(
+            TabHoverPopupStyle::parse(Some("off")),
+            TabHoverPopupStyle::Off
+        );
+        for style in TabHoverPopupStyle::ALL {
+            assert_eq!(TabHoverPopupStyle::parse(style.setting_value()), style);
+        }
+
+        let p = std::path::PathBuf::from("Documents")
+            .join("Research")
+            .join("chapter_01")
+            .join("proposal_final.md");
+        let expected_parent = std::path::PathBuf::from("Documents")
+            .join("Research")
+            .join("chapter_01")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            tab_hover_parent_path(&p).as_deref(),
+            Some(expected_parent.as_str())
+        );
+        assert_eq!(tab_hover_short_folder(&p).as_deref(), Some("chapter_01"));
+
+        assert_eq!(
+            clean_display_path(r"\\?\C:\Users\reader\Documents"),
+            r"C:\Users\reader\Documents"
+        );
+        assert_eq!(
+            clean_display_path(r"\\?\UNC\server\share\docs"),
+            r"\\server\share\docs"
+        );
+
+        #[cfg(windows)]
+        {
+            let verbatim = Path::new(r"\\?\C:\Users\reader\Documents\guide.pdf");
+            assert_eq!(
+                tab_hover_parent_path(verbatim).as_deref(),
+                Some(r"C:\Users\reader\Documents")
+            );
+            assert_eq!(
+                tab_hover_short_folder(verbatim).as_deref(),
+                Some("Documents")
+            );
+        }
+
+        assert_eq!(tab_hover_parent_path(Path::new("standalone.pdf")), None);
+        assert_eq!(tab_hover_short_folder(Path::new("standalone.pdf")), None);
     }
 }

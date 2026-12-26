@@ -23,7 +23,6 @@ use ecclesia_mupdf::{Background, Matrix, PagePoint};
 use nsh_base::{PopoverEvent, button, popover, theme};
 use nsh_core::JsonValue;
 use nsh_core::element::desktop::{OpenChange, open_window};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::annotate::AnnotateState;
@@ -377,10 +376,10 @@ impl PresentState {
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("Presentation Whiteboard.expdf".to_owned())
-            .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;

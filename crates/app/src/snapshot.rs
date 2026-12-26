@@ -7,7 +7,6 @@ use base64::Engine;
 use ecclesia_features::snapshot::{DEFAULT_DPI, RESOLUTIONS, Region};
 use nsh_base::theme;
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::bookmarks::caption;
@@ -115,10 +114,10 @@ impl SnapshotState {
                     .map(|s| s.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(region.file_name(&stem))
-            .filter(FileFilter::new(t!("snapshot.filter"), ["png"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("snapshot.filter"), ["png"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;

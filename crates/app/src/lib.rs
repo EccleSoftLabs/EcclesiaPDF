@@ -22,6 +22,7 @@ mod l10n;
 mod library;
 mod links;
 mod list_dialog;
+mod markdown_code;
 mod markdown_view;
 mod modes;
 mod notebooks;

@@ -32,12 +32,19 @@
 //!   unit setting: the region's; the time zone, below;
 //! - the font scale: Settings > Accessibility > Text size
 //!   (`TextScaleFactor`, 100 to 225 percent);
+//! - the accent color (`accentColor()`): Settings > Personalization >
+//!   Colors > Accent color, the `AccentPalette`'s shades Windows 11's own
+//!   accent buttons use on light and dark backgrounds, live
+//!   (`WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`);
 //! - reduce motion: Settings > Accessibility > Visual effects > Animation
 //!   effects off (`SPI_GETCLIENTAREAANIMATION`);
 //! - right to left: the reading direction of the UI language (what the
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
 //!   it);
+//! - keyboard cues: Settings > Accessibility > Keyboard > Underline access
+//!   keys (`SPI_GETKEYBOARDCUES`): on, the keyboard focus shows whatever
+//!   moved it; off, none shows until a key is typed;
 //! - the pixel ratio: the window's DPI over 96;
 //! - the OS version: `RtlGetVersion`'s major and minor version (10.0 on
 //!   Windows 10 and 11 alike: Windows 11 kept the version number);
@@ -57,6 +64,9 @@
 //!   `WM_POWERBROADCAST` with `PBT_APMRESUMEAUTOMATIC` ([`woke`]), which
 //!   top-level windows get on every resume (an embedded surface's root
 //!   window passes it on);
+//! - the network (`network()`): Windows' active internet connection profile
+//!   and cost (`Windows.Networking.Connectivity.NetworkInformation`,
+//!   [`crate::network`]), live;
 //! - the time zone (`localeSettings()`'s): the zone of the system's setting
 //!   (`GetDynamicTimeZoneInformation`, its Windows key name) by its IANA
 //!   name, which the ICU Windows ships knows
@@ -82,6 +92,7 @@ use std::{
 use nsh_core::{
     AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
+    element::AdaptiveColor,
     geometry::px,
     platform::{Appearance, clipboard},
 };
@@ -95,7 +106,7 @@ use windows::{
         Globalization::{
             GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage,
             GetUserPreferredUILanguages, LCIDToLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE,
-            LOCALE_IREADINGLAYOUT, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
+            LOCALE_IREADINGLAYOUT, LOCALE_SSHORTDATE, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
         },
         Graphics::{
             Direct2D::{D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT},
@@ -123,9 +134,9 @@ use windows::{
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -179,6 +190,7 @@ struct Settings {
     reduce_motion: bool,
     rtl: bool,
     screen_reader: bool,
+    keyboard_cues: Option<bool>,
     locale: Locale,
     /// All but the time zone, which [`update`] reads ([`time_zone`]).
     locale_settings: LocaleSettings,
@@ -234,9 +246,23 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
 /// Reads the environment and keeps it current (the window calls
 /// [`settings_changed`] when the system's settings change).
 pub(crate) fn watch_environment(surface: &Rc<Surface>) {
+    crate::network::watch(surface);
     refresh_accent();
     update(surface, settings());
     environment_applied(surface);
+}
+
+/// The device's network connection changed (`network()`): every surface on
+/// this thread updates its environment.
+pub(crate) fn network_changed() {
+    apply_network(crate::network::current());
+}
+
+/// Applies `network` to every live surface on this UI thread.
+pub(crate) fn apply_network(network: nsh_core::platform::Network) {
+    for surface in Surface::all() {
+        surface.set_network(network);
+    }
 }
 
 /// A system setting changed (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
@@ -294,6 +320,10 @@ fn settings() -> Settings {
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
+        // Settings > Accessibility > Keyboard > Underline access keys: on,
+        // Windows draws focus rectangles whatever moved the focus; off, a
+        // window hides them until a key is typed in it (`UISF_HIDEFOCUS`).
+        keyboard_cues: Some(spi_bool(SPI_GETKEYBOARDCUES) == Some(true)),
         locale,
         locale_settings: locale_settings(locale, name.as_deref()),
     }
@@ -302,12 +332,19 @@ fn settings() -> Settings {
 /// The user's locale settings (`localeSettings()`) but the time zone: the
 /// display languages (`locale` alone when Windows lists none), and the
 /// regional format's (`name`'s, with the user's changes to it) time format,
-/// first day of the week and measurement system, over the region's.
+/// short date format, first day of the week and measurement system, over
+/// the region's.
 fn locale_settings(locale: Locale, name: Option<&str>) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(name.unwrap_or_default());
     preferences.languages = preferred_languages(locale);
     if let Some(cycle) = locale_info(LOCALE_STIMEFORMAT).and_then(|f| HourCycle::of_pattern(&f)) {
         preferences.hour_cycle = cycle;
+    }
+    // A Windows date picture (`M/d/yyyy`), read as an ICU pattern.
+    if let Some(pattern) =
+        locale_info(LOCALE_SSHORTDATE).and_then(|p| nsh_engine::DatePattern::from_windows(&p))
+    {
+        preferences.short_date_pattern = pattern;
     }
     // 0 for Monday to 6 for Sunday.
     let first = locale_info(LOCALE_IFIRSTDAYOFWEEK).and_then(|d| d.trim().parse::<u8>().ok());
@@ -370,6 +407,9 @@ fn preferred_languages(locale: Locale) -> Languages {
 /// (`active`), or another app's window was activated.
 pub(crate) fn app_activated(surface: &Surface, active: bool) {
     ACTIVE.with(|a| a.set(Some(active)));
+    if !active {
+        crate::input::app_deactivated(surface);
+    }
     lifecycle_changed(surface);
 }
 
@@ -470,8 +510,8 @@ fn foreground_is_ours() -> bool {
     }
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, settings());
@@ -480,12 +520,16 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// Writes `settings` and the surface's own values into its environment.
 fn update(surface: &Surface, settings: Settings) {
     let mut env: Environment = surface.environment.get();
-    let system = if settings.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(settings.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
     };
     env.color_scheme = surface.appearance.get().resolve(system);
+    env.accent_color = ACCENT
+        .with(Cell::get)
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
     env.locale_settings.time_zone = time_zone();
@@ -493,13 +537,15 @@ fn update(surface: &Surface, settings: Settings) {
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
+    env.keyboard_cues = settings.keyboard_cues;
     if !surface.hwnd().is_invalid() {
-        env.pixel_ratio = surface.scale();
+        env.pixel_ratio = surface.app_scale();
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
     env.keyboard_height = px(0.0);
     env.lifecycle = lifecycle(surface, env.lifecycle);
+    env.network = crate::network::current();
     surface.set_environment(env);
 }
 
@@ -810,7 +856,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            let written = set_clipboard_text(text);
+            let written = set_clipboard_text(surface.hwnd(), text);
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -830,20 +876,15 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             );
         }
         Command::SetClipboardItem(item) => {
-            let written = set_clipboard_item(&item.text, item.html.as_deref());
+            let written = set_clipboard_item(surface.hwnd(), &item.text, item.html.as_deref());
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
             clipboard_written(surface, written);
         }
-        Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
-            Some(("image/png", bytes)) => {
-                if !set_clipboard_bytes(png_format(), &bytes) {
-                    log::debug!("windows: cannot set the clipboard");
-                }
-            }
-            _ => log::warn!("Clipboard.writeImage: Windows takes a base64 PNG data: URI"),
-        },
+        Command::SetClipboardImage(uri) => {
+            set_clipboard_image(surface.hwnd(), uri);
+        }
         Command::ReadClipboardImage { id, has_only } => {
             let has = clipboard_has_image();
             let bytes = (has && !*has_only).then(clipboard_image).flatten();
@@ -901,7 +942,9 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(true) => surface.enable_fps(),
         Command::PerfMonitor(false) => surface.disable_fps(),
+        Command::PerfMonitorMode(mode) => surface.set_fps_mode(*mode),
         Command::Notification(command) => crate::notifications::command(surface, command),
+        Command::MediaSession(command) => crate::media_session::command(surface, command),
         Command::Audio(command) => {
             let base = surface.asset_base.borrow().clone();
             surface.control(|c| {
@@ -915,6 +958,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // The caret stays where the focus before it put it.
+        | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -1052,10 +1097,24 @@ pub(crate) fn clear(surface: &Surface) {
         *o = kept;
         removed
     });
+    let had_removed = !removed.is_empty();
     for overlay in removed {
         if let Some(root) = overlay_root(surface, &overlay.kind) {
             root.remove_native(&overlay.kind.item());
         }
+    }
+    if had_removed {
+        crate::access::system_dialog_cleared(surface);
+    }
+}
+
+/// The root view for `window`: the app window's root, else the main
+/// window's (the app root).
+fn window_root(surface: &Surface, window: NodeId) -> Option<NshView> {
+    if window != ROOT_ID {
+        crate::app_window::root_view(surface, window)
+    } else {
+        Some(surface.root.clone())
     }
 }
 
@@ -1063,10 +1122,7 @@ pub(crate) fn clear(surface: &Surface) {
 /// it, else the main window's (the app root).
 fn overlay_root(surface: &Surface, kind: &OverlayKind) -> Option<NshView> {
     match kind {
-        OverlayKind::Dialog(d) if d.window != ROOT_ID => {
-            crate::app_window::root_view(surface, d.window)
-        }
-        _ => Some(surface.root.clone()),
+        OverlayKind::Dialog(d) => window_root(surface, d.window),
     }
 }
 
@@ -1114,10 +1170,8 @@ pub(crate) fn window_resized(surface: &Surface, id: NodeId, width: f32, height: 
 
 /// Hosts a new overlay over `surface`'s views and fades it in.
 fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
-    if matches!(kind, OverlayKind::Dialog(_)) {
-        // Its keys (Return, Escape) are the window's, not a page's.
-        crate::native::take_keyboard(surface);
-    }
+    let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     let env = surface.environment.get();
     place(surface, &kind, env.window.width.0, env.window.height.0);
     OVERLAYS.with(|o| {
@@ -1127,6 +1181,9 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Its keys (Return, Escape) are the window's, not a page's.
+    crate::native::take_keyboard(surface, window);
+    crate::access::system_dialog_shown(surface, serial, d.focus.get());
     if env.reduce_motion {
         kind.opacity().set(1.0);
     } else {
@@ -1178,12 +1235,17 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
         return;
     };
     let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     d.closing.set(true);
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
         fade(surface, serial, 0.0, FADE_OUT, true);
     }
+    if crate::text_input::window_active_in(surface, window) {
+        crate::keyboard::complete_activation(surface, window);
+    }
+    crate::access::system_dialog_closed(surface, window);
 }
 
 /// Stops hosting overlay `serial` at once.
@@ -1272,6 +1334,13 @@ impl Label {
             let layout = factory
                 .CreateTextLayout(&units, &format, 100_000.0, 100_000.0)
                 .ok()?;
+            crate::text::apply_variation_selectors_for_family(
+                &layout,
+                &units,
+                None,
+                weight as u16,
+                false,
+            );
             Some(Label { layout })
         }
     }
@@ -1771,8 +1840,11 @@ struct DialogItem {
     opacity: Cell<f32>,
     /// Answered: fading out, no more input.
     closing: Cell<bool>,
+    /// The dialog's title text, for UI Automation.
+    title: Option<String>,
+    /// The dialog's message text, for UI Automation.
+    message: Option<String>,
     /// The buttons' texts, in order.
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     labels: Vec<String>,
 }
 
@@ -1852,8 +1924,10 @@ impl DialogItem {
     }
 
     fn invalidate(&self) {
-        if let Some(surface) = Surface::by_key(self.key) {
-            surface.root.changed();
+        if let Some(surface) = Surface::by_key(self.key)
+            && let Some(root) = window_root(&surface, self.window)
+        {
+            root.changed();
         }
     }
 
@@ -1863,6 +1937,7 @@ impl DialogItem {
         if self.closing.replace(true) {
             return;
         }
+        crate::access::clear_sibling_cache();
         let (key, serial, id) = (self.key, self.serial, self.id);
         self.ui.invoke(move || {
             let Some(surface) = Surface::by_key(key) else {
@@ -1900,9 +1975,15 @@ impl DialogItem {
             VK_ESCAPE => return self.escape(),
             _ => return,
         };
-        self.focus.set(step_focus(&order, self.focus.get(), step));
+        let next = step_focus(&order, self.focus.get(), step);
+        let prev = self.focus.replace(next);
         self.keyboard.set(true);
         self.invalidate();
+        if prev != next
+            && let Some(surface) = Surface::by_key(self.key)
+        {
+            crate::access::system_dialog_focus_changed(&surface, self.serial, next);
+        }
     }
 }
 
@@ -1948,7 +2029,7 @@ impl Hosted for DialogItem {
         }
         if let (Some(footer), Some(card)) = (g.footer, g.cards.first()) {
             // The footer's band, its bottom corners the card's.
-            cx.push_clip_rounded_shapes(*card, [RADIUS; 4]);
+            cx.push_clip_rounded_shapes(*card, nsh_core::CornerRadii::all(Points(RADIUS)));
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.FillRectangle(
@@ -2072,6 +2153,10 @@ impl Hosted for DialogItem {
         !self.closing.get()
     }
 
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
+
     fn pointer(&self, event: &ItemPointer) -> bool {
         if self.closing.get() {
             return true;
@@ -2129,7 +2214,7 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
     let buttons = &dialog.buttons[..];
     let styles: Vec<DialogButtonStyle> = buttons.iter().map(|b| b.style).collect();
     let cancel = styles.iter().position(|s| *s == DialogButtonStyle::Cancel);
-    let fs = surface.environment.get().font_scale;
+    let fs = surface.font_scale();
     let sheet = dialog.sheet;
     let (title_size, title_weight, text_align) = if sheet {
         (13.0, 400, DWRITE_TEXT_ALIGNMENT_CENTER)
@@ -2193,9 +2278,144 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
         keyboard: Cell::new(false),
         opacity: Cell::new(0.0),
         closing: Cell::new(false),
+        title: dialog.title.clone(),
+        message: dialog.message.clone(),
         labels: buttons.iter().map(|b| b.text.clone()).collect(),
     });
     add_overlay(surface, serial, OverlayKind::Dialog(item));
+}
+
+/// Snapshot of an active drawn alert dialog or action sheet, for UI Automation.
+pub(crate) struct DialogAccess {
+    /// Window owning this dialog (`ROOT_ID`: the main window).
+    pub(crate) window: NodeId,
+    /// Unique serial identifying this dialog instance.
+    pub(crate) serial: u64,
+    /// True for an action sheet, false for a centered alert dialog.
+    pub(crate) sheet: bool,
+    /// Dialog title text.
+    pub(crate) title: Option<String>,
+    /// Dialog description/message text.
+    pub(crate) message: Option<String>,
+    /// Button labels, indexed by button index.
+    pub(crate) labels: Vec<String>,
+    /// Currently focused button index, if any.
+    pub(crate) focus: Option<usize>,
+    /// Button indices in visual / keyboard focus order.
+    pub(crate) order: Vec<usize>,
+    /// Laid-out card rectangles in window root points.
+    pub(crate) cards: Vec<Bounds<Points>>,
+    /// Laid-out title rectangle in window root points.
+    pub(crate) title_rect: Option<Bounds<Points>>,
+    /// Laid-out message rectangle in window root points.
+    pub(crate) message_rect: Option<Bounds<Points>>,
+    /// Laid-out button rectangles in window root points, indexed by button index.
+    pub(crate) buttons: Vec<Bounds<Points>>,
+}
+
+fn topmost_dialog_in(key: u64, window: NodeId) -> Option<Rc<DialogItem>> {
+    OVERLAYS.with(|overlays| {
+        overlays.borrow().iter().rev().find_map(|o| match &o.kind {
+            OverlayKind::Dialog(d) if o.key == key && d.window == window && !d.closing.get() => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+    })
+}
+
+fn dialog_if_active(key: u64, serial: u64) -> Option<Rc<DialogItem>> {
+    let window = OVERLAYS.with(|overlays| {
+        overlays.borrow().iter().find_map(|o| match &o.kind {
+            OverlayKind::Dialog(d) if o.key == key && o.serial == serial && !d.closing.get() => {
+                Some(d.window)
+            }
+            _ => None,
+        })
+    })?;
+    topmost_dialog_in(key, window).filter(|d| d.serial == serial)
+}
+
+fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
+    let size = {
+        let root_size = window_root(surface, d.window)
+            .and_then(|r| {
+                r.try_state()
+                    .map(|s| (s.frame.size.width.0, s.frame.size.height.0))
+            })
+            .unwrap_or((0.0, 0.0));
+        if root_size.0 > 0.0 && root_size.1 > 0.0 {
+            root_size
+        } else {
+            let env = surface.environment.get();
+            (env.window.width.0, env.window.height.0)
+        }
+    };
+    let geometry = if size.0 > 0.0 && size.1 > 0.0 {
+        d.geometry(size)
+    } else {
+        d.layout
+            .borrow()
+            .as_ref()
+            .map(|l| l.geometry.clone())
+            .unwrap_or_default()
+    };
+    DialogAccess {
+        window: d.window,
+        serial: d.serial,
+        sheet: d.sheet,
+        title: d.title.clone(),
+        message: d.message.clone(),
+        labels: d.labels.clone(),
+        focus: d.focus.get(),
+        order: focus_order(d.styles.len(), d.cancel, d.sheet),
+        cards: geometry.cards,
+        title_rect: geometry.title,
+        message_rect: geometry.message,
+        buttons: geometry.buttons,
+    }
+}
+
+/// The active (topmost, non-closing) drawn dialog in `window`, for UI Automation.
+pub(crate) fn active_dialog(surface: &Surface, window: NodeId) -> Option<DialogAccess> {
+    let d = topmost_dialog_in(surface.key(), window)?;
+    Some(dialog_snapshot(surface, &d))
+}
+
+/// The drawn dialog `serial` if it is still the active (topmost, non-closing)
+/// dialog in its window, for UI Automation providers.
+pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAccess> {
+    let d = dialog_if_active(surface.key(), serial)?;
+    Some(dialog_snapshot(surface, &d))
+}
+
+/// Moves focus to button `index` of active drawn dialog `serial` (UIA `SetFocus`).
+pub(crate) fn focus_dialog_button(surface: &Rc<Surface>, serial: u64, index: usize) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    if index >= d.labels.len() {
+        return false;
+    }
+    let prev = d.focus.replace(Some(index));
+    d.keyboard.set(true);
+    d.invalidate();
+    if prev != Some(index) {
+        crate::access::system_dialog_focus_changed(surface, serial, Some(index));
+    }
+    true
+}
+
+/// Invokes button `index` of active drawn dialog `serial` (UIA `IInvokeProvider`).
+pub(crate) fn invoke_dialog_button(surface: &Surface, serial: u64, index: usize) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    if index >= d.labels.len() {
+        return false;
+    }
+    d.answer(index as i32);
+    true
 }
 
 /// Where a user presses to answer the newest dialog on `surface` (root
@@ -2240,12 +2460,8 @@ pub(crate) fn dialog_point(
     }
 }
 
-/// Whether a dialog shows over the app: it owns the keyboard, so a view
-/// under it hears no key releases either.
-pub(crate) fn dialog_shown(surface: &Surface) -> bool {
-    // The dialog is modal over the window that showed it, not the app:
-    // another window's keyboard is its own.
-    let window = surface.input_root().id();
+/// Whether a dialog shows over `window` (and is not already closing).
+pub(crate) fn dialog_shown_in(surface: &Surface, window: NodeId) -> bool {
     OVERLAYS.with(|overlays| {
         overlays.borrow().iter().any(|overlay| {
             overlay.key == surface.key()
@@ -2253,6 +2469,14 @@ pub(crate) fn dialog_shown(surface: &Surface) -> bool {
                     if d.window == window && !d.closing.get())
         })
     })
+}
+
+/// Whether a dialog shows over the app: it owns the keyboard, so a view
+/// under it hears no key releases either.
+pub(crate) fn dialog_shown(surface: &Surface) -> bool {
+    // The dialog is modal over the window that showed it, not the app:
+    // another window's keyboard is its own.
+    dialog_shown_in(surface, surface.input_root().id())
 }
 
 /// Keys while a dialog shows over the app (it is modal: every key goes to
@@ -2286,8 +2510,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 // The clipboard
 
 /// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
-/// the clipboard together.
-pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
+/// the clipboard together, owned by `owner`.
+pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
@@ -2301,44 +2525,18 @@ pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
         .iter()
         .map(|(kind, bytes)| (*kind, bytes.as_slice()))
         .collect();
-    set_clipboard_formats(&formats)
+    set_clipboard_formats(owner, &formats)
 }
 
-/// Puts `text` on the clipboard (Unicode text).
-pub(crate) fn set_clipboard_text(text: &str) -> bool {
-    use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_UNICODETEXT,
-        },
-    };
-    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the global memory
-    // holds `units` and is owned by the clipboard once `SetClipboardData`
-    // succeeds (freed here otherwise).
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let mut ok = false;
-        if EmptyClipboard().is_ok()
-            && let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)
-        {
-            let ptr = GlobalLock(memory) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-                let _ = GlobalUnlock(memory);
-                ok = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+/// Puts `text` on the clipboard (Unicode text), owned by `owner`.
+pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
+    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    set_clipboard_formats(owner, &[(unicode, &bytes)])
 }
 
 /// The clipboard's text, if it has some.
@@ -2429,14 +2627,461 @@ pub(crate) fn clipboard_html() -> Option<String> {
     clipboard_bytes(html_format()).and_then(|bytes| clipboard::cf_html_fragment(&bytes))
 }
 
+/// Maximum uncompressed 32bpp `CF_DIB` pixel buffer (256 MiB, aligned with
+/// `image.rs` so tall exports succeed while crafted PNG headers return `None`).
+const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
+
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
-    set_clipboard_formats(&[(format, bytes)])
+#[cfg(test)]
+fn set_clipboard_bytes(owner: HWND, format: u32, bytes: &[u8]) -> bool {
+    set_clipboard_formats(owner, &[(format, bytes)])
+}
+
+/// Encoded PNG and/or 32-bit bottom-up `CF_DIB` ready to place on the
+/// clipboard. At least one format is always `Some`.
+struct ClipboardImage {
+    png: Option<Vec<u8>>,
+    dib: Option<Vec<u8>>,
+}
+
+/// Extracts the trimmed base media type before any `;param` parameters.
+fn base_mime(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
+}
+
+/// True when `mime` is an `image/<subtype>` media type.
+fn is_image_mime(mime: &str) -> bool {
+    let base = base_mime(mime);
+    matches!(
+        base.split_once('/'),
+        Some((kind, subtype))
+            if kind.eq_ignore_ascii_case("image") && !subtype.is_empty() && !subtype.contains('/')
+    )
+}
+
+fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32) {
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&width.to_le_bytes()); // biWidth
+    dib.extend_from_slice(&height.to_le_bytes()); // biHeight (bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&image_size.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&[0u8; 16]); // pels/meter, clrUsed, clrImportant
+}
+
+fn flip_rows_in_place(pixels: &mut [u8], row_bytes: usize) {
+    let height = pixels.len() / row_bytes;
+    for y in 0..height / 2 {
+        let top = y * row_bytes;
+        let bottom = (height - 1 - y) * row_bytes;
+        let (head, tail) = pixels.split_at_mut(bottom);
+        head[top..top + row_bytes].swap_with_slice(&mut tail[..row_bytes]);
+    }
+}
+
+/// Composites premultiplied top-down BGRA pixels over white (since 32-bit
+/// `BI_RGB` `CF_DIB` ignores alpha in legacy GDI targets) and flips rows
+/// in place to bottom-up order.
+fn finalize_pbgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a < 255 {
+            let bg = 255 - a;
+            px[0] = px[0].saturating_add(bg);
+            px[1] = px[1].saturating_add(bg);
+            px[2] = px[2].saturating_add(bg);
+            px[3] = 255;
+        }
+    }
+    flip_rows_in_place(pixels, row_bytes);
+}
+
+/// Composites straight top-down BGRA pixels over white and flips rows in place
+/// to bottom-up order for `CF_DIB`.
+fn finalize_straight_bgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a < 255 {
+            let inv = 255 - a;
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * a + 255 * inv + 127) / 255) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    flip_rows_in_place(pixels, row_bytes);
+}
+
+/// Runs `f` with COM initialized on this thread when needed, balancing
+/// `CoUninitialize` after `f` returns (and its local COM objects drop) so
+/// caller threads never retain TLS COM objects or alter their COM apartment.
+fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: initializes COM on this thread when needed; balanced below if
+    // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let result = f();
+    if com {
+        // SAFETY: every COM object created in `f` has been dropped.
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// Decodes PNG bytes into a packed bottom-up 32-bit `CF_DIB` payload using a
+/// local WIC factory so UI/caller threads never retain TLS COM objects across
+/// `OleUninitialize` or alter their COM apartment.
+fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    with_com_mta(|| decode_png_to_dib(png))
+}
+
+fn dib_buffer_layout(w: u32, h: u32) -> Option<(i32, i32, u32, u32, usize)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let width_i32 = i32::try_from(w).ok()?;
+    let height_i32 = i32::try_from(h).ok()?;
+    let stride = w.checked_mul(4)?;
+    let image_bytes = (stride as usize).checked_mul(h as usize)?;
+    if image_bytes > MAX_CLIPBOARD_DIB_BYTES {
+        return None;
+    }
+    let image_size = u32::try_from(image_bytes).ok()?;
+    let total = 40usize.checked_add(image_bytes)?;
+    let _ = u32::try_from(14usize.checked_add(total)?).ok()?;
+    Some((width_i32, height_i32, stride, image_size, total))
+}
+
+fn decode_png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+            IWICImagingFactory, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+        },
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    // SAFETY: COM is initialized on this thread; `png` outlives the WIC stream
+    // and decoder, and all COM objects drop before returning.
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let source: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h).ok()?;
+        let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+        let mut dib = Vec::new();
+        dib.try_reserve_exact(total).ok()?;
+        write_dib_header(&mut dib, width_i32, height_i32, image_size);
+        dib.resize(total, 0);
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut dib[40..])
+            .ok()?;
+        finalize_pbgra_dib_pixels(&mut dib[40..], stride as usize);
+        Some(dib)
+    }
+}
+
+/// Reads EXIF orientation (tag 274) from `frame` and maps orientations `2..=8`
+/// to the WIC flip/rotate transform that orients pixels upright.
+fn exif_transform(
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+) -> Option<windows::Win32::Graphics::Imaging::WICBitmapTransformOptions> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
+            WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+            WICBitmapTransformRotate270,
+        },
+        System::{
+            Com::StructuredStorage::{PROPVARIANT, PropVariantClear},
+            Variant::VT_UI2,
+        },
+    };
+    // SAFETY: `frame` is a live COM object; `prop` is zero-initialized and
+    // cleared with `PropVariantClear` whenever `GetMetadataByName` succeeds.
+    let orientation = unsafe {
+        let reader = frame.GetMetadataQueryReader().ok()?;
+        let mut found = None;
+        for query in [w!("/app1/ifd/{ushort=274}"), w!("/ifd/{ushort=274}")] {
+            let mut prop = PROPVARIANT::default();
+            if reader.GetMetadataByName(query, &mut prop).is_ok() {
+                let inner = &*prop.Anonymous.Anonymous;
+                let value = (inner.vt == VT_UI2).then_some(inner.Anonymous.uiVal);
+                let _ = PropVariantClear(&mut prop);
+                if value.is_some() {
+                    found = value;
+                    break;
+                }
+            }
+        }
+        found
+    }?;
+    match orientation {
+        2 => Some(WICBitmapTransformFlipHorizontal),
+        3 => Some(WICBitmapTransformRotate180),
+        4 => Some(WICBitmapTransformFlipVertical),
+        // WIC applies flip before rotation (`IWICBitmapFlipRotator::Initialize`).
+        5 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformFlipHorizontal.0 | WICBitmapTransformRotate270.0,
+        )),
+        6 => Some(WICBitmapTransformRotate90),
+        7 => Some(WICBitmapTransformOptions(
+            WICBitmapTransformFlipHorizontal.0 | WICBitmapTransformRotate90.0,
+        )),
+        8 => Some(WICBitmapTransformRotate270),
+        _ => None,
+    }
+}
+
+/// Decodes an encoded image via WIC into a DIB-prefixed top-down straight BGRA
+/// buffer (header in `0..40`, straight BGRA pixels in `40..`), applying EXIF
+/// orientation and enforcing `MAX_CLIPBOARD_DIB_BYTES`.
+fn decode_straight_bgra_wic(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    bytes: &[u8],
+) -> Option<(u32, u32, usize, Vec<u8>)> {
+    use windows::{
+        Win32::Graphics::Imaging::{
+            GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, WICConvertBitmapSource,
+            WICDecodeMetadataCacheOnDemand,
+        },
+        core::Interface,
+    };
+    // SAFETY: COM is initialized on this thread; `bytes` outlives the WIC
+    // stream and decoder, and all COM objects drop before returning.
+    unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut raw_w, mut raw_h) = (0, 0);
+        frame.GetSize(&mut raw_w, &mut raw_h).ok()?;
+        dib_buffer_layout(raw_w, raw_h)?;
+        let mut source: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame).ok()?;
+        if let Some(transform) = exif_transform(&frame) {
+            let rotator = wic.CreateBitmapFlipRotator().ok()?;
+            rotator.Initialize(&source, transform).ok()?;
+            source = rotator.cast().ok()?;
+        }
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h).ok()?;
+        let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+        let mut dib = Vec::new();
+        dib.try_reserve_exact(total).ok()?;
+        write_dib_header(&mut dib, width_i32, height_i32, image_size);
+        dib.resize(total, 0);
+        source
+            .CopyPixels(std::ptr::null(), stride, &mut dib[40..])
+            .ok()?;
+        Some((w, h, stride as usize, dib))
+    }
+}
+
+/// Fallback decoder using the `image` crate (for formats such as WebP when
+/// Windows has no system WIC codec installed), producing the same DIB-prefixed
+/// top-down straight BGRA buffer as [`decode_straight_bgra_wic`].
+fn decode_straight_bgra_fallback(bytes: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    dib_buffer_layout(raw_w, raw_h)?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
+    let rgba = decoded.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let (width_i32, height_i32, stride, image_size, total) = dib_buffer_layout(w, h)?;
+    let raw = rgba.into_raw();
+    if raw.len() != image_size as usize {
+        return None;
+    }
+    let mut dib = Vec::new();
+    dib.try_reserve_exact(total).ok()?;
+    write_dib_header(&mut dib, width_i32, height_i32, image_size);
+    dib.extend_from_slice(&raw);
+    for px in dib[40..].as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some((w, h, stride as usize, dib))
+}
+
+/// Encodes packed top-down straight BGRA `pixels` as PNG with WIC.
+fn encode_bgra_to_png_wic(
+    wic: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{
+            GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, WICBitmapEncoderNoCache,
+        },
+        System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET, StructuredStorage::IPropertyBag2},
+        UI::Shell::SHCreateMemStream,
+    };
+    let stride = width.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(height as usize)?;
+    if pixels.len() < expected {
+        return None;
+    }
+    // SAFETY: COM is initialized on this thread; `pixels` holds at least
+    // `height` rows of `stride` bytes, and all COM objects drop before returning.
+    unsafe {
+        let stream = SHCreateMemStream(None)?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .ok()?;
+        let frame = frame?;
+        frame.Initialize(None::<&IPropertyBag2>).ok()?;
+        frame.SetSize(width, height).ok()?;
+        let mut pixel_format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut pixel_format).ok()?;
+        if pixel_format != GUID_WICPixelFormat32bppBGRA {
+            return None;
+        }
+        frame
+            .WritePixels(height, stride, &pixels[..expected])
+            .ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+        let mut size = 0u64;
+        stream.Seek(0, STREAM_SEEK_END, Some(&raw mut size)).ok()?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let len = u32::try_from(size).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len as usize).ok()?;
+        out.resize(len as usize, 0);
+        let mut read = 0u32;
+        stream
+            .Read(out.as_mut_ptr().cast(), len, Some(&raw mut read))
+            .ok()
+            .ok()?;
+        out.truncate(read as usize);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// Decodes a non-PNG image via WIC (with an `image` crate fallback), encodes it
+/// to lossless PNG preserving straight alpha, and produces a bottom-up 32-bit
+/// `CF_DIB` composited over white. If PNG encoding fails after decoding, keeps
+/// the `CF_DIB` so legacy targets still receive the image.
+fn transcode_image_to_png_and_dib(bytes: &[u8]) -> Option<ClipboardImage> {
+    use windows::Win32::{
+        Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    with_com_mta(|| {
+        // SAFETY: COM is initialized on this thread; `wic` drops before
+        // `with_com_mta` calls `CoUninitialize`.
+        let wic: Option<IWICImagingFactory> =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        let (w, h, row_bytes, mut dib) = wic
+            .as_ref()
+            .and_then(|wic| decode_straight_bgra_wic(wic, bytes))
+            .or_else(|| decode_straight_bgra_fallback(bytes))?;
+        let png = wic
+            .as_ref()
+            .and_then(|wic| encode_bgra_to_png_wic(wic, &dib[40..], w, h));
+        finalize_straight_bgra_dib_pixels(&mut dib[40..], row_bytes);
+        Some(ClipboardImage {
+            png,
+            dib: Some(dib),
+        })
+    })
+}
+
+/// Prepares `"PNG"` and/or `CF_DIB` payloads for `Clipboard.writeImage`. PNG
+/// inputs keep their original bytes without re-encoding (falling back to
+/// `"PNG"` alone when `CF_DIB` cannot be built, e.g. above
+/// [`MAX_CLIPBOARD_DIB_BYTES`]); other `image/*` formats are decoded and
+/// transcoded to PNG alongside `CF_DIB`.
+fn prepare_clipboard_image(mime: &str, bytes: Vec<u8>) -> Option<ClipboardImage> {
+    if !is_image_mime(mime) {
+        return None;
+    }
+    if base_mime(mime).eq_ignore_ascii_case("image/png")
+        && matches!(
+            clipboard::Image::sniff(&bytes),
+            Some(img) if img.mime == "image/png" && img.width > 0 && img.height > 0
+        )
+    {
+        let dib = png_to_dib(&bytes);
+        return Some(ClipboardImage {
+            png: Some(bytes),
+            dib,
+        });
+    }
+    transcode_image_to_png_and_dib(&bytes)
+}
+
+/// Puts `image` on the clipboard in `"PNG"` and/or `CF_DIB` formats so
+/// modern and legacy Win32/GDI paste targets both read what could be built.
+fn write_clipboard_image(owner: HWND, image: &ClipboardImage) -> bool {
+    use windows::Win32::System::Ole::CF_DIB;
+    let mut formats: [(u32, &[u8]); 2] = [(0, &[]), (0, &[])];
+    let mut count = 0;
+    if let Some(png) = &image.png {
+        formats[count] = (png_format(), png.as_slice());
+        count += 1;
+    }
+    if let Some(dib) = &image.dib {
+        formats[count] = (u32::from(CF_DIB.0), dib.as_slice());
+        count += 1;
+    }
+    count > 0 && set_clipboard_formats(owner, &formats[..count])
+}
+
+/// `Clipboard.writeImage`: decodes a base64 image `data:` URI and writes it to
+/// the clipboard as `"PNG"` and `CF_DIB`.
+fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
+    let Some((mime, bytes)) = clipboard::decode_data_uri(uri) else {
+        log::warn!("Clipboard.writeImage: not a base64 data: URI");
+        return false;
+    };
+    if !is_image_mime(mime) {
+        log::warn!("Clipboard.writeImage: unsupported image type {mime}");
+        return false;
+    }
+    let Some(prepared) = prepare_clipboard_image(mime, bytes) else {
+        log::warn!("Clipboard.writeImage: failed to decode {mime} image");
+        return false;
+    };
+    let written = write_clipboard_image(owner, &prepared);
+    if !written {
+        log::debug!("windows: cannot set the clipboard");
+    }
+    written
 }
 
 /// Puts each of `formats`' bytes on the clipboard as its format, together,
-/// replacing what it holds: the same content in several formats.
-fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
+/// replacing what it holds: the same content in several formats. `owner`
+/// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
+/// that opened the clipboard, and with none `SetClipboardData` fails.
+fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
@@ -2444,10 +3089,11 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
-    // SAFETY: as in `set_clipboard_text`: each format's memory is the
-    // clipboard's once `SetClipboardData` succeeds, freed here otherwise.
+    // SAFETY: the clipboard is opened and closed here; each format's memory
+    // is the clipboard's once `SetClipboardData` succeeds, freed here
+    // otherwise.
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let mut ok = EmptyClipboard().is_ok();
@@ -2554,9 +3200,8 @@ fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
-/// copied in Explorer).
-pub(crate) fn clipboard_files() -> Vec<String> {
+/// The absolute file paths on the clipboard (`CF_HDROP`: files copied in Explorer).
+fn clipboard_paths() -> Vec<std::path::PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     use windows::Win32::{
@@ -2588,7 +3233,7 @@ pub(crate) fn clipboard_files() -> Vec<String> {
                 }
                 let path = PathBuf::from(OsString::from_wide(&name[..copied as usize]));
                 if path.is_absolute() {
-                    files.push(clipboard::file_url(&path.to_string_lossy()));
+                    files.push(path);
                 }
             }
         }
@@ -2597,11 +3242,68 @@ pub(crate) fn clipboard_files() -> Vec<String> {
     files
 }
 
+fn file_urls(paths: Vec<std::path::PathBuf>) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|path| clipboard::file_url(&path.to_string_lossy()))
+        .collect()
+}
+
+/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
+/// copied in Explorer).
+pub(crate) fn clipboard_files() -> Vec<String> {
+    file_urls(clipboard_paths())
+}
+
+/// File URLs and fallback image for `onPaste`: avoids duplicating a copied
+/// image file as both a file URI and an inline bitmap, while still falling
+/// back to the clipboard image when a `CF_HDROP` path cannot be read.
+pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
+    let paths = clipboard_paths();
+    let (paths, image) = if paths.is_empty() || clipboard_has_image() {
+        select_paste_files(paths, clipboard_image)
+    } else {
+        (paths, None)
+    };
+    (file_urls(paths), image)
+}
+
+fn select_paste_files(
+    mut paths: Vec<std::path::PathBuf>,
+    mut read_image: impl FnMut() -> Option<Vec<u8>>,
+) -> (Vec<std::path::PathBuf>, Option<Vec<u8>>) {
+    if paths.is_empty() {
+        return (paths, read_image());
+    }
+    // The bitmap can be another representation of a copied file. Keep
+    // non-files as paths and read the image once, only to replace unreadable files.
+    let mut image = None;
+    paths.retain(|path| {
+        path.metadata().is_ok_and(|metadata| !metadata.is_file())
+            || std::fs::File::open(path).is_ok()
+            || image.get_or_insert_with(&mut read_image).is_none()
+    });
+    (paths, image.flatten())
+}
+
 /// True when the clipboard has text.
 pub(crate) fn clipboard_has_text() -> bool {
     use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_UNICODETEXT};
     // SAFETY: a plain query.
     unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok()
+}
+
+/// Whether the input can insert text or report a non-text paste to its listener.
+pub(crate) fn clipboard_has_paste_payload(listens: bool) -> bool {
+    use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
+
+    // SAFETY: plain format queries without opening the clipboard.
+    let available = |format| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+    clipboard_has_text()
+        || (listens
+            && (available(u32::from(CF_HDROP.0))
+                || available(html_format())
+                || clipboard_has_image()))
 }
 
 #[cfg(test)]
@@ -2761,6 +3463,138 @@ mod tests {
         assert!(os_version().0 >= 10);
     }
 
+    /// The window that owns the clipboard after `write` puts a text on it,
+    /// then the clipboard's text, put back as it was.
+    fn owner_after(write: impl FnOnce(HWND) -> bool) -> (HWND, HWND, Option<String>) {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+        let before = clipboard_text();
+        // SAFETY: creates, and below destroys, a hidden window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("owner window")
+        };
+        assert!(write(hwnd), "the clipboard is written");
+        // SAFETY: a plain query.
+        let owner = unsafe { windows::Win32::System::DataExchange::GetClipboardOwner() }
+            .unwrap_or_default();
+        let text = clipboard_text();
+        // SAFETY: `hwnd` is this test's own window.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy the owner window");
+        if let Some(before) = before {
+            set_clipboard_text(HWND::default(), &before);
+        }
+        (hwnd, owner, text)
+    }
+
+    /// The writes share the one system clipboard, so one test makes
+    /// them in turn.
+    #[test]
+    fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
+        assert_eq!(owner, hwnd, "text");
+        assert_eq!(text.as_deref(), Some("owned text"));
+
+        let (hwnd, owner, text) =
+            owner_after(|hwnd| set_clipboard_item(hwnd, "owned item", Some("<b>owned item</b>")));
+        assert_eq!(owner, hwnd, "text with HTML");
+        assert_eq!(text.as_deref(), Some("owned item"));
+
+        let (hwnd, owner, _) =
+            owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
+        assert_eq!(owner, hwnd, "image");
+
+        let mut bmp_dib = Vec::with_capacity(40 + 4);
+        write_dib_header(&mut bmp_dib, 1, 1, 4);
+        bmp_dib.extend_from_slice(&[0, 255, 0, 255]);
+        let bmp_uri = clipboard::data_uri("image/bmp", &bmp_file(&bmp_dib).unwrap());
+        let (hwnd, owner, _) = owner_after(|hwnd| {
+            assert!(set_clipboard_image(hwnd, &bmp_uri));
+            let png = clipboard_bytes(png_format()).expect("PNG on clipboard");
+            let sniffed = clipboard::Image::sniff(&png).expect("valid PNG");
+            assert_eq!(
+                (sniffed.mime, sniffed.width, sniffed.height),
+                ("image/png", 1, 1)
+            );
+            let dib = clipboard_bytes(u32::from(windows::Win32::System::Ole::CF_DIB.0))
+                .expect("CF_DIB on clipboard");
+            assert_eq!(&dib[40..44], &[0, 255, 0, 255]);
+            // Invalid inputs must not clobber the existing clipboard contents.
+            assert!(!set_clipboard_image(hwnd, "data:text/plain;base64,aGk="));
+            assert!(!set_clipboard_image(
+                hwnd,
+                "data:image/jpeg;base64,bm90IGpwZWc="
+            ));
+            assert_eq!(
+                clipboard_bytes(png_format()).as_deref(),
+                Some(png.as_slice())
+            );
+            // A PNG whose DIB exceeds MAX_CLIPBOARD_DIB_BYTES still writes "PNG" alone.
+            let oversized_png = png_header_bytes(10_000, 7_000);
+            let oversized_uri = clipboard::data_uri("image/png", &oversized_png);
+            assert!(set_clipboard_image(hwnd, &oversized_uri));
+            assert_eq!(
+                clipboard_bytes(png_format()).as_deref(),
+                Some(oversized_png.as_slice())
+            );
+            assert!(clipboard_bytes(u32::from(windows::Win32::System::Ole::CF_DIB.0)).is_none());
+            // A DIB-only fallback writes CF_DIB without "PNG".
+            assert!(write_clipboard_image(
+                hwnd,
+                &ClipboardImage {
+                    png: None,
+                    dib: Some(bmp_dib.clone()),
+                },
+            ));
+            assert!(clipboard_bytes(png_format()).is_none());
+            assert_eq!(
+                clipboard_bytes(u32::from(windows::Win32::System::Ole::CF_DIB.0)).as_deref(),
+                Some(bmp_dib.as_slice())
+            );
+            true
+        });
+        assert_eq!(owner, hwnd, "transcoded non-PNG image");
+
+        owner_after(|hwnd| {
+            let html = clipboard::cf_html("<b>hello</b>");
+            assert!(set_clipboard_bytes(hwnd, html_format(), html.as_bytes()));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_html().as_deref(), Some("<b>hello</b>"));
+
+            // DROPFILES with a wide, double-NUL-terminated path list.
+            let mut drop = vec![0u8; 20];
+            drop[0] = 20;
+            drop[16] = 1;
+            drop.extend("C:\\test.txt\0\0".encode_utf16().flat_map(u16::to_le_bytes));
+            let files = u32::from(windows::Win32::System::Ole::CF_HDROP.0);
+            assert!(set_clipboard_bytes(hwnd, files, &drop));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_paste_files().0, ["file:///C:/test.txt"]);
+
+            assert!(set_clipboard_text(hwnd, "hello"));
+            clipboard_has_paste_payload(false)
+        });
+    }
+
     /// Text 8 points per character, 20 points per line.
     fn measure(texts: &'static [&'static str]) -> impl Fn(Part, f32) -> (f32, f32) {
         move |part, width| {
@@ -2864,6 +3698,70 @@ mod tests {
         assert!(g.separator.is_some());
     }
 
+    #[nsh_core::prelude::component]
+    fn ScaledDialogs() -> impl nsh_core::prelude::IntoElement {
+        // The commands and the scale request reach the engine in one turn.
+        nsh_core::element::set_font_scale(Some(1.5));
+        for sheet in [false, true] {
+            drop(nsh_core::element::dialog(AlertDialogRequest {
+                id: 0,
+                title: Some("Title".into()),
+                message: Some("Message".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            }));
+        }
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn alerts_and_sheets_use_the_apps_font_scale() {
+        let surface = Surface::new(Environment {
+            window: nsh_core::Size::new(px(640.0), px(480.0)),
+            font_scale: 1.25,
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<ScaledDialogs>(|| ()),
+        ));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        surface.control(|control| control.flush(move |_| tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        surface.drain();
+        assert_eq!(surface.environment.get().font_scale, 1.25);
+        let size = |label: &Label| {
+            let mut points = 0.0;
+            // SAFETY: each label has a live layout and nonempty text.
+            unsafe { label.layout.GetFontSize(0, &mut points, None).unwrap() };
+            points
+        };
+        OVERLAYS.with(|overlays| {
+            let overlays = overlays.borrow();
+            let mut seen = Vec::new();
+            for overlay in overlays.iter().filter(|o| o.key == surface.key()) {
+                let OverlayKind::Dialog(dialog) = &overlay.kind;
+                let texts = &dialog.texts;
+                let (title, message) = if dialog.sheet {
+                    (13.0, 13.0)
+                } else {
+                    (20.0, 14.0)
+                };
+                assert_eq!(size(texts.title.as_ref().unwrap()), title * 1.5);
+                assert_eq!(size(texts.message.as_ref().unwrap()), message * 1.5);
+                assert_eq!(size(&texts.buttons[0]), 14.0 * 1.5);
+                seen.push(dialog.sheet);
+            }
+            assert_eq!(seen, [false, true]);
+        });
+        surface.stop();
+    }
+
     #[test]
     fn dialog_focus() {
         use DialogButtonStyle::*;
@@ -2906,5 +3804,633 @@ mod tests {
             mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
             Color(0x8080_80ff)
         );
+    }
+
+    #[test]
+    fn paste_prefers_readable_files_to_a_clipboard_image() {
+        let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let (paths, image) = select_paste_files(vec![file.clone()], || {
+            panic!("a readable file does not need the clipboard image")
+        });
+        assert_eq!((paths, image), (vec![file], None));
+    }
+
+    #[test]
+    fn paste_replaces_unreadable_paths_only_if_the_image_is_available() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("Cargo.toml");
+        let missing = file.join("unavailable.png");
+        let paths = vec![missing, file.clone(), dir.clone()];
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(paths.clone(), || Some(gif.clone())),
+            (vec![file, dir], Some(gif))
+        );
+        assert_eq!(select_paste_files(paths.clone(), || None), (paths, None));
+    }
+
+    #[test]
+    fn paste_keeps_an_image_without_file_paths() {
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(vec![], || Some(gif.clone())),
+            (vec![], Some(gif))
+        );
+    }
+
+    #[test]
+    fn finalize_pbgra_dib_composites_alpha_over_white_and_flips_bottom_up() {
+        // 2x2 top-down premultiplied BGRA:
+        // top row: opaque red, 50% red (premultiplied);
+        // bottom row: fully transparent, opaque blue.
+        let top_left = [0, 0, 255, 255];
+        let top_right = [0, 0, 128, 128];
+        let bottom_left = [0, 0, 0, 0];
+        let bottom_right = [255, 0, 0, 255];
+        let mut dib = Vec::with_capacity(40 + 16);
+        write_dib_header(&mut dib, 2, 2, 16);
+        dib.extend_from_slice(&top_left);
+        dib.extend_from_slice(&top_right);
+        dib.extend_from_slice(&bottom_left);
+        dib.extend_from_slice(&bottom_right);
+        finalize_pbgra_dib_pixels(&mut dib[40..], 8);
+
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+        // Bottom row first; transparent becomes white, 50% red blends over white.
+        assert_eq!(&dib[40..44], &[255, 255, 255, 255]);
+        assert_eq!(&dib[44..48], &[255, 0, 0, 255]);
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
+        assert_eq!(&dib[52..56], &[127, 127, 255, 255]);
+
+        let bmp = bmp_file(&dib).expect("wrapped BMP file");
+        let sniffed = clipboard::Image::sniff(&bmp).expect("recognized BMP");
+        assert_eq!(sniffed.mime, "image/bmp");
+        assert_eq!((sniffed.width, sniffed.height), (2, 2));
+
+        // Tall valid exports fit under the 256 MiB cap; crafted huge headers do not.
+        assert!(dib_buffer_layout(1440, 16_000).is_some());
+        assert!(dib_buffer_layout(65_535, 65_535).is_none());
+        assert!(dib_buffer_layout(0, 10).is_none());
+    }
+
+    #[test]
+    fn png_to_dib_decodes_opaque_and_transparent_pngs_without_poisoning_com() {
+        // Minimal valid 1x1 opaque red PNG.
+        const RED_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        // Minimal valid 1x1 fully transparent RGBA PNG.
+        const TRANSPARENT_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // Run on a fresh uninitialized thread and confirm STA `OleInitialize`
+        // still succeeds afterward (COM apartment was not poisoned to MTA).
+        std::thread::spawn(|| {
+            let red = png_to_dib(RED_1X1_PNG).expect("opaque red PNG");
+            assert_eq!(red.len(), 44);
+            assert_eq!(&red[40..44], &[0, 0, 255, 255]);
+
+            let transparent = png_to_dib(TRANSPARENT_1X1_PNG).expect("transparent PNG");
+            assert_eq!(transparent.len(), 44);
+            assert_eq!(&transparent[40..44], &[255, 255, 255, 255]);
+
+            assert!(png_to_dib(b"not a png").is_none());
+
+            // SAFETY: fresh thread with balanced uninitialization.
+            let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+            assert!(
+                ole.is_ok(),
+                "png_to_dib must not poison thread COM apartment: {ole:?}"
+            );
+            // SAFETY: matches successful `OleInitialize` above.
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        })
+        .join()
+        .expect("worker thread completed");
+    }
+
+    /// Encodes a test image with WIC into the requested container format.
+    fn encode_test_wic(
+        container: &windows::core::GUID,
+        pixel_format: &windows::core::GUID,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Vec<u8> {
+        use windows::Win32::{
+            Graphics::Imaging::{
+                CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapEncoderNoCache,
+            },
+            System::Com::{
+                CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_END, STREAM_SEEK_SET,
+                StructuredStorage::IPropertyBag2,
+            },
+            UI::Shell::SHCreateMemStream,
+        };
+        with_com_mta(|| {
+            // SAFETY: COM is initialized on this thread; `pixels` holds `height`
+            // rows of `stride` bytes, and all COM objects drop before returning.
+            unsafe {
+                let wic: IWICImagingFactory =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+                let stream = SHCreateMemStream(None).unwrap();
+                let encoder = wic.CreateEncoder(container, std::ptr::null()).unwrap();
+                encoder
+                    .Initialize(&stream, WICBitmapEncoderNoCache)
+                    .unwrap();
+                let mut frame = None;
+                encoder
+                    .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                    .unwrap();
+                let frame = frame.unwrap();
+                frame.Initialize(None::<&IPropertyBag2>).unwrap();
+                frame.SetSize(width, height).unwrap();
+                let mut fmt = *pixel_format;
+                frame.SetPixelFormat(&mut fmt).unwrap();
+                assert_eq!(fmt, *pixel_format);
+                frame.WritePixels(height, stride, pixels).unwrap();
+                frame.Commit().unwrap();
+                encoder.Commit().unwrap();
+                let mut size = 0u64;
+                stream
+                    .Seek(0, STREAM_SEEK_END, Some(&raw mut size))
+                    .unwrap();
+                stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+                let mut out = vec![0u8; size as usize];
+                let mut read = 0u32;
+                stream
+                    .Read(out.as_mut_ptr().cast(), size as u32, Some(&raw mut read))
+                    .ok()
+                    .unwrap();
+                out.truncate(read as usize);
+                out
+            }
+        })
+    }
+
+    /// Inserts an APP1 EXIF Orientation tag (274) right after JPEG's SOI marker.
+    fn inject_jpeg_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&[0; 6]);
+        let seg_len = (2 + 6 + exif.len()) as u16;
+        let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    /// Minimal PNG signature + IHDR chunk declaring `width` × `height` pixels.
+    fn png_header_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::with_capacity(33);
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        png
+    }
+
+    #[test]
+    fn prepare_clipboard_image_keeps_png_fast_path_and_preserves_original_bytes() {
+        const RED_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        for mime in ["image/png", "IMAGE/PNG", "image/png;charset=binary"] {
+            let prepared = prepare_clipboard_image(mime, RED_1X1_PNG.to_vec())
+                .expect("PNG fast path succeeds");
+            assert_eq!(
+                prepared.png.as_deref(),
+                Some(RED_1X1_PNG),
+                "original PNG bytes preserved without re-encoding for {mime}"
+            );
+            let dib = prepared.dib.as_deref().expect("CF_DIB built for 1x1 PNG");
+            assert_eq!(dib.len(), 44);
+            assert_eq!(&dib[40..44], &[0, 0, 255, 255]);
+        }
+
+        // A valid PNG whose 32bpp DIB exceeds MAX_CLIPBOARD_DIB_BYTES (280 MB > 256 MiB)
+        // still succeeds on the PNG fast path with `"PNG"` alone (`dib == None`).
+        let oversized_png = png_header_bytes(10_000, 7_000);
+        let prepared = prepare_clipboard_image("image/png", oversized_png.clone())
+            .expect("oversized PNG keeps PNG-only fallback");
+        assert_eq!(prepared.png.as_deref(), Some(oversized_png.as_slice()));
+        assert!(prepared.dib.is_none());
+
+        // Mismatched MIME (BMP payload labelled image/png) transcodes to real PNG.
+        let mut raw_dib = Vec::with_capacity(40 + 4);
+        write_dib_header(&mut raw_dib, 1, 1, 4);
+        raw_dib.extend_from_slice(&[255, 0, 0, 255]); // blue
+        let bmp = bmp_file(&raw_dib).unwrap();
+        let prepared = prepare_clipboard_image("image/png", bmp.clone())
+            .expect("mismatched MIME still transcodes to PNG");
+        let png = prepared.png.as_deref().expect("transcoded PNG");
+        let dib = prepared.dib.as_deref().expect("transcoded CF_DIB");
+        assert_ne!(png, bmp.as_slice());
+        let sniffed = clipboard::Image::sniff(png).expect("valid PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 1, 1)
+        );
+        assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn prepare_clipboard_image_transcodes_jpeg_bmp_tiff_and_gif_to_png_and_dib() {
+        use windows::Win32::Graphics::Imaging::{
+            GUID_ContainerFormatJpeg, GUID_ContainerFormatTiff, GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat32bppBGRA,
+        };
+
+        // 1. BMP (2x2 with distinct pixels per corner, bottom-up).
+        let mut src_dib = Vec::with_capacity(40 + 16);
+        write_dib_header(&mut src_dib, 2, 2, 16);
+        src_dib.extend_from_slice(&[255, 0, 0, 255]); // bottom-left: blue
+        src_dib.extend_from_slice(&[255, 255, 255, 255]); // bottom-right: white
+        src_dib.extend_from_slice(&[0, 0, 255, 255]); // top-left: red
+        src_dib.extend_from_slice(&[0, 255, 0, 255]); // top-right: green
+        let bmp = bmp_file(&src_dib).unwrap();
+        let from_bmp = prepare_clipboard_image("image/bmp", bmp).expect("BMP transcodes");
+        let from_bmp_png = from_bmp.png.as_deref().expect("BMP -> PNG");
+        let from_bmp_dib = from_bmp.dib.as_deref().expect("BMP -> CF_DIB");
+        let sniffed = clipboard::Image::sniff(from_bmp_png).expect("PNG sniff");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 2, 2)
+        );
+        let decoded_bmp_png = image::load_from_memory(from_bmp_png).unwrap().into_rgba8();
+        assert_eq!(decoded_bmp_png.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(0, 1).0, [0, 0, 255, 255]);
+        assert_eq!(decoded_bmp_png.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        assert_eq!(from_bmp_dib, src_dib.as_slice());
+
+        // 2. JPEG (16x8: left half red, right half blue) + EXIF Orientation 6 (90 CW -> 8x16).
+        let mut bgr = Vec::with_capacity(16 * 8 * 3);
+        for _y in 0..8 {
+            for x in 0..16 {
+                if x < 8 {
+                    bgr.extend_from_slice(&[0, 0, 255]); // red
+                } else {
+                    bgr.extend_from_slice(&[255, 0, 0]); // blue
+                }
+            }
+        }
+        let jpeg = encode_test_wic(
+            &GUID_ContainerFormatJpeg,
+            &GUID_WICPixelFormat24bppBGR,
+            &bgr,
+            16,
+            8,
+            16 * 3,
+        );
+        let from_jpeg =
+            prepare_clipboard_image("image/jpeg", jpeg.clone()).expect("JPEG transcodes");
+        let from_jpeg_png = from_jpeg.png.as_deref().expect("JPEG -> PNG");
+        let from_jpeg_dib = from_jpeg.dib.as_deref().expect("JPEG -> CF_DIB");
+        let sniffed = clipboard::Image::sniff(from_jpeg_png).expect("JPEG -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 16, 8)
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_jpeg_dib[4..8].try_into().unwrap()),
+            16
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_jpeg_dib[8..12].try_into().unwrap()),
+            8
+        );
+        // Bottom-left pixel (x=2, y=0 in bottom-up DIB) is red; bottom-right (x=13) is blue.
+        let left_px = &from_jpeg_dib[40 + 2 * 4..40 + 3 * 4];
+        let right_px = &from_jpeg_dib[40 + 13 * 4..40 + 14 * 4];
+        assert!(
+            left_px[2] > 200 && left_px[0] < 50,
+            "expected red: {left_px:?}"
+        );
+        assert!(
+            right_px[0] > 200 && right_px[2] < 50,
+            "expected blue: {right_px:?}"
+        );
+
+        let rotated_jpeg = inject_jpeg_exif_orientation(&jpeg, 6);
+        let from_rot = prepare_clipboard_image("image/jpeg", rotated_jpeg)
+            .expect("EXIF-rotated JPEG transcodes");
+        let from_rot_png = from_rot.png.as_deref().expect("rotated JPEG -> PNG");
+        let from_rot_dib = from_rot.dib.as_deref().expect("rotated JPEG -> CF_DIB");
+        let sniffed = clipboard::Image::sniff(from_rot_png).expect("rotated JPEG -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 8, 16)
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_rot_dib[4..8].try_into().unwrap()),
+            8
+        );
+        assert_eq!(
+            i32::from_le_bytes(from_rot_dib[8..12].try_into().unwrap()),
+            16
+        );
+        // After 90 CW: left (red) becomes top (row 15 in bottom-up DIB), right (blue) becomes bottom (row 0).
+        let bottom_row_px = &from_rot_dib[40 + 4 * 4..40 + 5 * 4];
+        let top_row_px = &from_rot_dib[40 + (14 * 8 + 4) * 4..40 + (14 * 8 + 5) * 4];
+        assert!(
+            bottom_row_px[0] > 200 && bottom_row_px[2] < 50,
+            "expected blue at bottom: {bottom_row_px:?}"
+        );
+        assert!(
+            top_row_px[2] > 200 && top_row_px[0] < 50,
+            "expected red at top: {top_row_px:?}"
+        );
+
+        // 3. TIFF (2x1 with straight semi-transparent red + fully transparent pixel).
+        let tiff_bgra = [0u8, 0, 255, 128, 0, 0, 0, 0];
+        let tiff = encode_test_wic(
+            &GUID_ContainerFormatTiff,
+            &GUID_WICPixelFormat32bppBGRA,
+            &tiff_bgra,
+            2,
+            1,
+            8,
+        );
+        let from_tiff = prepare_clipboard_image("image/tiff", tiff).expect("TIFF transcodes");
+        let from_tiff_png = from_tiff.png.as_deref().expect("TIFF -> PNG");
+        let from_tiff_dib = from_tiff.dib.as_deref().expect("TIFF -> CF_DIB");
+        let decoded_tiff_png = image::load_from_memory(from_tiff_png).unwrap().into_rgba8();
+        assert_eq!(decoded_tiff_png.get_pixel(0, 0).0, [255, 0, 0, 128]);
+        assert_eq!(decoded_tiff_png.get_pixel(1, 0).0, [0, 0, 0, 0]);
+        // CF_DIB composites 50% red over white and transparent over white.
+        assert_eq!(&from_tiff_dib[40..44], &[127, 127, 255, 255]);
+        assert_eq!(&from_tiff_dib[44..48], &[255, 255, 255, 255]);
+
+        // 4. GIF (2x1: exact opaque red + fully transparent) — tests both full path and `image` fallback.
+        const RED_AND_TRANSPARENT_2X1_GIF: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', // header
+            0x02, 0x00, 0x01, 0x00, 0x80, 0x01, 0x00, // 2x1, 2-entry GCT
+            0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, // GCT: [0]=red, [1]=black
+            0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE: index 1 transparent
+            0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, // 2x1 image
+            0x02, 0x02, 0x44, 0x0A, 0x00, // LZW min=2: Clear(4), 0, 1, EOI(5)
+            0x3B, // trailer
+        ];
+        let from_gif = prepare_clipboard_image("image/gif", RED_AND_TRANSPARENT_2X1_GIF.to_vec())
+            .expect("GIF transcodes");
+        let from_gif_png = from_gif.png.as_deref().expect("GIF -> PNG");
+        let from_gif_dib = from_gif.dib.as_deref().expect("GIF -> CF_DIB");
+        let sniffed = clipboard::Image::sniff(from_gif_png).expect("GIF -> PNG");
+        assert_eq!(
+            (sniffed.mime, sniffed.width, sniffed.height),
+            ("image/png", 2, 1)
+        );
+        let decoded_gif_png = image::load_from_memory(from_gif_png).unwrap().into_rgba8();
+        assert_eq!(decoded_gif_png.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded_gif_png.get_pixel(1, 0).0[3], 0);
+        assert_eq!(&from_gif_dib[40..44], &[0, 0, 255, 255]);
+        assert_eq!(&from_gif_dib[44..48], &[255, 255, 255, 255]);
+
+        // Direct fallback check ensures `decode_straight_bgra_fallback` is exercised regardless of WIC codecs.
+        let (fw, fh, fstride, fdib) = decode_straight_bgra_fallback(RED_AND_TRANSPARENT_2X1_GIF)
+            .expect("GIF fallback decodes");
+        assert_eq!((fw, fh, fstride), (2, 1, 8));
+        assert_eq!(&fdib[40..44], &[0, 0, 255, 255]);
+        assert_eq!(fdib[47], 0);
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn prepare_clipboard_image_transcodes_webp_with_alpha_and_fallback() {
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(
+                &[0, 255, 0, 128, 0, 0, 255, 255],
+                2,
+                1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+
+        // Run on a fresh thread to verify COM apartment safety on transcode too.
+        std::thread::spawn(move || {
+            let prepared =
+                prepare_clipboard_image("image/webp", webp.clone()).expect("WebP transcodes");
+            let prepared_png = prepared.png.as_deref().expect("WebP -> PNG");
+            let prepared_dib = prepared.dib.as_deref().expect("WebP -> CF_DIB");
+            let sniffed = clipboard::Image::sniff(prepared_png).expect("WebP -> PNG");
+            assert_eq!(
+                (sniffed.mime, sniffed.width, sniffed.height),
+                ("image/png", 2, 1)
+            );
+            let decoded_png = image::load_from_memory(prepared_png).unwrap().into_rgba8();
+            assert_eq!(decoded_png.get_pixel(0, 0).0, [0, 255, 0, 128]);
+            assert_eq!(decoded_png.get_pixel(1, 0).0, [0, 0, 255, 255]);
+            assert_eq!(&prepared_dib[40..44], &[127, 255, 127, 255]);
+            assert_eq!(&prepared_dib[44..48], &[255, 0, 0, 255]);
+
+            let (fw, fh, fstride, fdib) =
+                decode_straight_bgra_fallback(&webp).expect("WebP fallback decodes");
+            assert_eq!((fw, fh, fstride), (2, 1, 8));
+            assert_eq!(&fdib[40..44], &[0, 255, 0, 128]);
+            assert_eq!(&fdib[44..48], &[255, 0, 0, 255]);
+
+            // SAFETY: fresh thread with balanced uninitialization.
+            let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+            assert!(
+                ole.is_ok(),
+                "transcode must not poison thread COM apartment: {ole:?}"
+            );
+            // SAFETY: matches successful `OleInitialize` above.
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        })
+        .join()
+        .expect("worker thread completed");
+    }
+
+    #[test]
+    fn prepare_clipboard_image_rejects_non_image_corrupt_and_oversized_inputs() {
+        assert!(!is_image_mime("text/plain"));
+        assert!(!is_image_mime(""));
+        assert!(!is_image_mime("image/"));
+        assert!(!is_image_mime("image/png/extra"));
+        assert!(is_image_mime("image/jpeg"));
+        assert!(is_image_mime("IMAGE/WEBP;charset=utf-8"));
+
+        // Non-image MIME types are rejected even if bytes are valid PNG.
+        const RED_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        assert!(prepare_clipboard_image("text/plain", RED_1X1_PNG.to_vec()).is_none());
+        assert!(prepare_clipboard_image("", RED_1X1_PNG.to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/", RED_1X1_PNG.to_vec()).is_none());
+
+        // Corrupt and empty inputs return None cleanly.
+        assert!(prepare_clipboard_image("image/png", Vec::new()).is_none());
+        assert!(
+            prepare_clipboard_image("image/png", b"\x89PNG\r\n\x1a\ncorrupt".to_vec()).is_none()
+        );
+        assert!(prepare_clipboard_image("image/jpeg", b"not a jpeg".to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/gif", b"GIF89a".to_vec()).is_none());
+        assert!(prepare_clipboard_image("image/svg+xml", b"<svg/>".to_vec()).is_none());
+
+        // Oversized crafted headers (> MAX_CLIPBOARD_DIB_BYTES) return None without OOM.
+        let mut huge_dib = Vec::with_capacity(40);
+        write_dib_header(&mut huge_dib, 65_535, 65_535, 0);
+        let huge_bmp = bmp_file(&huge_dib).unwrap();
+        assert!(prepare_clipboard_image("image/bmp", huge_bmp).is_none());
+
+        let huge_gif = b"GIF89a\xFF\xFF\xFF\xFF\x00\x00\x00\x3B".to_vec();
+        assert!(prepare_clipboard_image("image/gif", huge_gif).is_none());
+    }
+
+    #[test]
+    fn dialog_in_app_window_invalidates_its_own_window_root() {
+        use nsh_core::{
+            AlertDialogRequest, DialogButton, DialogButtonStyle, ViewKind, desktop::DesktopCommand,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let window_root = NshView::new(90, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let app_hwnd = crate::app_window::hwnd_of(&surface, window_root.id()).unwrap();
+
+        let req = AlertDialogRequest {
+            id: 1,
+            title: Some("Delete?".into()),
+            message: None,
+            buttons: vec![
+                DialogButton {
+                    text: "Cancel".into(),
+                    style: DialogButtonStyle::Cancel,
+                },
+                DialogButton {
+                    text: "Delete".into(),
+                    style: DialogButtonStyle::Destructive,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        };
+        show_dialog(&surface, window_root.id(), &req);
+
+        let win_before = window_root.changes();
+        let host_before = surface.root.changes();
+        let tab = KeyEvent {
+            vk: VK_TAB,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers::default(),
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        {
+            let _guard = crate::app_window::enter(&surface, window_root.id());
+            assert!(key(&surface, &tab));
+        }
+        let win_after_key = window_root.changes();
+        assert!(
+            win_after_key > win_before,
+            "keyboard navigation must invalidate the dialog's own window root"
+        );
+        assert_eq!(
+            surface.root.changes(),
+            host_before,
+            "keyboard navigation must not invalidate the hidden host root"
+        );
+
+        // Pointer hover over a button also invalidates the dialog's own window root.
+        let dialog = OVERLAYS.with(|o| {
+            o.borrow()
+                .iter()
+                .rev()
+                .find_map(|o| match &o.kind {
+                    OverlayKind::Dialog(d)
+                        if o.key == surface.key() && d.window == window_root.id() =>
+                    {
+                        Some(d.clone())
+                    }
+                    _ => None,
+                })
+                .expect("app window dialog")
+        });
+        // Compute layout at a fixed surface size so `pointer()` can hit-test button 0
+        // without running a full paint pass.
+        let button0 = dialog.geometry((400.0, 300.0)).buttons[0];
+        let mut hit = ItemPointer {
+            kind: PointerKind::Move,
+            x: button0.origin.x.0 + button0.size.width.0 / 2.0,
+            y: button0.origin.y.0 + button0.size.height.0 / 2.0,
+            button: 0,
+            modifiers: crate::input::Modifiers::default(),
+            clicks: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(dialog.pointer(&hit));
+        let win_after_hover = window_root.changes();
+        assert!(
+            win_after_hover > win_after_key,
+            "pointer hover must invalidate the dialog's own window root"
+        );
+        hit.kind = PointerKind::Down;
+        assert!(dialog.pointer(&hit));
+        assert!(
+            window_root.changes() > win_after_hover,
+            "pointer press must invalidate the dialog's own window root"
+        );
+        assert_eq!(surface.root.changes(), host_before);
+
+        clear(&surface);
+        // SAFETY: destroys this test's own windows.
+        unsafe {
+            let _ = DestroyWindow(app_hwnd);
+            let _ = DestroyWindow(app.hwnd());
+        }
     }
 }

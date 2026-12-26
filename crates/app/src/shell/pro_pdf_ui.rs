@@ -56,7 +56,6 @@ use ecclesia_features::outline_extra::actions::{
 };
 use ecclesia_mupdf::{Background, Matrix, PagePoint, PageRect};
 use nsh_base::{button, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
@@ -699,11 +698,11 @@ fn edit_text_view(state: ProPdfUiState, panes: Panes, workspaces: Workspaces) ->
         };
         match edit_text_run(&bytes, &edit, SignatureGuard::AllowInvalidatingSignatures) {
             Ok(outcome) => {
-                let save = SaveDialog::new()
+                let answer = file_dialog()
                     .title(t!("pro.edit.save_text"))
                     .file_name("edited-text.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
+                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                    .save_file();
                 spawn(async move {
                     if let Ok(Some(dest)) = answer.await
                         && write_atomically(&dest, &outcome.bytes).is_ok()
@@ -748,15 +747,12 @@ fn edit_images_view(
         let imgs = list_page_images(&bytes, page).unwrap_or_default();
         state.status.set(t!("pro.images.found", count = imgs.len()));
         if let Some(first) = imgs.first().cloned() {
-            let pick = OpenDialog::files()
+            let answer = file_dialog()
                 .title(t!("pro.images.pick_replacement"))
-                .filter(FileFilter::new(t!("filter.images"), ["jpg", "jpeg"]));
-            let answer = pick_paths(pick);
+                .filter(FileFilter::new(t!("filter.images"), ["jpg", "jpeg"]))
+                .open_file();
             spawn(async move {
-                let Ok(Some(paths)) = answer.await else {
-                    return;
-                };
-                let Some(img_path) = paths.into_iter().next() else {
+                let Ok(Some(img_path)) = answer.await else {
                     return;
                 };
                 let Ok(img_bytes) = std::fs::read(&img_path) else {
@@ -770,17 +766,17 @@ fn edit_images_view(
                     height: raw.height.max(1),
                     bytes: img_bytes,
                 };
-                if let Ok(out) = replace_image(&bytes, page, &first.resource_name, &rep) {
-                    let save = SaveDialog::new()
+                if let Ok(out) = replace_image(&bytes, page, &first.resource_name, &rep)
+                    && let Ok(Some(dest)) = file_dialog()
                         .title(t!("pro.images.save"))
                         .file_name("replaced-image.pdf")
-                        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                    if let Ok(Some(dest)) = pick_save_path(save).await
-                        && write_atomically(&dest, &out).is_ok()
-                    {
-                        state.status.set(t!("pro.saved"));
-                        workspaces.open_paths(vec![dest]);
-                    }
+                        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                        .save_file()
+                        .await
+                    && write_atomically(&dest, &out).is_ok()
+                {
+                    state.status.set(t!("pro.saved"));
+                    workspaces.open_paths(vec![dest]);
                 }
             });
         }
@@ -967,11 +963,11 @@ fn edit_redact_view(
         }
         let marks_count = marks.len();
         let suggested = derived_pdf_filename(&path, "redacted");
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.redact.save"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1186,18 +1182,20 @@ fn export_convert_view(
     workspaces: Workspaces,
 ) -> impl IntoElement {
     let imgs_to_pdf = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("pro.export.pick_images"))
-            .multiple(true)
             .filter(FileFilter::new(
                 t!("filter.images"),
                 ["png", "jpg", "jpeg", "bmp", "webp"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
+            let Ok(paths) = answer.await else {
                 return;
             };
+            if paths.is_empty() {
+                return;
+            }
             let sorted = collect_sorted_image_paths(&paths);
             let inputs: Vec<ImageInput> = sorted
                 .into_iter()
@@ -1211,17 +1209,17 @@ fn export_convert_view(
                     })
                 })
                 .collect();
-            if let Ok(pdf_bytes) = images_to_pdf(&inputs, PdfPaperSize::FitToImage, 0.0) {
-                let save = SaveDialog::new()
+            if let Ok(pdf_bytes) = images_to_pdf(&inputs, PdfPaperSize::FitToImage, 0.0)
+                && let Ok(Some(dest)) = file_dialog()
                     .title(t!("pro.export.save_pdf"))
                     .file_name("images.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                if let Ok(Some(dest)) = pick_save_path(save).await
-                    && write_atomically(&dest, &pdf_bytes).is_ok()
-                {
-                    state.status.set(t!("pro.saved"));
-                    workspaces.open_paths(vec![dest]);
-                }
+                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                    .save_file()
+                    .await
+                && write_atomically(&dest, &pdf_bytes).is_ok()
+            {
+                state.status.set(t!("pro.saved"));
+                workspaces.open_paths(vec![dest]);
             }
         });
     };
@@ -1230,13 +1228,11 @@ fn export_convert_view(
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let dialog = OpenDialog::folders().title(t!("pro.export.pick_folder"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("pro.export.pick_folder"))
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = answer.await else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
+            let Ok(Some(out_dir)) = answer.await else {
                 return;
             };
             let opts = RasterExportOptions {
@@ -1261,11 +1257,11 @@ fn export_convert_view(
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.export.markdown"))
             .file_name("exported.md")
-            .filter(FileFilter::new("Markdown", ["md"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new("Markdown", ["md"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1292,11 +1288,11 @@ fn export_convert_view(
         let Some(path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.export.docx"))
             .file_name("exported.docx")
-            .filter(FileFilter::new("Word Document", ["docx"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new("Word Document", ["docx"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1377,11 +1373,11 @@ fn compress_pdf_dialog(
         };
         let profile = state.compress_profile.get_untracked();
         let suggested = derived_pdf_filename(&path, "compressed");
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.compress.save"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1514,11 +1510,11 @@ fn bates_headers_dialog(
         let bytes = std::fs::read(&path).unwrap_or_default();
         match apply_bates_to_pdf(&bytes, &cfg) {
             Ok(out) => {
-                let save = SaveDialog::new()
+                let answer = file_dialog()
                     .title(t!("pro.bates.save"))
                     .file_name("bates-stamped.pdf")
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
+                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                    .save_file();
                 spawn(async move {
                     if let Ok(Some(dest)) = answer.await
                         && write_atomically(&dest, &out.bytes).is_ok()
@@ -1593,11 +1589,11 @@ fn bates_headers_dialog(
         {
             bytes = next;
         }
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.headers.save"))
             .file_name("stamped-overlays.pdf")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, &bytes).is_ok()
@@ -1622,11 +1618,11 @@ fn bates_headers_dialog(
             }
         }
         if any_ok {
-            let save = SaveDialog::new()
+            let answer = file_dialog()
                 .title(t!("pro.headers.save"))
                 .file_name("overlays-removed.pdf")
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-            let answer = pick_save_path(save);
+                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                .save_file();
             spawn(async move {
                 if let Ok(Some(dest)) = answer.await
                     && write_atomically(&dest, &clean).is_ok()
@@ -1757,15 +1753,12 @@ fn compare_extract_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElemen
         let Some(base_path) = panes.active().tabs.shown_path() else {
             return;
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("pro.compare.pick"))
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(other_path) = paths.into_iter().next() else {
+            let Ok(Some(other_path)) = answer.await else {
                 return;
             };
             state
@@ -1809,11 +1802,11 @@ fn compare_extract_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElemen
         };
         let csv = table_to_csv(tbl);
         let _md = table_to_markdown(tbl);
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.extract.save_csv"))
             .file_name("table-1.csv")
-            .filter(FileFilter::new(t!("filter.csv"), ["csv"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.csv"), ["csv"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, csv.as_bytes()).is_ok()
@@ -1831,11 +1824,11 @@ fn compare_extract_dialog(state: ProPdfUiState, panes: Panes) -> impl IntoElemen
         let Some(fig) = figs.first().cloned() else {
             return;
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.extract.save_png"))
             .file_name("figure-1.png")
-            .filter(FileFilter::new("PNG", ["png"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("PNG", ["png"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && let Ok(doc) = ecclesia_mupdf::Document::open(&path)
@@ -2383,13 +2376,11 @@ fn grading_comments_view(state: ProPdfUiState, panes: Panes) -> impl IntoElement
 
 fn grading_batch_view(state: ProPdfUiState, workspaces: Workspaces) -> impl IntoElement {
     let pick_folder = move || {
-        let dialog = OpenDialog::folders().title(t!("pro.grading.pick_batch"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("pro.grading.pick_batch"))
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = answer.await else {
-                return;
-            };
-            let Some(dir) = dirs.into_iter().next() else {
+            let Ok(Some(dir)) = answer.await else {
                 return;
             };
             let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -2448,11 +2439,11 @@ fn grading_batch_view(state: ProPdfUiState, workspaces: Workspaces) -> impl Into
         else {
             return;
         };
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.grading.export_csv"))
             .file_name("grades.csv")
-            .filter(FileFilter::new(t!("filter.csv"), ["csv"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.csv"), ["csv"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, export.csv.as_bytes()).is_ok()
@@ -2502,15 +2493,15 @@ fn grading_worksheet_view(state: ProPdfUiState, workspaces: Workspaces) -> impl 
                 } else {
                     teacher_pdf
                 };
-                let save = SaveDialog::new()
+                let answer = file_dialog()
                     .title(t!("pro.grading.save_worksheet"))
                     .file_name(if student_copy {
                         "worksheet-student.pdf"
                     } else {
                         "worksheet-key.pdf"
                     })
-                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-                let answer = pick_save_path(save);
+                    .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                    .save_file();
                 spawn(async move {
                     if let Ok(Some(dest)) = answer.await
                         && write_atomically(&dest, &bytes).is_ok()

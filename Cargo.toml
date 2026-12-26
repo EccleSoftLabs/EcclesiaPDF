@@ -22,14 +22,18 @@ cc = { version = "1.2", features = ["parallel"] }
 bindgen = "0.73"
 
 # UI: NSH (semver range matching the installed CLI). Opt into `editor` (rope-backed Markdown source
-# editor) and `math` (RaTeX pure-Rust KaTeX Direct2D vector math outlines) while skipping QuickJS/plots/terminal.
-nsh-core = { version = "0.9", features = ["svg"] }
-nsh-base = { version = "0.9", default-features = false, features = ["editor", "math"] }
-nsh-platform-windows = { version = "0.9", default-features = false, features = ["svg"] }
-nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
-nsh-platform-linux = { version = "0.9", default-features = false, features = ["svg"] }
-nsh-engine = { version = "0.9", default-features = false }
-nsh-testing = { version = "0.9", default-features = false }
+# editor), `math` (RaTeX pure-Rust KaTeX Direct2D vector math outlines), and `highlight`
+# (syntect + two-face syntax highlighting) while skipping QuickJS/plots/terminal.
+nsh-core = { version = "0.11", features = ["svg"] }
+nsh-base = { version = "0.11", default-features = false, features = ["editor", "math", "highlight"] }
+nsh-platform-windows = { version = "0.11", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.11", default-features = false, features = ["svg"] }
+nsh-platform-linux = { version = "0.11", default-features = false, features = ["svg"] }
+nsh-engine = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
+# Syntax highlighting: pinned to match `nsh-base`'s `highlight` feature (fancy-regex, zero duplicates).
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 # The macOS page canvas (K.9): the AppKit, Core Graphics and dispatch crates NSH's macOS backend already uses, at
 # its versions, with the parts the canvas calls.
 objc2 = "0.6.5"
@@ -178,7 +182,8 @@ opt-level = 3
 [profile.release.package.ecclesia-ink]
 opt-level = 3
 
-# Patch nsh-platform-windows (0.9.0) for visible '-' hyphens at U+00AD soft-hyphen line breaks
-# and live process-wide interface zoom (50%-300%) and UI font scaling.
+# Patch nsh-platform-windows (0.11.0) for visible '-' hyphens at U+00AD soft-hyphen line breaks,
+# custom hidden-title-bar caption keycaps, stylus history/partial redraws, and live process-wide
+# interface zoom (50%-300%) and UI font scaling.
 [patch.crates-io]
 nsh-platform-windows = { path = "vendor/nsh-platform-windows" }

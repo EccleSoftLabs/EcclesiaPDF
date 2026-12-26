@@ -26,8 +26,6 @@ allow = [
 confidence-threshold = 0.8
 # Per-crate exceptions for transitive dependencies pulled in through NSH.
 exceptions = [
-    # Public-domain dedication; via naga.
-    { allow = ["CC0-1.0"], crate = "hexf-parse" },
     # Mozilla's root-certificate data, permissive with attribution only; via NSH's TLS stack.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },

@@ -25,7 +25,6 @@ use ecclesia_mupdf::{Background, Matrix, PageBox};
 use nsh_base::{button, input, theme};
 use nsh_core::color::{transparent_black, white};
 use nsh_core::element::{AdaptiveColor, SharedString};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::app_menu::{ShellIcon, check_mark, close_x_button, shell_icon};
@@ -983,15 +982,12 @@ pub(crate) fn organizer_workspace(
         let at_index = org
             .selected
             .with_untracked(|s| s.iter().next_back().map_or(count, |p| (p + 1).min(count)));
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("pro.org.insert_pick"))
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(src_path) = paths.into_iter().next() else {
+            let Ok(Some(src_path)) = answer.await else {
                 return;
             };
             let res = blocking(move || {
@@ -1039,11 +1035,11 @@ pub(crate) fn organizer_workspace(
         else {
             return;
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.org.extract_save"))
             .file_name("extracted-pages.pdf")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1086,13 +1082,11 @@ pub(crate) fn organizer_workspace(
             .parse()
             .unwrap_or(5)
             .max(1);
-        let dialog = OpenDialog::folders().title(t!("pro.org.split_folder"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("pro.org.split_folder"))
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = answer.await else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
+            let Ok(Some(out_dir)) = answer.await else {
                 return;
             };
             let res = blocking(move || {
@@ -1114,23 +1108,24 @@ pub(crate) fn organizer_workspace(
     };
 
     let merge_pdfs_action = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("pro.org.merge_pick"))
-            .multiple(true)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
+            let Ok(paths) = answer.await else {
                 return;
             };
             if paths.is_empty() {
                 return;
             }
-            let save_dialog = SaveDialog::new()
+            let Ok(Some(dest)) = file_dialog()
                 .title(t!("pro.org.merge_save"))
                 .file_name("merged.pdf")
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-            let Ok(Some(dest)) = pick_save_path(save_dialog).await else {
+                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                .save_file()
+                .await
+            else {
                 return;
             };
             let res = blocking(move || {
@@ -1218,11 +1213,11 @@ pub(crate) fn organizer_workspace(
                 "organized.pdf".to_owned()
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.org.save"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, &bytes).is_ok()

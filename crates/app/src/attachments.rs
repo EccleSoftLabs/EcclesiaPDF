@@ -9,7 +9,6 @@ use ecclesia_core::edit::{Change, Operation};
 use ecclesia_features::attachments::{can_open, safe_file_name, target_in};
 use ecclesia_mupdf::Attachment;
 use nsh_base::{alert_dialog, theme};
-use nsh_core::file_dialog::{OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::editing::{Editing, show_message};
@@ -105,8 +104,9 @@ impl AttachmentState {
 
     /// Asks where to save `attachment`, offering its safe name, and saves it there.
     fn save(self, attachment: Attachment) {
-        let dialog = SaveDialog::new().file_name(safe_file_name(&attachment.name));
-        let answer = pick_save_path(dialog);
+        let answer = file_dialog()
+            .file_name(safe_file_name(&attachment.name))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -119,14 +119,11 @@ impl AttachmentState {
 
     /// Asks for a folder and saves every attachment into it, each under its safe name, none over another file.
     fn save_all(self, all: Vec<Attachment>) {
-        let answer = pick_paths(OpenDialog::folders().title(t!("attachments.pick_folder")));
+        let answer = file_dialog()
+            .title(t!("attachments.pick_folder"))
+            .open_folder();
         spawn(async move {
-            let Some(folder) = answer
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.into_iter().next())
-            else {
+            let Ok(Some(folder)) = answer.await else {
                 return;
             };
             self.read(all.iter().map(|a| a.index).collect(), move |bytes| {
@@ -178,14 +175,9 @@ impl AttachmentState {
 
     /// Asks for a file and embeds it in the PDF, one step of undo.
     fn add(self) {
-        let answer = pick_paths(OpenDialog::files().title(t!("attachments.pick_file")));
+        let answer = file_dialog().title(t!("attachments.pick_file")).open_file();
         spawn(async move {
-            let Some(path) = answer
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.into_iter().next())
-            else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let name = path

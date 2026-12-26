@@ -35,7 +35,6 @@ use ecclesia_ink::stroke::InkPoint;
 use ecclesia_ink::symmetry::{RadialMode, SymmetryAxis, guide_segments, mirror_stroke};
 use ecclesia_mupdf::PagePoint;
 use nsh_base::{button, input, theme, toggle};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::{AnnotateState, author};
@@ -340,10 +339,10 @@ pub(crate) fn report_export_dialog(state: AnnotateState) -> impl IntoElement {
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.annotation_report"))
-            .filter(FileFilter::new(t!("command.annotation_report"), [ext]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("command.annotation_report"), [ext]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, &bytes).is_ok()
@@ -1218,13 +1217,11 @@ pub(crate) fn ocr_dialog(
     };
 
     let locate_folder = move || {
-        let pick =
-            pick_paths(OpenDialog::folders().title("Select Folder Containing tesseract.exe"));
+        let pick = file_dialog()
+            .title("Select Folder Containing tesseract.exe")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
-                return;
-            };
-            let Some(dir) = dirs.into_iter().next() else {
+            let Ok(Some(dir)) = pick.await else {
                 return;
             };
             let probe_dir = dir.clone();

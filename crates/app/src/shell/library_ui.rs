@@ -29,7 +29,6 @@ use ecclesia_store::library::{
 use ecclesia_store::notes::Note;
 use ecclesia_store::workspace::WorkspaceId;
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::bookmarks::{caption, field};
@@ -254,11 +253,11 @@ pub(crate) fn library_dialog(
     };
 
     let index_folder_action = move || {
-        let dialog = OpenDialog::folders().title(t!("library.index_folder"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("library.index_folder"))
+            .open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(folder) = paths.into_iter().next()
+            if let Ok(Some(folder)) = answer.await
                 && let Some(store) = app_library::store()
             {
                 let lib = Library::new(store);
@@ -877,10 +876,10 @@ pub(crate) fn citations_dialog(state: LibraryUiState) -> impl IntoElement {
             2 => ("json", export_csl_json(&list)),
             _ => ("bib", export_bibtex(&list)),
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.citations"))
-            .filter(FileFilter::new(t!("command.citations"), [ext]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("command.citations"), [ext]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(path)) = answer.await {
                 let _ = write_atomically(&path, payload.as_bytes());
@@ -1122,10 +1121,10 @@ pub(crate) fn notes_backlinks_dialog(
                     modified_at: now_secs(),
                 };
                 let md = export_note_markdown(&single);
-                let dialog = SaveDialog::new()
+                let answer = file_dialog()
                     .title(t!("library.notes.export_obsidian"))
-                    .filter(FileFilter::new(t!("library.notes.markdown_filter"), ["md"]));
-                let answer = pick_save_path(dialog);
+                    .filter(FileFilter::new(t!("library.notes.markdown_filter"), ["md"]))
+                    .save_file();
                 spawn(async move {
                     if let Ok(Some(path)) = answer.await {
                         let _ = write_atomically(&path, md.as_bytes());
@@ -1133,11 +1132,11 @@ pub(crate) fn notes_backlinks_dialog(
                 });
                 return;
             }
-            let dialog = OpenDialog::folders().title(t!("library.notes.export_obsidian"));
-            let answer = pick_paths(dialog);
+            let answer = file_dialog()
+                .title(t!("library.notes.export_obsidian"))
+                .open_folder();
             spawn(async move {
-                if let Ok(Some(paths)) = answer.await
-                    && let Some(dir) = paths.into_iter().next()
+                if let Ok(Some(dir)) = answer.await
                     && let Ok(report) = export_obsidian_vault(&dir, &all, &[])
                 {
                     status_msg.set(t!(

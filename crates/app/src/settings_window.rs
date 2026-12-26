@@ -44,6 +44,9 @@ use crate::home::{
 use crate::keymap::{self, Scope};
 use crate::links::PROTOCOLS_KEY;
 use crate::list_dialog::{card, list_dialog};
+use crate::markdown_code::{
+    MARKDOWN_CODE_STYLE, MARKDOWN_PYGMENTS_PATH, PygmentsStyle, discover_pygments,
+};
 use crate::modes::{FINGER_DRAWS, PEN_TO_WRITE};
 use crate::onboarding::SHOW_TIPS;
 use crate::packs::{self, PACKS_INDEX_URL, PacksState, format_size};
@@ -86,9 +89,10 @@ use crate::tabs::{
     Cycle, DEFAULT_TAB_FONT_SIZE_PX, DEFAULT_TAB_HEIGHT_PX, DEFAULT_TAB_MIN_WIDTH_PX,
     MAX_TAB_FONT_SIZE_PX, MAX_TAB_HEIGHT_PX, MAX_TAB_MIN_WIDTH_PX, MIN_TAB_FONT_SIZE_PX,
     MIN_TAB_HEIGHT_PX, MIN_TAB_MIN_WIDTH_PX, TAB_BORDERS, TAB_CYCLE_ORDER, TAB_FONT_SIZE_PX,
-    TAB_HEIGHT_PX, TAB_MIN_WIDTH_PX, TAB_OUTLINE_COLOR, TAB_SHOW_FILE_ICONS, TAB_STYLE,
-    TAB_UNSAVED_ICON, TabBorderMode, TabStyle, UnsavedTabIcon, show_tab_file_icons,
-    tab_borders_enabled, tab_outline_color, tab_outline_color_hex, unsaved_icon_src,
+    TAB_HEIGHT_PX, TAB_HOVER_POPUP, TAB_MIN_WIDTH_PX, TAB_OUTLINE_COLOR, TAB_SHOW_FILE_ICONS,
+    TAB_STYLE, TAB_UNSAVED_ICON, TabBorderMode, TabHoverPopupStyle, TabStyle, UnsavedTabIcon,
+    show_tab_file_icons, tab_borders_enabled, tab_hover_popup_style, tab_outline_color,
+    tab_outline_color_hex, unsaved_icon_src,
 };
 use crate::theme::{self as themes, ThemeChoice};
 use crate::workspaces::{Elsewhere, OPEN_ELSEWHERE};
@@ -509,6 +513,14 @@ impl SettingsSection {
                     "settings.markdown_landscape_wide_tables_hint",
                 ),
                 (
+                    "settings.markdown_code_style",
+                    "settings.markdown_code_style_hint",
+                ),
+                (
+                    "settings.markdown_pygments_path",
+                    "settings.markdown_pygments_path_hint",
+                ),
+                (
                     "settings.reflow_use_document_css",
                     "settings.reflow_use_document_css_hint",
                 ),
@@ -575,6 +587,7 @@ impl SettingsSection {
                     "settings.tab_show_file_icons",
                     "settings.tab_show_file_icons_hint",
                 ),
+                ("settings.tab_hover_popup", "settings.tab_hover_popup_hint"),
                 (
                     "settings.sidebar_icon_style",
                     "settings.sidebar_icon_style_hint",
@@ -2476,6 +2489,16 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.markdown_code_style",
+                "settings.markdown_code_style_hint",
+                markdown_code_style_picker(live),
+            ),
+            RowItem::new(
+                "settings.markdown_pygments_path",
+                "settings.markdown_pygments_path_hint",
+                markdown_pygments_path_control(live),
+            ),
+            RowItem::new(
                 "settings.reflow_use_document_css",
                 "settings.reflow_use_document_css_hint",
                 on_off(
@@ -3497,6 +3520,244 @@ fn font_option_row(label: String, active: bool, on_pick: impl Fn() + 'static) ->
         )
 }
 
+/// Dropdown picker for [`PygmentsStyle`] controlling Markdown code block syntax colors.
+fn markdown_code_style_picker(live: Live) -> impl IntoElement {
+    let open = signal(false);
+    let current = move || live.read(|s| PygmentsStyle::parse(s.text(MARKDOWN_CODE_STYLE)));
+
+    let trigger = button()
+        .accessibility_label(move || Some(SharedString::from(t!("settings.markdown_code_style"))))
+        .cursor(Cursor::Pointer)
+        .w(px(210.0))
+        .h(px(32.0))
+        .px_2p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.border_color(move || theme().ring))
+        .child(
+            text(move || t!(current().label_key()))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .text_color(move || theme().popover_foreground),
+        )
+        .child(view().flex_shrink(0.0).child(dropdown_arrow()));
+
+    popover()
+        .open(move || Some(open.get()))
+        .on_open_change(move |ev: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = *ev {
+                open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(trigger)
+        .child({
+            let list = dynamic(move || {
+                let active = current();
+                PygmentsStyle::ALL
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, style| {
+                        let selected = active == style;
+                        let label_key = style.label_key();
+                        col.child(
+                            button()
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!(label_key)))
+                                })
+                                .on_press(move || {
+                                    live.change(|s| {
+                                        s.set_text(MARKDOWN_CODE_STYLE, style.setting_value());
+                                    });
+                                    open.set(false);
+                                })
+                                .cursor(Cursor::Pointer)
+                                .w_full()
+                                .h(px(28.0))
+                                .px_2p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(5.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .child(
+                                    text(move || t!(label_key))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(move || theme().popover_foreground),
+                                )
+                                .child(when(
+                                    move || selected,
+                                    move || check_mark(13.0, move || theme().primary),
+                                )),
+                        )
+                    })
+            });
+            view()
+                .w(px(220.0))
+                .p_1()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(crate::scroll_bar::popup_scroll(list).max_h(px(260.0)))
+        })
+}
+
+/// Optional custom Pygments (`pygmentize` or `python`) executable path control with live
+/// asynchronous detection status.
+fn markdown_pygments_path_control(live: Live) -> impl IntoElement {
+    let saved_path = move || {
+        live.read(|s| {
+            s.text(MARKDOWN_PYGMENTS_PATH)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let draft = signal(untracked(saved_path).unwrap_or_default());
+    let probe_detected: Signal<Option<bool>> = signal(None);
+    let probe_gen = stored(0u64);
+    let owner = Owner::current();
+
+    effect(move || {
+        let configured = saved_path();
+        let next_draft = configured.clone().unwrap_or_default();
+        if untracked(|| draft.get()) != next_draft {
+            draft.set(next_draft);
+        }
+        let seq = probe_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        probe_detected.set(None);
+        owner.run(|| {
+            spawn(async move {
+                let res =
+                    blocking(move || discover_pygments(configured.as_deref()).is_some()).await;
+                if probe_gen.try_with(|g| *g) != Some(seq) {
+                    return;
+                }
+                if let Ok(found) = res {
+                    let _ = probe_detected.try_set(Some(found));
+                }
+            });
+        });
+    });
+
+    let commit = move || {
+        let trimmed = untracked(|| draft.get()).trim().to_owned();
+        let next = (!trimmed.is_empty()).then_some(trimmed);
+        if untracked(saved_path) != next {
+            live.change(|s| s.set_text(MARKDOWN_PYGMENTS_PATH, next.as_deref()));
+        }
+    };
+
+    let browse = move || {
+        let answer = file_dialog()
+            .title(t!("settings.markdown_pygments_path"))
+            .open_file();
+        spawn(async move {
+            if let Ok(Some(path)) = answer.await
+                && let Some(utf8) = path.to_str()
+            {
+                let owned = utf8.to_owned();
+                draft.set(owned.clone());
+                live.change(|s| s.set_text(MARKDOWN_PYGMENTS_PATH, Some(owned.as_str())));
+            }
+        });
+    };
+
+    view()
+        .flex_col()
+        .items_end()
+        .gap(px(5.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    input()
+                        .value(move || draft.get())
+                        .placeholder("pygmentize")
+                        .label(t!("settings.markdown_pygments_path"))
+                        .on_change(move |v: &str| draft.set(v.to_owned()))
+                        .on_submit(move |_: &str| commit())
+                        .on_blur(commit)
+                        .w(px(210.0))
+                        .h(px(32.0))
+                        .px_2p5()
+                        .rounded(px(CONTROL_RADIUS))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .text_size(px(12.5))
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().foreground))
+                        .focus_visible(|s| s.border_color(move || theme().ring)),
+                )
+                .child(picker_button(
+                    move || t!("settings.reflow_user_css_browse"),
+                    browse,
+                ))
+                .child(when(
+                    move || saved_path().is_some(),
+                    move || {
+                        picker_button(
+                            move || t!("settings.reflow_user_css_clear"),
+                            move || {
+                                draft.set(String::new());
+                                live.change(|s| s.set_text(MARKDOWN_PYGMENTS_PATH, None));
+                            },
+                        )
+                    },
+                )),
+        )
+        .child(
+            text(move || match probe_detected.get() {
+                Some(true) => t!("settings.markdown_pygments_detected"),
+                Some(false) | None => t!("settings.markdown_pygments_builtin"),
+            })
+            .text_size(px(11.5))
+            .text_color(move || {
+                if probe_detected.get() == Some(true) {
+                    theme().primary
+                } else {
+                    theme().muted_foreground
+                }
+            }),
+        )
+}
+
 /// Custom `.css` stylesheet file picker (Browse + Clear) for reflowable documents.
 fn reflow_css_picker(live: Live) -> View {
     let css_path = move || {
@@ -3515,16 +3776,15 @@ fn reflow_css_picker(live: Live) -> View {
         None => t!("settings.reflow_user_css_none"),
     };
     let browse = move || {
-        let dialog = nsh_core::file_dialog::OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("settings.reflow_user_css_pick"))
             .filter(nsh_core::file_dialog::FileFilter::new(
                 t!("settings.reflow_user_css_filter"),
                 ["css"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(path) = paths.into_iter().next()
+            if let Ok(Some(path)) = answer.await
                 && let Some(utf8) = path.to_str()
             {
                 let owned = utf8.to_owned();
@@ -3829,6 +4089,26 @@ fn tabs_and_panes_cards(live: Live, query: Option<&str>) -> Vec<View> {
                         live.change(|s| s.set_flag(TAB_SHOW_FILE_ICONS, (!on).then_some(false)))
                     },
                 ),
+            ),
+            RowItem::new(
+                "settings.tab_hover_popup",
+                "settings.tab_hover_popup_hint",
+                {
+                    let hover_style = move || live.read(tab_hover_popup_style);
+                    TabHoverPopupStyle::ALL
+                        .into_iter()
+                        .fold(segmented(), |bar, choice| {
+                            bar.child(segment(
+                                choice.label_key(),
+                                move || hover_style() == choice,
+                                move || {
+                                    live.change(|s| {
+                                        s.set_text(TAB_HOVER_POPUP, choice.setting_value());
+                                    });
+                                },
+                            ))
+                        })
+                },
             ),
             RowItem::new(
                 "settings.sidebar_icon_style",
@@ -4168,7 +4448,7 @@ fn tab_outline_color_control(live: Live) -> impl IntoElement {
 
 fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     use ecclesia_features::dictionary::{DictionaryBookmarkStore, scan_edp_directory};
-    use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+    use nsh_core::file_dialog::FileFilter;
 
     let current_style =
         move || live.read(|s| DictionaryStyle::from_setting(s.text(DICTIONARY_STYLE)));
@@ -4197,12 +4477,11 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     let backup_status = signal(String::new());
 
     let pick_download_dir = move || {
-        let dialog = OpenDialog::folders().title(t!("settings.dict_download_dir"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("settings.dict_download_dir"))
+            .open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
+            if let Ok(Some(dir)) = answer.await {
                 let path_str = dir.to_string_lossy().into_owned();
                 live.change(|s| s.set_text(DICTIONARY_DOWNLOAD_DIR, Some(&path_str)));
                 pack_rev.update(|n| *n += 1);
@@ -4215,12 +4494,11 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     };
 
     let pick_bookmarks_dir = move || {
-        let dialog = OpenDialog::folders().title(t!("settings.dict_bookmarks_dir"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("settings.dict_bookmarks_dir"))
+            .open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
+            if let Ok(Some(dir)) = answer.await {
                 let old_file = live.read(resolved_bookmarks_file);
                 let path_str = dir.to_string_lossy().into_owned();
                 live.change(|s| s.set_text(DICTIONARY_BOOKMARKS_DIR, Some(&path_str)));
@@ -4242,10 +4520,10 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     };
 
     let export_bookmarks = move || {
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("settings.dict_export_backup"))
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await {
                 let src = live.read(resolved_bookmarks_file);
@@ -4263,14 +4541,12 @@ fn dictionary_cards(live: Live, query: Option<&str>) -> Vec<View> {
     };
 
     let import_bookmarks = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("settings.dict_import_backup"))
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(src) = paths.into_iter().next()
-            {
+            if let Ok(Some(src)) = answer.await {
                 let dest = live.read(resolved_bookmarks_file);
                 let res = DictionaryBookmarkStore::load_from_file(&dest).and_then(|mut store| {
                     let report = store.import_merge_file(&src)?;
@@ -5747,11 +6023,9 @@ fn phase5_card(live: Live, query: Option<&str>) -> Option<View> {
 
     let watch_status = signal(String::new());
     let add_watched_folder = move || {
-        let dialog = nsh_core::file_dialog::OpenDialog::folders().title(t!("settings.watch.add"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog().title(t!("settings.watch.add")).open_folder();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(dir) = paths.into_iter().next()
+            if let Ok(Some(dir)) = answer.await
                 && let Some(store) = crate::library::store()
             {
                 let lib = Library::new(store);

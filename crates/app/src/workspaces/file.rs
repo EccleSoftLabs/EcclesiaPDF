@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use ecclesia_store::workspace;
 use ecclesia_store::workspace_file::{self, ReadError};
 use ecclesia_store::workspaces::{self, Look};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::{Dialog, Workspaces, display_name, name_or_default};
@@ -30,10 +29,10 @@ impl Workspaces {
             color: shown.color,
         };
         let panes = self.keeper.current();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(format!("{}.json", file_safe(&name)))
-            .filter(FileFilter::new(t!("workspace.file_filter"), ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("workspace.file_filter"), ["json"]))
+            .save_file();
         spawn(async move {
             let notice = match answer.await {
                 Ok(Some(path)) => {
@@ -59,15 +58,12 @@ impl Workspaces {
 
     /// Asks for a workspace file, and shows the workspace it holds as a new one.
     pub(super) fn import(self) {
-        let dialog =
-            OpenDialog::files().filter(FileFilter::new(t!("workspace.file_filter"), ["json"]));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .filter(FileFilter::new(t!("workspace.file_filter"), ["json"]))
+            .open_file();
         spawn(async move {
             let path = match answer.await {
-                Ok(Some(paths)) => match paths.into_iter().next() {
-                    Some(path) => path,
-                    None => return,
-                },
+                Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(err) => {
                     log::warn!("workspace import: the dialog failed: {err}");

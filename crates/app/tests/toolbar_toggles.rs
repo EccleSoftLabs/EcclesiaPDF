@@ -276,7 +276,7 @@ fn open_sample_doc() -> Headless {
     config.viewport = size(px(2800.0), px(900.0));
     let mut app = Headless::start(config).expect("app starts");
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/zlib-manual.pdf");
-    app.on_pick_paths(vec![file]).expect("open dialog answers");
+    app.on_open_dialog(vec![file]).expect("open dialog answers");
     app.press_key("mod+o").expect("Ctrl+O");
     app.wait_for("zlib-manual.pdf")
         .expect("sample PDF opens in a tab");

@@ -10,7 +10,6 @@ use ecclesia_core::annot::{Annotation, now};
 use ecclesia_features::annotate::stamps::{self, Dynamic, Fields, Item, Standard};
 use ecclesia_mupdf::{PagePoint, PageRect, StampArt};
 use nsh_base::theme;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -123,16 +122,16 @@ impl AnnotateState {
         let Some(folder) = folder() else {
             return;
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("stamps.import_pick"))
             .filter(FileFilter::new(
                 t!("stamps.import_filter"),
                 ["pdf", "png", "jpg", "jpeg"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
             let source = match answer.await {
-                Ok(Some(paths)) => paths.into_iter().next(),
+                Ok(Some(path)) => Some(path),
                 Ok(None) => None,
                 Err(err) => {
                     log::warn!("stamps: the dialog failed: {err}");

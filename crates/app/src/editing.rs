@@ -16,7 +16,6 @@ use ecclesia_core::shared::registry;
 use ecclesia_features::annotate::layers;
 use nsh_base::alert_dialog;
 use nsh_core::element::desktop::on_app_quit;
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::tabs::TabState;
@@ -838,11 +837,11 @@ impl Editing {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("tabs.save_new.title"))
             .file_name(format!("{stem}.pdf"))
-            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]))
+            .save_file();
         self.owner.run(|| {
             spawn(async move {
                 let path = match answer.await {

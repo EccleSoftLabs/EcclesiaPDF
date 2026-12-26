@@ -19,7 +19,6 @@ use ecclesia_features::reflow::{ReflowBlock, ReflowPage, ReflowTheme};
 use ecclesia_features::synctex::{EditorPreset, SyncTexIndex};
 use ecclesia_mupdf::PageRect;
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use crate::bookmarks::field;
@@ -648,17 +647,15 @@ pub(crate) fn extra_format_dialog(state: ReadingExtraState) -> impl IntoElement 
     }
 
     let choose_file = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("command.extra_formats"))
             .filter(FileFilter::new(
                 t!("command.extra_formats"),
                 ["djvu", "djv", "chm", "cbz", "cbr"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(p) = paths.into_iter().next()
-            {
+            if let Ok(Some(p)) = answer.await {
                 state.extra_path.with(|slot| *slot = Some(p.clone()));
                 load_page(&p, 0);
             }

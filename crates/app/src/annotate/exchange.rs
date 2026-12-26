@@ -15,7 +15,6 @@ use ecclesia_core::shared::pool;
 use ecclesia_features::annotate::transfer;
 use ecclesia_features::annotate::w3c;
 use ecclesia_features::annotate::xfdf::{self, Merged, PageSpace};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -61,12 +60,12 @@ impl AnnotateState {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(format!("{stem}.xfdf"))
             .filter(FileFilter::new(t!("exchange.filter_xfdf"), ["xfdf"]))
             .filter(FileFilter::new(t!("exchange.filter_fdf"), ["fdf"]))
-            .filter(FileFilter::new(t!("exchange.filter_w3c"), ["jsonld"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("exchange.filter_w3c"), ["jsonld"]))
+            .save_file();
         spawn(async move {
             let path = match answer.await {
                 Ok(Some(path)) => path,
@@ -94,16 +93,16 @@ impl AnnotateState {
         let Some(document) = self.editing.document() else {
             return;
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("exchange.pick"))
             .filter(FileFilter::new(
                 t!("exchange.filter_any"),
                 ["xfdf", "fdf", "jsonld", "json"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
             let path = match answer.await {
-                Ok(Some(paths)) => paths.into_iter().next(),
+                Ok(Some(path)) => Some(path),
                 Ok(None) => None,
                 Err(err) => {
                     log::warn!("exchange: the dialog failed: {err}");

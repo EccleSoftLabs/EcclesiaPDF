@@ -14,7 +14,6 @@ use ecclesia_features::outline_extra::{
     import_indented_text, import_json, import_markdown, import_pdftk,
 };
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::OutlineState;
@@ -320,16 +319,15 @@ pub(crate) fn outline_io_dialog(
     };
 
     let load_file = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("command.outline_io"))
             .filter(FileFilter::new(
                 t!("command.outline_io"),
                 ["txt", "json", "md"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await
-                && let Some(p) = paths.into_iter().next()
+            if let Ok(Some(p)) = answer.await
                 && let Ok(txt) = std::fs::read_to_string(&p)
             {
                 text_draft.set(txt);
@@ -344,10 +342,10 @@ pub(crate) fn outline_io_dialog(
             OutlineFormat::Markdown => "md",
             _ => "txt",
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("command.outline_io"))
-            .filter(FileFilter::new(t!("command.outline_io"), [ext]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("command.outline_io"), [ext]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(p)) = answer.await {
                 let _ = write_atomically(&p, content.as_bytes());

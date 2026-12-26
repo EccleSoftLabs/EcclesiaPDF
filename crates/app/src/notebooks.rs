@@ -48,7 +48,6 @@ use ecclesia_features::notebook::slides::{
 use ecclesia_features::notebook::textblocks::{BlockKind, ListStyle, TextBlock};
 use ecclesia_mupdf::{PagePoint, PageRect};
 use nsh_base::{input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::annotate::AnnotateState;
@@ -236,10 +235,10 @@ impl NotebooksState {
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(format!("{}.pdf", nb.metadata.title))
-            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -281,18 +280,15 @@ impl NotebooksState {
                     y1: 792.0,
                 })
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("notebooks.image.pick"))
             .filter(FileFilter::new(
                 t!("notebooks.image.filter"),
                 ["png", "jpg", "jpeg"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(bytes) = std::fs::read(&path) else {
@@ -390,10 +386,10 @@ pub(crate) fn new_notebook_dialog(
             return;
         };
         let suggested = format!("{}.expdf", nb.metadata.title);
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(suggested)
-            .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]))
+            .save_file();
         close();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
@@ -768,10 +764,10 @@ pub(crate) fn infinite_canvas_dialog(state: NotebooksState) -> impl IntoElement 
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("Whiteboard.pdf".to_owned())
-            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -1249,10 +1245,10 @@ pub(crate) fn markdown_dialog(state: NotebooksState) -> impl IntoElement {
     let export_html = move || {
         let md = untracked(|| source.get());
         let bundle = PreviewController::new(PreviewConfig::default()).build_preview(&md);
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("Notes.html".to_owned())
-            .filter(FileFilter::new(t!("study.export.html"), ["html"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("study.export.html"), ["html"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -1500,16 +1496,13 @@ pub(crate) fn condense_slides_dialog(
     let import_and_condense = move || {
         let slides = untracked(|| per_page.get());
         let style = untracked(|| note_style.get());
-        let open_dlg = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("notebooks.slides.pick"))
-            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
-        let answer = pick_paths(open_dlg);
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]))
+            .open_file();
         close();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(src_path) = paths.into_iter().next() else {
+            let Ok(Some(src_path)) = answer.await else {
                 return;
             };
             let Ok(bytes) = std::fs::read(&src_path) else {
@@ -1541,10 +1534,12 @@ pub(crate) fn condense_slides_dialog(
                     return;
                 }
             };
-            let save_dlg = SaveDialog::new()
+            let Ok(Some(dest)) = file_dialog()
                 .file_name(format!("{} Notes.expdf", nb.metadata.title))
-                .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]));
-            let Ok(Some(dest)) = pick_save_path(save_dlg).await else {
+                .filter(FileFilter::new(t!("open.filter.expdf"), ["expdf"]))
+                .save_file()
+                .await
+            else {
                 return;
             };
             if let Err(err) = nb.save_atomic(&dest) {

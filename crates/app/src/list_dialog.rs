@@ -1,23 +1,35 @@
 //! The look of the app's quick dialogs: the command palette (K.16), the theme pickers (K.17), the
 //! go-to box (R.6), Sign Document, Forms, and all other non-dropdown popups.
 //!
-//! On desktop platforms every non-dropdown popup hosted via [`list_dialog`] opens as a movable
-//! standalone OS dialog window (`WindowKind::Dialog`, owned by the parent window, sized to its
-//! content) so the user can drag it anywhere across the app or onto another display. Anchored
-//! dropdowns (`dismissible_dialog` with `TopLeft`/`TopRight`) and headless tests keep the in-window
-//! overlay path.
+//! On desktop platforms every non-dropdown popup hosted via [`list_dialog`] opens as a movable,
+//! resizable standalone OS dialog window (`WindowKind::Dialog`, owned by the parent window,
+//! resizable from all 4 edges and corners and maximizable) so the user can drag or expand it
+//! anywhere across the app or onto another display. Anchored dropdowns (`dismissible_dialog` with
+//! `TopLeft`/`TopRight`) and headless tests keep the in-window overlay path.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use nsh_base::{CommandElement, dialog, theme};
-use nsh_core::desktop::{SizeToContent, WindowAttributes, WindowKind, WindowPosition};
+use nsh_core::desktop::{WindowAttributes, WindowKind, WindowPosition};
 use nsh_core::element::desktop::{OpenChange, current_window};
 use nsh_core::prelude::*;
 
 thread_local! {
     static NEXT_DIALOG_WINDOW_ID: Cell<u64> = const { Cell::new(1) };
 }
+
+/// Default logical content size for standalone resizable [`list_dialog`] windows.
+const DEFAULT_LIST_DIALOG_SIZE: (f32, f32) = (720.0, 560.0);
+
+/// Minimum logical content size enforced when resizing [`list_dialog`] windows.
+const MIN_LIST_DIALOG_SIZE: (f32, f32) = (360.0, 260.0);
+
+/// Upper cap applied only to the UI-zoom-scaled initial size of [`list_dialog`] windows on
+/// Windows; `max_size` remains unconstrained so the user can still expand to full monitor size
+/// or maximize.
+#[cfg(target_os = "windows")]
+const MAX_INITIAL_LIST_DIALOG_SIZE: (f32, f32) = (1120.0, 820.0);
 
 /// Whether non-dropdown popups should open as standalone movable OS dialog windows.
 pub(crate) fn use_native_dialog_window() -> bool {
@@ -27,25 +39,30 @@ pub(crate) fn use_native_dialog_window() -> bool {
 /// `list` (a `command()` with its items and handlers) styled as the app's list.
 pub(crate) fn style(list: CommandElement) -> CommandElement {
     let styled = list
-        .search_bar_class("flex-row items-center h-12 px-4 border-b border-border")
+        .search_bar_class("flex-row items-center h-12 px-4 border-b border-border shrink-0")
         .search_class("flex-1 text-base")
         .search_style(|s| {
             s.text_color(move || theme().popover_foreground)
                 .placeholder_color(move || theme().muted_foreground)
                 .caret_color(move || theme().popover_foreground)
         })
-        .list_class("max-h-96 py-2")
         .group_class("px-4 pt-3 pb-1 text-xs text-muted-foreground")
         .item_class(
             "mx-2 px-3 py-2 rounded-md text-sm text-popover-foreground \
              focus:bg-accent focus:text-accent-foreground checked:font-medium",
         )
-        .w(px(560.0))
         .bg(move || theme().popover);
     if use_native_dialog_window() {
         styled
+            .list_class("flex-1 min-h-0 py-2")
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
     } else {
         styled
+            .list_class("max-h-96 py-2")
+            .w(px(560.0))
             .rounded(CARD_RADIUS)
             .border_1()
             .border_color(move || theme().border)
@@ -111,11 +128,12 @@ pub(crate) fn dialog_backdrop(cancel: impl Fn() + 'static) -> View {
 
 /// `content` on the card the lists are drawn on, for a quick dialog that isn't a list.
 pub(crate) fn card(content: View) -> View {
-    let base = content.overflow_hidden().bg(move || theme().popover);
+    let base = content.bg(move || theme().popover);
     if use_native_dialog_window() {
         base
     } else {
-        base.rounded(CARD_RADIUS)
+        base.overflow_hidden()
+            .rounded(CARD_RADIUS)
             .border_1()
             .border_color(move || theme().border)
             .shadow_lg()
@@ -200,17 +218,21 @@ pub(crate) fn list_dialog_lazy<E: IntoElement + 'static>(
 /// Like [`list_dialog_lazy`], but opens a **resizable** standalone OS dialog window (all 4 edges
 /// and corners) positioned near `anchor_position` (screen coordinates, falling back to
 /// `WindowPosition::ParentCenter`) and retaining full OS title-bar drag movement.
+///
+/// Pass `None::<Size<Points>>` for `max_size` to leave maximum expansion unconstrained and allow
+/// maximizing the dialog window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resizable_anchored_dialog<E: IntoElement + 'static>(
     label: String,
     default_size: Size<Points>,
     min_size: Size<Points>,
-    max_size: Size<Points>,
+    max_size: impl Into<Option<Size<Points>>>,
     anchor_position: Option<Point<Points>>,
     fallback_placement: DialogPlacement,
     cancel: impl Fn() + Copy + 'static,
     build: impl Fn() -> E + 'static,
 ) -> AnyElement {
+    let max_size: Option<Size<Points>> = max_size.into();
     let cancel: Rc<dyn Fn()> = Rc::new(cancel);
     let build: Rc<dyn Fn() -> AnyElement> = Rc::new(move || build().into_element());
     if !use_native_dialog_window() {
@@ -246,15 +268,18 @@ pub(crate) fn resizable_anchored_dialog<E: IntoElement + 'static>(
     let mut attrs = WindowAttributes::default();
     attrs.size_to_content = None;
     attrs.resizable = Some(true);
+    attrs.maximizable = Some(max_size.is_none());
     attrs.min_size = Some(Some(min_size));
-    attrs.max_size = Some(Some(max_size));
+    attrs.max_size = Some(max_size);
 
     #[cfg(target_os = "windows")]
     let default_size = {
         let zoom = nsh_platform_windows::ui_zoom().clamp(0.5, 3.0);
+        let max_w = max_size.map_or(f32::INFINITY, |m| m.width.0.max(min_size.width.0));
+        let max_h = max_size.map_or(f32::INFINITY, |m| m.height.0.max(min_size.height.0));
         size(
-            px((default_size.width.0 * zoom).clamp(min_size.width.0, max_size.width.0)),
-            px((default_size.height.0 * zoom).clamp(min_size.height.0, max_size.height.0)),
+            px((default_size.width.0 * zoom).clamp(min_size.width.0, max_w)),
+            px((default_size.height.0 * zoom).clamp(min_size.height.0, max_h)),
         )
     };
 
@@ -284,6 +309,8 @@ pub(crate) fn resizable_anchored_dialog<E: IntoElement + 'static>(
             let mut root = view()
                 .flex_1()
                 .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
                 .bg(move || theme().popover)
                 .overflow_hidden();
             if let Some(live) = live {
@@ -336,10 +363,28 @@ fn list_dialog_inner(
         }
     };
 
+    let min_size = size(px(MIN_LIST_DIALOG_SIZE.0), px(MIN_LIST_DIALOG_SIZE.1));
+    let default_size = size(
+        px(DEFAULT_LIST_DIALOG_SIZE.0),
+        px(DEFAULT_LIST_DIALOG_SIZE.1),
+    );
+    #[cfg(target_os = "windows")]
+    let default_size = {
+        let zoom = nsh_platform_windows::ui_zoom().clamp(0.5, 3.0);
+        size(
+            px((default_size.width.0 * zoom)
+                .clamp(min_size.width.0, MAX_INITIAL_LIST_DIALOG_SIZE.0)),
+            px((default_size.height.0 * zoom)
+                .clamp(min_size.height.0, MAX_INITIAL_LIST_DIALOG_SIZE.1)),
+        )
+    };
+
     let mut attrs = WindowAttributes::default();
-    attrs.size_to_content = Some(SizeToContent::Both);
-    attrs.resizable = Some(false);
-    attrs.max_size = Some(Some(size(px(960.0), px(760.0))));
+    attrs.size_to_content = None;
+    attrs.resizable = Some(true);
+    attrs.maximizable = Some(true);
+    attrs.min_size = Some(Some(min_size));
+    attrs.max_size = Some(None);
 
     nsh_core::element::desktop::window()
         .id(win_id)
@@ -347,7 +392,7 @@ fn list_dialog_inner(
         .parent(parent_id)
         .modal(false)
         .title(label)
-        .default_size(size(px(540.0), px(420.0)))
+        .default_size(default_size)
         .default_position(WindowPosition::ParentCenter)
         .attributes(attrs)
         .on_open_change(move |event: &OpenChange| {
@@ -362,11 +407,32 @@ fn list_dialog_inner(
             };
             let dismiss_key = dismiss_escape.clone();
             on_key_with("escape", in_fields, move |_| dismiss_key());
-            let mut root = view().bg(move || theme().popover).overflow_hidden();
+            let mut root = view()
+                .flex_1()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .bg(move || theme().popover)
+                .overflow_hidden();
             if let Some(live) = live {
                 root = root.direction(move || live.read(crate::l10n::direction));
             }
-            root.child(build())
+            root.child(
+                scroll()
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(
+                        view()
+                            .flex_grow(1.0)
+                            .flex_shrink_0()
+                            .min_w(relative(1.0))
+                            .min_h(relative(1.0))
+                            .bg(move || theme().popover)
+                            .child(build()),
+                    ),
+            )
         })
         .into_element()
 }

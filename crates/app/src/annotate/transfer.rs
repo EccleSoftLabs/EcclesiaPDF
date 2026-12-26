@@ -12,7 +12,6 @@ use ecclesia_core::edit::Operation;
 use ecclesia_core::shared::{pool, registry};
 use ecclesia_features::annotate::transfer::{self, Fate, Transferred};
 use nsh_base::alert_dialog;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -30,13 +29,13 @@ impl AnnotateState {
         let Some(target) = self.editing.document() else {
             return;
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("transfer.pick"))
-            .filter(FileFilter::new(t!("transfer.filter"), ["pdf"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("transfer.filter"), ["pdf"]))
+            .open_file();
         spawn(async move {
             let source = match answer.await {
-                Ok(Some(paths)) => paths.into_iter().next(),
+                Ok(Some(path)) => Some(path),
                 Ok(None) => None,
                 Err(err) => {
                     log::warn!("transfer: the dialog failed: {err}");

@@ -97,7 +97,6 @@ use ecclesia_features::scan_ocr::{
 use ecclesia_mupdf::{PagePoint, PageRect};
 use nsh_base::{button, theme};
 use nsh_core::element::AdaptiveColor;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
@@ -276,11 +275,11 @@ fn save_generated_pdf(
     producer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
     success_label: &'static str,
 ) {
-    let dialog = SaveDialog::new()
+    let answer = file_dialog()
         .title(dialog_title)
         .file_name(suggested_name)
-        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-    let answer = pick_save_path(dialog);
+        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+        .save_file();
     spawn(async move {
         let Ok(Some(dest)) = answer.await else {
             return;
@@ -308,11 +307,11 @@ fn save_pdf_via_writer(
     suggested_name: impl Into<String>,
     writer: impl FnOnce(PathBuf) -> Result<String, String> + Send + 'static,
 ) {
-    let dialog = SaveDialog::new()
+    let answer = file_dialog()
         .title(dialog_title)
         .file_name(suggested_name.into())
-        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-    let answer = pick_save_path(dialog);
+        .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+        .save_file();
     spawn(async move {
         let Ok(Some(dest)) = answer.await else {
             return;
@@ -408,21 +407,20 @@ fn panel_01_create_pdf(state: AllToolsUiState, workspaces: Workspaces) -> impl I
             });
         }
         CreateSourceKind::Images => {
-            let dialog = OpenDialog::files()
+            let pick = file_dialog()
                 .title(
                     "Select Files (PDF, DjVu, Ebooks, Images, Markdown, HTML, Text) to Create PDF",
                 )
-                .multiple(true)
                 .filter(FileFilter::new(
                     "Supported Documents, Ebooks, DjVu & Images",
                     [
                         "pdf", "png", "jpg", "jpeg", "bmp", "webp", "djvu", "djv", "epub", "mobi",
                         "prc", "fb2", "xps", "oxps", "cbz", "svg", "md", "html", "htm", "txt",
                     ],
-                ));
-            let pick = pick_paths(dialog);
+                ))
+                .open_files();
             spawn(async move {
-                let Ok(Some(paths)) = pick.await else {
+                let Ok(paths) = pick.await else {
                     return;
                 };
                 if paths.is_empty() {
@@ -881,12 +879,9 @@ fn panel_02_active_pdf_section(state: AllToolsUiState, panes: Panes) -> impl Int
 
         match fmt {
             ExportFormatChoice::Png | ExportFormatChoice::Tiff | ExportFormatChoice::Ppm => {
-                let pick = pick_paths(OpenDialog::folders().title("Select Output Folder"));
+                let pick = file_dialog().title("Select Output Folder").open_folder();
                 spawn(async move {
-                    let Ok(Some(dirs)) = pick.await else {
-                        return;
-                    };
-                    let Some(out_dir) = dirs.into_iter().next() else {
+                    let Ok(Some(out_dir)) = pick.await else {
                         return;
                     };
                     state.set_working();
@@ -932,11 +927,11 @@ fn panel_02_active_pdf_section(state: AllToolsUiState, panes: Panes) -> impl Int
                     ExportFormatChoice::Markdown => ("md", "Markdown"),
                     _ => ("txt", "Plain Text"),
                 };
-                let save = SaveDialog::new()
+                let answer = file_dialog()
                     .title(format!("Export as {}", fmt.label()))
                     .file_name(format!("{stem}.{ext}"))
-                    .filter(FileFilter::new(filter_name, [ext]));
-                let answer = pick_save_path(save);
+                    .filter(FileFilter::new(filter_name, [ext]))
+                    .save_file();
                 spawn(async move {
                     let Ok(Some(dest)) = answer.await else {
                         return;
@@ -1076,13 +1071,12 @@ fn panel_02_djvu_section(
     live: Live,
 ) -> impl IntoElement {
     let pick_djvu_files = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Select DjVu File(s)")
-            .multiple(true)
-            .filter(FileFilter::new("DjVu Documents", ["djvu", "djv"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new("DjVu Documents", ["djvu", "djv"]))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
             if paths.is_empty() {
@@ -1100,19 +1094,16 @@ fn panel_02_djvu_section(
     };
 
     let pick_djvu_folder = move || {
-        let pick = pick_paths(OpenDialog::folders().title("Select Folder of DjVu Files"));
+        let pick = file_dialog()
+            .title("Select Folder of DjVu Files")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
+            let Ok(Some(dir)) = pick.await else {
                 return;
             };
-            if dirs.is_empty() {
-                return;
-            }
             state.djvu_inputs.with(|list| {
-                for dir in dirs {
-                    if !list.contains(&dir) {
-                        list.push(dir);
-                    }
+                if !list.contains(&dir) {
+                    list.push(dir);
                 }
             });
             state.djvu_inputs_rev.update(|r| *r = r.wrapping_add(1));
@@ -1326,23 +1317,21 @@ fn panel_02_djvu_section(
         };
 
         if needs_folder {
-            let pick =
-                pick_paths(OpenDialog::folders().title("Select Output Folder for DjVu Conversion"));
+            let pick = file_dialog()
+                .title("Select Output Folder for DjVu Conversion")
+                .open_folder();
             spawn(async move {
-                let Ok(Some(dirs)) = pick.await else {
-                    return;
-                };
-                let Some(out_dir) = dirs.into_iter().next() else {
+                let Ok(Some(out_dir)) = pick.await else {
                     return;
                 };
                 launch_job(out_dir, !is_single_file);
             });
         } else {
-            let save = SaveDialog::new()
+            let answer = file_dialog()
                 .title(format!("Convert DjVu to {fmt_label}"))
                 .file_name(format!("{single_stem}.{fmt_ext}"))
-                .filter(FileFilter::new(fmt_label, [fmt_ext]));
-            let answer = pick_save_path(save);
+                .filter(FileFilter::new(fmt_label, [fmt_ext]))
+                .save_file();
             spawn(async move {
                 let Ok(Some(dest)) = answer.await else {
                     return;
@@ -1684,18 +1673,17 @@ fn panel_02_djvu_section(
 
 fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> impl IntoElement {
     let pick_ebook_files = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Select Ebook or Document File(s)")
-            .multiple(true)
             .filter(FileFilter::new(
                 "Ebooks & Documents",
                 [
                     "epub", "mobi", "prc", "fb2", "xps", "oxps", "cbz", "svg", "md", "html", "htm",
                 ],
-            ));
-        let pick = pick_paths(dialog);
+            ))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
             if paths.is_empty() {
@@ -1713,19 +1701,16 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
     };
 
     let pick_ebook_folder = move || {
-        let pick = pick_paths(OpenDialog::folders().title("Select Folder of Ebooks / Documents"));
+        let pick = file_dialog()
+            .title("Select Folder of Ebooks / Documents")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
+            let Ok(Some(dir)) = pick.await else {
                 return;
             };
-            if dirs.is_empty() {
-                return;
-            }
             state.ebook_inputs.with(|list| {
-                for dir in dirs {
-                    if !list.contains(&dir) {
-                        list.push(dir);
-                    }
+                if !list.contains(&dir) {
+                    list.push(dir);
                 }
             });
             state.ebook_inputs_rev.update(|r| *r = r.wrapping_add(1));
@@ -1784,11 +1769,11 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "converted".to_owned());
-            let save = SaveDialog::new()
+            let answer = file_dialog()
                 .title("Convert Ebook / Document to PDF")
                 .file_name(format!("{stem}.pdf"))
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-            let answer = pick_save_path(save);
+                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+                .save_file();
             spawn(async move {
                 let Ok(Some(dest)) = answer.await else {
                     return;
@@ -1825,13 +1810,11 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
                 }
             });
         } else {
-            let pick =
-                pick_paths(OpenDialog::folders().title("Select Output Folder for Converted PDFs"));
+            let pick = file_dialog()
+                .title("Select Output Folder for Converted PDFs")
+                .open_folder();
             spawn(async move {
-                let Ok(Some(dirs)) = pick.await else {
-                    return;
-                };
-                let Some(out_dir) = dirs.into_iter().next() else {
+                let Ok(Some(out_dir)) = pick.await else {
                     return;
                 };
                 state.ebook_last_pdf.set(None);
@@ -2062,18 +2045,20 @@ fn panel_03_combine_files(
     workspaces: Workspaces,
 ) -> impl IntoElement {
     let add_files = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Add Files to Combine (PDF, Images, Markdown, HTML, TXT)")
-            .multiple(true)
             .filter(FileFilter::new(
                 "Combinable Files",
                 ["pdf", "png", "jpg", "jpeg", "md", "html", "htm", "txt"],
-            ));
-        let pick = pick_paths(dialog);
+            ))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
+            if paths.is_empty() {
+                return;
+            }
             state.combine_files.with(|list| {
                 for path in paths {
                     list.push(StagedCombineFile {
@@ -2218,13 +2203,12 @@ fn panel_04_pdf_portfolio(
     workspaces: Workspaces,
 ) -> impl IntoElement {
     let create_portfolio = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Select Files to Bundle into PDF Portfolio")
-            .multiple(true);
-        let pick = pick_paths(dialog);
+            .open_files();
         let title = state.portfolio_title.get_untracked();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
             if paths.is_empty() {
@@ -2281,10 +2265,10 @@ fn panel_04_pdf_portfolio(
             state.set_err("Click 'List Active Portfolio' first to locate embedded items.");
             return;
         };
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title("Extract Portfolio Item")
-            .file_name(name.clone());
-        let answer = pick_save_path(save);
+            .file_name(name.clone())
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -2521,16 +2505,12 @@ fn panel_05_edit_pdf(
             return;
         };
         let page = panes.active().pages.current();
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Pick Replacement JPEG Image")
-                .filter(FileFilter::new(t!("filter.images"), ["jpg", "jpeg"])),
-        );
+        let pick = file_dialog()
+            .title("Pick Replacement JPEG Image")
+            .filter(FileFilter::new(t!("filter.images"), ["jpg", "jpeg"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(img_path) = paths.into_iter().next() else {
+            let Ok(Some(img_path)) = pick.await else {
                 return;
             };
             save_pdf_via_writer(
@@ -3271,19 +3251,15 @@ fn panel_09_watermark(
         } else {
             WatermarkLayer::Foreground
         };
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Select Watermark Image (PNG/JPEG)")
-                .filter(FileFilter::new(
-                    t!("filter.images"),
-                    ["png", "jpg", "jpeg", "webp"],
-                )),
-        );
+        let pick = file_dialog()
+            .title("Select Watermark Image (PNG/JPEG)")
+            .filter(FileFilter::new(
+                t!("filter.images"),
+                ["png", "jpg", "jpeg", "webp"],
+            ))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(img_path) = paths.into_iter().next() else {
+            let Ok(Some(img_path)) = pick.await else {
                 return;
             };
             save_generated_pdf(
@@ -3432,19 +3408,15 @@ fn panel_10_background(
             .parse::<f32>()
             .unwrap_or(0.35)
             .clamp(0.05, 1.0);
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Select Background Image (PNG/JPEG)")
-                .filter(FileFilter::new(
-                    t!("filter.images"),
-                    ["png", "jpg", "jpeg", "webp"],
-                )),
-        );
+        let pick = file_dialog()
+            .title("Select Background Image (PNG/JPEG)")
+            .filter(FileFilter::new(
+                t!("filter.images"),
+                ["png", "jpg", "jpeg", "webp"],
+            ))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(img_path) = paths.into_iter().next() else {
+            let Ok(Some(img_path)) = pick.await else {
                 return;
             };
             save_generated_pdf(
@@ -3583,26 +3555,22 @@ fn panel_11_bates(
 
     let apply_batch = move || {
         let cfg = build_cfg();
-        let pick_files = pick_paths(
-            OpenDialog::files()
-                .title("Select Multiple PDFs for Continuous Batch Bates Numbering")
-                .multiple(true)
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"])),
-        );
+        let pick_files = file_dialog()
+            .title("Select Multiple PDFs for Continuous Batch Bates Numbering")
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_files();
         spawn(async move {
-            let Ok(Some(files)) = pick_files.await else {
+            let Ok(files) = pick_files.await else {
                 return;
             };
             if files.is_empty() {
                 return;
             }
-            let Ok(Some(dirs)) =
-                pick_paths(OpenDialog::folders().title("Select Output Folder for Batch Bates"))
-                    .await
+            let Ok(Some(out_dir)) = file_dialog()
+                .title("Select Output Folder for Batch Bates")
+                .open_folder()
+                .await
             else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
                 return;
             };
             state.set_working();
@@ -3729,12 +3697,11 @@ fn panel_12_attachments(
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
-        let pick = pick_paths(OpenDialog::files().title("Choose File to Attach to PDF"));
+        let pick = file_dialog()
+            .title("Choose File to Attach to PDF")
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(file_path) = paths.into_iter().next() else {
+            let Ok(Some(file_path)) = pick.await else {
                 return;
             };
             save_pdf_via_writer(
@@ -3755,12 +3722,11 @@ fn panel_12_attachments(
         let Some(path) = active_pdf_or_err(state, panes) else {
             return;
         };
-        let pick = pick_paths(OpenDialog::folders().title("Select Folder to Extract Attachment"));
+        let pick = file_dialog()
+            .title("Select Folder to Extract Attachment")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
+            let Ok(Some(out_dir)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -3995,12 +3961,11 @@ fn panel_14_organize_pages(
             .unwrap_or(5.0)
             .clamp(0.1, 500.0);
         let max_bytes = (max_mb * 1024.0 * 1024.0) as usize;
-        let pick = pick_paths(OpenDialog::folders().title("Select Output Folder for Split PDFs"));
+        let pick = file_dialog()
+            .title("Select Output Folder for Split PDFs")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
-                return;
-            };
-            let Some(out_dir) = dirs.into_iter().next() else {
+            let Ok(Some(out_dir)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -4030,16 +3995,12 @@ fn panel_14_organize_pages(
             .parse::<usize>()
             .unwrap_or(1)
             .saturating_sub(1);
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Select Replacement Source PDF")
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"])),
-        );
+        let pick = file_dialog()
+            .title("Select Replacement Source PDF")
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(source_pdf) = paths.into_iter().next() else {
+            let Ok(Some(source_pdf)) = pick.await else {
                 return;
             };
             save_pdf_via_writer(
@@ -4276,13 +4237,11 @@ fn panel_16_recognize_text(
     };
 
     let locate_tesseract_folder = move || {
-        let pick =
-            pick_paths(OpenDialog::folders().title("Select Folder Containing tesseract.exe"));
+        let pick = file_dialog()
+            .title("Select Folder Containing tesseract.exe")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(dirs)) = pick.await else {
-                return;
-            };
-            let Some(dir) = dirs.into_iter().next() else {
+            let Ok(Some(dir)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -4302,15 +4261,12 @@ fn panel_16_recognize_text(
     };
 
     let pick_tesseract_exe = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Select tesseract.exe")
-            .filter(FileFilter::new("Executable", ["exe"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new("Executable", ["exe"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(files)) = pick.await else {
-                return;
-            };
-            let Some(file) = files.into_iter().next() else {
+            let Ok(Some(file)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -4435,21 +4391,18 @@ fn panel_16_recognize_text(
         };
         let custom_tess = configured_tesseract_path(live);
         let managed_dir = managed_tesseract_dir();
-        let pick_in =
-            pick_paths(OpenDialog::folders().title("Select Input Folder of PDFs for OCR"));
+        let pick_in = file_dialog()
+            .title("Select Input Folder of PDFs for OCR")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(in_dirs)) = pick_in.await else {
+            let Ok(Some(in_dir)) = pick_in.await else {
                 return;
             };
-            let Some(in_dir) = in_dirs.into_iter().next() else {
-                return;
-            };
-            let Ok(Some(out_dirs)) =
-                pick_paths(OpenDialog::folders().title("Select Output Folder for Batch OCR")).await
+            let Ok(Some(out_dir)) = file_dialog()
+                .title("Select Output Folder for Batch OCR")
+                .open_folder()
+                .await
             else {
-                return;
-            };
-            let Some(out_dir) = out_dirs.into_iter().next() else {
                 return;
             };
             state.set_working();
@@ -5061,24 +5014,24 @@ fn panel_19_form_data(
     };
 
     let merge_to_csv = move || {
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Select Filled Form PDFs to Merge into One CSV Spreadsheet")
-                .multiple(true)
-                .filter(FileFilter::new(t!("filter.pdf"), ["pdf"])),
-        );
+        let pick = file_dialog()
+            .title("Select Filled Form PDFs to Merge into One CSV Spreadsheet")
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
             if paths.is_empty() {
                 return;
             }
-            let save = SaveDialog::new()
+            let Ok(Some(dest)) = file_dialog()
                 .title("Save Merged Form Data CSV")
                 .file_name("merged-form-data.csv")
-                .filter(FileFilter::new("CSV Spreadsheet", ["csv"]));
-            let Ok(Some(dest)) = pick_save_path(save).await else {
+                .filter(FileFilter::new("CSV Spreadsheet", ["csv"]))
+                .save_file()
+                .await
+            else {
                 return;
             };
             state.set_working();
@@ -5198,19 +5151,15 @@ fn panel_20_certificates(
 
     let inspect_p12 = move || {
         let passphrase = state.cert_password.get_untracked();
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Select PKCS#12 (.p12/.pfx) or Certificate File")
-                .filter(FileFilter::new(
-                    "Certificates & Digital IDs",
-                    ["p12", "pfx", "cer", "crt", "pem", "json"],
-                )),
-        );
+        let pick = file_dialog()
+            .title("Select PKCS#12 (.p12/.pfx) or Certificate File")
+            .filter(FileFilter::new(
+                "Certificates & Digital IDs",
+                ["p12", "pfx", "cer", "crt", "pem", "json"],
+            ))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(p12_path) = paths.into_iter().next() else {
+            let Ok(Some(p12_path)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -5307,11 +5256,11 @@ fn panel_21_request_esign(state: AllToolsUiState, panes: Panes) -> impl IntoElem
         let title = state.esign_title.get_untracked();
         let name = state.esign_recipient_name.get_untracked();
         let email = state.esign_recipient_email.get_untracked();
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title("Save Local E-Sign Package (.exsign)")
             .file_name("request.exsign")
-            .filter(FileFilter::new("Ecclesia E-Sign Package", ["exsign"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new("Ecclesia E-Sign Package", ["exsign"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -5372,16 +5321,12 @@ fn panel_21_request_esign(state: AllToolsUiState, panes: Panes) -> impl IntoElem
 
     let verify_pkg = move || {
         let active_pdf = panes.active().tabs.shown_path();
-        let pick = pick_paths(
-            OpenDialog::files()
-                .title("Open .exsign Package to Verify Audit Trail")
-                .filter(FileFilter::new("Ecclesia E-Sign Package", ["exsign"])),
-        );
+        let pick = file_dialog()
+            .title("Open .exsign Package to Verify Audit Trail")
+            .filter(FileFilter::new("Ecclesia E-Sign Package", ["exsign"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(pkg_path) = paths.into_iter().next() else {
+            let Ok(Some(pkg_path)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -5587,11 +5532,11 @@ fn panel_23_redact_pdf(
         }
         let overlay = state.redact_overlay.get_untracked();
         let suggested = derived_pdf_filename(&path, "redacted");
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.redact.save"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -6073,11 +6018,11 @@ fn panel_25_pdf_standards(
             PdfStandard::PdfX4 => "document-pdfx4.pdf",
             _ => "document-standard.pdf",
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title("Save Standards-Compliant PDF")
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -6189,15 +6134,12 @@ fn panel_27_compare_files(
     _workspaces: Workspaces,
 ) -> impl IntoElement {
     let pick_right = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Select Second PDF to Compare")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            if let Some(p) = paths.into_iter().next() {
+            if let Ok(Some(p)) = pick.await {
                 let label = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -6746,11 +6688,11 @@ fn panel_31_custom_tool(state: AllToolsUiState, live: Live) -> impl IntoElement 
     };
 
     let export_sets = move || {
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title("Export Custom Tool Sets (JSON)")
             .file_name("ecclesia-custom-tools.json")
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -6769,15 +6711,12 @@ fn panel_31_custom_tool(state: AllToolsUiState, live: Live) -> impl IntoElement 
     };
 
     let import_sets = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Import Custom Tool Sets (JSON)")
-            .filter(FileFilter::new("JSON", ["json"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(src) = paths.into_iter().next() else {
+            let Ok(Some(src)) = pick.await else {
                 return;
             };
             let raw = match std::fs::read_to_string(&src) {
@@ -7006,15 +6945,17 @@ fn panel_32_action_wizard(
     };
 
     let add_files = move || {
-        let dialog = OpenDialog::files()
-            .multiple(true)
+        let pick = file_dialog()
             .title("Select PDFs for Action Wizard Batch")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .open_files();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
+            let Ok(paths) = pick.await else {
                 return;
             };
+            if paths.is_empty() {
+                return;
+            }
             let added = paths.len();
             state.action_files.with(|files| {
                 for p in paths {
@@ -7051,13 +6992,11 @@ fn panel_32_action_wizard(
             .min(all_presets.len().saturating_sub(1));
         let pipeline = all_presets[idx].clone();
 
-        let pick =
-            pick_paths(OpenDialog::folders().title("Select Output Folder for Action Wizard"));
+        let pick = file_dialog()
+            .title("Select Output Folder for Action Wizard")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(folders)) = pick.await else {
-                return;
-            };
-            let Some(out_dir) = folders.into_iter().next() else {
+            let Ok(Some(out_dir)) = pick.await else {
                 return;
             };
             state.set_working();
@@ -7113,11 +7052,11 @@ fn panel_32_action_wizard(
             .min(all_presets.len().saturating_sub(1));
         let pipeline = all_presets[idx].clone();
         let suggested = format!("{}.action.json", pipeline.id);
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title("Export Action Pipeline Definition (JSON)")
             .file_name(suggested)
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -7205,12 +7144,11 @@ fn panel_33_index(
     workspaces: Workspaces,
 ) -> impl IntoElement {
     let pick_folder = move || {
-        let pick = pick_paths(OpenDialog::folders().title("Select Folder of PDFs to Index"));
+        let pick = file_dialog()
+            .title("Select Folder of PDFs to Index")
+            .open_folder();
         spawn(async move {
-            let Ok(Some(folders)) = pick.await else {
-                return;
-            };
-            if let Some(dir) = folders.into_iter().next() {
+            if let Ok(Some(dir)) = pick.await {
                 state.index_folder.set(dir.to_string_lossy().into_owned());
             }
         });
@@ -7224,11 +7162,11 @@ fn panel_33_index(
         }
         let folder = PathBuf::from(folder_str.trim());
         let recursive = state.index_recursive.get_untracked();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title("Save Portable PDF Catalog Index")
             .file_name("catalog.ecclesia-index.json")
-            .filter(FileFilter::new("Ecclesia Index JSON", ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("Ecclesia Index JSON", ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(out_path)) = answer.await else {
                 return;
@@ -7259,15 +7197,12 @@ fn panel_33_index(
     };
 
     let open_existing_index = move || {
-        let dialog = OpenDialog::files()
+        let pick = file_dialog()
             .title("Open Existing Catalog Index (.ecclesia-index.json)")
-            .filter(FileFilter::new("Ecclesia Index JSON", ["json"]));
-        let pick = pick_paths(dialog);
+            .filter(FileFilter::new("Ecclesia Index JSON", ["json"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = pick.await else {
-                return;
-            };
-            let Some(index_path) = paths.into_iter().next() else {
+            let Ok(Some(index_path)) = pick.await else {
                 return;
             };
             state.set_working();

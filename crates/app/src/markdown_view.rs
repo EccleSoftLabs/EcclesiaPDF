@@ -20,24 +20,37 @@ use std::time::Duration;
 use ecclesia_core::darkmode::themes::{contrast as wcag_contrast, is_dark as rgb_is_dark};
 use ecclesia_core::document::DiskVersion;
 use ecclesia_core::markdown_pdf::{is_markdown_path, render_markdown_to_a4_pdf_with_style};
-use nsh_base::text_view::PartStyle;
+use nsh_base::text_view::{
+    Block, CodeBlock, ColumnAlign, CustomNode, Inline, ParseContext, PartStyle, mdast,
+};
 use nsh_base::{
-    CodeHighlighter, Editor, EditorApi, TextViewLinks, TextViewPart, TextViewParts, TextViewStyles,
-    alert_dialog, editor, h_resizable, resizable_panel, text_view, theme,
+    CodeHighlighter, Editor, EditorApi, MarkdownPlugin, MarkdownPlugins, PopoverEvent, SliderValue,
+    TextViewLinks, TextViewPart, TextViewParts, TextViewStyles, alert_dialog, button, editor,
+    h_resizable, input, popover, resizable_panel, slider, text_view, theme,
 };
 use nsh_core::LineHeight;
 use nsh_core::element::desktop::on_app_quit;
 use nsh_core::element::{Style, StyleRefinement};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 use crate::commands::MarkdownCommand;
+use crate::list_dialog::{DialogPlacement, dismissible_dialog};
+use crate::markdown_code::{
+    CodeLanguage, MARKDOWN_CODE_STYLE, MARKDOWN_PYGMENTS_PATH, PygmentsStyle, PygmentsToken,
+    TableAlign, TableCopyFormat, builtin_languages, cached_pygments_languages, filter_languages,
+    format_markdown_table, highlight_pygments_blocking, highlight_sync_fast,
+    load_pygments_languages, merge_languages, resolve_display_name,
+};
 use crate::reading::{
     MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
     MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
-    MARKDOWN_PREVIEW_FONT_FAMILY, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY,
-    REFLOW_MONO_FONT_SIZE, Reading, clamp_markdown_font_size, clamp_mono_font_size, parse_hex,
+    MARKDOWN_PREVIEW_FONT_FAMILY, MAX_MARKDOWN_WIDTH_PERCENT, MIN_MARKDOWN_WIDTH_PERCENT,
+    REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, Reading,
+    clamp_markdown_font_size, clamp_markdown_width_percent, clamp_mono_font_size, parse_hex,
 };
+use crate::settings_window::{SLIDER_RANGE, SLIDER_THUMB, SLIDER_TRACK};
+use crate::shell::app_menu::{check_mark, dropdown_arrow};
 use crate::tabs::TabState;
 
 /// Target byte size per virtualized Markdown section (~6 KB keeps each mounted `TextView`
@@ -983,6 +996,7 @@ pub(crate) struct MarkdownState {
     layout: Signal<MarkdownLayout>,
     continuous: Signal<bool>,
     full_width: Signal<bool>,
+    width_popover_open: Signal<bool>,
     editor_rev: Signal<u64>,
     loading: Signal<bool>,
     read_only: Signal<bool>,
@@ -1022,6 +1036,7 @@ impl MarkdownState {
             layout: signal(MarkdownLayout::Single),
             continuous: signal(true),
             full_width: signal(false),
+            width_popover_open: signal(false),
             editor_rev: signal(0),
             loading: signal(false),
             read_only: signal(false),
@@ -1112,6 +1127,22 @@ impl MarkdownState {
     /// Focusable reader surface handle used to take keyboard focus and clear sidebar focus flags.
     pub(crate) fn focus_ref(self) -> ElementRef {
         self.focus_ref
+    }
+
+    /// Toggles the floating Markdown display-width (`%`) popover.
+    pub(crate) fn toggle_width_popover(self) {
+        self.width_popover_open.update(|open| *open = !*open);
+    }
+
+    /// Closes the floating Markdown display-width (`%`) popover.
+    pub(crate) fn close_width_popover(self) {
+        self.width_popover_open.set(false);
+    }
+
+    /// Whether the Markdown display-width (`%`) popover is currently open.
+    #[must_use]
+    pub(crate) fn is_width_popover_open(self) -> bool {
+        self.width_popover_open.get()
     }
 
     /// Returns the currently selected Markdown editor text when non-empty.
@@ -1475,6 +1506,7 @@ impl MarkdownState {
                 let next = reading.step_markdown_font_size(1.0);
                 self.flash_notice(format!("{} pt", next.round() as u32));
             }
+            M::DisplayWidth => self.toggle_width_popover(),
             M::Save => {
                 let _ = self.save_now();
             }
@@ -1600,6 +1632,7 @@ impl MarkdownState {
             let _ = self.disk_version.try_with(|v| *v = None);
             batch(|| {
                 self.loading.set(false);
+                self.width_popover_open.set(false);
                 self.path.set(None);
                 self.backing.set(MarkdownBacking::Empty);
                 self.source.set(SharedString::default());
@@ -2274,17 +2307,17 @@ impl MarkdownState {
             return;
         }
         let stem = file_stem_or_default(&original);
-        let dialog = SaveDialog::new()
-            .title(t!("markdown.save_as.title"))
-            .file_name(format!("{stem}.md"))
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]));
         let in_memory =
             if is_active && !untracked(|| self.backing.with(MarkdownBacking::is_disk_backed)) {
                 Some(untracked(|| self.source.get()))
             } else {
                 get_draft(&original).map(|draft| draft.source)
             };
-        let answer = pick_save_path(dialog);
+        let answer = file_dialog()
+            .title(t!("markdown.save_as.title"))
+            .file_name(format!("{stem}.md"))
+            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+            .save_file();
         self.owner.run(|| {
             spawn(async move {
                 let Ok(Some(target)) = answer.await else {
@@ -2360,14 +2393,14 @@ impl MarkdownState {
         };
         self.exporting.set(true);
         let stem = file_stem_or_default(&original);
-        let dialog = SaveDialog::new()
-            .title(t!("markdown.export_pdf.title"))
-            .file_name(format!("{stem}.pdf"))
-            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]));
         let in_memory_content = (!untracked(|| self.backing.with(MarkdownBacking::is_disk_backed)))
             .then(|| untracked(|| self.source.get()));
         let (font_size, style) = untracked(|| reading.markdown_export_config());
-        let answer = pick_save_path(dialog);
+        let answer = file_dialog()
+            .title(t!("markdown.export_pdf.title"))
+            .file_name(format!("{stem}.pdf"))
+            .filter(FileFilter::new(t!("open.filter.pdf"), ["pdf"]))
+            .save_file();
         self.owner.run(|| {
             spawn(async move {
                 let Ok(Some(target)) = answer.await else {
@@ -2487,6 +2520,7 @@ fn format_markdown_snippet(cmd: MarkdownCommand, selected: &str) -> Option<Strin
         | M::ModeEdit
         | M::FontDecrease
         | M::FontIncrease
+        | M::DisplayWidth
         | M::Save
         | M::SaveAs
         | M::Reload
@@ -2738,6 +2772,142 @@ fn markdown_table_styles(chunk: Option<&str>) -> TextViewStyles {
         styles.table_grid = Some(PartStyle(grid_style));
     }
     styles
+}
+
+/// Computes wide unwrapped CSS grid tracks and total minimum width (points) for a Markdown table
+/// inside `chunk` so long paths, formulas, or tokens stay on single crisp lines inside a horizontal
+/// scroll container without mid-word wrapping.
+pub(crate) fn markdown_table_unwrapped_tracks(chunk: &str) -> Option<(String, f32)> {
+    if !chunk.contains('|') {
+        return None;
+    }
+    let lines: Vec<&str> = chunk.lines().collect();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut sep_idx = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if let Some((fch, flen)) = in_fence {
+            if is_closing_fence_line(trimmed, fch, flen) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = detect_opening_fence(raw) {
+            in_fence = Some(fence);
+            continue;
+        }
+        if idx > 0 && is_gfm_table_separator(trimmed) && lines[idx - 1].trim().contains('|') {
+            sep_idx = Some(idx);
+            break;
+        }
+    }
+    let sep = sep_idx?;
+    let col_count = split_table_row_cells(lines[sep].trim()).len();
+    if col_count < 2 {
+        return None;
+    }
+    let mut col_max_chars = vec![8usize; col_count];
+    let mut measure_row = |line: &str| {
+        for (i, cell) in split_table_row_cells(line.trim())
+            .into_iter()
+            .take(col_count)
+            .enumerate()
+        {
+            let len = cell.chars().count();
+            if len > col_max_chars[i] {
+                col_max_chars[i] = len;
+            }
+        }
+    };
+    measure_row(lines[sep - 1]);
+    for raw in lines.iter().skip(sep + 1) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.contains('|') {
+            break;
+        }
+        measure_row(trimmed);
+    }
+
+    let col_widths: Vec<f32> = col_max_chars
+        .into_iter()
+        .map(|chars| ((chars as f32) * 8.5 + 28.0).clamp(96.0, 560.0).round())
+        .collect();
+    let min_col = col_widths
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min)
+        .max(1.0);
+    let total_width: f32 = col_widths.iter().sum();
+    let tracks = col_widths
+        .into_iter()
+        .map(|w| {
+            let fr = (w / min_col).clamp(1.0, 4.0);
+            format!("minmax({w:.0}px, {fr:.2}fr)")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((tracks, total_width))
+}
+
+/// Builds [`TextViewStyles`] for an interactive Markdown table card in wrapped fit-to-pane mode.
+fn markdown_table_card_wrapped_styles(raw_md: &str) -> TextViewStyles {
+    let grid_style = if let Some(tracks) = markdown_table_grid_tracks(raw_md) {
+        let col_count = tracks.matches("minmax(").count();
+        let min_width = if col_count <= 6 {
+            px(0.0)
+        } else {
+            px((col_count as f32) * 96.0)
+        };
+        Style::from(
+            StyleRefinement::default()
+                .w_full()
+                .min_w(min_width)
+                .border_t(px(0.0))
+                .border_l(px(0.0))
+                .grid_template_columns(SharedString::from(tracks)),
+        )
+    } else {
+        Style::from(
+            StyleRefinement::default()
+                .border_t(px(0.0))
+                .border_l(px(0.0)),
+        )
+    };
+    TextViewStyles {
+        table: Some(PartStyle(Style::from(
+            StyleRefinement::default().my(px(0.0)),
+        ))),
+        table_grid: Some(PartStyle(grid_style)),
+        ..Default::default()
+    }
+}
+
+/// Builds [`TextViewStyles`] for an interactive Markdown table card in unwrapped horizontal-scroll
+/// mode, giving each column enough pixel width to avoid mid-word wrapping.
+pub(crate) fn markdown_table_unwrapped_styles(raw_md: &str) -> TextViewStyles {
+    let grid_style = if let Some((tracks, total_px)) = markdown_table_unwrapped_tracks(raw_md) {
+        Style::from(
+            StyleRefinement::default()
+                .w_full()
+                .min_w(px(total_px))
+                .border_t(px(0.0))
+                .border_l(px(0.0))
+                .grid_template_columns(SharedString::from(tracks)),
+        )
+    } else {
+        Style::from(
+            StyleRefinement::default()
+                .border_t(px(0.0))
+                .border_l(px(0.0)),
+        )
+    };
+    TextViewStyles {
+        table: Some(PartStyle(Style::from(
+            StyleRefinement::default().my(px(0.0)),
+        ))),
+        table_grid: Some(PartStyle(grid_style)),
+        ..Default::default()
+    }
 }
 
 /// Streaming line-by-line chunk boundary scanner that records exact UTF-8 byte ranges (`Range<u64>`)
@@ -4707,6 +4877,2018 @@ fn cross_polarity_code_highlighter(
     })
 }
 
+/// Embedded SVG icons used by interactive Markdown code block and table cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdCardIcon {
+    Search,
+    CodeWrap,
+    CodeUnwrap,
+    CodeCopy,
+    CodeCheck,
+    TableCard,
+}
+
+impl MdCardIcon {
+    /// Returns a cached base64 `data:image/svg+xml` URI for this icon.
+    fn uri(self) -> String {
+        use base64::Engine as _;
+        const SEARCH_SVG: &[u8] = include_bytes!("../assets/icons/search.svg");
+        const CODE_WRAP_SVG: &[u8] = include_bytes!("../assets/icons/code-wrap.svg");
+        const CODE_UNWRAP_SVG: &[u8] = include_bytes!("../assets/icons/code-unwrap.svg");
+        const CODE_COPY_SVG: &[u8] = include_bytes!("../assets/icons/code-copy.svg");
+        const CODE_CHECK_SVG: &[u8] = include_bytes!("../assets/icons/code-check.svg");
+        const TABLE_CARD_SVG: &[u8] = include_bytes!("../assets/icons/table-card.svg");
+        static CACHE: [OnceLock<String>; 6] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        let (slot, bytes): (usize, &[u8]) = match self {
+            Self::Search => (0, SEARCH_SVG),
+            Self::CodeWrap => (1, CODE_WRAP_SVG),
+            Self::CodeUnwrap => (2, CODE_UNWRAP_SVG),
+            Self::CodeCopy => (3, CODE_COPY_SVG),
+            Self::CodeCheck => (4, CODE_CHECK_SVG),
+            Self::TableCard => (5, TABLE_CARD_SVG),
+        };
+        CACHE[slot]
+            .get_or_init(|| {
+                format!(
+                    "data:image/svg+xml;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+            .clone()
+    }
+}
+
+fn md_card_icon(
+    icon: MdCardIcon,
+    size: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    image(icon.uri())
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .object_fit(ResizeMode::Contain)
+        .tint_color(tint)
+        .accessibility_elements_hidden(true)
+}
+
+fn md_card_icon_reactive(
+    icon: impl Fn() -> MdCardIcon + 'static,
+    size: f32,
+    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    image(move || icon().uri())
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .object_fit(ResizeMode::Contain)
+        .tint_color(tint)
+        .accessibility_elements_hidden(true)
+}
+
+/// Parses a user-entered Markdown display width value (`""` or `"auto"` -> `Some(None)`,
+/// `"80"` / `"80%"` -> `Some(Some(80.0))` clamped to `[30, 100]`, invalid text -> `None`).
+pub(crate) fn parse_width_percent_input(raw: &str) -> Option<Option<f32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    let numeric = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    let parsed: f32 = numeric.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some(clamp_markdown_width_percent(Some(parsed)))
+}
+
+/// Floating display-width (`%`) control card anchored near the top of the Markdown viewport.
+///
+/// Offers a live Auto / `%` badge, `-5%` / `+5%` stepper buttons, a directly editable numeric
+/// percentage input, a smooth `30..=100%` slider, and quick preset chips (`Auto`, `60%`, `75%`,
+/// `85%`, `100%`). Dismisses on Escape or clicking outside.
+pub(crate) fn display_width_popover(state: MarkdownState, reading: Reading) -> impl IntoElement {
+    let initial_input = untracked(|| reading.markdown_width_percent())
+        .map(|pct| format!("{}", pct.round() as u32))
+        .unwrap_or_default();
+    let typed = signal(initial_input);
+
+    // Keep the editable numeric field synced whenever stepper buttons, slider, or presets update
+    // the persisted width setting.
+    effect(move || {
+        let expected = reading
+            .markdown_width_percent()
+            .map(|pct| format!("{}", pct.round() as u32))
+            .unwrap_or_default();
+        if untracked(|| typed.get()) != expected {
+            typed.set(expected);
+        }
+    });
+
+    let apply_percent = move |next: Option<f32>| {
+        state.full_width.set(false);
+        reading.set_markdown_width_percent(next);
+    };
+
+    let commit_typed = move || {
+        let raw = untracked(|| typed.get());
+        match parse_width_percent_input(&raw) {
+            Some(parsed) => {
+                apply_percent(parsed);
+                let normalized = parsed
+                    .map(|pct| format!("{}", pct.round() as u32))
+                    .unwrap_or_default();
+                typed.set(normalized);
+            }
+            None => {
+                let fallback = untracked(|| reading.markdown_width_percent())
+                    .map(|pct| format!("{}", pct.round() as u32))
+                    .unwrap_or_default();
+                typed.set(fallback);
+            }
+        }
+    };
+
+    let stepper_btn = move |glyph: &'static str, a11y_key: &'static str, delta: f32| {
+        button()
+            .accessibility_label(move || Some(SharedString::from(t!(a11y_key))))
+            .on_press(move || {
+                state.full_width.set(false);
+                let _ = reading.step_markdown_width_percent(delta);
+            })
+            .cursor(Cursor::Pointer)
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.border_color(move || theme().ring))
+            .child(
+                text(glyph)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+            )
+    };
+
+    let preset_chip = move |target: Option<f32>| {
+        let is_active = move || match (reading.markdown_width_percent(), target) {
+            (None, None) => true,
+            (Some(cur), Some(want)) => (cur - want).abs() < 0.5,
+            _ => false,
+        };
+        let label = move || match target {
+            Some(pct) => format!("{}%", pct.round() as u32),
+            None => t!("markdown.width.auto"),
+        };
+        button()
+            .accessibility_label(move || Some(SharedString::from(label())))
+            .on_press(move || apply_percent(target))
+            .cursor(Cursor::Pointer)
+            .flex_1()
+            .h(px(26.0))
+            .px(px(6.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || {
+                if is_active() {
+                    theme().primary
+                } else {
+                    theme().border
+                }
+            })
+            .bg(move || {
+                if is_active() {
+                    theme().primary
+                } else {
+                    theme().secondary
+                }
+            })
+            .hover(move |s| {
+                s.bg(move || {
+                    if is_active() {
+                        theme().primary
+                    } else {
+                        theme().accent
+                    }
+                })
+            })
+            .focus_visible(|s| s.border_color(move || theme().ring))
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .tabular_nums()
+                    .text_color(move || {
+                        if is_active() {
+                            theme().primary_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            )
+    };
+
+    let card_view = view()
+        .w(px(304.0))
+        .p(px(12.0))
+        .gap(px(10.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().popover)
+        .shadow_lg()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || t!("markdown.width.title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().popover_foreground),
+                )
+                .child(
+                    view()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(99.0))
+                        .bg(move || theme().accent)
+                        .child(
+                            text(move || match reading.markdown_width_percent() {
+                                Some(pct) => format!("{}%", pct.round() as u32),
+                                None => format!("{} (860 px)", t!("markdown.width.auto")),
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
+                            .text_color(move || theme().accent_foreground),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(stepper_btn("-", "markdown.width.decrease", -5.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .child(
+                            input()
+                                .value(move || typed.get())
+                                .placeholder(t!("markdown.width.auto"))
+                                .label(t!("markdown.width.title"))
+                                .on_change(move |v: &str| typed.set(v.to_owned()))
+                                .on_submit(move |_: &str| commit_typed())
+                                .on_blur(commit_typed)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .text_color(move || theme().foreground)
+                                .placeholder_color(move || color(theme().muted_foreground))
+                                .caret_color(move || color(theme().foreground)),
+                        )
+                        .child(
+                            text("%")
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(stepper_btn("+", "markdown.width.increase", 5.0)),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    slider()
+                        .value(move || {
+                            Some(SliderValue::Single(f64::from(
+                                reading.markdown_width_percent().unwrap_or(75.0),
+                            )))
+                        })
+                        .min(f64::from(MIN_MARKDOWN_WIDTH_PERCENT))
+                        .max(f64::from(MAX_MARKDOWN_WIDTH_PERCENT))
+                        .step(1.0)
+                        .accessibility_label(t!("markdown.width.title"))
+                        .on_change(move |value: &SliderValue| {
+                            apply_percent(Some(value.start() as f32));
+                        })
+                        .w_full()
+                        .h(px(20.0))
+                        .justify_center()
+                        .track_class(SLIDER_TRACK)
+                        .range_class(SLIDER_RANGE)
+                        .thumb_class(SLIDER_THUMB),
+                )
+                .child(
+                    text(move || t!("markdown.width.percent_hint"))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(preset_chip(None))
+                .child(preset_chip(Some(60.0)))
+                .child(preset_chip(Some(75.0)))
+                .child(preset_chip(Some(85.0)))
+                .child(preset_chip(Some(100.0))),
+        );
+
+    dismissible_dialog(
+        t!("markdown.width.title"),
+        DialogPlacement::TopLeft {
+            top: px(78.0),
+            left: px(220.0),
+        },
+        move || state.close_width_popover(),
+        card_view,
+    )
+}
+
+/// One logical line of a Markdown code block paired with line-relative syntax token spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HighlightedLine<'a> {
+    /// 1-based line number displayed in the left gutter.
+    pub(crate) number: usize,
+    /// Line text with trailing `\r` / `\n` removed.
+    pub(crate) text: &'a str,
+    /// Ascending, non-overlapping byte ranges relative to `text`.
+    pub(crate) spans: Vec<(Range<usize>, PygmentsToken)>,
+}
+
+/// Splits `source` and document-relative `spans` into logical lines with line-relative token
+/// ranges, slicing multi-line tokens cleanly across line breaks and normalizing CRLF endings.
+#[must_use]
+pub(crate) fn split_highlighted_lines<'a>(
+    source: &'a str,
+    spans: &[(Range<usize>, PygmentsToken)],
+) -> Vec<HighlightedLine<'a>> {
+    let clean = source.strip_suffix('\n').unwrap_or(source);
+    let clean = clean.strip_suffix('\r').unwrap_or(clean);
+    if clean.is_empty() {
+        return vec![HighlightedLine {
+            number: 1,
+            text: "",
+            spans: Vec::new(),
+        }];
+    }
+
+    let mut out = Vec::new();
+    let mut line_start = 0usize;
+    let mut span_idx = 0usize;
+    let mut line_num = 1usize;
+
+    let mut push_line = |start: usize, end: usize, number: usize| {
+        let text = clean.get(start..end).unwrap_or("");
+        while span_idx < spans.len() && spans[span_idx].0.end <= start {
+            span_idx += 1;
+        }
+        let mut line_spans = Vec::new();
+        let mut i = span_idx;
+        while i < spans.len() && spans[i].0.start < end {
+            let (ref range, tok) = spans[i];
+            let rel_start = range.start.max(start) - start;
+            let rel_end = range.end.min(end) - start;
+            if rel_start < rel_end
+                && text.is_char_boundary(rel_start)
+                && text.is_char_boundary(rel_end)
+            {
+                line_spans.push((rel_start..rel_end, tok));
+            }
+            if range.end <= end {
+                span_idx = i + 1;
+            }
+            i += 1;
+        }
+        out.push(HighlightedLine {
+            number,
+            text,
+            spans: line_spans,
+        });
+    };
+
+    for (idx, b) in clean.bytes().enumerate() {
+        if b == b'\n' {
+            let end = if idx > line_start && clean.as_bytes()[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            push_line(line_start, end, line_num);
+            line_num += 1;
+            line_start = idx + 1;
+        }
+    }
+    push_line(line_start, clean.len(), line_num);
+    out
+}
+
+/// Builds a syntax-colored NSH [`Text`] element for a single logical code line.
+fn build_highlighted_line_text(
+    line_text: &str,
+    line_spans: &[(Range<usize>, PygmentsToken)],
+    style_choice: PygmentsStyle,
+    paper_is_dark: bool,
+    paper_rgb: (u8, u8, u8),
+    ink_rgb: (u8, u8, u8),
+) -> Text {
+    if line_text.is_empty() {
+        return text(" ");
+    }
+    if line_spans.is_empty() {
+        return text(line_text.to_owned());
+    }
+    let mut children: Vec<AnyElement> = Vec::with_capacity(line_spans.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (range, tok) in line_spans {
+        if range.start > cursor
+            && let Some(plain) = line_text.get(cursor..range.start)
+        {
+            children.push(text(plain.to_owned()).into_element());
+        }
+        if let Some(slice) = line_text.get(range.clone()) {
+            let (r, g, b) = style_choice.token_rgb(*tok, paper_is_dark, paper_rgb, ink_rgb);
+            let mut span = text(slice.to_owned()).text_color(rgb_to_adaptive([r, g, b]));
+            if tok.is_italic() {
+                span = span.italic();
+            }
+            if tok.is_bold() {
+                span = span.font_weight(FontWeight::SEMIBOLD);
+            }
+            children.push(span.into_element());
+        }
+        cursor = range.end;
+    }
+    if cursor < line_text.len()
+        && let Some(tail) = line_text.get(cursor..)
+    {
+        children.push(text(tail.to_owned()).into_element());
+    }
+    text("").children(children)
+}
+
+/// Shared reactive reader context passed into [`render_markdown_code_block`].
+#[derive(Clone, Copy)]
+struct CodeCardContext<FS, FF> {
+    surface_palette: Memo<MarkdownSurfacePalette>,
+    available_langs: Signal<Arc<Vec<CodeLanguage>>>,
+    custom_pygments_path: Memo<Option<String>>,
+    code_style: Memo<PygmentsStyle>,
+    mono_font_size: FS,
+    mono_font_family: FF,
+}
+
+/// Renders an interactive Markdown code block card with a header bar (`Code block`, optional
+/// `Pygments` badge, searchable language dropdown, `Wrap lines`/`Unwrap lines`, and `Copy`),
+/// line-numbered gutter, and hybrid Pygments + pure-Rust syntax highlighting.
+fn render_markdown_code_block<FS, FF>(
+    code: &CodeBlock,
+    ctx: CodeCardContext<FS, FF>,
+) -> impl IntoElement + use<FS, FF>
+where
+    FS: Fn() -> Points + Copy + 'static,
+    FF: Fn() -> SharedString + Copy + 'static,
+{
+    let CodeCardContext {
+        surface_palette,
+        available_langs,
+        custom_pygments_path,
+        code_style,
+        mono_font_size,
+        mono_font_family,
+    } = ctx;
+    let source: Arc<str> = Arc::from(code.code.as_str());
+    let active_lang: Signal<Option<String>> = signal(code.language.clone());
+    let wrapped = signal(true);
+    let copied = signal(false);
+    let copy_timer: Stored<Option<Spawned<()>>> = stored(None);
+    let lang_open = signal(false);
+    let lang_query = signal(String::new());
+    let card_owner = Owner::current();
+
+    let initial = highlight_sync_fast(&source, code.language.as_deref());
+    let spans: Signal<Arc<crate::markdown_code::HighlightSpans>> = signal(Arc::new(initial.spans));
+    let via_pygments = signal(initial.via_pygments);
+    let hl_gen = stored(0u64);
+    let hl_task: Stored<Option<Spawned<()>>> = stored(None);
+
+    let src_for_hl = Arc::clone(&source);
+    effect(move || {
+        let lang_opt = active_lang.get();
+        let custom_path = custom_pygments_path.get();
+        let fast = highlight_sync_fast(&src_for_hl, lang_opt.as_deref());
+        let already_pygments = fast.via_pygments;
+        batch(|| {
+            spans.set(Arc::new(fast.spans));
+            via_pygments.set(already_pygments);
+        });
+        if let Some(prev) = hl_task.replace(None) {
+            prev.cancel();
+        }
+        let seq = hl_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        let Some(lang_str) = lang_opt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if already_pygments || src_for_hl.is_empty() {
+            return;
+        }
+        let src_bg = Arc::clone(&src_for_hl);
+        let task = card_owner.run(|| {
+            spawn(async move {
+                let res = blocking(move || {
+                    highlight_pygments_blocking(&src_bg, &lang_str, custom_path.as_deref())
+                })
+                .await;
+                if hl_gen.try_with(|g| *g) != Some(seq) {
+                    return;
+                }
+                let _ = hl_task.try_with(|slot| *slot = None);
+                if let Ok(Some(pyg_spans)) = res {
+                    batch(|| {
+                        let _ = spans.try_set(Arc::new(pyg_spans));
+                        let _ = via_pygments.try_set(true);
+                    });
+                }
+            })
+        });
+        hl_task.replace(Some(task));
+    });
+
+    let border_col = move || surface_palette.get().border_color();
+    let code_card_bg = move || surface_palette.get().surface_muted_color();
+    let header_bg = move || {
+        let p = surface_palette.get();
+        rgb_to_adaptive(mix_rgb(
+            p.surface_muted,
+            p.ink,
+            if p.is_dark { 0.04 } else { 0.025 },
+        ))
+    };
+    let ink_fg = move || surface_palette.get().ink_color();
+    let muted_fg = move || surface_palette.get().muted_ink_color();
+    let hover_bg = move || surface_palette.get().code_pill_bg_color();
+    let copied_fg = move || rgb_to_adaptive(surface_palette.get().alert_tip);
+
+    let resolved_lang_label = move || {
+        let raw = active_lang.get();
+        if raw.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            return t!("markdown.code.plain_text");
+        }
+        let name = available_langs.with(|langs| resolve_display_name(langs, raw.as_deref()));
+        if name == "Plain Text" {
+            t!("markdown.code.plain_text")
+        } else {
+            name
+        }
+    };
+
+    let filtered_langs = computed(move || {
+        let q = lang_query.get();
+        available_langs.with(|langs| {
+            filter_languages(langs, &q)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let lang_trigger = button()
+        .accessibility_label(move || Some(SharedString::from(resolved_lang_label())))
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(
+            text(resolved_lang_label)
+                .max_w(px(170.0))
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(muted_fg),
+        )
+        .child(view().flex_shrink_0().child(dropdown_arrow()));
+
+    let lang_dropdown = popover()
+        .open(move || Some(lang_open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                if next {
+                    lang_query.set(String::new());
+                }
+                lang_open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(lang_trigger)
+        .child({
+            let search_row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(md_card_icon(MdCardIcon::Search, 13.0, move || {
+                    theme().muted_foreground
+                }))
+                .child(
+                    input()
+                        .value(move || lang_query.get())
+                        .placeholder(t!("markdown.code.search_language"))
+                        .label(t!("markdown.code.search_language"))
+                        .auto_focus(true)
+                        .on_change(move |q: &str| lang_query.set(q.to_owned()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().foreground)),
+                );
+
+            let lang_list = list(
+                move || filtered_langs.with(Vec::len),
+                move |pos| {
+                    let lang_item = computed(move || {
+                        filtered_langs.with(|items| items.get(pos.index()).cloned())
+                    });
+                    let is_selected = move || {
+                        let raw = active_lang.get();
+                        let resolved =
+                            available_langs.with(|all| resolve_display_name(all, raw.as_deref()));
+                        lang_item.with(|opt| opt.as_ref().is_some_and(|l| l.name == resolved))
+                    };
+                    button()
+                        .accessibility_label(move || {
+                            lang_item.with(|opt| {
+                                opt.as_ref().map(|l| {
+                                    let label = if l.alias.is_empty() {
+                                        t!("markdown.code.plain_text")
+                                    } else {
+                                        l.name.clone()
+                                    };
+                                    SharedString::from(label)
+                                })
+                            })
+                        })
+                        .on_press(move || {
+                            if let Some(lang) = untracked(|| lang_item.get()) {
+                                let next = (!lang.alias.is_empty()).then_some(lang.alias);
+                                active_lang.set(next);
+                                lang_query.set(String::new());
+                                lang_open.set(false);
+                            }
+                        })
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(move || {
+                            if is_selected() {
+                                theme().accent
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            }
+                        })
+                        .hover(|s| s.bg(move || theme().accent))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(
+                            text(move || {
+                                lang_item.with(|opt| match opt {
+                                    Some(l) if l.alias.is_empty() => t!("markdown.code.plain_text"),
+                                    Some(l) => l.name.clone(),
+                                    None => String::new(),
+                                })
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(move || {
+                                if is_selected() {
+                                    theme().accent_foreground
+                                } else {
+                                    theme().popover_foreground
+                                }
+                            }),
+                        )
+                        .child(when(is_selected, move || {
+                            check_mark(13.0, move || theme().primary)
+                        }))
+                },
+            )
+            .estimated_item_size(px(28.0))
+            .empty(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .items_center()
+                    .child(
+                        text(move || t!("markdown.code.no_languages"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .fading_edge_length(Reactive::Static(nsh_core::FadingEdge::both(px(10.0))))
+            .w_full()
+            .h(move || {
+                let n = filtered_langs.with(Vec::len);
+                if n == 0 {
+                    px(44.0)
+                } else {
+                    px((n as f32 * 28.0).clamp(28.0, 260.0))
+                }
+            });
+
+            view()
+                .w(px(230.0))
+                .p(px(6.0))
+                .gap(px(4.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(search_row)
+                .child(lang_list)
+        });
+
+    let divider = move || view().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(border_col);
+
+    let wrap_btn = button()
+        .accessibility_label(move || {
+            Some(SharedString::from(if wrapped.get() {
+                t!("markdown.code.unwrap_lines")
+            } else {
+                t!("markdown.code.wrap_lines")
+            }))
+        })
+        .on_press(move || wrapped.update(|w| *w = !*w))
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(md_card_icon_reactive(
+            move || {
+                if wrapped.get() {
+                    MdCardIcon::CodeUnwrap
+                } else {
+                    MdCardIcon::CodeWrap
+                }
+            },
+            14.0,
+            muted_fg,
+        ))
+        .child(
+            text(move || {
+                if wrapped.get() {
+                    t!("markdown.code.unwrap_lines")
+                } else {
+                    t!("markdown.code.wrap_lines")
+                }
+            })
+            .text_size(px(12.0))
+            .text_color(muted_fg),
+        );
+
+    let src_for_copy = Arc::clone(&source);
+    let copy_btn = button()
+        .accessibility_label(move || {
+            Some(SharedString::from(if copied.get() {
+                t!("markdown.code.copied")
+            } else {
+                t!("markdown.code.copy")
+            }))
+        })
+        .on_press(move || {
+            drop(set_clipboard_text(src_for_copy.as_ref()));
+            copied.set(true);
+            if let Some(prev) = copy_timer.replace(None) {
+                prev.cancel();
+            }
+            let handle = card_owner.run(|| {
+                set_timeout(Duration::from_millis(1800), move || {
+                    let _ = copy_timer.try_with(|slot| *slot = None);
+                    let _ = copied.try_set(false);
+                })
+            });
+            copy_timer.replace(Some(handle));
+        })
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(md_card_icon_reactive(
+            move || {
+                if copied.get() {
+                    MdCardIcon::CodeCheck
+                } else {
+                    MdCardIcon::CodeCopy
+                }
+            },
+            14.0,
+            move || {
+                if copied.get() {
+                    copied_fg()
+                } else {
+                    muted_fg()
+                }
+            },
+        ))
+        .child(
+            text(move || {
+                if copied.get() {
+                    t!("markdown.code.copied")
+                } else {
+                    t!("markdown.code.copy")
+                }
+            })
+            .text_size(px(12.0))
+            .text_color(move || {
+                if copied.get() {
+                    copied_fg()
+                } else {
+                    muted_fg()
+                }
+            }),
+        );
+
+    let header = view()
+        .w_full()
+        .h(px(34.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .bg(header_bg)
+        .border_b_1()
+        .border_color(border_col)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(move || t!("markdown.code.title"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted_fg),
+                )
+                .child(when(
+                    move || via_pygments.get(),
+                    move || {
+                        view()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(99.0))
+                            .bg(hover_bg)
+                            .child(
+                                text(move || t!("markdown.code.pygments_active"))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted_fg),
+                            )
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(lang_dropdown)
+                .child(divider())
+                .child(wrap_btn)
+                .child(divider())
+                .child(copy_btn),
+        );
+
+    let src_for_body = Arc::clone(&source);
+    let body = dynamic(move || {
+        let current_spans = spans.get();
+        let is_wrapped = wrapped.get();
+        let style_choice = code_style.get();
+        let pal = surface_palette.get();
+        let paper_rgb = (
+            pal.surface_muted[0],
+            pal.surface_muted[1],
+            pal.surface_muted[2],
+        );
+        let ink_rgb = (pal.ink[0], pal.ink[1], pal.ink[2]);
+        let lines = split_highlighted_lines(&src_for_body, &current_spans);
+        let line_count = lines.len();
+        let gutter_w = if line_count >= 1000 {
+            44.0
+        } else if line_count >= 100 {
+            36.0
+        } else {
+            28.0
+        };
+
+        let mut rows = view()
+            .flex_col()
+            .direction(LayoutDirection::Ltr)
+            .py(px(10.0))
+            .pr(px(14.0))
+            .pl(px(8.0));
+        if is_wrapped {
+            rows = rows.w_full();
+        }
+
+        for line in lines {
+            let gutter = text(line.number.to_string())
+                .w(px(gutter_w))
+                .flex_shrink_0()
+                .pr(px(10.0))
+                .text_right()
+                .tabular_nums()
+                .text_size(mono_font_size)
+                .line_height(LineHeight::Multiple(1.6))
+                .font_family(mono_font_family)
+                .text_color(move || surface_palette.get().muted_ink_color().opacity(0.65));
+
+            let line_text = build_highlighted_line_text(
+                line.text,
+                &line.spans,
+                style_choice,
+                pal.is_dark,
+                paper_rgb,
+                ink_rgb,
+            )
+            .select_text()
+            .writing_direction(WritingDirection::Ltr)
+            .text_left()
+            .text_size(mono_font_size)
+            .line_height(LineHeight::Multiple(1.6))
+            .font_family(mono_font_family)
+            .text_color(ink_fg);
+
+            let line_text = if is_wrapped {
+                line_text.flex_1().min_w(px(0.0))
+            } else {
+                line_text.number_of_lines(1u32)
+            };
+
+            let mut row = view()
+                .flex_row()
+                .items_start()
+                .child(gutter)
+                .child(line_text);
+            if is_wrapped {
+                row = row.w_full();
+            }
+            rows = rows.child(row);
+        }
+
+        if is_wrapped {
+            rows.into_element()
+        } else {
+            scroll()
+                .horizontal()
+                .fading_edge_length(Reactive::Static(nsh_core::FadingEdge::both(px(12.0))))
+                .w_full()
+                .child(rows)
+                .into_element()
+        }
+    });
+
+    view()
+        .flex_col()
+        .w_full()
+        .my(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border_col)
+        .bg(code_card_bg)
+        .overflow_hidden()
+        .child(header)
+        .child(body)
+}
+
+/// Custom node name emitted by [`EcclesiaTablePlugin`] for GFM Markdown tables.
+const ECCLESIA_TABLE_NODE: &str = "ecclesia_table";
+/// Custom node attribute storing compact JSON metadata (`headers`, `rows`, `align`).
+const ECCLESIA_TABLE_JSON_ATTR: &str = "table_json";
+
+/// Extracted plain-text structure of a Markdown table for Markdown / CSV / TSV copying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedTableData {
+    /// Header cell plain text.
+    pub(crate) headers: Vec<String>,
+    /// Body rows of plain cell text.
+    pub(crate) rows: Vec<Vec<String>>,
+    /// Column alignments (`Left`, `Center`, `Right`, or `None`).
+    pub(crate) aligns: Vec<Option<TableAlign>>,
+}
+
+impl ExtractedTableData {
+    /// Serializes this extracted table structure into a compact JSON string.
+    fn to_json_string(&self) -> String {
+        let align_strs: Vec<Option<&'static str>> = self
+            .aligns
+            .iter()
+            .map(|a| match a {
+                Some(TableAlign::Left) => Some("left"),
+                Some(TableAlign::Center) => Some("center"),
+                Some(TableAlign::Right) => Some("right"),
+                None => None,
+            })
+            .collect();
+        serde_json::json!({
+            "headers": self.headers,
+            "rows": self.rows,
+            "align": align_strs,
+        })
+        .to_string()
+    }
+
+    /// Parses compact JSON metadata produced by [`Self::to_json_string`].
+    pub(crate) fn from_json_str(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let headers: Vec<String> = val
+            .get("headers")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().unwrap_or_default().to_owned())
+            .collect();
+        let rows: Vec<Vec<String>> = val
+            .get("rows")?
+            .as_array()?
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .map(|cells| {
+                        cells
+                            .iter()
+                            .map(|c| c.as_str().unwrap_or_default().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let aligns: Vec<Option<TableAlign>> = val
+            .get("align")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|a| match a.as_str() {
+                        Some("left") => Some(TableAlign::Left),
+                        Some("center") => Some(TableAlign::Center),
+                        Some("right") => Some(TableAlign::Right),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            headers,
+            rows,
+            aligns,
+        })
+    }
+}
+
+/// Extracts plain text iteratively from `mdast` inline/block children.
+fn mdast_plain_text(nodes: &[mdast::Node]) -> String {
+    let mut out = String::new();
+    let mut stack = vec![nodes.iter()];
+    while let Some(top) = stack.last_mut() {
+        let Some(node) = top.next() else {
+            stack.pop();
+            continue;
+        };
+        match node {
+            mdast::Node::Text(x) => out.push_str(&x.value),
+            mdast::Node::InlineCode(x) => out.push_str(&x.value),
+            mdast::Node::InlineMath(x) => out.push_str(&x.value),
+            mdast::Node::Code(x) => out.push_str(&x.value),
+            mdast::Node::Math(x) => out.push_str(&x.value),
+            mdast::Node::Html(x) => out.push_str(&x.value),
+            mdast::Node::Image(img) => out.push_str(&img.alt),
+            mdast::Node::Break(_) => out.push('\n'),
+            _ => {
+                if let Some(children) = node.children() {
+                    stack.push(children.iter());
+                }
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Extracts header cells, body rows, and column alignments from an `mdast::Table`.
+fn extract_table_data(tbl: &mdast::Table) -> ExtractedTableData {
+    let aligns: Vec<Option<TableAlign>> = tbl
+        .align
+        .iter()
+        .map(|a| match a {
+            mdast::AlignKind::Left => Some(TableAlign::Left),
+            mdast::AlignKind::Center => Some(TableAlign::Center),
+            mdast::AlignKind::Right => Some(TableAlign::Right),
+            mdast::AlignKind::None => None,
+        })
+        .collect();
+    let mut row_iter = tbl.children.iter().filter_map(|child| match child {
+        mdast::Node::TableRow(row) => Some(row),
+        _ => None,
+    });
+    let read_row = |row: &mdast::TableRow| -> Vec<String> {
+        row.children
+            .iter()
+            .map(|cell| mdast_plain_text(cell.children().map_or(&[][..], Vec::as_slice)))
+            .collect()
+    };
+    let headers = row_iter.next().map(read_row).unwrap_or_default();
+    let rows: Vec<Vec<String>> = row_iter.map(read_row).collect();
+    ExtractedTableData {
+        headers,
+        rows,
+        aligns,
+    }
+}
+
+/// Markdown plugin converting every GFM `mdast::Node::Table` into an interactive custom card node
+/// carrying both raw Markdown source and extracted JSON cell metadata.
+pub(crate) struct EcclesiaTablePlugin;
+
+impl MarkdownPlugin for EcclesiaTablePlugin {
+    fn name(&self) -> &str {
+        ECCLESIA_TABLE_NODE
+    }
+
+    fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
+        let mdast::Node::Table(tbl) = node else {
+            return None;
+        };
+        let raw_md = cx.node_source(node)?.to_owned();
+        let extracted = extract_table_data(tbl);
+        let custom = CustomNode::new(ECCLESIA_TABLE_NODE)
+            .with_text(raw_md)
+            .with_attribute(ECCLESIA_TABLE_JSON_ATTR, extracted.to_json_string());
+        Some(Block::Custom(custom))
+    }
+}
+
+/// Custom node name emitted by [`EcclesiaScaledCodePlugin`] for inline monospace (`code` / `kbd`)
+/// inside non-body typographic contexts (headings, `<small>`, `<sup>`, `<sub>`) so inline code
+/// scales proportionally to the surrounding font size.
+const ECCLESIA_SCALED_CODE_NODE: &str = "ecclesia_scaled_code";
+/// Attribute identifying the surrounding typographic context (`h1`, `h2`, `h3`, `small`, etc.).
+const ECCLESIA_SCALED_CODE_CTX_ATTR: &str = "ctx";
+/// Attribute recording whether the span came from inline `code` or `<kbd>`.
+const ECCLESIA_SCALED_CODE_KIND_ATTR: &str = "kind";
+
+/// Typographic context around an inline monospace span used to scale its font size proportionally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaledCodeContext {
+    Body,
+    H1,
+    H2,
+    H3,
+    Small,
+    SubSup,
+    H1SubSup,
+    H2SubSup,
+    H3SubSup,
+    SmallSubSup,
+}
+
+impl ScaledCodeContext {
+    const fn as_attr(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::H1 => "h1",
+            Self::H2 => "h2",
+            Self::H3 => "h3",
+            Self::Small => "small",
+            Self::SubSup => "sub_sup",
+            Self::H1SubSup => "h1_sub_sup",
+            Self::H2SubSup => "h2_sub_sup",
+            Self::H3SubSup => "h3_sub_sup",
+            Self::SmallSubSup => "small_sub_sup",
+        }
+    }
+
+    fn from_attr(raw: &str) -> Self {
+        match raw {
+            "h1" => Self::H1,
+            "h2" => Self::H2,
+            "h3" => Self::H3,
+            "small" => Self::Small,
+            "sub_sup" => Self::SubSup,
+            "h1_sub_sup" => Self::H1SubSup,
+            "h2_sub_sup" => Self::H2SubSup,
+            "h3_sub_sup" => Self::H3SubSup,
+            "small_sub_sup" => Self::SmallSubSup,
+            _ => Self::Body,
+        }
+    }
+
+    const fn with_small(self) -> Self {
+        match self {
+            Self::Body | Self::Small => Self::Small,
+            Self::SubSup | Self::SmallSubSup => Self::SmallSubSup,
+            other => other,
+        }
+    }
+
+    const fn with_sub_sup(self) -> Self {
+        match self {
+            Self::Body | Self::SubSup => Self::SubSup,
+            Self::H1 | Self::H1SubSup => Self::H1SubSup,
+            Self::H2 | Self::H2SubSup => Self::H2SubSup,
+            Self::H3 | Self::H3SubSup => Self::H3SubSup,
+            Self::Small | Self::SmallSubSup => Self::SmallSubSup,
+        }
+    }
+
+    fn context_font_px(self, body_px: f32) -> f32 {
+        match self {
+            Self::Body => body_px,
+            Self::H1 => heading_font_px(body_px, 1),
+            Self::H2 => heading_font_px(body_px, 2),
+            Self::H3 => heading_font_px(body_px, 3),
+            Self::Small => small_text_font_px(body_px),
+            Self::SubSup => (body_px * 0.75).max(8.0),
+            Self::H1SubSup => (heading_font_px(body_px, 1) * 0.75).max(9.0),
+            Self::H2SubSup => (heading_font_px(body_px, 2) * 0.75).max(9.0),
+            Self::H3SubSup => (heading_font_px(body_px, 3) * 0.75).max(8.5),
+            Self::SmallSubSup => (small_text_font_px(body_px) * 0.75).max(7.5),
+        }
+    }
+}
+
+/// Computes the rendered heading pixel size for Markdown heading `level` (`1..=6`).
+#[must_use]
+fn heading_font_px(body_px: f32, level: u8) -> f32 {
+    match level {
+        1 => (body_px * 1.80).max(14.0),
+        2 => (body_px * 1.33).max(12.0),
+        3 => (body_px * 1.13).max(11.0),
+        _ => body_px,
+    }
+}
+
+/// Computes the rendered Markdown table body cell pixel size.
+#[must_use]
+fn table_body_font_px(body_px: f32) -> f32 {
+    (body_px * (14.0 / 15.0)).max(9.0)
+}
+
+/// Computes the rendered Markdown table header cell pixel size.
+#[must_use]
+fn table_header_font_px(body_px: f32) -> f32 {
+    (body_px * (13.5 / 15.0)).max(9.0)
+}
+
+/// Computes the rendered `<small>` and footnote pixel size.
+#[must_use]
+fn small_text_font_px(body_px: f32) -> f32 {
+    (body_px * (13.0 / 15.0)).max(9.0)
+}
+
+/// Scales an inline monospace (`code` / `kbd`) font size in proportion to the surrounding
+/// context's font size (`context_px`), preserving the user's ratio between monospace font size
+/// (`mono_px`) and normal body font size (`body_px`).
+#[must_use]
+pub(crate) fn scaled_mono_font_px(context_px: f32, body_px: f32, mono_px: f32) -> f32 {
+    if !context_px.is_finite() || context_px <= 0.0 {
+        return if mono_px.is_finite() {
+            mono_px.max(6.0)
+        } else {
+            12.0
+        };
+    }
+    let ratio = if body_px.is_finite() && body_px > 0.0 && mono_px.is_finite() && mono_px > 0.0 {
+        (mono_px / body_px).clamp(0.4, 2.5)
+    } else {
+        ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
+    };
+    (context_px * ratio).max(6.0)
+}
+
+/// Generates a GitHub-style heading anchor slug matching NSH's built-in heading anchor rules.
+fn heading_anchor_slug(nodes: &[mdast::Node]) -> Option<String> {
+    let slug: String = mdast_plain_text(nodes)
+        .trim()
+        .chars()
+        .filter_map(|c| {
+            if c == ' ' {
+                Some('-')
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .flat_map(char::to_lowercase)
+        .collect();
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Fast zero-allocation check for inline code or raw HTML tags (`<code>`, `<kbd>`, `<small>`,
+/// `<sup>`, `<sub>`) inside an `mdast` subtree.
+fn mdast_contains_inline_code_or_html(nodes: &[mdast::Node]) -> bool {
+    for node in nodes {
+        match node {
+            mdast::Node::InlineCode(_) | mdast::Node::Html(_) => return true,
+            _ => {
+                if let Some(children) = node.children()
+                    && mdast_contains_inline_code_or_html(children)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast zero-allocation check for `<small>`, `<sup>`, or `<sub>` HTML tags inside an `mdast`
+/// subtree so plain body paragraphs bypass inline rewriting completely.
+fn mdast_contains_scaled_html(nodes: &[mdast::Node]) -> bool {
+    for node in nodes {
+        match node {
+            mdast::Node::Html(html) => {
+                let lower = html.value.to_ascii_lowercase();
+                if lower.contains("<small") || lower.contains("<sup") || lower.contains("<sub") {
+                    return true;
+                }
+            }
+            _ => {
+                if let Some(children) = node.children()
+                    && mdast_contains_scaled_html(children)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Recursively rewrites `Inline::Code` and `Inline::Keyboard` nodes inside non-body typographic
+/// contexts into [`ECCLESIA_SCALED_CODE_NODE`] custom nodes. Returns `true` if any span changed.
+fn rewrite_inlines_for_scaled_code(inlines: &mut [Inline], ctx: ScaledCodeContext) -> bool {
+    let mut changed = false;
+    for inline in inlines.iter_mut() {
+        match inline {
+            Inline::Code { code } if ctx != ScaledCodeContext::Body => {
+                let raw = std::mem::take(code);
+                *inline = Inline::Custom(
+                    CustomNode::new(ECCLESIA_SCALED_CODE_NODE)
+                        .with_text(raw)
+                        .with_attribute(ECCLESIA_SCALED_CODE_CTX_ATTR, ctx.as_attr())
+                        .with_attribute(ECCLESIA_SCALED_CODE_KIND_ATTR, "code"),
+                );
+                changed = true;
+            }
+            Inline::Keyboard { text } if ctx != ScaledCodeContext::Body => {
+                let raw = std::mem::take(text);
+                *inline = Inline::Custom(
+                    CustomNode::new(ECCLESIA_SCALED_CODE_NODE)
+                        .with_text(raw)
+                        .with_attribute(ECCLESIA_SCALED_CODE_CTX_ATTR, ctx.as_attr())
+                        .with_attribute(ECCLESIA_SCALED_CODE_KIND_ATTR, "kbd"),
+                );
+                changed = true;
+            }
+            Inline::Small { content } => {
+                if rewrite_inlines_for_scaled_code(content, ctx.with_small()) {
+                    changed = true;
+                }
+            }
+            Inline::Superscript { content } | Inline::Subscript { content } => {
+                if rewrite_inlines_for_scaled_code(content, ctx.with_sub_sup()) {
+                    changed = true;
+                }
+            }
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::SearchMatch { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Link { content, .. } => {
+                if rewrite_inlines_for_scaled_code(content, ctx) {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Markdown plugin rewriting inline monospace spans inside headings (`H1`..`H3`) and scaled inline
+/// wrappers (`<small>`, `<sup>`, `<sub>`) into custom nodes that scale proportionally to their
+/// enclosing font size.
+pub(crate) struct EcclesiaScaledCodePlugin;
+
+impl MarkdownPlugin for EcclesiaScaledCodePlugin {
+    fn name(&self) -> &str {
+        ECCLESIA_SCALED_CODE_NODE
+    }
+
+    fn block(&self, node: &mdast::Node, cx: &mut ParseContext<'_>) -> Option<Block> {
+        match node {
+            mdast::Node::Heading(heading) => {
+                let base_ctx = match heading.depth {
+                    1 => ScaledCodeContext::H1,
+                    2 => ScaledCodeContext::H2,
+                    3 => ScaledCodeContext::H3,
+                    _ => ScaledCodeContext::Body,
+                };
+                if base_ctx == ScaledCodeContext::Body {
+                    if !mdast_contains_scaled_html(&heading.children) {
+                        return None;
+                    }
+                } else if !mdast_contains_inline_code_or_html(&heading.children) {
+                    return None;
+                }
+                let mut content = cx.inlines(&heading.children);
+                if !rewrite_inlines_for_scaled_code(&mut content, base_ctx) {
+                    return None;
+                }
+                Some(Block::Heading {
+                    level: heading.depth,
+                    content,
+                    anchor: heading_anchor_slug(&heading.children),
+                    align: ColumnAlign::None,
+                })
+            }
+            mdast::Node::Paragraph(para) => {
+                if !mdast_contains_scaled_html(&para.children) {
+                    return None;
+                }
+                let mut content = cx.inlines(&para.children);
+                if !rewrite_inlines_for_scaled_code(&mut content, ScaledCodeContext::Body) {
+                    return None;
+                }
+                Some(Block::Paragraph {
+                    content,
+                    align: ColumnAlign::None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Shared reactive typography and palette context passed to custom Markdown node renderers.
+#[derive(Clone, Copy)]
+struct CustomNodeContext<FB, FM, FF> {
+    surface_palette: Memo<MarkdownSurfacePalette>,
+    body_font_px: FB,
+    mono_font_px: FM,
+    mono_font_family: FF,
+}
+
+/// Dispatches custom Markdown blocks and inline nodes emitted by [`EcclesiaTablePlugin`] and
+/// [`EcclesiaScaledCodePlugin`].
+fn render_markdown_custom_node<FB, FM, FF>(
+    node: &CustomNode,
+    ctx: CustomNodeContext<FB, FM, FF>,
+) -> AnyElement
+where
+    FB: Fn() -> f32 + Copy + 'static,
+    FM: Fn() -> f32 + Copy + 'static,
+    FF: Fn() -> SharedString + Copy + 'static,
+{
+    if node.name == ECCLESIA_TABLE_NODE {
+        render_markdown_table_card(node, ctx).into_element()
+    } else if node.name == ECCLESIA_SCALED_CODE_NODE {
+        render_markdown_scaled_code(node, ctx).into_element()
+    } else {
+        text(node.text.clone())
+            .select_text()
+            .text_color(move || ctx.surface_palette.get().ink_color())
+            .into_element()
+    }
+}
+
+/// Renders an inline monospace (`code` / `kbd`) span scaled proportionally to its enclosing
+/// heading or inline wrapper while inheriting weight, italics, and link color naturally.
+fn render_markdown_scaled_code<FB, FM, FF>(
+    node: &CustomNode,
+    ctx: CustomNodeContext<FB, FM, FF>,
+) -> impl IntoElement + use<FB, FM, FF>
+where
+    FB: Fn() -> f32 + Copy + 'static,
+    FM: Fn() -> f32 + Copy + 'static,
+    FF: Fn() -> SharedString + Copy + 'static,
+{
+    let scale_ctx = node
+        .attributes
+        .get(ECCLESIA_SCALED_CODE_CTX_ATTR)
+        .map_or(ScaledCodeContext::Body, |raw| {
+            ScaledCodeContext::from_attr(raw)
+        });
+    let scaled_px = move || {
+        let body_px = (ctx.body_font_px)();
+        let mono_px = (ctx.mono_font_px)();
+        scaled_mono_font_px(scale_ctx.context_font_px(body_px), body_px, mono_px)
+    };
+    text(node.text.clone())
+        .font_family(ctx.mono_font_family)
+        .text_size(move || px(scaled_px()))
+        .bg(move || ctx.surface_palette.get().code_pill_bg_color())
+        .rounded(move || px((scaled_px() * 0.22).clamp(3.0, 6.0)))
+}
+
+/// Renders an interactive Markdown table card with a header bar matching code block cards
+/// (`Table`, row x col dimension count, searchable `Markdown`/`CSV`/`TSV` copy format dropdown,
+/// `Wrap lines`/`Unwrap lines` toggle, and `Copy`) over a native `TextView` table grid.
+fn render_markdown_table_card<FB, FM, FF>(
+    node: &CustomNode,
+    ctx: CustomNodeContext<FB, FM, FF>,
+) -> impl IntoElement + use<FB, FM, FF>
+where
+    FB: Fn() -> f32 + Copy + 'static,
+    FM: Fn() -> f32 + Copy + 'static,
+    FF: Fn() -> SharedString + Copy + 'static,
+{
+    let surface_palette = ctx.surface_palette;
+    let raw_md = SharedString::from(node.text.clone());
+    let table_data = Arc::new(
+        node.attributes
+            .get(ECCLESIA_TABLE_JSON_ATTR)
+            .and_then(|json| ExtractedTableData::from_json_str(json)),
+    );
+    let col_count = table_data.as_ref().as_ref().map_or(0, |d| {
+        d.headers
+            .len()
+            .max(d.rows.iter().map(Vec::len).max().unwrap_or(0))
+            .max(d.aligns.len())
+    });
+    let row_count = table_data.as_ref().as_ref().map_or(0, |d| d.rows.len());
+
+    let copy_format = signal(TableCopyFormat::Markdown);
+    let fmt_open = signal(false);
+    let fmt_query = signal(String::new());
+    let wrapped = signal(true);
+    let copied = signal(false);
+    let copy_timer: Stored<Option<Spawned<()>>> = stored(None);
+    let card_owner = Owner::current();
+
+    let paper_bg = move || surface_palette.get().paper_color();
+    let border_col = move || surface_palette.get().border_color();
+    let header_bg = move || {
+        let p = surface_palette.get();
+        rgb_to_adaptive(mix_rgb(
+            p.surface_muted,
+            p.ink,
+            if p.is_dark { 0.04 } else { 0.025 },
+        ))
+    };
+    let muted_fg = move || surface_palette.get().muted_ink_color();
+    let hover_bg = move || surface_palette.get().code_pill_bg_color();
+    let copied_fg = move || rgb_to_adaptive(surface_palette.get().alert_tip);
+
+    let fmt_trigger = button()
+        .accessibility_label(move || Some(SharedString::from(t!(copy_format.get().label_key()))))
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(
+            text(move || t!(copy_format.get().label_key()))
+                .text_size(px(12.0))
+                .text_color(muted_fg),
+        )
+        .child(view().flex_shrink_0().child(dropdown_arrow()));
+
+    let fmt_dropdown = popover()
+        .open(move || Some(fmt_open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = *ev {
+                if next {
+                    fmt_query.set(String::new());
+                }
+                fmt_open.set(next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .trigger(fmt_trigger)
+        .child({
+            let search_row = view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(md_card_icon(MdCardIcon::Search, 13.0, move || {
+                    theme().muted_foreground
+                }))
+                .child(
+                    input()
+                        .value(move || fmt_query.get())
+                        .placeholder(t!("markdown.table.search_format"))
+                        .label(t!("markdown.table.search_format"))
+                        .auto_focus(true)
+                        .on_change(move |q: &str| fmt_query.set(q.to_owned()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(move || color(theme().muted_foreground))
+                        .caret_color(move || color(theme().foreground)),
+                );
+
+            let fmt_list = dynamic(move || {
+                let q = fmt_query.get();
+                let current = copy_format.get();
+                let matches: Vec<TableCopyFormat> = TableCopyFormat::ALL
+                    .into_iter()
+                    .filter(|f| f.search_matches(&q))
+                    .collect();
+                if matches.is_empty() {
+                    return view()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .items_center()
+                        .child(
+                            text("-")
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .into_element();
+                }
+                matches
+                    .into_iter()
+                    .fold(view().gap(px(2.0)), |col, fmt| {
+                        let selected = current == fmt;
+                        let label_key = fmt.label_key();
+                        col.child(
+                            button()
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!(label_key)))
+                                })
+                                .on_press(move || {
+                                    copy_format.set(fmt);
+                                    fmt_query.set(String::new());
+                                    fmt_open.set(false);
+                                })
+                                .cursor(Cursor::Pointer)
+                                .w_full()
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(5.0))
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .hover(|s| s.bg(move || theme().accent))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .child(
+                                    text(move || t!(label_key))
+                                        .text_size(px(12.5))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(move || {
+                                            if selected {
+                                                theme().accent_foreground
+                                            } else {
+                                                theme().popover_foreground
+                                            }
+                                        }),
+                                )
+                                .child(when(
+                                    move || selected,
+                                    move || check_mark(13.0, move || theme().primary),
+                                )),
+                        )
+                    })
+                    .into_element()
+            });
+
+            view()
+                .w(px(190.0))
+                .p(px(6.0))
+                .gap(px(4.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_lg()
+                .child(search_row)
+                .child(fmt_list)
+        });
+
+    let divider = move || view().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(border_col);
+
+    let wrap_btn = button()
+        .accessibility_label(move || {
+            Some(SharedString::from(if wrapped.get() {
+                t!("markdown.code.unwrap_lines")
+            } else {
+                t!("markdown.code.wrap_lines")
+            }))
+        })
+        .on_press(move || wrapped.update(|w| *w = !*w))
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(md_card_icon_reactive(
+            move || {
+                if wrapped.get() {
+                    MdCardIcon::CodeUnwrap
+                } else {
+                    MdCardIcon::CodeWrap
+                }
+            },
+            14.0,
+            muted_fg,
+        ))
+        .child(
+            text(move || {
+                if wrapped.get() {
+                    t!("markdown.code.unwrap_lines")
+                } else {
+                    t!("markdown.code.wrap_lines")
+                }
+            })
+            .text_size(px(12.0))
+            .text_color(muted_fg),
+        );
+
+    let data_for_copy = Arc::clone(&table_data);
+    let raw_for_copy = raw_md.clone();
+    let copy_btn = button()
+        .accessibility_label(move || {
+            Some(SharedString::from(if copied.get() {
+                t!("markdown.code.copied")
+            } else {
+                t!("markdown.code.copy")
+            }))
+        })
+        .on_press(move || {
+            let fmt = untracked(|| copy_format.get());
+            let formatted = match data_for_copy.as_ref() {
+                Some(data) => format_markdown_table(&data.headers, &data.rows, &data.aligns, fmt),
+                None => raw_for_copy.to_string(),
+            };
+            drop(set_clipboard_text(formatted));
+            copied.set(true);
+            if let Some(prev) = copy_timer.replace(None) {
+                prev.cancel();
+            }
+            let handle = card_owner.run(|| {
+                set_timeout(Duration::from_millis(1800), move || {
+                    let _ = copy_timer.try_with(|slot| *slot = None);
+                    let _ = copied.try_set(false);
+                })
+            });
+            copy_timer.replace(Some(handle));
+        })
+        .cursor(Cursor::Pointer)
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .child(md_card_icon_reactive(
+            move || {
+                if copied.get() {
+                    MdCardIcon::CodeCheck
+                } else {
+                    MdCardIcon::CodeCopy
+                }
+            },
+            14.0,
+            move || {
+                if copied.get() {
+                    copied_fg()
+                } else {
+                    muted_fg()
+                }
+            },
+        ))
+        .child(
+            text(move || {
+                if copied.get() {
+                    t!("markdown.code.copied")
+                } else {
+                    t!("markdown.code.copy")
+                }
+            })
+            .text_size(px(12.0))
+            .text_color(move || {
+                if copied.get() {
+                    copied_fg()
+                } else {
+                    muted_fg()
+                }
+            }),
+        );
+
+    let header = view()
+        .w_full()
+        .h(px(34.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .bg(header_bg)
+        .border_b_1()
+        .border_color(border_col)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(md_card_icon(MdCardIcon::TableCard, 14.0, muted_fg))
+                .child(
+                    text(move || t!("markdown.table.title"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted_fg),
+                )
+                .child(when(
+                    move || col_count > 0,
+                    move || {
+                        text(format!("{row_count} x {col_count}"))
+                            .text_size(px(11.0))
+                            .tabular_nums()
+                            .text_color(move || {
+                                surface_palette.get().muted_ink_color().opacity(0.75)
+                            })
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(fmt_dropdown)
+                .child(divider())
+                .child(wrap_btn)
+                .child(divider())
+                .child(copy_btn),
+        );
+
+    let body = dynamic(move || {
+        // Provide `EcclesiaScaledCodePlugin` without `EcclesiaTablePlugin` inside this child scope
+        // so the inner `TextView` renders NSH's rich native Markdown table without re-entering
+        // `EcclesiaTablePlugin` while still scaling inline code proportionally.
+        provide_context(MarkdownPlugins::new().with(EcclesiaScaledCodePlugin));
+        let is_wrapped = wrapped.get();
+        let base_styles = if is_wrapped {
+            markdown_table_card_wrapped_styles(&raw_md)
+        } else {
+            markdown_table_unwrapped_styles(&raw_md)
+        };
+        let styles = move || {
+            let mut styles = base_styles.clone();
+            let body_px = (ctx.body_font_px)();
+            let mono_px = (ctx.mono_font_px)();
+            let table_mono_px = scaled_mono_font_px(table_body_font_px(body_px), body_px, mono_px);
+            let code_style = PartStyle(Style::from(
+                StyleRefinement::default().text_size(px(table_mono_px)),
+            ));
+            styles.code = Some(code_style.clone());
+            styles.keyboard = Some(code_style);
+            styles
+        };
+        if is_wrapped {
+            text_view()
+                .markdown(Some(raw_md.clone()))
+                .styles(styles)
+                .selectable(true)
+                .links(TextViewLinks::Open)
+                .table_scrollbar(true)
+                .render_custom(move |node: &CustomNode| render_markdown_custom_node(node, ctx))
+                .into_element()
+        } else {
+            scroll()
+                .horizontal()
+                .fading_edge_length(Reactive::Static(nsh_core::FadingEdge::both(px(12.0))))
+                .w_full()
+                .child(
+                    text_view()
+                        .markdown(Some(raw_md.clone()))
+                        .styles(styles)
+                        .selectable(true)
+                        .links(TextViewLinks::Open)
+                        .table_scrollbar(false)
+                        .render_custom(move |node: &CustomNode| {
+                            render_markdown_custom_node(node, ctx)
+                        }),
+                )
+                .into_element()
+        }
+    });
+
+    view()
+        .flex_col()
+        .w_full()
+        .my(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border_col)
+        .bg(paper_bg)
+        .overflow_hidden()
+        .child(header)
+        .child(body)
+}
+
 /// Virtualized native Markdown reader using NSH `virtual_list` + `TextView` (RaTeX math).
 fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
     let live = reading.live();
@@ -4783,12 +6965,12 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
         body_font_px() * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
     };
     let mono_font_size = move || px(mono_font_px());
-    let table_font_size = move || px((body_font_px() * (14.0 / 15.0)).max(9.0));
-    let table_header_font_size = move || px((body_font_px() * (13.5 / 15.0)).max(9.0));
-    let small_font_size = move || px((body_font_px() * (13.0 / 15.0)).max(9.0));
-    let h1_font_size = move || px((body_font_px() * 1.80).max(14.0));
-    let h2_font_size = move || px((body_font_px() * 1.33).max(12.0));
-    let h3_font_size = move || px((body_font_px() * 1.13).max(11.0));
+    let table_font_size = move || px(table_body_font_px(body_font_px()));
+    let table_header_font_size = move || px(table_header_font_px(body_font_px()));
+    let small_font_size = move || px(small_text_font_px(body_font_px()));
+    let h1_font_size = move || px(heading_font_px(body_font_px(), 1));
+    let h2_font_size = move || px(heading_font_px(body_font_px(), 2));
+    let h3_font_size = move || px(heading_font_px(body_font_px(), 3));
     let body_line_height =
         move || LineHeight::Multiple(user_css.with(|c| c.line_height_multiple).unwrap_or(1.65));
     let body_font_family = move || {
@@ -5120,8 +7302,57 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
         markdown_min_content_width(state.layout.get(), font_pt, css_max)
     });
 
-    // Provide reactive `TextViewParts` (and cross-polarity `CodeHighlighter` when paper polarity
-    // differs from the outer app appearance) scoped cleanly to this reader subtree.
+    let custom_pygments_path = computed(move || {
+        live.read(|s| {
+            s.text(MARKDOWN_PYGMENTS_PATH)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    let code_style =
+        computed(move || live.read(|s| PygmentsStyle::parse(s.text(MARKDOWN_CODE_STYLE))));
+    let initial_langs: Arc<Vec<CodeLanguage>> = {
+        let builtin = builtin_languages();
+        let path_now = untracked(|| custom_pygments_path.get());
+        if let Some(cached) = cached_pygments_languages(path_now.as_deref()) {
+            Arc::new(merge_languages(builtin, &cached))
+        } else {
+            Arc::new(builtin.to_vec())
+        }
+    };
+    let available_langs: Signal<Arc<Vec<CodeLanguage>>> = signal(initial_langs);
+    let lang_load_gen = stored(0u64);
+    let reader_owner = Owner::current();
+    effect(move || {
+        let custom = custom_pygments_path.get();
+        let builtin = builtin_languages();
+        if let Some(cached) = cached_pygments_languages(custom.as_deref()) {
+            available_langs.set(Arc::new(merge_languages(builtin, &cached)));
+            return;
+        }
+        let seq = lang_load_gen.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        reader_owner.run(|| {
+            spawn(async move {
+                let loaded = blocking(move || load_pygments_languages(custom.as_deref())).await;
+                if lang_load_gen.try_with(|g| *g) != Some(seq) {
+                    return;
+                }
+                if let Ok(pyg_langs) = loaded
+                    && !pyg_langs.is_empty()
+                {
+                    let merged = merge_languages(builtin_languages(), &pyg_langs);
+                    let _ = available_langs.try_set(Arc::new(merged));
+                }
+            });
+        });
+    });
+
+    // Provide reactive `TextViewParts`, `EcclesiaTablePlugin`, and cross-polarity
+    // `CodeHighlighter` scoped cleanly to this reader subtree.
     view()
         .flex_1()
         .size_full()
@@ -5139,6 +7370,11 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
             let _ = user_css.get();
             let cross_polarity = cross_polarity_code.get();
             provide_context(parts.clone());
+            provide_context(
+                MarkdownPlugins::new()
+                    .with(EcclesiaTablePlugin)
+                    .with(EcclesiaScaledCodePlugin),
+            );
             if cross_polarity {
                 provide_context(cross_polarity_code_highlighter(surface_palette));
             }
@@ -5247,7 +7483,31 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                                 .markdown(move || chunk.get())
                                 .styles(move || styles.get())
                                 .selectable(true)
-                                .links(TextViewLinks::Open),
+                                .links(TextViewLinks::Open)
+                                .render_code_block(move |code: &CodeBlock| {
+                                    render_markdown_code_block(
+                                        code,
+                                        CodeCardContext {
+                                            surface_palette,
+                                            available_langs,
+                                            custom_pygments_path,
+                                            code_style,
+                                            mono_font_size,
+                                            mono_font_family: mono_font_for_parts,
+                                        },
+                                    )
+                                })
+                                .render_custom(move |node: &CustomNode| {
+                                    render_markdown_custom_node(
+                                        node,
+                                        CustomNodeContext {
+                                            surface_palette,
+                                            body_font_px,
+                                            mono_font_px,
+                                            mono_font_family: mono_font_for_parts,
+                                        },
+                                    )
+                                }),
                         )
                 };
                 let row_table_cols = computed(move || {
@@ -5262,6 +7522,14 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                     let table_cols = row_table_cols.get();
                     if state.full_width.get() {
                         return Length::Auto;
+                    }
+                    if let Some(pct) = reading.markdown_width_percent()
+                        && state.layout.get() == MarkdownLayout::Single
+                    {
+                        if pct >= 99.5 {
+                            return Length::Auto;
+                        }
+                        return Length::from(relative((pct / 100.0).clamp(0.30, 1.0)));
                     }
                     if table_cols > 0 {
                         if landscape_wide || has_custom_h || table_cols >= 5 {
@@ -5956,6 +8224,7 @@ mod tests {
             M::ModeRead,
             M::ModeSplit,
             M::ModeEdit,
+            M::DisplayWidth,
             M::Save,
             M::SaveAs,
             M::Reload,
@@ -6483,5 +8752,225 @@ mod tests {
         assert!(parsed_blocks > 0);
         assert!(seek_blocks > 0);
         assert!(cover_bytes > 100);
+    }
+
+    #[test]
+    fn split_highlighted_lines_slices_multiline_tokens_and_crlf_cleanly() {
+        let empty = split_highlighted_lines("", &[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].number, 1);
+        assert_eq!(empty[0].text, "");
+        assert!(empty[0].spans.is_empty());
+
+        let src = "/* line 1\r\nline 2 */\r\nlet x = 42;\r\n";
+        let comment_end = src.find("*/").expect("comment end") + 2;
+        let let_start = src.find("let").expect("let start");
+        let num_start = src.find("42").expect("num start");
+        let spans = vec![
+            (0..comment_end, PygmentsToken::Comment),
+            (let_start..(let_start + 3), PygmentsToken::Keyword),
+            (num_start..(num_start + 2), PygmentsToken::Number),
+        ];
+
+        let lines = split_highlighted_lines(src, &spans);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].number, 1);
+        assert_eq!(lines[0].text, "/* line 1");
+        assert_eq!(lines[0].spans, vec![(0..9, PygmentsToken::Comment)]);
+
+        assert_eq!(lines[1].number, 2);
+        assert_eq!(lines[1].text, "line 2 */");
+        assert_eq!(lines[1].spans, vec![(0..9, PygmentsToken::Comment)]);
+
+        assert_eq!(lines[2].number, 3);
+        assert_eq!(lines[2].text, "let x = 42;");
+        assert_eq!(
+            lines[2].spans,
+            vec![
+                (0..3, PygmentsToken::Keyword),
+                (8..10, PygmentsToken::Number),
+            ]
+        );
+    }
+
+    #[test]
+    fn ecclesia_table_plugin_extracts_raw_markdown_cells_and_alignments() {
+        let md = concat!(
+            "Intro paragraph.\n\n",
+            "| Name | **Score** | Notes |\n",
+            "| :--- | ---: | :---: |\n",
+            "| Alpha | `98` | Good |\n",
+            "| Beta | 75 | Needs *review* |\n",
+        );
+        let doc = nsh_base::text_view::Parser::new()
+            .plugin(EcclesiaTablePlugin)
+            .markdown(md);
+        let custom = doc
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Custom(node) if node.name == ECCLESIA_TABLE_NODE => Some(node),
+                _ => None,
+            })
+            .expect("table converted to ecclesia_table custom node");
+
+        assert!(custom.text.contains("| Name | **Score** | Notes |"));
+        let json = custom
+            .attributes
+            .get(ECCLESIA_TABLE_JSON_ATTR)
+            .expect("table_json attribute");
+        let extracted = ExtractedTableData::from_json_str(json).expect("valid table json");
+        assert_eq!(extracted.headers, vec!["Name", "Score", "Notes"]);
+        assert_eq!(
+            extracted.rows,
+            vec![
+                vec!["Alpha", "98", "Good"],
+                vec!["Beta", "75", "Needs review"],
+            ]
+        );
+        assert_eq!(
+            extracted.aligns,
+            vec![
+                Some(TableAlign::Left),
+                Some(TableAlign::Right),
+                Some(TableAlign::Center),
+            ]
+        );
+
+        let csv = format_markdown_table(
+            &extracted.headers,
+            &extracted.rows,
+            &extracted.aligns,
+            TableCopyFormat::Csv,
+        );
+        assert_eq!(csv, "Name,Score,Notes\nAlpha,98,Good\nBeta,75,Needs review");
+
+        let tsv = format_markdown_table(
+            &extracted.headers,
+            &extracted.rows,
+            &extracted.aligns,
+            TableCopyFormat::Tsv,
+        );
+        assert_eq!(
+            tsv,
+            "Name\tScore\tNotes\nAlpha\t98\tGood\nBeta\t75\tNeeds review"
+        );
+    }
+
+    #[test]
+    fn markdown_table_unwrapped_styles_expands_column_floors() {
+        let tbl = concat!(
+            "| Short | Very long documentation column header |\n",
+            "| --- | --- |\n",
+            "| a | /usr/local/share/ecclesiapdf/very/long/path/without/spaces |\n",
+        );
+        let (tracks, total) = markdown_table_unwrapped_tracks(tbl).expect("unwrapped tracks");
+        assert_eq!(tracks.matches("minmax(").count(), 2, "tracks={tracks}");
+        assert!(total >= 500.0, "expected wide total min width, got {total}");
+
+        let styles = markdown_table_unwrapped_styles(tbl);
+        assert!(styles.table_grid.is_some());
+        assert!(styles.table.is_some());
+    }
+
+    #[test]
+    fn parse_width_percent_input_handles_auto_percent_clamping_and_invalid() {
+        assert_eq!(parse_width_percent_input(""), Some(None));
+        assert_eq!(parse_width_percent_input("  auto  "), Some(None));
+        assert_eq!(parse_width_percent_input("80"), Some(Some(80.0)));
+        assert_eq!(parse_width_percent_input(" 85% "), Some(Some(85.0)));
+        assert_eq!(parse_width_percent_input("10"), Some(Some(30.0)));
+        assert_eq!(parse_width_percent_input("150%"), Some(Some(100.0)));
+        assert_eq!(parse_width_percent_input("abc"), None);
+    }
+
+    #[test]
+    fn scaled_mono_font_px_tracks_context_and_mono_to_body_ratio() {
+        // Explicit ratio: 12 pt mono on 15 pt body -> 0.80x across every heading/table/small size.
+        let body = 20.0_f32;
+        let mono = 16.0_f32;
+        let h1 = heading_font_px(body, 1); // 36.0
+        let h2 = heading_font_px(body, 2); // 26.6
+        let tbl = table_body_font_px(body);
+        assert!((scaled_mono_font_px(h1, body, mono) - 28.8).abs() < 0.01);
+        assert!((scaled_mono_font_px(h2, body, mono) - (h2 * 0.8)).abs() < 0.01);
+        assert!((scaled_mono_font_px(tbl, body, mono) - (tbl * 0.8)).abs() < 0.01);
+
+        // Default ratio (0.93x) scales proportionally inside H1.
+        let default_mono = body * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE;
+        assert!((scaled_mono_font_px(h1, body, default_mono) - (h1 * 0.93)).abs() < 0.01);
+
+        // Extreme ratios stay clamped cleanly within [0.4, 2.5] and floor at 6 px.
+        assert!((scaled_mono_font_px(10.0, 20.0, 2.0) - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ecclesia_scaled_code_plugin_rewrites_heading_inline_code_and_preserves_anchor() {
+        let md = concat!(
+            "# Clean-Room `MIT` Engine (`bt23`) & `OSIS`\n\n",
+            "## Archive (`Upload`)\n\n",
+            "Regular paragraph with `body_code` stays native.\n",
+        );
+        let doc = nsh_base::text_view::Parser::new()
+            .plugin(EcclesiaScaledCodePlugin)
+            .markdown(md);
+
+        let Block::Heading {
+            level,
+            content,
+            anchor,
+            ..
+        } = &doc.blocks[0]
+        else {
+            panic!("expected H1 heading block");
+        };
+        assert_eq!(*level, 1);
+        assert_eq!(anchor.as_deref(), Some("clean-room-mit-engine-bt23--osis"));
+        let h1_codes: Vec<(&str, &str)> = content
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Custom(n) if n.name == ECCLESIA_SCALED_CODE_NODE => Some((
+                    n.text.as_str(),
+                    n.attributes
+                        .get(ECCLESIA_SCALED_CODE_CTX_ATTR)
+                        .map_or("", String::as_str),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            h1_codes,
+            vec![("MIT", "h1"), ("bt23", "h1"), ("OSIS", "h1")]
+        );
+
+        let Block::Heading {
+            level: h2_level,
+            content: h2_content,
+            ..
+        } = &doc.blocks[1]
+        else {
+            panic!("expected H2 heading block");
+        };
+        assert_eq!(*h2_level, 2);
+        assert!(h2_content.iter().any(|i| matches!(
+            i,
+            Inline::Custom(n)
+                if n.name == ECCLESIA_SCALED_CODE_NODE
+                    && n.text == "Upload"
+                    && n.attributes.get(ECCLESIA_SCALED_CODE_CTX_ATTR).map(String::as_str) == Some("h2")
+        )));
+
+        // Normal body paragraphs keep native `Inline::Code` untouched.
+        let Block::Paragraph {
+            content: p_content, ..
+        } = &doc.blocks[2]
+        else {
+            panic!("expected body paragraph");
+        };
+        assert!(
+            p_content
+                .iter()
+                .any(|i| matches!(i, Inline::Code { code } if code == "body_code"))
+        );
     }
 }

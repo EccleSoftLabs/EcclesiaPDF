@@ -34,7 +34,6 @@ use ecclesia_mupdf::{PagePoint, PageRect};
 use ecclesia_store::study::{CardRecord, DeckRecord, upsert_card, upsert_deck};
 use nsh_base::{button, input, theme};
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::bookmarks::field;
@@ -1520,11 +1519,11 @@ fn research_tab_view(state: AiInner, panes: Panes, live: Live) -> impl IntoEleme
             return;
         };
         let csv = table.to_csv();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("ai.research.export_csv"))
             .file_name("evidence-table.csv")
-            .filter(FileFilter::new(t!("filter.csv"), ["csv"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.csv"), ["csv"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(path)) = answer.await {
                 let _ = write_atomically(&path, csv.as_bytes());

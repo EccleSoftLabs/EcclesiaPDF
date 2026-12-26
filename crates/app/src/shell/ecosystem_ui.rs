@@ -53,7 +53,6 @@ use ecclesia_mupdf::{Background, Matrix};
 use ecclesia_store::library::{LibraryFilter, list_items};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use nsh_base::theme;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
@@ -483,16 +482,17 @@ fn camera_scan_dialog(state: EcosystemUiState, workspaces: Workspaces) -> impl I
     let state = state.ensure_initialized();
 
     let pick_scans = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("eco.scan.pick"))
-            .multiple(true)
             .filter(FileFilter::new(
                 t!("eco.scan.filter"),
                 ["png", "jpg", "jpeg", "bmp", "webp", "pdf"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_files();
         spawn(async move {
-            if let Ok(Some(paths)) = answer.await {
+            if let Ok(paths) = answer.await
+                && !paths.is_empty()
+            {
                 let count = paths.len();
                 state.scan_paths.with(|slot| *slot = paths);
                 state.scan_rev.update(|r| *r = r.wrapping_add(1));
@@ -509,11 +509,11 @@ fn camera_scan_dialog(state: EcosystemUiState, workspaces: Workspaces) -> impl I
         }
         let cleanup = state.scan_cleanup.get_untracked();
         let paper = state.scan_paper.get_untracked();
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("eco.scan.save"))
             .file_name("scanned-document.pdf")
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -788,11 +788,11 @@ fn excerpt_board_dialog(
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("eco.board.export"))
             .file_name(format!("research-board.{ext}"))
-            .filter(FileFilter::new(ext.to_uppercase(), [ext]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(ext.to_uppercase(), [ext]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(path)) = answer.await
                 && write_atomically(&path, &data).is_ok()
@@ -803,15 +803,12 @@ fn excerpt_board_dialog(
     };
 
     let import_board = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("eco.board.import"))
-            .filter(FileFilter::new("EcclesiaPDF Board", ["exboard"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new("EcclesiaPDF Board", ["exboard"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             if let Ok(bytes) = std::fs::read(&path) {
@@ -1149,12 +1146,11 @@ fn sync_share_dialog(
     let state = state.ensure_initialized();
 
     let pick_sync_dir = move || {
-        let dialog = OpenDialog::folders().title(t!("eco.sync.pick_folder"));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .title(t!("eco.sync.pick_folder"))
+            .open_folder();
         spawn(async move {
-            if let Ok(Some(dirs)) = answer.await
-                && let Some(dir) = dirs.into_iter().next()
-            {
+            if let Ok(Some(dir)) = answer.await {
                 state.sync_folder.set(dir.to_string_lossy().into_owned());
             }
         });
@@ -1207,11 +1203,11 @@ fn sync_share_dialog(
         let portable = sanitize_local_settings(&raw_json, current_target_os());
         let materialized = materialize_for_os(&portable, target_os);
         let bytes = serde_json::to_vec_pretty(&materialized).unwrap_or_default();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("eco.sync.export_settings"))
             .file_name("ecclesiapdf-portable-settings.json")
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, &bytes).is_ok()
@@ -1222,15 +1218,12 @@ fn sync_share_dialog(
     };
 
     let import_portable = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("eco.sync.import_settings"))
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             if let Ok(text) = std::fs::read_to_string(&path)
@@ -1282,11 +1275,11 @@ fn sync_share_dialog(
         let Ok(zip_bytes) = pack_exbundle(&bundle, Some(&key)) else {
             return;
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("eco.sync.save_bundle"))
             .file_name(format!("{title}.exbundle"))
-            .filter(FileFilter::new("EcclesiaPDF Bundle", ["exbundle"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new("EcclesiaPDF Bundle", ["exbundle"]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(dest)) = answer.await
                 && write_atomically(&dest, &zip_bytes).is_ok()
@@ -1297,15 +1290,12 @@ fn sync_share_dialog(
     };
 
     let import_bundle = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("eco.sync.open_bundle"))
-            .filter(FileFilter::new("EcclesiaPDF Bundle", ["exbundle"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new("EcclesiaPDF Bundle", ["exbundle"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(bytes) = std::fs::read(&path) else {
@@ -1845,16 +1835,13 @@ fn plugins_dialog(state: EcosystemUiState) -> impl IntoElement {
     let state = state.ensure_initialized();
 
     let pick_plugin = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("eco.plugins.pick"))
-            .filter(FileFilter::new("EcclesiaPDF Plugin", ["explugin"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new("EcclesiaPDF Plugin", ["explugin"]))
+            .open_file();
         let key_hex = state.plugins_key_hex.get_untracked();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(bytes) = std::fs::read(&path) else {

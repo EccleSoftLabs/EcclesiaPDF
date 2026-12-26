@@ -13,18 +13,19 @@ use std::sync::OnceLock;
 
 use ecclesia_features::modes::{Item, Mode, Preset, PresetError, Toolbar, after_pen_contact};
 use nsh_base::{
-    MenuItemElement, button, input, menu, menu_item, menu_separator, theme, toggle, toggle_group,
-    toolbar, toolbar_separator,
+    MenuItemElement, button, input, menu, menu_item, menu_separator, resizable_panel, theme,
+    toggle, toggle_group, toolbar, toolbar_separator, v_resizable,
 };
 use nsh_core::element::AdaptiveColor;
 use nsh_core::element::desktop::{WindowRef, current_window};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::commands::{self, COMMANDS, CommandId, MarkdownCommand};
 use crate::find::FindAction;
 use crate::links::{Tone, dialog_button};
-use crate::list_dialog::{card, list_dialog};
+use crate::list_dialog::{
+    DialogPlacement, card, resizable_anchored_dialog, use_native_dialog_window,
+};
 use crate::pro_tool_icons::{ProToolIconPack, ProToolId};
 use crate::settings::{self, Live};
 use crate::shell::app_menu::{ShellIcon, SidebarIconStyle, shell_icon};
@@ -66,6 +67,27 @@ const OVERFLOW_SAFETY_PX: f32 = 4.0;
 /// Monochrome horizontal three-dots SVG for the `"More"` toolbar overflow menu trigger.
 const DOTS_THREE_SVG: &[u8] = include_bytes!("../assets/icons/dots-three.svg");
 
+/// Monochrome expand-width SVG for the `"markdown.display_width"` toolbar command.
+const MD_DISPLAY_WIDTH_SVG: &[u8] = include_bytes!("../assets/icons/md-display-width.svg");
+
+/// Default logical content size for the standalone resizable Customize toolbar dialog.
+const CUSTOMIZE_DIALOG_DEFAULT_SIZE: (f32, f32) = (640.0, 780.0);
+
+/// Minimum logical content size for the standalone resizable Customize toolbar dialog.
+const CUSTOMIZE_DIALOG_MIN_SIZE: (f32, f32) = (480.0, 540.0);
+
+/// Concrete overlay card size used for the Customize toolbar dialog in headless / non-desktop runs.
+const CUSTOMIZE_DIALOG_FALLBACK_SIZE: (f32, f32) = (580.0, 680.0);
+
+/// Minimum height of the top `"On the <Mode> toolbar"` panel inside the Customize dialog split.
+const CUSTOMIZE_TOP_PANEL_MIN_HEIGHT: f32 = 110.0;
+
+/// Minimum height of the bottom `"Add a tool"` panel inside the Customize dialog split.
+const CUSTOMIZE_BOTTOM_PANEL_MIN_HEIGHT: f32 = 130.0;
+
+/// Minimum height of the resizable vertical split hosting both Customize dialog lists.
+const CUSTOMIZE_SPLIT_MIN_HEIGHT: f32 = 220.0;
+
 /// Cached base64 SVG data URI for the `"More"` toolbar overflow trigger icon.
 #[must_use]
 fn dots_more_icon_src() -> String {
@@ -80,6 +102,54 @@ fn dots_more_icon_src() -> String {
             )
         })
         .clone()
+}
+
+/// Cached base64 SVG data URI for the `"markdown.display_width"` toolbar icon.
+#[must_use]
+fn md_display_width_icon_src() -> String {
+    use base64::Engine as _;
+
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(MD_DISPLAY_WIDTH_SVG)
+            )
+        })
+        .clone()
+}
+
+/// Returns whether a toolbar icon exists for `(pack, name)` in the pack atlas or local overrides.
+#[must_use]
+fn has_mode_toolbar_icon(pack: IconPack, name: &str) -> bool {
+    crate::toolbar_icons::svg_data_uri(pack, name).is_some() || name == "markdown.display_width"
+}
+
+/// Renders the toolbar icon for `(pack, name)` at `size` px, checking the pack atlas first and
+/// falling back to locally embedded command icons such as `"markdown.display_width"`.
+fn mode_toolbar_icon(
+    pack: IconPack,
+    name: &str,
+    size: f32,
+    color: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> Option<AnyElement> {
+    if let Some(el) = toolbar_icon(pack, name, size, color) {
+        return Some(el);
+    }
+    if name == "markdown.display_width" {
+        return Some(
+            image(md_display_width_icon_src())
+                .w(px(size))
+                .h(px(size))
+                .flex_shrink(0.0)
+                .object_fit(ResizeMode::Contain)
+                .tint_color(color)
+                .accessibility_elements_hidden(true)
+                .into_element(),
+        );
+    }
+    None
 }
 
 /// Visual density of the mode bar's `All Tools` button.
@@ -342,6 +412,7 @@ fn default_words(mode: Mode) -> &'static [&'static str] {
             "|",
             "markdown.font_decrease",
             "markdown.font_increase",
+            "markdown.display_width",
             "|",
             "markdown.format.bold",
             "markdown.format.italic",
@@ -547,10 +618,10 @@ impl Modes {
             unknown: 0,
         };
         let json = preset.to_json();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(t!("toolbar.file_name"))
-            .filter(FileFilter::new(t!("toolbar.filter"), ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("toolbar.filter"), ["json"]))
+            .save_file();
         spawn(async move {
             let notice = match answer.await {
                 Ok(Some(path)) => match settings::write_atomically(&path, &json) {
@@ -573,14 +644,12 @@ impl Modes {
     /// Asks for a preset file and takes the toolbars it has; modes it doesn't name keep theirs.
     pub(crate) fn import(self) {
         self.customize();
-        let dialog = OpenDialog::files().filter(FileFilter::new(t!("toolbar.filter"), ["json"]));
-        let answer = pick_paths(dialog);
+        let answer = file_dialog()
+            .filter(FileFilter::new(t!("toolbar.filter"), ["json"]))
+            .open_file();
         spawn(async move {
             let path = match answer.await {
-                Ok(Some(paths)) => match paths.into_iter().next() {
-                    Some(path) => path,
-                    None => return,
-                },
+                Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(err) => {
                     log::warn!("toolbar import: the dialog failed: {err}");
@@ -1301,7 +1370,10 @@ fn is_choice_command(id: CommandId) -> bool {
             | CommandId::MeasureTool
             | CommandId::ScreencastRecord
             | CommandId::Markdown(
-                MarkdownCommand::ModeRead | MarkdownCommand::ModeSplit | MarkdownCommand::ModeEdit,
+                MarkdownCommand::ModeRead
+                    | MarkdownCommand::ModeSplit
+                    | MarkdownCommand::ModeEdit
+                    | MarkdownCommand::DisplayWidth,
             )
     )
 }
@@ -1315,8 +1387,7 @@ fn estimate_command_button_width(
     scale: f32,
 ) -> f32 {
     let btn_w = (visuals.icon_px + 10.0).max(30.0);
-    let has_icon = visuals.style.shows_icons()
-        && crate::toolbar_icons::svg_data_uri(visuals.pack, name).is_some();
+    let has_icon = visuals.style.shows_icons() && has_mode_toolbar_icon(visuals.pack, name);
     let show_text = visuals.style.shows_text() || !has_icon;
     if !show_text {
         return btn_w;
@@ -1776,7 +1847,7 @@ fn overflow_menu_item(
     let jewel_normal = semantic_toolbar_icon_color(name, IconColorState::Normal);
     let jewel_disabled = semantic_toolbar_icon_color(name, IconColorState::Disabled);
     let live = visuals.live;
-    let icon = toolbar_icon(visuals.pack, name, 15.0, move || {
+    let icon = mode_toolbar_icon(visuals.pack, name, 15.0, move || {
         if off() {
             if active_color_mode(live).is_luminous() {
                 jewel_disabled
@@ -2088,7 +2159,7 @@ fn tool_button(
         .style
         .shows_icons()
         .then(|| {
-            toolbar_icon(visuals.pack, name, glyph_px, move || {
+            mode_toolbar_icon(visuals.pack, name, glyph_px, move || {
                 if active_color_mode(live).is_luminous() {
                     if off() { jewel_disabled } else { jewel_normal }
                 } else if off() {
@@ -2163,7 +2234,7 @@ fn choice_button(
         .style
         .shows_icons()
         .then(|| {
-            toolbar_icon(visuals.pack, name, glyph_px, move || {
+            mode_toolbar_icon(visuals.pack, name, glyph_px, move || {
                 if off() {
                     if active_color_mode(live).is_luminous() {
                         jewel_disabled
@@ -2611,6 +2682,15 @@ fn appearance_controls(modes: Modes) -> impl IntoElement {
         )
 }
 
+/// Vertical sizing mode for the toolbar customizer's active-items and add-a-tool lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListSizing {
+    /// Bounded height for embedding inside a scrolling parent container (Settings window).
+    Bounded,
+    /// Expands to fill a resizable split panel with no `max_h` cap (Customize toolbar dialog).
+    FillPanel,
+}
+
 /// Inline toolbar customizer embedded inside the Settings window so users can configure every
 /// mode's toolbar live without leaving Settings.
 pub(crate) fn inline_customize_panel(live: Live) -> View {
@@ -2618,6 +2698,7 @@ pub(crate) fn inline_customize_panel(live: Live) -> View {
     let initial = untracked(|| modes.current());
     modes.editing.set(Some(initial));
     let editing = move || modes.editing.get().unwrap_or_default();
+    let search = signal(String::new());
     view()
         .w_full()
         .p(px(14.0))
@@ -2638,13 +2719,17 @@ pub(crate) fn inline_customize_panel(live: Live) -> View {
             let mode = editing();
             let toolbar = modes.toolbar(mode);
             let pack = modes.icon_pack();
-            untracked(move || on_toolbar(modes, mode, &toolbar, pack).into_element())
+            untracked(move || {
+                on_toolbar(modes, mode, &toolbar, pack, ListSizing::Bounded).into_element()
+            })
         }))
         .child(dynamic(move || {
             let mode = editing();
             let toolbar = modes.toolbar(mode);
             let pack = modes.icon_pack();
-            untracked(move || addable(modes, mode, &toolbar, pack).into_element())
+            untracked(move || {
+                addable(modes, mode, &toolbar, pack, search, ListSizing::Bounded).into_element()
+            })
         }))
         .child(when(
             move || modes.notice.with(Option::is_some),
@@ -2685,71 +2770,163 @@ pub(crate) fn customize_dialog(modes: Modes) -> impl IntoElement {
         move || {
             let close = move || modes.close();
             let editing = move || modes.editing.get().unwrap_or_default();
-            let content = view()
-                .gap_3()
-                .p_5()
-                .child(
-                    text(t!("toolbar.customize_title"))
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(
-                    text(t!("toolbar.customize_hint"))
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(appearance_controls(modes))
-                .child(dialog_modes(modes))
-                .child(dynamic(move || {
-                    let mode = editing();
-                    let toolbar = modes.toolbar(mode);
-                    let pack = modes.icon_pack();
-                    untracked(move || on_toolbar(modes, mode, &toolbar, pack).into_element())
-                }))
-                .child(dynamic(move || {
-                    let mode = editing();
-                    let toolbar = modes.toolbar(mode);
-                    let pack = modes.icon_pack();
-                    untracked(move || addable(modes, mode, &toolbar, pack).into_element())
-                }))
-                .child(when(
-                    move || modes.notice.with(Option::is_some),
-                    move || {
-                        text(move || modes.notice.get().unwrap_or_default())
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
-                            .text_color(move || theme().popover_foreground)
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .pt_1()
-                        .child(dialog_button(t!("toolbar.reset"), Tone::Quiet, move || {
-                            let mode = untracked(editing);
-                            modes.set_toolbar(mode, &default_toolbar(mode));
-                        }))
-                        .child(dialog_button(
-                            t!("toolbar.export"),
-                            Tone::Quiet,
-                            move || modes.export(),
-                        ))
-                        .child(dialog_button(
-                            t!("toolbar.import"),
-                            Tone::Quiet,
-                            move || modes.import(),
-                        ))
-                        .child(view().flex_1())
-                        .child(dialog_button(t!("toolbar.done"), Tone::Primary, close)),
-                );
-            list_dialog(
+            resizable_anchored_dialog(
                 t!("toolbar.customize_title"),
+                size(
+                    px(CUSTOMIZE_DIALOG_DEFAULT_SIZE.0),
+                    px(CUSTOMIZE_DIALOG_DEFAULT_SIZE.1),
+                ),
+                size(
+                    px(CUSTOMIZE_DIALOG_MIN_SIZE.0),
+                    px(CUSTOMIZE_DIALOG_MIN_SIZE.1),
+                ),
+                None::<Size<Points>>,
+                None,
+                DialogPlacement::Centered { top: px(48.0) },
                 close,
-                card(content).w(px(560.0)),
+                move || {
+                    let search = signal(String::new());
+                    let split = v_resizable()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .handle_class(
+                            "bg-border group-hover:bg-ring group-active:bg-ring group-focus-visible:bg-ring",
+                        )
+                        .handle_thumb_class(
+                            "h-9 w-[3px] rounded-full bg-muted-foreground opacity-55 \
+                             group-hover:opacity-100 group-active:opacity-100 group-focus-visible:opacity-100",
+                        )
+                        .handle_accessibility_label(t!("toolbar.add_heading"))
+                        .child(
+                            resizable_panel()
+                                .min_size(px(CUSTOMIZE_TOP_PANEL_MIN_HEIGHT))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .size_full()
+                                        .min_w(px(0.0))
+                                        .min_h(px(0.0))
+                                        .pb_2()
+                                        .overflow_hidden()
+                                        .child(dynamic(move || {
+                                            let mode = editing();
+                                            let toolbar = modes.toolbar(mode);
+                                            let pack = modes.icon_pack();
+                                            untracked(move || {
+                                                on_toolbar(
+                                                    modes,
+                                                    mode,
+                                                    &toolbar,
+                                                    pack,
+                                                    ListSizing::FillPanel,
+                                                )
+                                                .into_element()
+                                            })
+                                        })),
+                                ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .min_size(px(CUSTOMIZE_BOTTOM_PANEL_MIN_HEIGHT))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .size_full()
+                                        .min_w(px(0.0))
+                                        .min_h(px(0.0))
+                                        .pt_2()
+                                        .overflow_hidden()
+                                        .child(dynamic(move || {
+                                            let mode = editing();
+                                            let toolbar = modes.toolbar(mode);
+                                            let pack = modes.icon_pack();
+                                            untracked(move || {
+                                                addable(
+                                                    modes,
+                                                    mode,
+                                                    &toolbar,
+                                                    pack,
+                                                    search,
+                                                    ListSizing::FillPanel,
+                                                )
+                                                .into_element()
+                                            })
+                                        })),
+                                ),
+                        );
+
+                    let mut content = view()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .gap_3()
+                        .p_5()
+                        .child(
+                            text(t!("toolbar.customize_title"))
+                                .flex_shrink_0()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().popover_foreground),
+                        )
+                        .child(
+                            text(t!("toolbar.customize_hint"))
+                                .flex_shrink_0()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(view().flex_shrink_0().child(appearance_controls(modes)))
+                        .child(view().flex_shrink_0().child(dialog_modes(modes)))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(CUSTOMIZE_SPLIT_MIN_HEIGHT))
+                                .overflow_hidden()
+                                .child(split),
+                        )
+                        .child(when(
+                            move || modes.notice.with(Option::is_some),
+                            move || {
+                                text(move || modes.notice.get().unwrap_or_default())
+                                    .flex_shrink_0()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(move || theme().popover_foreground)
+                            },
+                        ))
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .pt_1()
+                                .child(dialog_button(t!("toolbar.reset"), Tone::Quiet, move || {
+                                    let mode = untracked(editing);
+                                    modes.set_toolbar(mode, &default_toolbar(mode));
+                                }))
+                                .child(dialog_button(
+                                    t!("toolbar.export"),
+                                    Tone::Quiet,
+                                    move || modes.export(),
+                                ))
+                                .child(dialog_button(
+                                    t!("toolbar.import"),
+                                    Tone::Quiet,
+                                    move || modes.import(),
+                                ))
+                                .child(view().flex_1())
+                                .child(dialog_button(t!("toolbar.done"), Tone::Primary, close)),
+                        );
+                    if use_native_dialog_window() {
+                        content = content.flex_1().size_full();
+                    } else {
+                        content = content
+                            .w(px(CUSTOMIZE_DIALOG_FALLBACK_SIZE.0))
+                            .h(px(CUSTOMIZE_DIALOG_FALLBACK_SIZE.1));
+                    }
+                    card(content)
+                },
             )
         },
     )
@@ -2808,14 +2985,30 @@ fn dialog_modes(modes: Modes) -> impl IntoElement {
 
 /// What is on `mode`'s toolbar, a row each. A row's name can be dragged up or down to move it; its arrow buttons do
 /// the same from the keyboard.
-fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl IntoElement {
+fn on_toolbar(
+    modes: Modes,
+    mode: Mode,
+    toolbar: &Toolbar,
+    pack: IconPack,
+    sizing: ListSizing,
+) -> impl IntoElement {
     let count = toolbar.items().len();
     let heading = text(t!("toolbar.on_toolbar", mode = mode_name(mode)))
+        .flex_shrink_0()
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || theme().muted_foreground);
+    let container = match sizing {
+        ListSizing::Bounded => view().gap_1(),
+        ListSizing::FillPanel => view()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .gap_1(),
+    };
     if count == 0 {
-        return view().gap_1().child(heading).child(
+        return container.child(heading).child(
             text(t!("toolbar.none_yet"))
                 .py_2()
                 .text_size(px(13.0))
@@ -2830,8 +3023,8 @@ fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> im
             rows.child(toolbar_row(modes, mode, at, count, item, pack))
         });
     let drag = modes.drag;
-    let list = scroll().max_h(px(ROW_HEIGHT * 6.0)).child(
-        rows.on_mouse_move(move |event: &MouseEvent| {
+    let body = rows
+        .on_mouse_move(move |event: &MouseEvent| {
             let Some(mut moving) = drag.get_untracked() else {
                 return;
             };
@@ -2853,9 +3046,12 @@ fn on_toolbar(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> im
                     modes.edit(mode, |toolbar| toolbar.move_item(moving.from, moving.to));
                 }
             }
-        }),
-    );
-    view().gap_1().child(heading).child(list)
+        });
+    let list = match sizing {
+        ListSizing::Bounded => scroll().max_h(px(ROW_HEIGHT * 6.0)).child(body),
+        ListSizing::FillPanel => scroll().flex_1().min_h(px(0.0)).child(body),
+    };
+    container.child(heading).child(list)
 }
 
 fn toolbar_row(
@@ -2902,7 +3098,7 @@ fn toolbar_row(
     if let Some(el) = icon_key.and_then(|key| {
         let jewel = semantic_toolbar_icon_color(key, IconColorState::Normal);
         let live = modes.live;
-        toolbar_icon(pack, key, 15.0, move || {
+        mode_toolbar_icon(pack, key, 15.0, move || {
             if active_color_mode(live).is_luminous() {
                 jewel
             } else {
@@ -2971,8 +3167,14 @@ fn toolbar_row(
 }
 
 /// The commands that could go on `mode`'s toolbar, filtered by what the reader types, and a separator.
-fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl IntoElement {
-    let typed = signal(String::new());
+fn addable(
+    modes: Modes,
+    mode: Mode,
+    toolbar: &Toolbar,
+    pack: IconPack,
+    typed: Signal<String>,
+    sizing: ListSizing,
+) -> impl IntoElement {
     let missing: Vec<CommandId> = COMMANDS
         .iter()
         .filter(|command| !toolbar.contains(command.name))
@@ -2992,7 +3194,7 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
             let mut row = view().h(px(32.0)).flex_row().items_center().gap_2().px_2();
             let jewel = semantic_toolbar_icon_color(name, IconColorState::Normal);
             let live = modes.live;
-            if let Some(el) = toolbar_icon(pack, name, 15.0, move || {
+            if let Some(el) = mode_toolbar_icon(pack, name, 15.0, move || {
                 if active_color_mode(live).is_luminous() {
                     jewel
                 } else {
@@ -3016,10 +3218,23 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
             ))
         }))
     });
-    view()
-        .gap_1()
+    let container = match sizing {
+        ListSizing::Bounded => view().gap_1(),
+        ListSizing::FillPanel => view()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .gap_1(),
+    };
+    let list = match sizing {
+        ListSizing::Bounded => scroll().max_h(px(160.0)).child(rows),
+        ListSizing::FillPanel => scroll().flex_1().min_h(px(0.0)).child(rows),
+    };
+    container
         .child(
             view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap_2()
@@ -3038,6 +3253,8 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
         )
         .child(
             input()
+                .flex_shrink_0()
+                .w_full()
                 .value(move || typed.get())
                 .on_change(move |text: &str| typed.set(text.to_owned()))
                 .placeholder(t!("toolbar.search"))
@@ -3054,7 +3271,7 @@ fn addable(modes: Modes, mode: Mode, toolbar: &Toolbar, pack: IconPack) -> impl 
                 .placeholder_color(move || color(theme().muted_foreground))
                 .caret_color(move || color(theme().foreground)),
         )
-        .child(scroll().max_h(px(160.0)).child(rows))
+        .child(list)
 }
 
 #[cfg(test)]

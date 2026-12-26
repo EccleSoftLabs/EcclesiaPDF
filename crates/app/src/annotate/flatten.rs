@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use ecclesia_core::document::SharedMupdf;
 use ecclesia_mupdf::Forms;
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -23,11 +22,11 @@ impl AnnotateState {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("flatten.title"))
             .file_name(t!("flatten.file_name", name = stem))
-            .filter(FileFilter::new(t!("flatten.filter"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("flatten.filter"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let path = match answer.await {
                 Ok(Some(path)) => path,

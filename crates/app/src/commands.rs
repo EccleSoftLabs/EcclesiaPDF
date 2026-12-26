@@ -31,6 +31,8 @@ pub(crate) enum MarkdownCommand {
     ModeEdit,
     FontDecrease,
     FontIncrease,
+    /// Toggle the Markdown display-width (%) popover.
+    DisplayWidth,
     FormatBold,
     FormatItalic,
     FormatHeading,
@@ -3467,6 +3469,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         id: CommandId::Markdown(MarkdownCommand::FontIncrease),
         name: "markdown.font_increase",
         label: "command.markdown_font_increase",
+        group: "command.group.markdown",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::Markdown(MarkdownCommand::DisplayWidth),
+        name: "markdown.display_width",
+        label: "command.markdown_display_width",
         group: "command.group.markdown",
         keys: &[],
         page_keys: &[],

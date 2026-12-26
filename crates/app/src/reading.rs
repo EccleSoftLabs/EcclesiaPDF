@@ -57,6 +57,12 @@ pub(crate) const MARKDOWN_JUSTIFY_TABLES: &str = "markdown_justify_tables";
 pub(crate) const MARKDOWN_HYPHENATE: &str = "markdown_hyphenate";
 /// Settings key for rendering Markdown documents with wide tables in A4 Landscape (`false` by default).
 pub(crate) const MARKDOWN_LANDSCAPE_WIDE_TABLES: &str = "markdown_landscape_wide_tables";
+/// Settings key for the Markdown reader display width as a percentage of the viewport (`30..=100`, `None` = Auto `860 px`).
+pub(crate) const MARKDOWN_WIDTH_PERCENT: &str = "markdown_width_percent";
+/// Minimum configurable Markdown display width percentage.
+pub(crate) const MIN_MARKDOWN_WIDTH_PERCENT: f32 = 30.0;
+/// Maximum configurable Markdown display width percentage.
+pub(crate) const MAX_MARKDOWN_WIDTH_PERCENT: f32 = 100.0;
 /// Settings key for the optional system font family used for Markdown LaTeX math (`None` = built-in serif).
 pub(crate) const MARKDOWN_MATH_FONT_FAMILY: &str = "markdown_math_font_family";
 /// Settings key for the optional system font family used for the Markdown preview/reader pane.
@@ -444,12 +450,13 @@ impl Reading {
             let hyphenate = settings.flag(MARKDOWN_HYPHENATE).unwrap_or(false);
             let justify_css =
                 build_markdown_typography_css(justify_doc, justify_para, justify_tables, hyphenate);
+            let body_pt = clamp_markdown_font_size(settings.number(REFLOW_FONT_SIZE));
             let mono_size_opt = settings
                 .number(REFLOW_MONO_FONT_SIZE)
                 .filter(|v| v.is_finite())
                 .map(clamp_mono_font_size);
             let mono_size_css = if mono_size_opt.is_some() || for_markdown || !use_document_css {
-                Some(build_mono_font_size_css(mono_size_opt))
+                Some(build_mono_font_size_css(mono_size_opt, body_pt))
             } else {
                 None
             };
@@ -580,6 +587,35 @@ impl Reading {
             s.set_number(REFLOW_FONT_SIZE, None);
         });
         default_pt
+    }
+
+    /// Current Markdown display width percentage (`30.0..=100.0`), or `None` for Auto (`860 px`).
+    #[must_use]
+    pub(crate) fn markdown_width_percent(self) -> Option<f32> {
+        clamp_markdown_width_percent(self.live.read(|s| {
+            s.number(MARKDOWN_WIDTH_PERCENT)
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        }))
+    }
+
+    /// Sets the Markdown display width percentage (`Some(30.0..=100.0)`), or clears it for Auto (`None`).
+    pub(crate) fn set_markdown_width_percent(self, percent: Option<f32>) {
+        let clamped = clamp_markdown_width_percent(percent);
+        self.live.change(|s| {
+            s.set_number(MARKDOWN_WIDTH_PERCENT, clamped.map(f64::from));
+        });
+    }
+
+    /// Steps the Markdown display width percentage by `delta` (starting from `75.0%` when currently
+    /// Auto), clamping to `[30.0, 100.0]`, persists it, and returns the resulting percentage.
+    pub(crate) fn step_markdown_width_percent(self, delta: f32) -> f32 {
+        let current = untracked(|| self.markdown_width_percent()).unwrap_or(75.0);
+        let next = (current + delta)
+            .clamp(MIN_MARKDOWN_WIDTH_PERCENT, MAX_MARKDOWN_WIDTH_PERCENT)
+            .round();
+        self.set_markdown_width_percent(Some(next));
+        next
     }
 
     /// Returns the resolved [`Palette`] (`paper`, `ink`, and optional `link`) for the native
@@ -879,6 +915,16 @@ fn clamp_preview_max_width(pct: Option<f64>) -> f64 {
         .clamp(MIN_PREVIEW_MAX_WIDTH, MAX_PREVIEW_MAX_WIDTH)
 }
 
+/// Clamps an optional Markdown display width percentage into `[30.0, 100.0]` rounded to whole
+/// percent, returning `None` when unset or non-finite (`Auto (860 px)`).
+#[must_use]
+pub(crate) fn clamp_markdown_width_percent(raw: Option<f32>) -> Option<f32> {
+    raw.filter(|v| v.is_finite()).map(|v| {
+        v.clamp(MIN_MARKDOWN_WIDTH_PERCENT, MAX_MARKDOWN_WIDTH_PERCENT)
+            .round()
+    })
+}
+
 /// Clamps a configured Markdown/reflow font size in points into `[8.0, 32.0]`, falling back to
 /// [`ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT`] when missing or non-finite.
 pub(crate) fn clamp_markdown_font_size(size: Option<f64>) -> f32 {
@@ -898,20 +944,21 @@ pub(crate) fn clamp_mono_font_size(size: f64) -> f32 {
     }
 }
 
-/// Builds the CSS rule governing monospace/code font size (`0.93em !important` when unset so code
-/// sits at 93% of the main document font size by default without double-scaling nested `pre code`,
-/// or an explicit point size when customized).
-pub(crate) fn build_mono_font_size_css(mono_pt: Option<f32>) -> String {
-    match mono_pt {
-        Some(pt) => {
-            format!("code, pre, pre code, tt, kbd, samp {{ font-size: {pt:.2}pt !important; }}\n")
+/// Builds the CSS rule governing monospace/code font size as a proportional `em` ratio relative
+/// to the enclosing context (`0.93em` by default, or `mono_pt / body_pt` clamped to `[0.4, 2.5]`
+/// when customized) so code inside headings, tables, and footnotes scales harmoniously while
+/// nested `pre code` never double-scales.
+pub(crate) fn build_mono_font_size_css(mono_pt: Option<f32>, body_pt: f32) -> String {
+    let ratio = match mono_pt {
+        Some(pt) if pt.is_finite() && pt > 0.0 && body_pt.is_finite() && body_pt > 0.0 => {
+            (pt / body_pt).clamp(0.4, 2.5)
         }
-        None => concat!(
-            "code, pre, tt, kbd, samp { font-size: 0.93em !important; }\n",
-            "pre code { font-size: 1em !important; }\n",
-        )
-        .to_owned(),
-    }
+        _ => ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE,
+    };
+    format!(
+        "code, pre, tt, kbd, samp {{ font-size: {ratio:.4}em !important; }}\n\
+         pre code {{ font-size: 1em !important; }}\n"
+    )
 }
 
 /// Builds CSS text-justification rules for Markdown/reflow documents from the user's toggles.
@@ -971,10 +1018,12 @@ mod tests {
         assert!(both.contains("div, p, li, blockquote") && both.contains("td, th"));
         let hyph = build_markdown_typography_css(false, false, false, true).expect("hyph css");
         assert!(hyph.contains("hyphens: auto !important"));
-        let default_mono_css = build_mono_font_size_css(None);
-        assert!(default_mono_css.contains("font-size: 0.93em !important"));
+        let default_mono_css = build_mono_font_size_css(None, 12.0);
+        assert!(default_mono_css.contains("font-size: 0.9300em !important"));
         assert!(default_mono_css.contains("pre code { font-size: 1em !important; }"));
-        assert!(build_mono_font_size_css(Some(14.5)).contains("font-size: 14.50pt !important"));
+        let custom_mono_css = build_mono_font_size_css(Some(12.0), 15.0);
+        assert!(custom_mono_css.contains("font-size: 0.8000em !important"));
+        assert!(custom_mono_css.contains("pre code { font-size: 1em !important; }"));
     }
 
     #[test]
@@ -1024,6 +1073,17 @@ mod tests {
         assert_eq!(clamp_markdown_font_size(Some(2.0)), 8.0);
         assert_eq!(clamp_markdown_font_size(Some(14.5)), 14.5);
         assert_eq!(clamp_markdown_font_size(Some(99.0)), 32.0);
+    }
+
+    #[test]
+    fn clamp_markdown_width_percent_handles_auto_bounds_and_non_finite() {
+        assert_eq!(clamp_markdown_width_percent(None), None);
+        assert_eq!(clamp_markdown_width_percent(Some(f32::NAN)), None);
+        assert_eq!(clamp_markdown_width_percent(Some(f32::INFINITY)), None);
+        assert_eq!(clamp_markdown_width_percent(Some(f32::NEG_INFINITY)), None);
+        assert_eq!(clamp_markdown_width_percent(Some(10.0)), Some(30.0));
+        assert_eq!(clamp_markdown_width_percent(Some(74.6)), Some(75.0));
+        assert_eq!(clamp_markdown_width_percent(Some(140.0)), Some(100.0));
     }
 
     #[test]

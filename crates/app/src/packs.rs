@@ -10,7 +10,6 @@ use ecclesia_packs::download::{Https, Source};
 use ecclesia_packs::index::{self, Entry};
 use ecclesia_packs::{Installed, Manager};
 use ed25519_dalek::VerifyingKey;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use crate::settings::{self, Live};
@@ -122,15 +121,12 @@ impl PacksState {
             self.status.set(Some(t!("packs.unavailable")));
             return;
         };
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("packs.pick_title"))
-            .filter(FileFilter::new(t!("packs.filter"), ["expack"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("packs.filter"), ["expack"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             self.busy.set(true);

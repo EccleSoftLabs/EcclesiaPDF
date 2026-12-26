@@ -34,7 +34,6 @@ use ecclesia_ink::stroke::InkPoint;
 use ecclesia_mupdf::{Background, DeviceRect, Matrix, PagePoint};
 use nsh_base::{SliderValue, button, input, slider, theme};
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -1032,15 +1031,12 @@ pub(crate) fn palettes_dialog(state: AnnotateState) -> impl IntoElement {
     };
 
     let import_json = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("ink_tools.palettes.import"))
-            .filter(FileFilter::new(t!("favorites.filter"), ["json"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("favorites.filter"), ["json"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1059,10 +1055,10 @@ pub(crate) fn palettes_dialog(state: AnnotateState) -> impl IntoElement {
 
     let export_json = move || {
         let text = read_palettes(state.live).export_user_bundle();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("EcclesiaPDF palettes.json".to_owned())
-            .filter(FileFilter::new(t!("favorites.filter"), ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("favorites.filter"), ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;

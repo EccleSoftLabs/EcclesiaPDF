@@ -34,7 +34,9 @@ nsh-base.workspace = true
 # Only for the system's data folder, as NSH's own files use it (`nsh_engine::support_dir`); the platforms build it anyway.
 nsh-engine.workspace = true
 serde_json.workspace = true
+syntect.workspace = true
 toml.workspace = true
+two-face.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ecclesia-canvas-win.workspace = true

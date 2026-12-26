@@ -20,7 +20,6 @@ use ecclesia_features::vocabulary::{
     VocabularyWord,
 };
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::StudyState;
@@ -329,15 +328,12 @@ impl VocabUi {
 
     /// Opens a file dialog to import portable vocabulary JSON or compressed Study Deck files.
     fn import_enhanced_dialog(self) {
-        let dlg = OpenDialog::files()
+        let answer = file_dialog()
             .title("Import Vocabulary JSON / Study Deck Pack")
-            .filter(FileFilter::new("Vocabulary JSON / GZ", ["json", "gz"]));
-        let answer = pick_paths(dlg);
+            .filter(FileFilter::new("Vocabulary JSON / GZ", ["json", "gz"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let raw = match read_bounded_vocab_file(&path) {
@@ -371,11 +367,11 @@ impl VocabUi {
     fn export_json_dialog(self) {
         let payload = self.state.vocabulary.with(|v| v.export_json()).into_bytes();
         let count = self.state.vocabulary.with(|v| v.words().len());
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .title("Export Vocabulary JSON")
             .file_name("EcclesiaPDF-vocabulary.json".to_owned())
-            .filter(FileFilter::new("JSON", ["json"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new("JSON", ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -401,11 +397,11 @@ impl VocabUi {
                 .set("Add or install vocabulary words before exporting Anki .apkg.".to_owned());
             return;
         }
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .title("Export Vocabulary to Anki (.apkg)")
             .file_name("EcclesiaPDF-vocabulary.apkg".to_owned())
-            .filter(FileFilter::new("Anki Deck", ["apkg"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new("Anki Deck", ["apkg"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;

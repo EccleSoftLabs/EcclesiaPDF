@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 
 use ecclesia_core::formats::EXTENSIONS;
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use crate::goto::PageState;
@@ -55,6 +54,10 @@ pub(crate) const TAB_OUTLINE_COLOR: &str = "tab_outline_color";
 
 /// `settings.toml`'s key toggling filetype icons on open document tabs (default `true`).
 pub(crate) const TAB_SHOW_FILE_ICONS: &str = "tab_show_file_icons";
+
+/// `settings.toml`'s key for the tab filename hover popup style: `"luminous_capsule"` (default),
+/// `"precision_ribbon"`, `"editorial_pill"`, or `"off"`.
+pub(crate) const TAB_HOVER_POPUP: &str = "tab_hover_popup";
 
 /// `settings.toml`'s key for the full-color unsaved-annotation icon on modified tabs:
 /// `"amber_warning"` (U1, default), `"crimson_warning"` (U2), `"gold_pencil"` (U3-A),
@@ -370,6 +373,73 @@ pub(crate) fn tab_borders_enabled(settings: &crate::settings::Settings) -> bool 
             TabStyle::parse(settings.text(TAB_STYLE)) == TabStyle::Outlined
         }
     }
+}
+
+/// Visual style of the full-filename popup shown when hovering over an open tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TabHoverPopupStyle {
+    /// Luminous Capsule (default): sleek full-capsule pill with a filetype-tinted glowing dot,
+    /// crisp bold full filename, and optional unsaved indicator dot.
+    #[default]
+    LuminousCapsule,
+    /// Precision Ribbon: full-capsule single-line theme-adaptive pill with filetype icon, full
+    /// filename, hairline divider, immediate parent folder name, and unsaved indicator dot.
+    PrecisionRibbon,
+    /// Editorial Pill: compact two-line popup with filetype icon, full filename, unsaved dot,
+    /// and muted middle-ellipsized parent folder path.
+    EditorialPill,
+    /// Disabled: do not show filename popups when hovering over tabs.
+    Off,
+}
+
+impl TabHoverPopupStyle {
+    /// All selectable tab hover popup styles in Settings display order.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::LuminousCapsule,
+        Self::PrecisionRibbon,
+        Self::EditorialPill,
+        Self::Off,
+    ];
+
+    /// Parses a persisted setting string into a [`TabHoverPopupStyle`], defaulting to
+    /// [`Self::LuminousCapsule`].
+    #[must_use]
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("precision_ribbon" | "ribbon") => Self::PrecisionRibbon,
+            Some("editorial_pill" | "editorial") => Self::EditorialPill,
+            Some("off" | "none") => Self::Off,
+            _ => Self::LuminousCapsule,
+        }
+    }
+
+    /// Persisted setting id (`None` for the default [`Self::LuminousCapsule`]).
+    #[must_use]
+    pub(crate) const fn setting_value(self) -> Option<&'static str> {
+        match self {
+            Self::LuminousCapsule => None,
+            Self::PrecisionRibbon => Some("precision_ribbon"),
+            Self::EditorialPill => Some("editorial_pill"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    /// Localization key for this hover popup style's short label in Settings.
+    #[must_use]
+    pub(crate) const fn label_key(self) -> &'static str {
+        match self {
+            Self::LuminousCapsule => "settings.tab_hover_popup.luminous_capsule",
+            Self::PrecisionRibbon => "settings.tab_hover_popup.precision_ribbon",
+            Self::EditorialPill => "settings.tab_hover_popup.editorial_pill",
+            Self::Off => "settings.tab_hover_popup.off",
+        }
+    }
+}
+
+/// Returns the configured [`TabHoverPopupStyle`] from `settings` (default [`TabHoverPopupStyle::LuminousCapsule`]).
+#[must_use]
+pub(crate) fn tab_hover_popup_style(settings: &crate::settings::Settings) -> TabHoverPopupStyle {
+    TabHoverPopupStyle::parse(settings.text(TAB_HOVER_POPUP))
 }
 
 /// Returns whether filetype icons are shown on open document tabs (default `true`).
@@ -1003,20 +1073,18 @@ impl TabState {
             .tabs
             .with(|tabs| tabs.get(id).map(model::Tab::title))
             .unwrap_or_default();
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("locate.title", name = name))
             .filter(FileFilter::new(
                 t!("open.filter"),
                 EXTENSIONS.iter().copied(),
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
             match answer.await {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        self.update_tabs(|tabs| tabs.relocate(id, path));
-                        self.arrive();
-                    }
+                Ok(Some(path)) => {
+                    self.update_tabs(|tabs| tabs.relocate(id, path));
+                    self.arrive();
                 }
                 Ok(None) => {}
                 Err(err) => log::warn!("locate: the dialog failed: {err}"),
@@ -1524,15 +1592,14 @@ pub(crate) fn pick_documents(then: impl FnOnce(Vec<PathBuf>) + 'static) {
         .copied()
         .chain(["expdf", "djvu", "djv", "chm", "cbr"])
         .collect();
-    let dialog = OpenDialog::files()
-        .multiple(true)
+    let answer = file_dialog()
         .title(t!("open.title"))
-        .filter(FileFilter::new(t!("open.filter"), extensions));
-    let answer = pick_paths(dialog);
+        .filter(FileFilter::new(t!("open.filter"), extensions))
+        .open_files();
     spawn(async move {
         match answer.await {
-            Ok(Some(paths)) => then(paths),
-            Ok(None) => {}
+            Ok(paths) if !paths.is_empty() => then(paths),
+            Ok(_) => {}
             Err(err) => log::warn!("open: the dialog failed: {err}"),
         }
     });

@@ -14,7 +14,6 @@ use ecclesia_core::crypto::{
 };
 use ecclesia_features::cert_sign::CertificatePolicyPreset;
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 
 use crate::bookmarks::field;
@@ -520,11 +519,11 @@ pub(crate) fn security_panel_body(state: SecurityUiState, panes: Panes) -> impl 
         };
         let preset = state.preset.get_untracked();
         let suggested = derived_pdf_filename(&path, "protected");
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.security.save"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -599,11 +598,11 @@ pub(crate) fn security_panel_body(state: SecurityUiState, panes: Panes) -> impl 
             return;
         }
         let suggested = derived_pdf_filename(&path, "unlocked");
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.security.save_unlocked"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -650,11 +649,11 @@ pub(crate) fn security_panel_body(state: SecurityUiState, panes: Panes) -> impl 
             return;
         };
         let suggested = derived_pdf_filename(&path, "sanitized");
-        let save = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("pro.security.sanitize"))
             .file_name(suggested)
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(save);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;

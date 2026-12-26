@@ -20,7 +20,6 @@ use nsh_base::{
     menu_item, menu_separator, popover, theme, toggle, tooltip,
 };
 use nsh_core::JsonValue;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::AnnotateState;
@@ -834,10 +833,10 @@ impl AnnotateState {
     /// Asks where to save the bar, and writes it there as JSON.
     pub(crate) fn export_pens(self) {
         let text = favorites(self.live).export();
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("EcclesiaPDF pens.json".to_owned())
-            .filter(FileFilter::new(t!("favorites.filter"), ["json"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("favorites.filter"), ["json"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -852,17 +851,12 @@ impl AnnotateState {
     /// Asks for a file of pens and replaces the bar with them, clamped to active global nib bounds.
     pub(crate) fn import_pens(self) {
         let live = self.live;
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("favorites.pick"))
-            .filter(FileFilter::new(t!("favorites.filter"), ["json"]));
-        let answer = pick_paths(dialog);
+            .filter(FileFilter::new(t!("favorites.filter"), ["json"]))
+            .open_file();
         spawn(async move {
-            let Some(path) = answer
-                .await
-                .ok()
-                .flatten()
-                .and_then(|p| p.into_iter().next())
-            else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let loaded = std::fs::read_to_string(&path)

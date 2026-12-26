@@ -26,7 +26,6 @@ use ecclesia_features::signing::{
 use ecclesia_mupdf::{Document, PageBox, PagePoint, PageRect};
 use ed25519_dalek::SigningKey;
 use nsh_base::{button, input, switch, theme, toggle};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
 use super::ai_ui::{labeled_field, pill_button, status_caption};
@@ -368,11 +367,11 @@ impl FormsSignUiState {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "form".to_owned());
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("forms.flatten.title"))
             .file_name(format!("{stem}-flattened.pdf"))
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -758,11 +757,11 @@ fn forms_dialog(state: FormsSignUiState, panes: Panes, workspaces: Workspaces) -
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "filled".to_owned());
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("forms.save_pdf"))
             .file_name(format!("{stem}-filled.pdf"))
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;
@@ -1274,11 +1273,11 @@ fn forms_exchange_body(state: FormsSignInner) -> impl IntoElement {
                 return;
             }
         };
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(title)
             .file_name(format!("form-data.{ext}"))
-            .filter(FileFilter::new(ext.to_uppercase(), [ext]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(ext.to_uppercase(), [ext]))
+            .save_file();
         spawn(async move {
             if let Ok(Some(path)) = answer.await {
                 let _ = write_atomically(&path, &data);
@@ -1288,18 +1287,15 @@ fn forms_exchange_body(state: FormsSignInner) -> impl IntoElement {
     };
 
     let do_import = move || {
-        let dialog = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("forms.import"))
             .filter(FileFilter::new(
                 t!("forms.import_filter"),
                 ["json", "csv", "fdf", "xfdf"],
-            ));
-        let answer = pick_paths(dialog);
+            ))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1883,11 +1879,11 @@ fn signatures_dialog(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "signed".to_owned());
-        let dialog = SaveDialog::new()
+        let answer = file_dialog()
             .title(t!("sign.save_title"))
             .file_name(format!("{stem}-signed.pdf"))
-            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]));
-        let answer = pick_save_path(dialog);
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(dest)) = answer.await else {
                 return;

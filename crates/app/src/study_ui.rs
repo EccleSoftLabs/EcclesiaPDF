@@ -45,7 +45,6 @@ use ecclesia_text::PageText;
 use nsh_base::{input, theme};
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::desktop::{OpenChange, WindowRef, open_window};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
@@ -663,15 +662,12 @@ impl StudyState {
 
     /// Imports an Anki `.apkg` archive into SQLite `ecclesia_store::study` (S.11).
     pub(crate) fn import_apkg_dialog(self) {
-        let dlg = OpenDialog::files()
+        let answer = file_dialog()
             .title(t!("command.import_anki"))
-            .filter(FileFilter::new(t!("study.anki.filter"), ["apkg"]));
-        let answer = pick_paths(dlg);
+            .filter(FileFilter::new(t!("study.anki.filter"), ["apkg"]))
+            .open_file();
         spawn(async move {
-            let Ok(Some(paths)) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = answer.await else {
                 return;
             };
             let Ok(bytes) = std::fs::read(&path) else {
@@ -731,10 +727,10 @@ impl StudyState {
                 return;
             }
         };
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .file_name("EcclesiaPDF Cards.apkg".to_owned())
-            .filter(FileFilter::new(t!("study.anki.filter"), ["apkg"]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new(t!("study.anki.filter"), ["apkg"]))
+            .save_file();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {
                 return;
@@ -1419,10 +1415,10 @@ pub(crate) fn study_export_dialog(state: StudyState) -> impl IntoElement {
             }
         };
         let ext = format.extension();
-        let dlg = SaveDialog::new()
+        let answer = file_dialog()
             .file_name(format!("{title}.{ext}"))
-            .filter(FileFilter::new(ext.to_uppercase(), [ext]));
-        let answer = pick_save_path(dlg);
+            .filter(FileFilter::new(ext.to_uppercase(), [ext]))
+            .save_file();
         close();
         spawn(async move {
             let Ok(Some(path)) = answer.await else {

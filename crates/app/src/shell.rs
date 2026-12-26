@@ -749,6 +749,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 || all_tools_ui.is_open()
                 || ecosystem_ui.any_dialog_open()
                 || panes.slots().into_iter().any(Pane::covers_pages)
+                || panes
+                    .slots()
+                    .into_iter()
+                    .any(|pane| pane.markdown.is_width_popover_open())
                 || panes.sync_menu_open()
         }));
     let dialog_open = move || {
@@ -1654,7 +1658,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     }
     // Each pane's own dialogs: the group being edited, the bookmark being written, the link being asked about, the
     // text of a proposed edit (A.2), the markup tools' colours (A.3).
-    let pane_dialogs = per_pane_dialogs(panes);
+    let pane_dialogs = per_pane_dialogs(panes, shared.reading);
     let shell_dialogs = window_shell_dialogs(
         ShellDialogs {
             palette_open,
@@ -1817,6 +1821,9 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                                     || (id == CommandId::Markdown(MarkdownCommand::ModeEdit)
                                         && pane.markdown.mode()
                                             == crate::markdown_view::MarkdownMode::Edit)
+                                    || (id == CommandId::Markdown(MarkdownCommand::DisplayWidth)
+                                        && (pane.markdown.is_width_popover_open()
+                                            || shared.reading.markdown_width_percent().is_some()))
                             },
                             run,
                             move || {
@@ -1924,8 +1931,12 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
 /// Per-pane modal dialogs (groups, properties, bookmarks, links, annotation editors), split out
 /// of [`window_shell`] so debug-mode stack frames stay bounded.
 #[inline(never)]
-fn per_pane_dialogs(panes: Panes) -> View {
+fn per_pane_dialogs(panes: Panes, reading: Reading) -> View {
     panes.slots().into_iter().fold(view(), |mut dialogs, pane| {
+        dialogs = dialogs.child(when(
+            move || pane.markdown.is_width_popover_open(),
+            move || crate::markdown_view::display_width_popover(pane.markdown, reading),
+        ));
         dialogs = dialogs.child(when(
             move || pane.tabs.editing().is_some(),
             move || tabs::group_dialog(pane.tabs),
@@ -2531,7 +2542,10 @@ fn markdown_bar_status(modes: Modes, panes: Panes, reading: Reading) -> AnyEleme
                 .child(
                     text(move || {
                         let pt = reading.markdown_font_size_pt().round() as u32;
-                        format!("{pt} pt")
+                        match reading.markdown_width_percent() {
+                            Some(pct) => format!("{pt} pt · {}%", pct.round() as u32),
+                            None => format!("{pt} pt"),
+                        }
                     })
                     .text_size(px(12.5))
                     .tabular_nums()

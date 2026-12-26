@@ -183,6 +183,31 @@ pub(crate) fn paint(cx: &DrawCx<'_>, g: &Gradient, w: f32, h: f32) -> Option<Pai
     })
 }
 
+/// A linear gradient brush from `from` to `to` (current coordinates)
+/// through `stops` (in `0..=1`, in order), clamped beyond its ends: an
+/// opacity mask the platform draws itself (a scroll view's fading edges).
+pub(crate) fn linear_brush(
+    cx: &DrawCx<'_>,
+    from: (f32, f32),
+    to: (f32, f32),
+    stops: &[(Color, f32)],
+) -> Option<ID2D1Brush> {
+    STOPS.with(|buffers| {
+        let d2d = &mut buffers.borrow_mut().d2d;
+        let collection = collection(cx, stops, D2D1_EXTEND_MODE_CLAMP, d2d)?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: from.0,
+                Y: from.1,
+            },
+            endPoint: Vector2 { X: to.0, Y: to.1 },
+        };
+        // SAFETY: a COM call on the live context with a live collection.
+        let brush = unsafe { cx.dc.CreateLinearGradientBrush(&props, None, &collection) };
+        brush.ok()?.cast().ok()
+    })
+}
+
 /// The stop collection of `stops` (fitted to `0..=1`), kept by content.
 fn collection(
     cx: &DrawCx<'_>,
@@ -532,7 +557,8 @@ mod tests {
 
     #[test]
     fn corner_angles_follow_the_box() {
-        // `to top right` of a square is 45°, of a wide box steeper.
+        // `to top right` of a square is 45°, of a wide box flatter: the line
+        // is perpendicular to the diagonal between the other two corners.
         let k = GradientKind::LinearCorner {
             right: true,
             bottom: false,
@@ -543,7 +569,7 @@ mod tests {
                 .to_degrees()
         };
         assert!(close(angle(100.0, 100.0), 45.0));
-        assert!(angle(200.0, 100.0) > 45.0);
+        assert!(angle(200.0, 100.0) < 45.0);
     }
 
     #[test]
