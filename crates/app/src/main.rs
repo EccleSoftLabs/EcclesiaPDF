@@ -39,12 +39,13 @@ fn main() -> impl std::process::Termination {
         std::process::exit(0);
     }
     ecclesia_app::load_settings();
+    ecclesia_app::cleanup_updater_leftovers();
     ecclesia_app::keep_edit_logs();
     ecclesia_app::open_library();
     ecclesia_app::offer_first_run_guide();
     let components = platform::Components::default();
     ecclesia_app::components(&components);
-    platform::run_app(
+    let exit_code = platform::run_app(
         platform::AppSource::Rust(ecclesia_app::root()),
         platform::AppOptions {
             title: "Ecclesia PDF".to_owned(),
@@ -54,7 +55,9 @@ fn main() -> impl std::process::Termination {
             components,
             ..Default::default()
         },
-    )
+    );
+    ecclesia_app::finish_scheduled_update_on_exit();
+    exit_code
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

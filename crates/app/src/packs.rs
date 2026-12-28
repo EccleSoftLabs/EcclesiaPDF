@@ -173,6 +173,10 @@ impl PacksState {
 
     /// Fetches and verifies the signed index from `packs_index_url` (HTTPS only).
     pub(crate) fn refresh_index(self) {
+        if !self.live.read(crate::updater::internet_allowed_for_feature) {
+            self.status.set(Some(t!("packs.offline_blocked")));
+            return;
+        }
         let Some(key) = verifying_key() else {
             self.status.set(Some(t!("packs.unavailable")));
             return;
@@ -221,6 +225,10 @@ impl PacksState {
 
     /// Downloads and installs a pack entry from the verified index with resume and cancel support.
     pub(crate) fn download(self, entry: Entry) {
+        if !self.live.read(crate::updater::internet_allowed_for_feature) {
+            self.status.set(Some(t!("packs.offline_blocked")));
+            return;
+        }
         let Some(mgr) = manager() else {
             self.status.set(Some(t!("packs.unavailable")));
             return;

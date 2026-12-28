@@ -55,6 +55,10 @@ pub(crate) enum CommandId {
     OpenPalette,
     /// Opens the settings window (K.16).
     OpenSettings,
+    /// Opens Settings directly to the About & Software Updates section.
+    OpenAbout,
+    /// Opens the resizable Update window and temporarily goes online to check & install updates.
+    CheckForUpdates,
     ChooseTheme,
     ChooseAppearance,
     ToggleSidebar,
@@ -841,6 +845,22 @@ pub(crate) const COMMANDS: &[Command] = &[
         group: "command.group.general",
         // The common desktop key for an app's settings (Enhanced opens its file from a menu).
         keys: &["mod+,"],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::CheckForUpdates,
+        name: "app.check_for_updates",
+        label: "command.check_for_updates",
+        group: "command.group.general",
+        keys: &[],
+        page_keys: &[],
+    },
+    Command {
+        id: CommandId::OpenAbout,
+        name: "app.about",
+        label: "command.about",
+        group: "command.group.general",
+        keys: &[],
         page_keys: &[],
     },
     Command {
@@ -3762,7 +3782,25 @@ fn window_key_options(id: CommandId) -> KeyOptions {
         CommandId::Tab(TabAction::Cycle(_) | TabAction::Move(_))
             | CommandId::Workspace(WorkspaceAction::Cycle(_))
             | CommandId::Pane(PaneAction::MoveTab(_) | PaneAction::Maximize)
-            | CommandId::Canvas("historyBack" | "historyForward")
+            | CommandId::Canvas(
+                "historyBack"
+                    | "historyForward"
+                    | "layoutSingle"
+                    | "layoutFacing"
+                    | "layoutBook"
+                    | "layoutHorizontal"
+                    | "layoutGrid"
+                    | "zoomIn"
+                    | "zoomOut"
+                    | "actualSize"
+                    | "fitPage"
+                    | "fitWidth"
+                    | "fitHeight"
+                    | "zoomToSelection"
+                    | "rotateClockwise"
+                    | "rotateAnticlockwise"
+            )
+            | CommandId::GoToPage
             | CommandId::Find(FindAction::Next | FindAction::Previous)
             | CommandId::OpenPalette
             | CommandId::ToggleFullScreen
@@ -3772,17 +3810,14 @@ fn window_key_options(id: CommandId) -> KeyOptions {
     } else {
         nsh_core::keymap::When::Auto
     };
-    let over_focused = if matches!(
-        id,
-        CommandId::Tab(TabAction::Cycle(_) | TabAction::Move(_))
-            | CommandId::Workspace(WorkspaceAction::Cycle(_))
-            | CommandId::OpenNextInFolder
-            | CommandId::OpenPrevInFolder
-            | CommandId::Canvas("historyBack" | "historyForward")
-            | CommandId::Find(FindAction::Next | FindAction::Previous)
-            | CommandId::OpenPalette
-            | CommandId::ToggleFullScreen
-    ) {
+    let over_focused = if always
+        || matches!(
+            id,
+            CommandId::OpenNextInFolder
+                | CommandId::OpenPrevInFolder
+                | CommandId::CustomZoom
+                | CommandId::Canvas("screenDown" | "screenUp" | "firstPage" | "lastPage")
+        ) {
         nsh_core::keymap::OverFocused::Always
     } else {
         nsh_core::keymap::OverFocused::Never
@@ -3799,11 +3834,13 @@ fn window_key_options(id: CommandId) -> KeyOptions {
 /// owns plain-key shortcuts.
 ///
 /// Page bindings are mounted reactively only when no modal dialog, popover, or sidebar list owns
-/// focus. Setting `pass_through: false`, `for_focus: true`, and `over_focused: true` ensures
-/// `Space`, `Enter`, arrows, `Home`, `End`, and single letters are cleanly consumed by the PDF
-/// even if a toolbar or tab button retained residual focus, while `When::Auto` still yields
-/// automatically whenever a text input (such as the Find bar) has focus. `LeaveModes` (`Escape`)
-/// uses `When::Always` so pressing Escape while typing in the Find bar closes it reliably.
+/// focus. Setting `pass_through: false` and `over_focused: OverFocused::Always` ensures `Space`,
+/// `Enter`, arrows, `Home`, `End`, and single letters are cleanly consumed by the PDF even if a
+/// toolbar or tab button retained residual focus (without setting `for_focus: true`, which would
+/// drop page bindings whenever `focus_covered` is transiently true), while `When::Auto` still
+/// yields automatically whenever a text input (such as the Find bar) has focus. `LeaveModes`
+/// (`Escape`) uses `When::Always` so pressing Escape while typing in the Find bar closes it
+/// reliably.
 fn page_key_options(id: CommandId) -> KeyOptions {
     let repeat = matches!(
         id,
@@ -3834,7 +3871,6 @@ fn page_key_options(id: CommandId) -> KeyOptions {
         when,
         repeat,
         pass_through: false,
-        for_focus: true,
         over_focused: nsh_core::keymap::OverFocused::Always,
         ..KeyOptions::default()
     }
@@ -4024,14 +4060,32 @@ mod tests {
 
         let zoom = window_key_options(CommandId::Canvas("zoomIn"));
         assert!(zoom.repeat);
-        assert_eq!(zoom.when, When::Auto);
-        assert_eq!(zoom.over_focused, OverFocused::Never);
+        assert_eq!(zoom.when, When::Always);
+        assert_eq!(zoom.over_focused, OverFocused::Always);
+
+        for layout_cmd in [
+            "layoutSingle",
+            "layoutFacing",
+            "layoutBook",
+            "layoutGrid",
+            "actualSize",
+            "fitPage",
+            "fitWidth",
+        ] {
+            let opts = window_key_options(CommandId::Canvas(layout_cmd));
+            assert_eq!(opts.when, When::Always, "{layout_cmd}");
+            assert_eq!(opts.over_focused, OverFocused::Always, "{layout_cmd}");
+        }
 
         let page_down = window_key_options(CommandId::Canvas("screenDown"));
         assert!(page_down.repeat);
+        assert_eq!(page_down.when, When::Auto);
+        assert_eq!(page_down.over_focused, OverFocused::Always);
 
         let rotate = window_key_options(CommandId::Canvas("rotateClockwise"));
         assert!(rotate.repeat);
+        assert_eq!(rotate.when, When::Always);
+        assert_eq!(rotate.over_focused, OverFocused::Always);
 
         let history_back = window_key_options(CommandId::Canvas("historyBack"));
         assert!(history_back.repeat);
@@ -4074,8 +4128,8 @@ mod tests {
             let opts = page_key_options(id);
             assert!(!opts.pass_through, "{id:?} must consume its key");
             assert!(
-                opts.for_focus,
-                "{id:?} must win over residual control focus"
+                !opts.for_focus,
+                "{id:?} must not set for_focus (OverFocused::Always handles controls without covered-focus drops)"
             );
             assert_eq!(
                 opts.over_focused,
@@ -4098,7 +4152,7 @@ mod tests {
         ] {
             let opts = page_key_options(id);
             assert!(!opts.pass_through, "{id:?}");
-            assert!(opts.for_focus, "{id:?}");
+            assert!(!opts.for_focus, "{id:?}");
             assert_eq!(opts.over_focused, OverFocused::Always, "{id:?}");
             assert!(!opts.repeat, "{id:?} must not flicker when held");
             assert_eq!(opts.when, When::Auto, "{id:?}");
@@ -4106,7 +4160,7 @@ mod tests {
 
         let leave = page_key_options(CommandId::LeaveModes);
         assert!(!leave.pass_through);
-        assert!(leave.for_focus);
+        assert!(!leave.for_focus);
         assert_eq!(leave.over_focused, OverFocused::Always);
         assert!(!leave.repeat);
         assert_eq!(leave.when, When::Always);

@@ -37,6 +37,7 @@ const RAIL_FAVORITES_SVG: &[u8] = include_bytes!("../../assets/icons/rail-favori
 const RAIL_ANNOTATIONS_SVG: &[u8] = include_bytes!("../../assets/icons/rail-annotations.svg");
 const SEARCH_SVG: &[u8] = include_bytes!("../../assets/icons/search.svg");
 const BOOK_SVG: &[u8] = include_bytes!("../../assets/icons/book.svg");
+const RAIL_UPDATE_SVG: &[u8] = include_bytes!("../../assets/icons/rail-update.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const CLOSE_X_SVG: &[u8] = include_bytes!("../../assets/icons/close-x.svg");
 const TRASH_SVG: &[u8] = include_bytes!("../../assets/icons/trash.svg");
@@ -70,6 +71,8 @@ pub(crate) enum ShellIcon {
     RailSearch,
     /// Left rail quick icon for the library.
     RailLibrary,
+    /// Left rail quick icon for OTA updates and About.
+    RailUpdate,
     /// Left rail quick icon for settings.
     RailSettings,
     /// Drawer header close icon.
@@ -102,7 +105,8 @@ impl ShellIcon {
     }
 
     fn uri(self) -> String {
-        static CACHE: [OnceLock<String>; 17] = [
+        static CACHE: [OnceLock<String>; 18] = [
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -139,6 +143,7 @@ impl ShellIcon {
             Self::BookmarkFilled => (14, BOOKMARK_FILLED_SVG),
             Self::SidebarLeftClassic => (15, SIDEBAR_LEFT_CLASSIC_SVG),
             Self::SidebarRightClassic => (16, SIDEBAR_RIGHT_CLASSIC_SVG),
+            Self::RailUpdate => (17, RAIL_UPDATE_SVG),
         };
         CACHE[slot]
             .get_or_init(|| encode_data_uri("data:image/svg+xml;base64,", bytes))
@@ -1034,6 +1039,9 @@ pub(crate) fn app_menu_button(
         Some(CommandId::ReplayGuide),
         Some(CommandId::CliMcpDocs),
         Some(CommandId::SetDefaultViewer),
+        None,
+        Some(CommandId::CheckForUpdates),
+        Some(CommandId::OpenAbout),
     ];
 
     menu()
@@ -1139,6 +1147,7 @@ mod tests {
             ShellIcon::RailAnnotations.uri(),
             ShellIcon::RailSearch.uri(),
             ShellIcon::RailLibrary.uri(),
+            ShellIcon::RailUpdate.uri(),
             ShellIcon::RailSettings.uri(),
             ShellIcon::CloseX.uri(),
             ShellIcon::Trash.uri(),

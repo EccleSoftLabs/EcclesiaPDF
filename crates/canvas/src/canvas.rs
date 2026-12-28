@@ -805,6 +805,7 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         self.clear_laser_strokes();
+        self.reset_hover_for_view_change();
         if self.reflow.is_some() {
             self.viewport.scroll_to_page(anchor.page, &self.layout);
         } else {
@@ -841,6 +842,7 @@ impl<H: Host> PageCanvas<H> {
         }
         self.pending_upgrade_view = None;
         self.clear_laser_strokes();
+        self.reset_hover_for_view_change();
         if self.reflow.is_some() {
             self.viewport.scroll_to_page(page, &self.layout);
             self.invalidate();
@@ -920,6 +922,7 @@ impl<H: Host> PageCanvas<H> {
             return;
         }
         self.pending_upgrade_view = None;
+        self.reset_hover_for_view_change();
         if let Some(here) = self.place() {
             self.view.history.jumped_from(here);
         }
@@ -1593,6 +1596,11 @@ impl<H: Host> PageCanvas<H> {
             self.clear_link_hover();
             return;
         }
+        self.update_text_and_link_hover(at);
+    }
+
+    /// Updates text-cursor hover, link hover, and reference preview hover for client pixel `at`.
+    fn update_text_and_link_hover(&mut self, at: Option<(i32, i32)>) {
         self.over_text = at.is_some_and(|(x, y)| self.is_over_text(x, y));
         let hit = at.and_then(|(x, y)| {
             self.link_with_page_at(x, y)
@@ -1621,6 +1629,35 @@ impl<H: Host> PageCanvas<H> {
         });
         self.hovered = link;
         self.emit("linkHover", data);
+    }
+
+    /// Re-evaluates text, link, and reference hover at the resting pointer position once newly
+    /// visible pages' links or text finish loading (e.g. after `Ctrl+7`/`Ctrl+8` layout switches).
+    fn refresh_hover_at_pointer(&mut self) {
+        let Some((mx, my)) = self.reading.mouse_pos() else {
+            return;
+        };
+        if self.selecting
+            || self.mouse_ink_active
+            || self.is_active_inking()
+            || self.reading.is_panning()
+            || self.present.blank.is_some()
+            || self.present.tool == Some(present::PresentTool::Laser)
+            || self.write_mode
+            || self.erasing_chosen()
+            || self.is_drawing_tool()
+        {
+            return;
+        }
+        let (x, y) = (mx.round() as i32, my.round() as i32);
+        if self.over_minimap(x, y)
+            || self.over_hscroll(x, y)
+            || self.over_popover(x, y)
+            || self.over_markbar(x, y)
+        {
+            return;
+        }
+        self.update_text_and_link_hover(Some((x, y)));
     }
 
     /// The left button went down at client pixel (`x`, `y`), at message time `time`. On a link it waits for the
@@ -2032,6 +2069,18 @@ impl<H: Host> PageCanvas<H> {
         }
     }
 
+    /// Resets link hover, text hover, and any active or pending reference hover preview when the
+    /// page layout or viewport jumps (e.g. switching to 2-page Facing/Book view with `Ctrl+7` /
+    /// `Ctrl+8`, changing fit mode, resizing, or jumping pages) so stale hover state never blocks
+    /// fresh hover.
+    fn reset_hover_for_view_change(&mut self) {
+        self.clear_link_hover();
+        self.over_text = false;
+        if !self.dismiss_popover() {
+            self.refhover.forget();
+        }
+    }
+
     /// Forgets what was read from and drawn of the pages: tiles, lists, links, text, the selection and the ink on
     /// them. For a closed document, and a book whose pages were laid out again.
     fn forget_pages(&mut self) {
@@ -2067,7 +2116,7 @@ impl<H: Host> PageCanvas<H> {
     /// The view is `width` × `height` pixels on a screen of `ppp` pixels per point.
     pub fn resize(&mut self, width: u32, height: u32, ppp: f32) {
         log::debug!("page canvas: {width} x {height} pixels at {ppp} pixels a point");
-        self.clear_link_hover();
+        self.reset_hover_for_view_change();
         self.clear_laser_strokes();
         if ppp != self.viewport.pixels_per_point() {
             self.viewport.set_pixels_per_point(ppp, &self.layout);
@@ -2325,6 +2374,7 @@ impl<H: Host> PageCanvas<H> {
             }
             Effect::Fit(mode) => {
                 self.clear_laser_strokes();
+                self.reset_hover_for_view_change();
                 self.viewport.fit(mode, &self.layout);
                 self.report_view();
                 self.sync_margin();
@@ -2345,6 +2395,7 @@ impl<H: Host> PageCanvas<H> {
     /// Shows `place`: its zoom, then its page and offset.
     fn go_to_place(&mut self, place: Place) {
         self.clear_laser_strokes();
+        self.reset_hover_for_view_change();
         match place.mode {
             ZoomMode::Custom => self.viewport.set_zoom(place.zoom, &self.layout),
             mode => self.viewport.fit(mode, &self.layout),
@@ -2390,6 +2441,7 @@ impl<H: Host> PageCanvas<H> {
     /// Lays the pages out again for the view, from the same reading position.
     fn relayout(&mut self) {
         self.clear_laser_strokes();
+        self.reset_hover_for_view_change();
         let anchor = self.viewport.anchor(&self.layout);
         self.layout = Layout::new(&self.shown_sizes(), self.view.spec);
         self.viewport.relayout(anchor, &self.layout);
@@ -2774,9 +2826,16 @@ impl<H: Host> PageCanvas<H> {
         self.pen.as_ref().is_some_and(|pen| pen.id == id) || self.is_erasing(id)
     }
 
+    /// Whether a background worker has posted a wakeup that [`Self::jobs_done`] has not yet
+    /// drained.
+    #[must_use]
+    pub fn has_pending_wake(&self) -> bool {
+        self.waker.posted.load(Ordering::Acquire)
+    }
+
     /// A worker finished something: take what is done.
     pub fn jobs_done(&mut self) {
-        self.waker.posted.store(false, Ordering::Release);
+        self.waker.posted.store(false, Ordering::SeqCst);
         let mut changed = self.take_opened();
         changed |= self.take_reloaded();
         changed |= self.take_upgraded();
@@ -2786,9 +2845,11 @@ impl<H: Host> PageCanvas<H> {
         changed |= self.take_found();
         changed |= self.take_marks();
         changed |= self.take_hover();
-        let mut read = self.links.take_done();
+        let links_done = self.links.take_done();
+        let mut read = links_done;
         read |= self.notes.take_done();
-        if self.texts.take_done() {
+        let texts_done = self.texts.take_done();
+        if texts_done {
             read = true;
             changed |= self.selection.is_some();
             changed |= self.text_arrived();
@@ -2798,6 +2859,9 @@ impl<H: Host> PageCanvas<H> {
             if let Some(tool) = self.markbar.pending {
                 self.use_tool(tool);
             }
+        }
+        if links_done || texts_done {
+            self.refresh_hover_at_pointer();
         }
         if self.is_ink_bake_due() {
             changed = true;
@@ -3100,6 +3164,7 @@ impl<H: Host> PageCanvas<H> {
                 self.update_marks();
             }
             self.upload_grain();
+            let _ = self.upload_popover();
         }
         let needed = tiles::visible_tiles(&self.layout, &self.viewport);
         if !active_inking {
@@ -3198,7 +3263,9 @@ impl<H: Host> PageCanvas<H> {
                 List::Building(job, revision)
             });
             let List::Ready(list, images, _) = list else {
-                visible_ready = false;
+                if matches!(list, List::Building(..)) {
+                    visible_ready = false;
+                }
                 continue;
             };
             let (Some(bounds), Some(page)) =
@@ -5949,5 +6016,54 @@ mod tests {
         canvas.close();
         drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_to_facing_layout_resets_hover_and_loads_hover_on_second_page() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/base14-outline-annot.pdf");
+        let (host, wake_rx) = RecordingHost::new(1400.0, 900.0);
+        let mut canvas = PageCanvas::new(host, 96.0 / 72.0);
+        canvas.open(Some(&src));
+        let (tiles, _) = pump_until_drawn(&mut canvas, &wake_rx, Duration::from_secs(15));
+        assert!(tiles > 0, "initial single-page view must draw tiles");
+
+        // Switch to 2-page Facing mode (`Ctrl+7`) and fit both pages on screen.
+        canvas.command("layoutFacing", &JsonValue::Null);
+        canvas.command("fitPage", &JsonValue::Null);
+        assert!(!canvas.over_text);
+        assert!(canvas.hovered.is_none());
+
+        // Pump until display lists, tiles, links, and texts finish loading for both facing pages.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        canvas.paint();
+        while Instant::now() < deadline
+            && (canvas.texts.get(0).is_none() || canvas.texts.get(1).is_none())
+        {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            canvas.jobs_done();
+            canvas.paint();
+        }
+        assert!(
+            canvas.texts.get(0).is_some() && canvas.texts.get(1).is_some(),
+            "facing view must load text for both visible pages"
+        );
+
+        // Verify a failed display list on one page does not permanently block links/texts loading.
+        canvas.lists.insert(0, super::List::Failed);
+        canvas.links.clear();
+        canvas.texts.clear();
+        canvas.paint();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && canvas.texts.get(1).is_none() {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            canvas.jobs_done();
+            canvas.paint();
+        }
+        assert!(
+            canvas.texts.get(1).is_some(),
+            "List::Failed on page 0 must not block text loading for page 1"
+        );
+        canvas.close();
     }
 }

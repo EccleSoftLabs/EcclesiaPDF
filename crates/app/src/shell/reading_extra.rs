@@ -501,6 +501,13 @@ pub(crate) fn open_url_dialog(
         if trimmed.is_empty() || untracked(|| busy.get()) {
             return;
         }
+        let is_loopback = trimmed.starts_with("http://127.0.0.1")
+            || trimmed.starts_with("http://localhost")
+            || trimmed.starts_with("http://[::1]");
+        if !is_loopback && crate::updater::is_offline_mode(&settings::shared()) {
+            progress_text.set(t!("reading.url.offline_blocked"));
+            return;
+        }
         busy.set(true);
         progress_text.set(t!("reading.url.connecting"));
         let mut cache = match RemoteStreamCache::new(&trimmed, UreqTransport) {

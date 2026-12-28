@@ -135,12 +135,12 @@ impl SlotMetrics {
     /// Computes compact docked pen slot and ribbon button dimensions from `icon_px` so the
     /// upper-cropped pens match the standard uniform toolbar button height cleanly.
     fn from_icon_px(icon_px: f32) -> Self {
-        let tool_side = (icon_px + 10.0).clamp(28.0, 42.0);
+        let tool_side = (icon_px + 3.5).clamp(18.0, 40.0);
         let slot_h = tool_side;
-        let pen_h = (slot_h - 4.0).clamp(24.0, 38.0);
-        let pen_w = (pen_h * COMPACT_PEN_ASPECT).round().clamp(22.0, 35.0);
-        let slot_w = (pen_w + 4.0).clamp(26.0, 39.0);
-        let glyph_px = (icon_px - 4.0).clamp(15.0, 26.0);
+        let pen_h = (slot_h - 2.0).clamp(16.0, 38.0);
+        let pen_w = (pen_h * COMPACT_PEN_ASPECT).round().clamp(16.0, 35.0);
+        let slot_w = (pen_w + 3.0).clamp(19.0, 38.0);
+        let glyph_px = (icon_px - 3.0).clamp(14.0, 26.0);
         Self {
             slot_w,
             slot_h,

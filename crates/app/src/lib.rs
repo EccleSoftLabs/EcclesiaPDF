@@ -49,6 +49,7 @@ mod tabs;
 mod theme;
 mod thumbnails;
 mod toolbar_icons;
+mod updater;
 mod url_hover;
 mod walkthrough;
 mod windows;
@@ -86,6 +87,18 @@ pub const APP_ID: &str = "com.ecclesiapdf.app";
 /// write the user's file.
 pub fn load_settings() {
     settings::load_shared();
+}
+
+/// Removes leftover files from an earlier OTA self-update swap on Windows. Called once at desktop
+/// startup before launching the UI.
+pub fn cleanup_updater_leftovers() {
+    updater::cleanup_leftovers();
+}
+
+/// Completes any OTA update scheduled via **Install on Quit** right before the desktop process
+/// exits cleanly.
+pub fn finish_scheduled_update_on_exit() {
+    updater::finish_scheduled_on_exit();
 }
 
 /// Opens the library database (K.20), for the session (R.9). The desktop binary calls it before [`root`]; tests

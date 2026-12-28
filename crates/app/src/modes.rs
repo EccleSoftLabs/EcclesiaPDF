@@ -723,6 +723,39 @@ pub(crate) struct ZoomControl<F, G> {
     pub(crate) editing: Signal<bool>,
 }
 
+/// Bottom accent border thickness of the mode toolbar in logical points.
+const MODE_BAR_BORDER_PX: f32 = 2.0;
+/// Corner radius for compact mode toolbar buttons and toggles.
+const TOOLBAR_BUTTON_RADIUS_PX: f32 = 5.0;
+
+/// Total mode bar height (including the `2 px` bottom accent line), trimming top and bottom
+/// breathing room above and below icons by ~75% while preserving a crisp hairline around selected
+/// pills.
+#[must_use]
+fn mode_bar_height_px(icon_px: f32) -> f32 {
+    (icon_px + 5.0 + MODE_BAR_BORDER_PX).max(22.0)
+}
+
+/// Shared height of toolbar buttons and toggles (`1.75 px` top/bottom inset = 65% tighter than
+/// the previous `5.0 px` inset).
+#[must_use]
+fn toolbar_button_height_px(icon_px: f32) -> f32 {
+    (icon_px + 3.5).max(18.0)
+}
+
+/// Shared width of square icon-only toolbar buttons (`1.75 px` left/right inset = 65% tighter).
+#[must_use]
+fn toolbar_icon_button_width_px(icon_px: f32) -> f32 {
+    (icon_px + 3.5).max(18.0)
+}
+
+/// Width of icon-only mode switcher pills (e.g., Reading, Annotate, Write), cutting the selected
+/// accent background's horizontal inset by ~67% (`2.0 px` per side instead of `6.0 px`).
+#[must_use]
+fn mode_toggle_width_px(icon_px: f32) -> f32 {
+    (icon_px + 4.0).max(18.5)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mode_bar<F, G>(
     modes: Modes,
@@ -780,7 +813,7 @@ where
                         ))
                         .into_element()
                 } else {
-                    let more_min_w = (icon_px + 10.0).max(30.0);
+                    let more_min_w = toolbar_icon_button_width_px(icon_px);
                     view()
                         .w_full()
                         .flex_1()
@@ -842,7 +875,7 @@ where
     view()
         .w_full()
         .min_w(px(0.0))
-        .h(move || px((modes.icon_size() + 20.0).max(40.0)))
+        .h(move || px(mode_bar_height_px(modes.icon_size())))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -850,7 +883,7 @@ where
         .px_2()
         .overflow_hidden()
         .bg(move || theme().background)
-        .border_b(px(2.0))
+        .border_b(px(MODE_BAR_BORDER_PX))
         .border_b_color(move || accent(modes.current()))
         .style_when(hidden, |s| s.hidden())
         .child(view().flex_shrink_0().child(sidebar_toggle_button(
@@ -934,9 +967,11 @@ fn all_tools_bar_button(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     dynamic(move || {
-        let icon_px = (modes.icon_size() * 0.82).clamp(15.0, 22.0);
-        let btn_h = (modes.icon_size() + 10.0).max(28.0);
-        let btn_w = (modes.icon_size() + 10.0).max(30.0);
+        let raw_icon_px = modes.icon_size();
+        let icon_px = (raw_icon_px * 0.82).clamp(14.0, 22.0);
+        let btn_h = toolbar_button_height_px(raw_icon_px);
+        let btn_w = toolbar_icon_button_width_px(raw_icon_px);
+        let font_px = (btn_h * 0.52).clamp(10.5, 12.0);
         let current_density = density();
         let pro_pack = ProToolIconPack::from_live(modes.live);
         let label = t!("command.all_tools");
@@ -950,7 +985,7 @@ fn all_tools_bar_button(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                 .border_1()
                 .border_color(move || {
                     if on(CommandId::AllTools) {
@@ -977,12 +1012,12 @@ fn all_tools_bar_button(
                 }
                 AllToolsDensity::IconAndLabel => {
                     btn = btn
-                        .px_2p5()
-                        .gap(px(6.0))
+                        .px(px(7.0))
+                        .gap(px(5.0))
                         .child(ProToolId::OrganizePages.icon_element_for(pro_pack, icon_px))
                         .child(
                             text(label)
-                                .text_size(px(12.0))
+                                .text_size(px(font_px))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
                                 .text_color(move || {
@@ -1008,8 +1043,8 @@ fn day_night_button(
     dynamic(move || {
         let is_dark = dark();
         let icon_px = modes.icon_size();
-        let btn_h = (icon_px + 10.0).max(28.0);
-        let btn_w = (icon_px + 10.0).max(30.0);
+        let btn_h = toolbar_button_height_px(icon_px);
+        let btn_w = toolbar_icon_button_width_px(icon_px);
         let icon = if is_dark {
             ShellIcon::ThemeSun
         } else {
@@ -1029,7 +1064,7 @@ fn day_night_button(
                     .w(px(btn_w))
                     .h(px(btn_h))
                     .flex_shrink_0()
-                    .rounded(px(6.0))
+                    .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(move || theme().accent))
@@ -1076,8 +1111,8 @@ fn sidebar_toggle_button(
     dynamic(move || {
         let icon_px = modes.icon_size();
         let icon = side.icon(modes.sidebar_icon_style());
-        let btn_h = (icon_px + 10.0).max(28.0);
-        let btn_w = (icon_px + 10.0).max(30.0);
+        let btn_h = toolbar_button_height_px(icon_px);
+        let btn_w = toolbar_icon_button_width_px(icon_px);
         untracked(move || {
             with_tooltip(
                 commands::label_with_shortcut(command_id),
@@ -1087,7 +1122,7 @@ fn sidebar_toggle_button(
                     .w(px(btn_w))
                     .h(px(btn_h))
                     .flex_shrink_0()
-                    .rounded(px(6.0))
+                    .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                     .items_center()
                     .justify_center()
                     .style_when(active, |s| s.bg(move || theme().sidebar_accent))
@@ -1123,8 +1158,8 @@ fn customize_bar_button(
         let style = modes.display_style();
         let pack = modes.icon_pack();
         let icon_px = modes.icon_size();
-        let btn_h = (icon_px + 10.0).max(28.0);
-        let btn_w = (icon_px + 10.0).max(30.0);
+        let btn_h = toolbar_button_height_px(icon_px);
+        let btn_w = toolbar_icon_button_width_px(icon_px);
         let glyph_px = if style.shows_text() {
             (icon_px - 2.0).max(12.0)
         } else {
@@ -1152,7 +1187,7 @@ fn customize_bar_button(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                 .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.7))
                 .focus_visible(|s| s.border_1().border_color(move || theme().ring));
@@ -1211,8 +1246,8 @@ fn mode_toggle(
 ) -> impl IntoElement {
     let chosen = move || modes.current() == mode;
     let label = mode_name(mode);
-    let btn_h = (icon_px + 10.0).max(28.0);
-    let mode_w = (icon_px + 12.0).max(32.0);
+    let btn_h = toolbar_button_height_px(icon_px);
+    let mode_w = mode_toggle_width_px(icon_px);
     let glyph_px = if style.shows_text() {
         (icon_px - 2.0).max(12.0)
     } else {
@@ -1239,7 +1274,7 @@ fn mode_toggle(
         .flex_row()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
         .hover(|s| s.bg(move || theme().accent))
         .pressed_style(move |s| s.bg(move || accent(mode)))
         .focus_visible(|s| s.border_1().border_color(move || theme().ring));
@@ -1293,7 +1328,7 @@ fn mode_toggle(
 fn rule(icon_px: f32) -> impl IntoElement {
     toolbar_separator()
         .w(px(1.0))
-        .h(px((icon_px + 3.0).max(20.0)))
+        .h(px((icon_px - 2.0).max(14.0)))
         .mx_1()
         .bg(move || theme().border)
 }
@@ -1386,7 +1421,7 @@ fn estimate_command_button_width(
     visuals: ToolVisuals,
     scale: f32,
 ) -> f32 {
-    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let btn_w = toolbar_icon_button_width_px(visuals.icon_px);
     let has_icon = visuals.style.shows_icons() && has_mode_toolbar_icon(visuals.pack, name);
     let show_text = visuals.style.shows_text() || !has_icon;
     if !show_text {
@@ -1406,21 +1441,21 @@ fn estimate_command_button_width(
 /// Conservative rendered width in logical points of the inline editable zoom percentage box.
 #[must_use]
 fn estimate_zoom_box_width(icon_px: f32, scale: f32) -> f32 {
-    let btn_h = (icon_px + 10.0).max(28.0);
-    let font_px = (icon_px * 0.54).clamp(11.5, 14.0);
-    let pad_x = ((btn_h - font_px * 1.25) * 0.5).clamp(4.5, 7.0);
-    let base_w = (font_px * 3.8 + pad_x * 2.0).clamp(48.0, 62.0);
+    let btn_h = toolbar_button_height_px(icon_px);
+    let font_px = (icon_px * 0.54).clamp(10.5, 13.5);
+    let pad_x = ((btn_h - font_px * 1.15) * 0.5).clamp(4.0, 6.5);
+    let base_w = (font_px * 3.8 + pad_x * 2.0).clamp(44.0, 60.0);
     (base_w * scale + 4.0).ceil()
 }
 
 /// Conservative rendered width in logical points of the trailing `"More"` overflow button.
 #[must_use]
 fn estimate_more_button_width(visuals: ToolVisuals, scale: f32) -> f32 {
-    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let btn_w = toolbar_icon_button_width_px(visuals.icon_px);
     if !visuals.style.shows_text() {
         return btn_w;
     }
-    let icon_side = (visuals.icon_px * 0.78).clamp(15.0, 20.0);
+    let icon_side = (visuals.icon_px * 0.78).clamp(14.0, 20.0);
     let icon_part = if visuals.style.shows_icons() {
         icon_side + 5.0
     } else {
@@ -1720,9 +1755,9 @@ fn overflow_tools_menu(
     on: impl Fn(CommandId) -> bool + Copy + 'static,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
-    let btn_h = (visuals.icon_px + 10.0).max(28.0);
-    let btn_w = (visuals.icon_px + 10.0).max(30.0);
-    let icon_side = (visuals.icon_px * 0.78).clamp(15.0, 20.0);
+    let btn_h = toolbar_button_height_px(visuals.icon_px);
+    let btn_w = toolbar_icon_button_width_px(visuals.icon_px);
+    let icon_side = (visuals.icon_px * 0.78).clamp(14.0, 20.0);
     let label = t!("toolbar.more_tools");
     let choice_ids: Rc<[CommandId]> = items
         .iter()
@@ -1746,7 +1781,7 @@ fn overflow_tools_menu(
         .flex_row()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
         .style_when(make_active(), |s| s.bg(move || theme().sidebar_accent))
         .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.7))
@@ -1938,11 +1973,11 @@ where
     F: Fn() -> f32 + Copy + 'static,
     G: Fn(f32) + Copy + 'static,
 {
-    let btn_h = (icon_px + 10.0).max(28.0);
-    let font_px = (icon_px * 0.54).clamp(11.5, 14.0);
+    let btn_h = toolbar_button_height_px(icon_px);
+    let font_px = (icon_px * 0.54).clamp(10.5, 13.5);
     // Match left/right padding to the visual top/bottom breathing room inside the pill.
-    let pad_x = ((btn_h - font_px * 1.25) * 0.5).clamp(4.5, 7.0);
-    let edit_w = (font_px * 3.8 + pad_x * 2.0).clamp(48.0, 62.0);
+    let pad_x = ((btn_h - font_px * 1.15) * 0.5).clamp(4.0, 6.5);
+    let edit_w = (font_px * 3.8 + pad_x * 2.0).clamp(44.0, 60.0);
     // Tinted duotone-style fill matching the adjacent zoom-out/zoom-in lens fill in both
     // light and dark themes so the percentage pill stands out clearly against the toolbar.
     let pill_bg = move || AdaptiveColor::from(color(theme().foreground).alpha(0.16));
@@ -2007,7 +2042,7 @@ where
                         })
                         .h(px(btn_h))
                         .px(px(pad_x))
-                        .rounded(px(6.0))
+                        .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                         .border_1()
                         .border_color(pill_border)
                         .bg(pill_bg)
@@ -2038,7 +2073,7 @@ where
                 view()
                     .w(px(edit_w))
                     .h(px(btn_h))
-                    .rounded(px(6.0))
+                    .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                     .border_1()
                     .border_color(move || theme().ring)
                     .bg(pill_bg)
@@ -2145,8 +2180,8 @@ fn tool_button(
 ) -> impl IntoElement {
     let off = move || !id.is_available(has_document());
     let spoken = commands::label_with_shortcut(id);
-    let btn_h = (visuals.icon_px + 10.0).max(28.0);
-    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let btn_h = toolbar_button_height_px(visuals.icon_px);
+    let btn_w = toolbar_icon_button_width_px(visuals.icon_px);
     let glyph_px = if visuals.style.shows_text() {
         (visuals.icon_px - 2.0).max(12.0)
     } else {
@@ -2178,7 +2213,7 @@ fn tool_button(
         .h(px(btn_h))
         .flex_shrink_0()
         .flex_row()
-        .rounded(px(6.0))
+        .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
@@ -2220,8 +2255,8 @@ fn choice_button(
 ) -> impl IntoElement {
     let off = move || !id.is_available(has_document());
     let spoken = commands::label_with_shortcut(id);
-    let btn_h = (visuals.icon_px + 10.0).max(28.0);
-    let btn_w = (visuals.icon_px + 10.0).max(30.0);
+    let btn_h = toolbar_button_height_px(visuals.icon_px);
+    let btn_w = toolbar_icon_button_width_px(visuals.icon_px);
     let glyph_px = if visuals.style.shows_text() {
         (visuals.icon_px - 2.0).max(12.0)
     } else {
@@ -2260,7 +2295,7 @@ fn choice_button(
         .h(px(btn_h))
         .flex_shrink_0()
         .flex_row()
-        .rounded(px(6.0))
+        .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
@@ -3393,5 +3428,33 @@ mod tests {
                 overflow_start: 0,
             }
         );
+    }
+
+    #[test]
+    fn mode_bar_metrics_keep_compact_spacing_and_selected_inset() {
+        // Default 18 px icon: 1.75 px vertical inset (65% reduction from 5 px) and 2.5 px
+        // top/bottom icon clearance (75% reduction from 10 px).
+        assert!((toolbar_button_height_px(18.0) - 21.5).abs() < 1e-4);
+        assert!((toolbar_icon_button_width_px(18.0) - 21.5).abs() < 1e-4);
+        assert!((mode_toggle_width_px(18.0) - 22.0).abs() < 1e-4);
+        assert!((mode_bar_height_px(18.0) - 25.0).abs() < 1e-4);
+
+        // 24 px icon: selected box fits cleanly inside inner bar height (29 px) with hairline room.
+        assert!((toolbar_button_height_px(24.0) - 27.5).abs() < 1e-4);
+        assert!((mode_toggle_width_px(24.0) - 28.0).abs() < 1e-4);
+        assert!((mode_bar_height_px(24.0) - 31.0).abs() < 1e-4);
+
+        for icon_px in [14.0_f32, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0] {
+            let inner = mode_bar_height_px(icon_px) - MODE_BAR_BORDER_PX;
+            let btn_h = toolbar_button_height_px(icon_px);
+            assert!(
+                inner > btn_h,
+                "inner bar height ({inner}) must stay strictly taller than button height ({btn_h}) at {icon_px}px"
+            );
+            assert!(
+                btn_h > icon_px,
+                "button height ({btn_h}) must enclose icon ({icon_px})"
+            );
+        }
     }
 }

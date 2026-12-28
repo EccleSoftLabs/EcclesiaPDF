@@ -104,6 +104,11 @@ impl Reading {
         self.wants_line()
     }
 
+    /// Last known pointer position in client pixels, if the pointer is over the canvas.
+    pub(super) fn mouse_pos(&self) -> Option<(f32, f32)> {
+        self.mouse
+    }
+
     /// A document closed: the reading line goes and the pages stop moving. The modes stay on.
     pub(super) fn reset(&mut self) {
         self.spot = None;

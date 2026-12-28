@@ -1723,7 +1723,10 @@ fn execute_signing_bytes_in(
 }
 
 fn collect_sign_params(state: FormsSignInner, live: Live, bytes: Vec<u8>) -> SignExecutionParams {
-    let tsa_consent = if live.read(|s| s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)) {
+    let tsa_consent = if live.read(|s| {
+        crate::updater::internet_allowed_for_feature(s)
+            && s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)
+    }) {
         OnlineTimestampConsent::Allowed
     } else {
         OnlineTimestampConsent::Denied
@@ -2417,6 +2420,7 @@ fn signatures_dialog(
                                                 .map(str::trim)
                                                 .is_none_or(str::is_empty)
                                                 || !s.flag(TSA_REMOTE_CONSENT).unwrap_or(false)
+                                                || !crate::updater::internet_allowed_for_feature(s)
                                         })
                                 },
                                 move || {

@@ -1121,7 +1121,6 @@ fn apply_annotate_canvas_props(
         .prop("laserConfig", move || {
             crate::settings_window::laser_config_prop(live)
         })
-        .prop("eraser", move || annotate.eraser_prop())
         .prop("lasso", move || annotate.lasso_prop())
         .prop("blockSelect", move || annotate.block_select_prop())
         .prop("guide", move || annotate.guide_prop())
@@ -1152,6 +1151,13 @@ fn apply_mode_and_present_canvas_props(
         ..
     } = pane;
     canvas
+        .prop("eraser", move || {
+            if modes.is_some_and(|m| m.current() == ecclesia_features::modes::Mode::Write) {
+                annotate.eraser_prop()
+            } else {
+                JsonValue::Null
+            }
+        })
         .prop("writeMode", move || {
             let in_write =
                 modes.is_some_and(|m| m.current() == ecclesia_features::modes::Mode::Write);

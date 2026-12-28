@@ -1363,28 +1363,50 @@ impl<H: Host> PageCanvas<H> {
         })
     }
 
-    /// Sends `ask` to the hover thread, starting it the first time.
-    fn send_ask(&mut self, ask: Ask) {
-        if self.refhover.asks.is_none() {
-            let (asks, inbox) = mpsc::channel();
-            let (outbox, answers) = mpsc::channel();
-            let waker = Arc::clone(&self.waker);
-            let spawned = std::thread::Builder::new()
-                .name("refhover".to_owned())
-                .spawn(move || serve(&inbox, &outbox, &waker));
-            if let Err(err) = spawned {
-                log::error!("cannot start the hover preview thread: {err}");
-                self.refhover.delay = None;
-                return;
-            }
-            self.refhover.asks = Some(asks);
-            self.refhover.answers = Some(answers);
+    /// Sends `ask` to the hover thread, starting (or cleanly restarting) it when needed.
+    fn send_ask(&mut self, mut ask: Ask) {
+        if self.refhover.asks.is_none() && !self.spawn_hover_thread() {
+            return;
         }
-        if let Some(asks) = &self.refhover.asks
+        if let Some(asks) = &self.refhover.asks {
+            match asks.send(ask) {
+                Ok(()) => return,
+                Err(mpsc::SendError(unsent)) => {
+                    log::warn!("hover preview thread stopped unexpectedly; restarting");
+                    self.refhover.asks = None;
+                    self.refhover.answers = None;
+                    ask = unsent;
+                }
+            }
+        }
+        if self.spawn_hover_thread()
+            && let Some(asks) = &self.refhover.asks
             && asks.send(ask).is_err()
         {
-            log::error!("the hover preview thread stopped; previews are off");
-            self.refhover.delay = None;
+            log::error!("the hover preview thread stopped again; dropping request");
+            self.refhover.asks = None;
+            self.refhover.answers = None;
+        }
+    }
+
+    /// Spawns the background citation/reference hover thread.
+    fn spawn_hover_thread(&mut self) -> bool {
+        let (asks, inbox) = mpsc::channel();
+        let (outbox, answers) = mpsc::channel();
+        let waker = Arc::clone(&self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("refhover".to_owned())
+            .spawn(move || serve(&inbox, &outbox, &waker));
+        match spawned {
+            Ok(_) => {
+                self.refhover.asks = Some(asks);
+                self.refhover.answers = Some(answers);
+                true
+            }
+            Err(err) => {
+                log::error!("cannot start the hover preview thread: {err}");
+                false
+            }
         }
     }
 
@@ -1420,7 +1442,7 @@ impl<H: Host> PageCanvas<H> {
     /// Uploads a rendered popover's slices and either places a fresh popover (clamped to the
     /// configured max width percentage of the page and within the viewport) or swaps slices into
     /// the open frame in place during resize, wheel, or post-edit updates.
-    fn upload_popover(&mut self) -> bool {
+    pub(super) fn upload_popover(&mut self) -> bool {
         if self.refhover.ready.is_none() || !self.host.can_upload() {
             return false;
         }
@@ -2121,7 +2143,16 @@ fn serve(inbox: &Receiver<Ask>, outbox: &Sender<Answer>, waker: &Waker) {
                 }
             }
         }
-        let shown = server.answer(&ask);
+        let shown = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            server.answer(&ask)
+        })) {
+            Ok(shown) => shown,
+            Err(_) => {
+                log::error!("hover preview worker panicked while resolving request; recovering");
+                server = Server::default();
+                None
+            }
+        };
         if outbox
             .send(Answer {
                 generation: ask.generation,

@@ -30,6 +30,7 @@ const DEFAULT_PPP: f32 = 96.0 / 72.0;
 
 /// A page canvas rendered directly inside an NSH view's Direct2D pass.
 pub(crate) struct PageCanvas {
+    context: ComponentContext,
     canvas: RefCell<Canvas>,
     jobs_pending: Arc<AtomicBool>,
     scale: Cell<(f32, f32)>,
@@ -41,9 +42,10 @@ impl PageCanvas {
     pub(crate) fn new(context: ComponentContext) -> Self {
         window_bridge::ensure_window_hooks();
         let jobs_pending = Arc::new(AtomicBool::new(false));
-        let host = WinHost::new(context, Arc::clone(&jobs_pending));
+        let host = WinHost::new(context.clone(), Arc::clone(&jobs_pending));
         let canvas = RefCell::new(Canvas::new(host, DEFAULT_PPP));
         Self {
+            context,
             canvas,
             jobs_pending,
             scale: Cell::new((1.0, 1.0)),
@@ -80,6 +82,9 @@ impl NativeComponent for PageCanvas {
         self.scale.set((scale_x, scale_y));
 
         let Ok(mut canvas) = self.canvas.try_borrow_mut() else {
+            if self.jobs_pending.load(Ordering::Acquire) {
+                self.context.redraw();
+            }
             return;
         };
         canvas.host_mut().set_scale(scale_x, scale_y);
@@ -95,7 +100,7 @@ impl NativeComponent for PageCanvas {
         } else {
             canvas.host_mut().set_size(phys_w, phys_h);
         }
-        if self.jobs_pending.swap(false, Ordering::AcqRel) {
+        if self.jobs_pending.swap(false, Ordering::AcqRel) || canvas.has_pending_wake() {
             canvas.jobs_done();
         }
 

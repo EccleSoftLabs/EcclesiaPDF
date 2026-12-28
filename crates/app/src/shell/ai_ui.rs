@@ -232,14 +232,25 @@ fn ai_db_path() -> PathBuf {
         .join("ai.sqlite")
 }
 
-/// Parses configured [`AiConsentMode`] from settings.
+/// Parses configured [`AiConsentMode`] from settings, clamping cloud access down to local-only
+/// whenever offline-by-default mode is enabled.
 pub(crate) fn consent_mode_from_live(live: Live) -> AiConsentMode {
-    live.read(|s| match s.text(AI_CONSENT_MODE).unwrap_or("local") {
+    let raw = live.read(|s| match s.text(AI_CONSENT_MODE).unwrap_or("local") {
         "disabled" => AiConsentMode::Disabled,
         "prompt" => AiConsentMode::LocalAndCloudWithPrompt,
         "cloud" => AiConsentMode::CloudApproved,
         _ => AiConsentMode::LocalOnly,
-    })
+    });
+    if live.read(crate::updater::is_offline_mode)
+        && matches!(
+            raw,
+            AiConsentMode::LocalAndCloudWithPrompt | AiConsentMode::CloudApproved
+        )
+    {
+        AiConsentMode::LocalOnly
+    } else {
+        raw
+    }
 }
 
 /// Parses configured [`ConsentPolicy`] for the current document/workspace.
@@ -1891,12 +1902,19 @@ fn visual_search_dialog(state: AiUiState, panes: Panes, live: Live) -> impl Into
         lens_open.set(false);
     };
 
-    let online_enabled = live.read(|s| s.flag(LENS_ONLINE_ENABLED).unwrap_or(false));
+    let online_enabled = live.read(|s| {
+        crate::updater::internet_allowed_for_feature(s)
+            && s.flag(LENS_ONLINE_ENABLED).unwrap_or(false)
+    });
 
     let confirm_upload = move || {
         let Some((path, _, page, _)) = active_doc_context(panes) else {
             return;
         };
+        if !live.read(crate::updater::internet_allowed_for_feature) {
+            state.lens_status.set(t!("ai.offline_blocked"));
+            return;
+        }
         let online_mode = if live.read(|s| s.flag(LENS_ONLINE_ENABLED).unwrap_or(false)) {
             OnlineAccessMode::Enabled
         } else {

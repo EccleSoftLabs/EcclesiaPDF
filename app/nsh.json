@@ -6,6 +6,10 @@
   "appearance": "system",
   "rust": "../crates/app",
   "root": "App",
+  "updater": {
+    "github": "EccleSoftLabs/EcclesiaPDF",
+    "publicKey": "allZ/z9q+3q0zq95bZ4cqjvncRd8WFWm66c74ZoV9uQ="
+  },
   "capabilities": {
     "openUrl": true,
     "clipboard": true,

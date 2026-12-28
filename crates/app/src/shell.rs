@@ -430,6 +430,8 @@ pub(crate) struct App {
     open_windows: Stored<usize>,
     /// Standalone Settings window handle owned by `"main"`, closed when `"main"` closes.
     main_settings: Stored<Option<SettingsWindow>>,
+    /// Shared offline-by-default OTA updater controller and standalone Update window.
+    updater: crate::updater::UpdaterState,
 }
 
 /// Reactive window-level tool state shared between [`window_shell`] and [`crate::panes::grid`] via context.
@@ -481,6 +483,7 @@ pub(crate) fn shell() -> impl IntoElement {
         theme_choice: signal(themes::saved()),
         open_windows: stored(1),
         main_settings: stored(None),
+        updater: crate::updater::UpdaterState::new(live),
     };
     let theme_choice = app.theme_choice;
     // An edit of the settings file changes the theme and UI font too.
@@ -532,6 +535,7 @@ pub(crate) fn shell() -> impl IntoElement {
                 if let Some(settings_win) = app.main_settings.try_with(Option::take).flatten() {
                     settings_win.close();
                 }
+                app.updater.close_window();
                 for pane in panes.slots() {
                     crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
                     pane.editing.save_sync();
@@ -618,6 +622,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         live,
         recent,
         theme_choice,
+        updater,
         ..
     } = app;
     let shell_owner = Owner::current();
@@ -645,6 +650,13 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         let _ = app
             .main_settings
             .try_with(|slot| *slot = Some(settings_win));
+        updater.set_save_before_restart(move || {
+            crate::markdown_view::save_all_drafts_sync();
+            for pane in panes.slots() {
+                crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
+                pane.editing.save_sync();
+            }
+        });
     }
     cleanup(move || settings_win.close());
     // Not a dialog: it lies in the title bar, so the pages stay in sight to preview each theme.
@@ -737,6 +749,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 || custom_zoom_open.get()
                 || rename_open.get()
                 || settings_win.is_modal_open()
+                || updater.is_modal_open()
                 || tab_list_open.get()
                 || app_menu_open.get()
                 || onboarding.is_open()
@@ -894,7 +907,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         };
         match id {
             CommandId::OpenPalette => palette_open.set(true),
-            CommandId::OpenSettings => {}
+            CommandId::OpenSettings | CommandId::OpenAbout | CommandId::CheckForUpdates => {}
             CommandId::ReplayGuide => onboarding.replay(),
             CommandId::InteractiveWalkthrough => onboarding.open_walkthrough(),
             CommandId::Mode(mode) => {
@@ -1225,12 +1238,18 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 pane.annotate.place(Placing::Shape(shape));
             }
             CommandId::Pen(kind) => {
+                if untracked(|| modes.current()) != Mode::Write {
+                    return;
+                }
                 sticky_markup.set(None);
                 pane.snapshot.set_off();
                 pro_pdf_ui.clear_measure();
                 pane.annotate.choose_pen(kind);
             }
             CommandId::Eraser(eraser) => {
+                if untracked(|| modes.current()) != Mode::Write {
+                    return;
+                }
                 sticky_markup.set(None);
                 pane.snapshot.set_off();
                 pro_pdf_ui.clear_measure();
@@ -1537,7 +1556,17 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     let run_fn: Stored<std::rc::Rc<dyn Fn(CommandId)>> =
         stored(std::rc::Rc::new(move |id: CommandId| {
             match id {
-                CommandId::OpenSettings => settings_win.open(live, theme_choice, dispatch),
+                CommandId::OpenSettings => settings_win.open(live, theme_choice, updater, dispatch),
+                CommandId::OpenAbout => {
+                    settings_win.open_about(live, theme_choice, updater, dispatch);
+                }
+                CommandId::CheckForUpdates => {
+                    if untracked(|| sidebars.left_rail_visible.get() && !full_screen.is_on()) {
+                        updater.trigger_from_rail();
+                    } else {
+                        updater.trigger_in_window();
+                    }
+                }
                 other => dispatch(other),
             }
             // Return focus from clicked toolbar and shell controls back to the active PDF pages after
@@ -1545,6 +1574,8 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             if !matches!(
                 id,
                 CommandId::OpenSettings
+                    | CommandId::OpenAbout
+                    | CommandId::CheckForUpdates
                     | CommandId::AnnotationList
                     | CommandId::Layers
                     | CommandId::Outline(_)
@@ -1562,6 +1593,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                     && !untracked(dialog_open)
                     && !untracked(|| reading_theme_open.get())
                     && !untracked(|| pane.find.is_open())
+                    && !untracked(|| zoom_editing.get())
+                    && !untracked(|| forms_sign_ui.is_inline_editing())
+                    && !untracked(|| pane.annotate.popup_comment_editing())
+                    && !untracked(|| pane.annotate.is_margin_noting())
                     && !untracked(any_pen_popover_open)
                 {
                     sidebars.left_drawer_focused.set(false);
@@ -1582,6 +1617,10 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                             && !untracked(sidebar_focused)
                             && !untracked(|| pane.find.is_open())
                             && !untracked(|| pane.is_locked())
+                            && !untracked(|| zoom_editing.get())
+                            && !untracked(|| forms_sign_ui.is_inline_editing())
+                            && !untracked(|| pane.annotate.popup_comment_editing())
+                            && !untracked(|| pane.annotate.is_margin_noting())
                             && !untracked(any_pen_popover_open)
                         {
                             focus.focus();
@@ -1664,6 +1703,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             palette_open,
             tab_list_open,
             settings_win,
+            updater,
             theme_open,
             appearance_open,
             goto_open,
@@ -1879,6 +1919,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 .child(workspace_body(
                     sidebars,
                     live,
+                    updater,
                     dialog_open,
                     panes,
                     shared,
@@ -1986,6 +2027,7 @@ struct ShellDialogs {
     palette_open: Signal<bool>,
     tab_list_open: Signal<bool>,
     settings_win: SettingsWindow,
+    updater: crate::updater::UpdaterState,
     theme_open: Signal<bool>,
     appearance_open: Signal<bool>,
     goto_open: Signal<bool>,
@@ -2008,6 +2050,7 @@ fn window_shell_dialogs(args: ShellDialogs, run: impl Fn(CommandId) + Copy + 'st
         palette_open,
         tab_list_open,
         settings_win,
+        updater,
         theme_open,
         appearance_open,
         goto_open,
@@ -2040,7 +2083,11 @@ fn window_shell_dialogs(args: ShellDialogs, run: impl Fn(CommandId) + Copy + 'st
     dialogs = dialogs.child(workspaces::workspace_dialogs(workspaces, run));
     dialogs = dialogs.child(when(
         move || settings_win.is_modal_open(),
-        move || settings_win.fallback_dialog(live, theme_choice, run),
+        move || settings_win.fallback_dialog(live, theme_choice, updater, run),
+    ));
+    dialogs = dialogs.child(when(
+        move || updater.is_modal_open(),
+        move || updater.fallback_dialog(),
     ));
     dialogs = dialogs.child(when(theme_open, move || {
         themes::theme_picker(theme_open, theme_choice)
@@ -2914,6 +2961,7 @@ fn palette_button(run: impl Fn(CommandId) + Copy + 'static) -> impl IntoElement 
 fn workspace_body(
     state: SidebarState,
     live: settings::Live,
+    updater: crate::updater::UpdaterState,
     dialog_open: impl Fn() -> bool + Copy + 'static,
     panes: Panes,
     shared: Shared,
@@ -2929,7 +2977,7 @@ fn workspace_body(
         .flex_row()
         .child(when(
             move || state.left_rail_visible.get() && !full_screen.is_on(),
-            move || left_icon_rail(state.left_expanded, live, run),
+            move || left_icon_rail(state.left_expanded, live, updater, run),
         ))
         .child(when(
             move || {
@@ -2958,6 +3006,7 @@ fn workspace_body(
 fn left_icon_rail(
     expanded: Signal<Option<Panel>>,
     live: settings::Live,
+    updater: crate::updater::UpdaterState,
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     let custom_h = move || live.read(configured_sidebar_height);
@@ -3063,6 +3112,9 @@ fn left_icon_rail(
                     icon_px,
                     btn_side,
                     run,
+                ))
+                .child(crate::updater::rail_update_widget(
+                    live, updater, icon_px, btn_side,
                 ))
                 .child(rail_quick_button(
                     live,

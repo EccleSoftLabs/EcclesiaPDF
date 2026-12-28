@@ -516,7 +516,7 @@ pub(crate) fn semantic_shell_icon_color(
         ShellIcon::RailLibrary => IconAccent::Emerald,
         ShellIcon::RailAnnotations | ShellIcon::ThemeMoon => IconAccent::Violet,
         ShellIcon::RailFavorites | ShellIcon::ThemeSun => IconAccent::Amber,
-        ShellIcon::RailOutline | ShellIcon::RailSearch => IconAccent::Teal,
+        ShellIcon::RailOutline | ShellIcon::RailSearch | ShellIcon::RailUpdate => IconAccent::Teal,
         ShellIcon::RailSettings => IconAccent::Indigo,
     };
     accent.adaptive(state)
@@ -688,6 +688,35 @@ pub(crate) fn with_right_tooltip(
     view()
         .flex_shrink_0()
         .tooltip(placed_tooltip(label, Placement::Right))
+        .child(trigger)
+}
+
+/// Wraps a left-sidebar rail button with a reactive right-side hover/focus tooltip.
+pub(crate) fn with_right_tooltip_fn(
+    label: impl Fn() -> String + 'static,
+    trigger: impl IntoElement,
+) -> View {
+    view()
+        .flex_shrink_0()
+        .tooltip(
+            tooltip()
+                .placement(Placement::Right)
+                .delay(250.0)
+                .offset(px(6.0))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
         .child(trigger)
 }
 
@@ -863,6 +892,7 @@ mod tests {
             ShellIcon::RailAnnotations,
             ShellIcon::RailSearch,
             ShellIcon::RailLibrary,
+            ShellIcon::RailUpdate,
             ShellIcon::RailSettings,
             ShellIcon::CloseX,
             ShellIcon::Trash,

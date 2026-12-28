@@ -182,6 +182,9 @@ impl LinkState {
                     self.follow(uri);
                 }
             }
+            "view" => {
+                self.clear_hover();
+            }
             _ => {}
         }
     }

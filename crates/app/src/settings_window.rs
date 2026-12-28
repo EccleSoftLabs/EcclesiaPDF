@@ -306,6 +306,8 @@ enum SettingsSection {
     /// Power-user settings: sandbox/security, link protocols, packs, AI/CAD/TSA, automation,
     /// and the live `settings.toml` override inspector.
     Advanced,
+    /// Application version, runtime info, offline-by-default privacy toggle, and OTA updates.
+    About,
 }
 
 impl SettingsSection {
@@ -322,11 +324,11 @@ impl SettingsSection {
         Self::Help,
     ];
 
-    /// Power-user sections shown beneath the hairline divider in the sidebar.
-    const ADVANCED: [Self; 1] = [Self::Advanced];
+    /// System & power-user sections shown beneath the hairline divider in the sidebar.
+    const ADVANCED: [Self; 2] = [Self::Advanced, Self::About];
 
     /// Every section in search traversal order.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Reading,
         Self::Dictionary,
@@ -337,6 +339,7 @@ impl SettingsSection {
         Self::Shortcuts,
         Self::Help,
         Self::Advanced,
+        Self::About,
     ];
 
     /// Localization key for the section title shown in the sidebar and page heading.
@@ -352,6 +355,7 @@ impl SettingsSection {
             Self::Shortcuts => "settings.section.shortcuts",
             Self::Help => "settings.section.help_and_guide",
             Self::Advanced => "settings.section.advanced_area",
+            Self::About => "settings.section.about",
         }
     }
 
@@ -368,6 +372,7 @@ impl SettingsSection {
             Self::Shortcuts => "settings.summary.shortcuts",
             Self::Help => "settings.summary.help",
             Self::Advanced => "settings.summary.advanced",
+            Self::About => "settings.summary.about",
         }
     }
 
@@ -384,6 +389,7 @@ impl SettingsSection {
             Self::Shortcuts => ShellIcon::RailSearch,
             Self::Help => ShellIcon::RailBookmarks,
             Self::Advanced => ShellIcon::RailOutline,
+            Self::About => ShellIcon::RailUpdate,
         }
     }
 
@@ -401,6 +407,7 @@ impl SettingsSection {
             Self::Shortcuts => IconAccent::Blue,
             Self::Help => IconAccent::Emerald,
             Self::Advanced => IconAccent::Indigo,
+            Self::About => IconAccent::Teal,
         }
     }
 
@@ -814,6 +821,11 @@ impl SettingsSection {
                 ("settings.tsa.url", "settings.tsa.url_hint"),
                 ("settings.toml_inspector", "settings.toml_inspector_hint"),
             ],
+            Self::About => &[
+                ("about.version_label", "about.version_hint"),
+                ("settings.offline_mode", "settings.offline_mode_hint"),
+                ("about.updates_title", "about.updates_hint"),
+            ],
         }
     }
 
@@ -853,6 +865,7 @@ impl SettingsSection {
                 "settings.section.ai_pro",
                 "settings.group.toml_inspector",
             ],
+            Self::About => &["about.card.application", "about.card.updates"],
         }
     }
 
@@ -950,6 +963,11 @@ pub(crate) struct SettingsWindow {
     detached: Stored<Option<WindowRef>>,
     /// Hosting window that owns this handle, focused when handing over to a main-window dialog.
     host_window: Stored<WindowRef>,
+    /// Active section requested when opening Settings (for example jumping directly to About).
+    requested_section: Signal<SettingsSection>,
+    /// Revision counter incremented on programmatic section jumps so an already-open Settings
+    /// window switches immediately.
+    section_jump_rev: Signal<u64>,
 }
 
 impl SettingsWindow {
@@ -959,6 +977,8 @@ impl SettingsWindow {
             fallback_open: signal(false),
             detached: stored(None),
             host_window: stored(current_window()),
+            requested_section: signal(SettingsSection::default()),
+            section_jump_rev: signal(0),
         }
     }
 
@@ -977,8 +997,42 @@ impl SettingsWindow {
         self,
         live: Live,
         theme_choice: Signal<ThemeChoice>,
+        updater: crate::updater::UpdaterState,
         choose: impl Fn(CommandId) + Copy + 'static,
     ) {
+        self.open_with_section(live, theme_choice, updater, None, choose);
+    }
+
+    /// Opens Settings directly to the **About** section (or focuses Settings and switches to About
+    /// if the Settings window is already open).
+    pub(crate) fn open_about(
+        self,
+        live: Live,
+        theme_choice: Signal<ThemeChoice>,
+        updater: crate::updater::UpdaterState,
+        choose: impl Fn(CommandId) + Copy + 'static,
+    ) {
+        self.open_with_section(
+            live,
+            theme_choice,
+            updater,
+            Some(SettingsSection::About),
+            choose,
+        );
+    }
+
+    fn open_with_section(
+        self,
+        live: Live,
+        theme_choice: Signal<ThemeChoice>,
+        updater: crate::updater::UpdaterState,
+        section: Option<SettingsSection>,
+        choose: impl Fn(CommandId) + Copy + 'static,
+    ) {
+        if let Some(target) = section {
+            self.requested_section.set(target);
+            self.section_jump_rev.update(|r| *r = r.wrapping_add(1));
+        }
         if let Some(existing) = self.detached.get() {
             existing.focus();
             return;
@@ -1025,6 +1079,9 @@ impl SettingsWindow {
                 let body = settings_body(
                     live,
                     theme_choice,
+                    updater,
+                    self.requested_section,
+                    self.section_jump_rev,
                     hand_over,
                     close,
                     SettingsHost::StandaloneWindow,
@@ -1061,6 +1118,7 @@ impl SettingsWindow {
         self,
         live: Live,
         theme_choice: Signal<ThemeChoice>,
+        updater: crate::updater::UpdaterState,
         choose: impl Fn(CommandId) + Copy + 'static,
     ) -> impl IntoElement {
         let close = move || self.close();
@@ -1079,6 +1137,9 @@ impl SettingsWindow {
         let body = settings_body(
             live,
             theme_choice,
+            updater,
+            self.requested_section,
+            self.section_jump_rev,
             hand_over,
             close,
             SettingsHost::ModalFallback,
@@ -1093,19 +1154,33 @@ impl SettingsWindow {
 }
 
 /// Shared two-pane settings layout (left navigation sidebar + scrollable right content pane).
+#[allow(clippy::too_many_arguments)]
 fn settings_body(
     live: Live,
     theme_choice: Signal<ThemeChoice>,
+    updater: crate::updater::UpdaterState,
+    requested_section: Signal<SettingsSection>,
+    section_jump_rev: Signal<u64>,
     hand_over: impl Fn(CommandId) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
     host: SettingsHost,
     shortcut_capture: Signal<bool>,
 ) -> View {
-    let active_section = signal(SettingsSection::default());
+    let initial = requested_section.get_untracked();
+    let active_section = signal(initial);
     let search_query = signal(String::new());
     let content_key = signal(ContentKey {
-        section: SettingsSection::default(),
+        section: initial,
         query: String::new(),
+    });
+    let last_jump = stored(section_jump_rev.get_untracked());
+
+    effect(move || {
+        let rev = section_jump_rev.get();
+        if last_jump.replace(rev) != rev {
+            active_section.set(requested_section.get_untracked());
+            search_query.set(String::new());
+        }
     });
 
     effect(move || {
@@ -1132,6 +1207,7 @@ fn settings_body(
                             &key,
                             live,
                             theme_choice,
+                            updater,
                             hand_over,
                             close,
                             host,
@@ -1385,10 +1461,12 @@ fn sidebar_row(
 }
 
 /// Renders either the active section's cards or live search results across every section.
+#[allow(clippy::too_many_arguments)]
 fn content_view(
     key: &ContentKey,
     live: Live,
     theme_choice: Signal<ThemeChoice>,
+    updater: crate::updater::UpdaterState,
     hand_over: impl Fn(CommandId) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
     host: SettingsHost,
@@ -1407,6 +1485,7 @@ fn content_view(
             None,
             live,
             theme_choice,
+            updater,
             hand_over,
             shortcut_capture,
         ) {
@@ -1438,6 +1517,7 @@ fn content_view(
             row_filter,
             live,
             theme_choice,
+            updater,
             hand_over,
             shortcut_capture,
         ) {
@@ -1521,6 +1601,7 @@ fn section_cards(
     query: Option<&str>,
     live: Live,
     theme_choice: Signal<ThemeChoice>,
+    updater: crate::updater::UpdaterState,
     hand_over: impl Fn(CommandId) + Copy + 'static,
     shortcut_capture: Signal<bool>,
 ) -> Vec<View> {
@@ -1535,6 +1616,7 @@ fn section_cards(
         SettingsSection::Shortcuts => shortcuts_cards(live, query, shortcut_capture),
         SettingsSection::Help => help_cards(live, hand_over, query),
         SettingsSection::Advanced => advanced_cards(live, query),
+        SettingsSection::About => about_cards(live, updater, query),
     }
 }
 
@@ -7495,6 +7577,216 @@ fn help_cards(
 }
 
 // ---------------------------------------------------------------------------
+// Section 11: About & Software Updates
+// ---------------------------------------------------------------------------
+
+fn about_meta_row(divider: RowDivider, label_key: &'static str, value: String) -> View {
+    let base = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .px(px(16.0))
+        .py(px(10.0));
+    let styled = match divider {
+        RowDivider::First => base,
+        RowDivider::Divided => base.border_t_1().border_t_color(move || theme().border),
+    };
+    styled
+        .child(
+            text(move || t!(label_key))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(value)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+}
+
+fn about_cards(
+    live: Live,
+    updater: crate::updater::UpdaterState,
+    query: Option<&str>,
+) -> Vec<View> {
+    let mut cards = Vec::new();
+
+    let show_app_card = query.is_none_or(|needle| {
+        matches_query(&t!("about.card.application"), needle)
+            || matches_query(&t!("about.version_label"), needle)
+            || matches_query(&t!("about.version_hint"), needle)
+            || matches_query("ecclesia pdf", needle)
+            || matches_query(crate::updater::CURRENT_VERSION, needle)
+    });
+
+    if show_app_card {
+        let hero = view()
+            .flex_row()
+            .items_center()
+            .gap(px(16.0))
+            .px(px(18.0))
+            .py(px(16.0))
+            .child(
+                image(move || crate::app_icon::current_data_uri(live))
+                    .w(px(52.0))
+                    .h(px(52.0))
+                    .rounded(px(12.0))
+                    .object_fit(ResizeMode::Contain),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(4.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text("Ecclesia PDF")
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                view()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(move || theme().accent)
+                                    .child(
+                                        text(format!("v{}", crate::updater::CURRENT_VERSION))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(move || theme().accent_foreground),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(move || t!("about.tagline"))
+                            .text_size(px(13.0))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(picker_button(
+                        move || t!("about.link.github"),
+                        move || crate::updater::open_url_in_browser(crate::updater::REPO_URL),
+                    ))
+                    .child(picker_button(
+                        move || t!("about.link.releases"),
+                        move || crate::updater::open_url_in_browser(crate::updater::RELEASES_URL),
+                    )),
+            );
+
+        let app_rows = vec![
+            hero,
+            about_meta_row(
+                RowDivider::Divided,
+                "about.version_label",
+                format!("v{}", crate::updater::CURRENT_VERSION),
+            ),
+            about_meta_row(
+                RowDivider::Divided,
+                "about.platform_label",
+                crate::updater::current_platform(),
+            ),
+            about_meta_row(
+                RowDivider::Divided,
+                "about.runtime_label",
+                format!("NSH v{} / MuPDF", crate::updater::NSH_VERSION),
+            ),
+            about_meta_row(
+                RowDivider::Divided,
+                "about.license_label",
+                "AGPL-3.0-only".to_owned(),
+            ),
+            about_meta_row(
+                RowDivider::Divided,
+                "about.install_label",
+                crate::updater::install_location_summary(),
+            ),
+        ];
+        cards.push(settings_card("about.card.application", app_rows));
+    }
+
+    let show_updates_card = query.is_none_or(|needle| {
+        matches_query(&t!("about.card.updates"), needle)
+            || matches_query(&t!("settings.offline_mode"), needle)
+            || matches_query(&t!("settings.offline_mode_hint"), needle)
+            || matches_query(&t!("about.updates_title"), needle)
+            || matches_query(&t!("about.updates_hint"), needle)
+    });
+
+    if show_updates_card {
+        let offline_row = card_row(
+            RowDivider::First,
+            "settings.offline_mode",
+            "settings.offline_mode_hint",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::updater::network_status_pill(updater))
+                .child(on_off(
+                    "settings.offline_mode",
+                    move || live.read(crate::updater::is_offline_mode),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(crate::updater::OFFLINE_MODE, (!on).then_some(false));
+                        });
+                    },
+                )),
+        );
+
+        let updates_row = view()
+            .border_t_1()
+            .border_t_color(move || theme().border)
+            .px(px(16.0))
+            .py(px(14.0))
+            .gap(px(12.0))
+            .child(
+                view()
+                    .gap(px(2.0))
+                    .child(
+                        text(move || t!("about.updates_title"))
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(move || t!("about.updates_hint"))
+                            .text_size(px(13.0))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            )
+            .child(dynamic(move || {
+                let phase = updater.phase();
+                untracked(move || crate::updater::updater_status_view(updater, phase, None::<fn()>))
+                    .into_element()
+            }));
+
+        cards.push(settings_card(
+            "about.card.updates",
+            vec![offline_row, updates_row],
+        ));
+    }
+
+    cards
+}
+
+// ---------------------------------------------------------------------------
 // Reusable Controls & Public Exports
 // ---------------------------------------------------------------------------
 
@@ -9324,5 +9616,15 @@ mod tests {
                 "missing laser search row {pair:?}"
             );
         }
+        assert!(
+            SettingsSection::About
+                .row_keys()
+                .contains(&("settings.offline_mode", "settings.offline_mode_hint",))
+        );
+        assert!(
+            SettingsSection::About
+                .row_keys()
+                .contains(&("about.updates_title", "about.updates_hint",))
+        );
     }
 }

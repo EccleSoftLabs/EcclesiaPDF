@@ -1,0 +1,234 @@
+# GitHub Releases publishing workflow for EcclesiaPDF (Windows MSI + signed nsh-updater OTA archive and latest.json).
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (e.g. v0.1.0; defaults to Cargo.toml version)
+        type: string
+        required: false
+        default: ''
+      release_number:
+        description: Optional sequential release number for MSI filename (auto-calculated if blank)
+        type: string
+        required: false
+        default: ''
+      notes:
+        description: Optional release notes embedded in latest.json and GitHub Release
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    name: Build & publish Windows x64 MSI + signed OTA release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: ilammy/setup-nasm@v1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Resolve version, release tag, and sequential release number
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          $inputTag = '${{ github.event.inputs.tag }}'.Trim()
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ($inputTag) {
+            $tag = $inputTag
+          } else {
+            $tag = "v$version"
+          }
+          $tagVersion = $tag.TrimStart('v')
+          if ($tagVersion -ne $version) {
+            throw "Release tag '$tag' does not match Cargo.toml workspace version '$version'. Bump Cargo.toml version before tagging."
+          }
+
+          $relNum = '${{ github.event.inputs.release_number }}'.Trim()
+          if (-not $relNum) {
+            $existingJson = gh api "repos/$($env:REPO)/releases?per_page=100" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $existingJson) {
+              $existing = $existingJson | ConvertFrom-Json
+              $otherCount = @($existing | Where-Object { $_.tag_name -ne $tag }).Count
+              $relNum = [string]($otherCount + 1)
+            } else {
+              $relNum = '1'
+            }
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_number=$relNum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Publishing Ecclesia PDF $tag (version $version, release #$relNum)"
+
+      - name: Build release binary
+        env:
+          ECCLESIA_UPDATER_PUBLIC_KEY: ${{ secrets.ECCLESIA_UPDATER_PUBLIC_KEY }}
+        run: cargo build --release --locked -p ecclesia-app
+
+      - name: Build Windows MSI installer
+        shell: pwsh
+        run: ./platforms/windows/build-msi.ps1 -Release ${{ steps.meta.outputs.release_number }}
+
+      - name: Package OTA archive (forward-slash ZIP) and generate latest.json
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NOTES: ${{ github.event.inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $repo = $env:REPO
+
+          $crtDir = Get-ChildItem -Directory -ErrorAction SilentlyContinue -Path @(
+            "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT",
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT"
+          ) | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $crtDir) {
+            throw 'Visual C++ x64 CRT directory not found for OTA archive.'
+          }
+
+          New-Item -ItemType Directory -Force 'dist' | Out-Null
+          $zipName = "EcclesiaPDF-$version-windows-x86_64.zip"
+          $zipPath = Join-Path (Resolve-Path 'dist').Path $zipName
+          $env:CRT_DIR = $crtDir
+          $env:ZIP_PATH = $zipPath
+
+          python -c @"
+          import os, zipfile
+          crt = os.environ['CRT_DIR']
+          zip_path = os.environ['ZIP_PATH']
+          payload = [
+              ('target/release/ecclesiapdf.exe', 'EcclesiaPDF/ecclesiapdf.exe'),
+              (os.path.join(crt, 'msvcp140.dll'), 'EcclesiaPDF/msvcp140.dll'),
+              (os.path.join(crt, 'vcruntime140.dll'), 'EcclesiaPDF/vcruntime140.dll'),
+              (os.path.join(crt, 'vcruntime140_1.dll'), 'EcclesiaPDF/vcruntime140_1.dll'),
+          ]
+          with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for src, arcname in payload:
+                  assert os.path.isfile(src), f'Missing payload file: {src}'
+                  zf.write(src, arcname)
+          with zipfile.ZipFile(zip_path, 'r') as zf:
+              names = zf.namelist()
+              print('OTA archive entries:', names)
+              assert all(n.startswith('EcclesiaPDF/') for n in names)
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build OTA zip archive ($LASTEXITCODE)" }
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $zipPath).Length
+          $notesText = if ($env:RELEASE_NOTES -and $env:RELEASE_NOTES.Trim()) {
+            $env:RELEASE_NOTES.Trim()
+          } else {
+            "Ecclesia PDF $tag"
+          }
+
+          $manifest = [ordered]@{
+            id = 'com.ecclesiapdf.app'
+            version = $version
+            notes = $notesText
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                url = "https://github.com/$repo/releases/download/$tag/$zipName"
+                sha256 = $hash
+                size = [int64]$size
+              }
+            }
+          }
+          $manifestPath = Join-Path (Resolve-Path 'dist').Path 'latest.json'
+          $json = $manifest | ConvertTo-Json -Depth 6
+          [IO.File]::WriteAllText($manifestPath, $json + "`n", (New-Object System.Text.UTF8Encoding $false))
+          Write-Host "Generated $manifestPath (SHA-256: $hash, Size: $size bytes)"
+
+      - name: Sign and verify latest.json.sig (Ed25519)
+        shell: pwsh
+        env:
+          ECCLESIA_UPDATER_SECRET_KEY: ${{ secrets.ECCLESIA_UPDATER_SECRET_KEY }}
+          ECCLESIA_UPDATER_PUBLIC_KEY: ${{ secrets.ECCLESIA_UPDATER_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:ECCLESIA_UPDATER_SECRET_KEY) {
+            throw 'Missing repository secret ECCLESIA_UPDATER_SECRET_KEY required to sign latest.json.sig.'
+          }
+          python -c "import cryptography" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            python -m pip install --quiet cryptography
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install python cryptography" }
+          }
+          python -c @"
+          import base64, os
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+          from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+          seed = base64.b64decode(os.environ['ECCLESIA_UPDATER_SECRET_KEY'].strip())
+          assert len(seed) == 32, f'Expected 32-byte Ed25519 seed, got {len(seed)}'
+          priv = Ed25519PrivateKey.from_private_bytes(seed)
+          pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+          expected_pub = os.environ.get('ECCLESIA_UPDATER_PUBLIC_KEY', '').strip()
+          if expected_pub:
+              assert pub_bytes == base64.b64decode(expected_pub), 'Secret key does not match ECCLESIA_UPDATER_PUBLIC_KEY'
+
+          manifest = open('dist/latest.json', 'rb').read()
+          framed = b'nsh-updater-manifest\x00' + manifest
+          sig = priv.sign(framed)
+          Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig, framed)
+
+          open('dist/latest.json.sig', 'w', encoding='ascii').write(base64.b64encode(sig).decode('ascii') + '\n')
+          print('Signed and verified dist/latest.json.sig cleanly')
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Ed25519 manifest signing failed ($LASTEXITCODE)" }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $assets = @()
+          $assets += (Get-ChildItem dist\*.msi).FullName
+          $assets += (Get-ChildItem dist\EcclesiaPDF-*-windows-x86_64.zip).FullName
+          $assets += (Resolve-Path dist\latest.json).Path
+          $assets += (Resolve-Path dist\latest.json.sig).Path
+
+          $notes = if ($env:RELEASE_NOTES -and $env:RELEASE_NOTES.Trim()) {
+            $env:RELEASE_NOTES.Trim()
+          } else {
+            "Ecclesia PDF $tag (Windows x64 MSI installer and signed over-the-air update package)."
+          }
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "Ecclesia PDF $tag" --notes $notes
+          }
