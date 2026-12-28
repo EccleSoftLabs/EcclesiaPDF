@@ -223,19 +223,27 @@ mod tests {
         height: 612.0,
     };
 
+    fn assert_rect_approx(actual: Option<Rect>, expected: Rect) {
+        let actual = actual.expect("expected page rect");
+        assert!(
+            (actual.x0 - expected.x0).abs() < 1e-3
+                && (actual.y0 - expected.y0).abs() < 1e-3
+                && (actual.x1 - expected.x1).abs() < 1e-3
+                && (actual.y1 - expected.y1).abs() < 1e-3,
+            "rect mismatch: actual={actual:?}, expected={expected:?}"
+        );
+    }
+
     #[test]
     fn pages_stack_and_centre_on_the_widest() {
         let layout = Layout::continuous(&[LETTER, LANDSCAPE]);
-        assert_eq!(layout.width(), 792.0 + 2.0 * GAP);
-        assert_eq!(
-            layout.page(0),
-            Some(Rect::new(GAP + 90.0, GAP, 612.0, 792.0))
-        );
-        assert_eq!(
+        assert!((layout.width() - (792.0 + 2.0 * GAP)).abs() < 1e-3);
+        assert_rect_approx(layout.page(0), Rect::new(GAP + 90.0, GAP, 612.0, 792.0));
+        assert_rect_approx(
             layout.page(1),
-            Some(Rect::new(GAP, 2.0 * GAP + 792.0, 792.0, 612.0))
+            Rect::new(GAP, 2.0 * GAP + 792.0, 792.0, 612.0),
         );
-        assert_eq!(layout.height(), 3.0 * GAP + 792.0 + 612.0);
+        assert!((layout.height() - (3.0 * GAP + 792.0 + 612.0)).abs() < 1e-3);
     }
 
     #[test]

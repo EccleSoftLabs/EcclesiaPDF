@@ -72,7 +72,7 @@ fn rows(sizes: &[PageSize], spec: Spec) -> Layout {
             let x = if !two_up {
                 slot_x + (slot - size.width) / 2.0
             } else if column == 0 {
-                slot_x + slot - size.width
+                slot_x + (slot - size.width)
             } else {
                 slot_x
             };
