@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.97"
 name = "nsh-platform-windows"
-version = "0.11.0"
+version = "0.11.1"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -133,24 +133,24 @@ features = [
 default-features = false
 
 [target."cfg(windows)".dependencies.nsh-base]
-version = "=0.11.0"
+version = "=0.11.1"
 default-features = false
 
 [target."cfg(windows)".dependencies.nsh-core]
-version = "=0.11.0"
+version = "=0.11.1"
 features = ["animation-gif"]
 
 [target."cfg(windows)".dependencies.nsh-dev]
-version = "=0.11.0"
+version = "=0.11.1"
 features = ["client"]
 optional = true
 
 [target."cfg(windows)".dependencies.nsh-engine]
-version = "=0.11.0"
+version = "=0.11.1"
 default-features = false
 
 [target."cfg(windows)".dependencies.nsh-testing]
-version = "=0.11.0"
+version = "=0.11.1"
 features = ["agent"]
 optional = true
 default-features = false
@@ -162,7 +162,7 @@ version = "2.1"
 version = "1"
 
 [target."cfg(windows)".dependencies.skrifa]
-version = "0.44"
+version = "0.50"
 features = ["std"]
 default-features = false
 
@@ -250,7 +250,7 @@ version = "0.62"
 version = "0.3"
 
 [target."cfg(windows)".dev-dependencies.nsh-gpu]
-version = "=0.11.0"
+version = "=0.11.1"
 
 [lints.rust]
 missing_docs = "warn"
