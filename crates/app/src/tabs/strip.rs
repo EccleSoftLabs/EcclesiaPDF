@@ -2355,7 +2355,7 @@ mod tests {
         assert!((responsive_unpinned_tab_width(250.0, 0.0) - 250.0).abs() < f32::EPSILON);
         assert!(
             (responsive_unpinned_tab_width(f32::NAN, 600.0)
-                - super::DEFAULT_TAB_MIN_WIDTH_PX as f32)
+                - crate::tabs::DEFAULT_TAB_MIN_WIDTH_PX as f32)
                 .abs()
                 < f32::EPSILON
         );
