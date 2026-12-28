@@ -50,9 +50,6 @@ const OUTLINED_TAB_GAP: f32 = 1.0;
 const DRAG_START_THRESHOLD_PX: f32 = 6.0;
 /// Fraction of one tab slot stride the pointer must cross before stepping one slot (prevents ping-pong).
 const DRAG_STEP_THRESHOLD_RATIO: f32 = 0.55;
-/// Minimum comfortable unpinned tab width before horizontal scrolling takes over, preserving space
-/// for the file icon, middle-ellipsized title, and right-hand close button.
-const RESPONSIVE_TAB_FLOOR_PX: f32 = 124.0;
 /// Absolute minimum unpinned tab width on ultra-narrow strips so the close button stays visible.
 const MIN_SAFE_TAB_WIDTH_PX: f32 = 72.0;
 /// Fixed horizontal chrome inside `tab_strip` around `scroller` (Open button 28 px + strip gaps +
@@ -60,8 +57,6 @@ const MIN_SAFE_TAB_WIDTH_PX: f32 = 72.0;
 const STRIP_FIXED_CHROME_PX: f32 = 46.0;
 /// Extra horizontal width reserved inside `tab_strip` when the `+N` overflow badge is shown.
 const OVERFLOW_PILL_CHROME_PX: f32 = 44.0;
-/// Estimated horizontal width of one tab-group chip when sharing space among multiple open tabs.
-const ESTIMATED_GROUP_CHIP_WIDTH_PX: f32 = 44.0;
 /// Estimated horizontal chrome outside `tab_strip` in the main window title bar (app menu, Home
 /// button, workspace switcher, and right-hand window controls), used only as a fallback before the
 /// strip's first layout callback reports its exact measured width.
@@ -76,14 +71,6 @@ struct TabDrag {
     pinned: bool,
     /// Pointer X anchored to the tab's current slot (advances by ±slot stride on each reorder step).
     anchor_x: f32,
-}
-
-/// Counts of visible items inside the tab strip's horizontal scroller.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct StripCounts {
-    unpinned: usize,
-    pinned: usize,
-    groups: usize,
 }
 
 /// Returns the inter-tab horizontal gap in logical pixels for `style`.
@@ -114,38 +101,21 @@ fn current_window_width(window: &WindowRef) -> f32 {
         .unwrap_or(FALLBACK_WINDOW_WIDTH_PX)
 }
 
-/// Computes the effective logical width of each unpinned tab so wide viewports honor
-/// `configured_px` while narrow and medium windows smoothly shrink tabs to fit inside
-/// `available_scroller_px` without clipping the right-hand close button.
+/// Computes the effective logical width of each unpinned tab, strictly honoring the user's
+/// configured `tab_min_width_px` so opening many files triggers horizontal scrolling instead of
+/// shrinking tabs below the configured minimum. Only clamps when the entire scroller viewport is
+/// narrower than a single tab so the right-hand close button stays reachable.
 #[must_use]
-fn responsive_unpinned_tab_width(
-    configured_px: f32,
-    available_scroller_px: f32,
-    counts: StripCounts,
-    style: TabStyle,
-) -> f32 {
+fn responsive_unpinned_tab_width(configured_px: f32, available_scroller_px: f32) -> f32 {
     if !configured_px.is_finite() || configured_px <= 0.0 {
-        return RESPONSIVE_TAB_FLOOR_PX;
+        return super::DEFAULT_TAB_MIN_WIDTH_PX as f32;
     }
     if !available_scroller_px.is_finite() || available_scroller_px <= 0.0 {
         return configured_px;
     }
-    let gap = tab_gap_for_style(style);
-    // Cap any single unpinned tab to the scroller viewport (down to `MIN_SAFE_TAB_WIDTH_PX`)
-    // so its close button stays reachable even when only one tab is open in a narrow window.
-    let single_tab_cap = available_scroller_px
+    available_scroller_px
         .max(MIN_SAFE_TAB_WIDTH_PX)
-        .min(configured_px);
-    if counts.unpinned <= 1 {
-        return single_tab_cap;
-    }
-    let pinned_budget = counts.pinned as f32 * (PINNED_TAB_WIDTH + gap);
-    let group_budget = counts.groups as f32 * (ESTIMATED_GROUP_CHIP_WIDTH_PX + gap);
-    let total_gaps = counts.unpinned.saturating_sub(1) as f32 * gap;
-    let remaining = (available_scroller_px - pinned_budget - group_budget - total_gaps).max(0.0);
-    let per_tab = remaining / counts.unpinned as f32;
-    let floor = RESPONSIVE_TAB_FLOOR_PX.min(single_tab_cap);
-    per_tab.clamp(floor, single_tab_cap)
+        .min(configured_px)
 }
 
 /// Returns the horizontal stride (tab width plus inter-tab gap) for one slot in the strip.
@@ -254,7 +224,6 @@ pub(crate) fn tab_strip(
     let window = current_window();
     let effective_tab_px = computed(move || {
         let configured = state.live.read(min_width_px);
-        let style = tab_style();
         let measured = strip_width.get();
         let strip_w = if measured > 1.0 {
             measured
@@ -262,26 +231,7 @@ pub(crate) fn tab_strip(
             (current_window_width(&window) - ESTIMATED_OUTER_TITLEBAR_CHROME_PX)
                 .max(MIN_SAFE_TAB_WIDTH_PX + STRIP_FIXED_CHROME_PX)
         };
-        let (counts, has_overflow) = strip.with(|(items, hidden)| {
-            state.tabs.with(|tabs| {
-                let mut counts = StripCounts::default();
-                for item in items {
-                    match item {
-                        Item::Group(_) => counts.groups += 1,
-                        Item::Tab(id) => {
-                            if let Some(tab) = tabs.get(*id) {
-                                if tab.pinned {
-                                    counts.pinned += 1;
-                                } else {
-                                    counts.unpinned += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                (counts, *hidden > 0)
-            })
-        });
+        let has_overflow = strip.with(|(_, hidden)| *hidden > 0);
         let reserved = STRIP_FIXED_CHROME_PX
             + if has_overflow {
                 OVERFLOW_PILL_CHROME_PX
@@ -289,7 +239,7 @@ pub(crate) fn tab_strip(
                 0.0
             };
         let available_scroller_px = (strip_w - reserved).max(0.0);
-        responsive_unpinned_tab_width(configured, available_scroller_px, counts, style)
+        responsive_unpinned_tab_width(configured, available_scroller_px)
     });
     let cx = TabStripCx {
         state,
@@ -2373,89 +2323,39 @@ mod tests {
     }
 
     #[test]
-    fn responsive_unpinned_tab_width_honors_wide_and_clamps_narrow_viewports() {
-        let one_tab = StripCounts {
-            unpinned: 1,
-            pinned: 0,
-            groups: 0,
-        };
-        let three_tabs = StripCounts {
-            unpinned: 3,
-            pinned: 0,
-            groups: 0,
-        };
-        let ten_tabs = StripCounts {
-            unpinned: 10,
-            pinned: 0,
-            groups: 0,
-        };
+    fn responsive_unpinned_tab_width_honors_configured_minimum_even_with_many_tabs() {
+        // Every configured minimum tab width (compact through wide) is strictly honored whenever
+        // the scroller viewport can fit at least one tab, regardless of how many PDFs are open
+        // (horizontal scrolling handles the remaining tabs).
+        for configured in [60.0_f32, 90.0, 140.0, 180.0, 250.0, 350.0, 500.0] {
+            for viewport in [610.0_f32, 900.0, 1200.0, 1600.0] {
+                assert!(
+                    (responsive_unpinned_tab_width(configured, viewport) - configured).abs()
+                        < f32::EPSILON,
+                    "expected configured {configured} px to be honored in {viewport} px scroller"
+                );
+            }
+        }
 
-        // Wide desktop viewport keeps the full configured 250 px tab width.
-        assert!(
-            (responsive_unpinned_tab_width(250.0, 1200.0, three_tabs, TabStyle::Capsules) - 250.0)
-                .abs()
-                < f32::EPSILON
-        );
-
-        // Medium (~1200 px window, ~610 px scroller): 3 tabs shrink smoothly to fit without clipping.
-        let medium = responsive_unpinned_tab_width(250.0, 610.0, three_tabs, TabStyle::Capsules);
-        assert!(
-            medium > RESPONSIVE_TAB_FLOOR_PX && medium < 250.0,
-            "medium 3-tab width should shrink smoothly between floor and 250 px, got {medium}"
-        );
-        assert!(
-            medium * 3.0 + CAPSULES_TAB_GAP * 2.0 <= 610.0 + 1e-3,
-            "3 medium tabs must fit inside 610 px scroller, got {medium}"
-        );
-
-        // Many tabs on a medium window stop shrinking at the readable floor and rely on scrolling.
-        assert!(
-            (responsive_unpinned_tab_width(250.0, 610.0, ten_tabs, TabStyle::Capsules)
-                - RESPONSIVE_TAB_FLOOR_PX)
-                .abs()
-                < f32::EPSILON
-        );
-
-        // Narrow (~750 px window, ~165 px scroller): a single tab clamps inside the scroller
-        // so the right-hand close button is never clipped off-screen.
-        assert!(
-            (responsive_unpinned_tab_width(250.0, 165.0, one_tab, TabStyle::Capsules) - 165.0)
-                .abs()
-                < f32::EPSILON
-        );
+        // Narrow (~750 px window, ~165 px scroller): clamps to the viewport width so even a
+        // single tab's right-hand close button is never clipped off-screen.
+        assert!((responsive_unpinned_tab_width(250.0, 165.0) - 165.0).abs() < f32::EPSILON);
 
         // Ultra-narrow strip clamps below 124 px down to MIN_SAFE_TAB_WIDTH_PX.
+        assert!((responsive_unpinned_tab_width(250.0, 96.0) - 96.0).abs() < f32::EPSILON);
         assert!(
-            (responsive_unpinned_tab_width(250.0, 96.0, three_tabs, TabStyle::Capsules) - 96.0)
-                .abs()
-                < f32::EPSILON
-        );
-        assert!(
-            (responsive_unpinned_tab_width(250.0, 40.0, one_tab, TabStyle::Capsules)
-                - MIN_SAFE_TAB_WIDTH_PX)
-                .abs()
+            (responsive_unpinned_tab_width(250.0, 40.0) - MIN_SAFE_TAB_WIDTH_PX).abs()
                 < f32::EPSILON
         );
 
-        // User-configured compact tab widths are never inflated beyond their configured size.
-        assert!(
-            (responsive_unpinned_tab_width(90.0, 1200.0, three_tabs, TabStyle::Capsules) - 90.0)
-                .abs()
-                < f32::EPSILON
-        );
-        assert!(
-            (responsive_unpinned_tab_width(60.0, 1200.0, one_tab, TabStyle::Capsules) - 60.0).abs()
-                < f32::EPSILON
-        );
+        // User-configured compact widths below MIN_SAFE_TAB_WIDTH_PX are never inflated.
+        assert!((responsive_unpinned_tab_width(60.0, 40.0) - 60.0).abs() < f32::EPSILON);
 
         // Invalid inputs fall back cleanly without panicking.
+        assert!((responsive_unpinned_tab_width(250.0, 0.0) - 250.0).abs() < f32::EPSILON);
         assert!(
-            (responsive_unpinned_tab_width(250.0, 0.0, one_tab, TabStyle::Capsules) - 250.0).abs()
-                < f32::EPSILON
-        );
-        assert!(
-            (responsive_unpinned_tab_width(f32::NAN, 600.0, one_tab, TabStyle::Capsules)
-                - RESPONSIVE_TAB_FLOOR_PX)
+            (responsive_unpinned_tab_width(f32::NAN, 600.0)
+                - super::DEFAULT_TAB_MIN_WIDTH_PX as f32)
                 .abs()
                 < f32::EPSILON
         );

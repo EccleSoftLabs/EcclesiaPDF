@@ -2495,18 +2495,24 @@ mod tests {
 
     #[test]
     fn dev_build_exe_detector_protects_cargo_target_dirs() {
-        assert!(is_dev_build_exe(Path::new(
-            r"C:\dev\EcclesiaPDF\target\debug\ecclesiapdf.exe"
-        )));
-        assert!(is_dev_build_exe(Path::new(
-            r"C:\dev\EcclesiaPDF\target\release\ecclesiapdf.exe"
-        )));
-        assert!(!is_dev_build_exe(Path::new(
-            r"C:\Users\reader\AppData\Local\Programs\EcclesiaPDF\ecclesiapdf.exe"
-        )));
-        assert!(!is_dev_build_exe(Path::new(
-            r"C:\Program Files\EcclesiaPDF\ecclesiapdf.exe"
-        )));
+        let debug_exe = PathBuf::from("EcclesiaPDF")
+            .join("target")
+            .join("debug")
+            .join("ecclesiapdf.exe");
+        let release_exe = PathBuf::from("EcclesiaPDF")
+            .join("target")
+            .join("release")
+            .join("ecclesiapdf.exe");
+        let user_install = PathBuf::from("Programs")
+            .join("EcclesiaPDF")
+            .join("ecclesiapdf.exe");
+        let system_install = PathBuf::from("Program Files")
+            .join("EcclesiaPDF")
+            .join("ecclesiapdf.exe");
+        assert!(is_dev_build_exe(&debug_exe));
+        assert!(is_dev_build_exe(&release_exe));
+        assert!(!is_dev_build_exe(&user_install));
+        assert!(!is_dev_build_exe(&system_install));
     }
 
     #[test]

@@ -6,8 +6,8 @@ use super::arrange;
 use super::spec::{Flow, Mode, Spec};
 use crate::Rect;
 
-/// Space around and between pages, in points.
-pub const GAP: f32 = 8.0;
+/// Space around and between pages, in points (reduced 80% from 8.0 pt to 1.6 pt).
+pub const GAP: f32 = 1.6;
 
 /// A page's size as shown (after rotation), in points.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -265,8 +265,8 @@ mod tests {
         assert_eq!(layout.band_at(-100.0), Some(0));
         assert_eq!(layout.band_at(GAP + 400.0), Some(0));
         // In the gap after page 0, nearer page 0's end.
-        assert_eq!(layout.band_at(GAP + 792.0 + 1.0), Some(0));
-        assert_eq!(layout.band_at(GAP + 792.0 + GAP - 1.0), Some(1));
+        assert_eq!(layout.band_at(GAP + 792.0 + GAP * 0.25), Some(0));
+        assert_eq!(layout.band_at(GAP + 792.0 + GAP * 0.75), Some(1));
         assert_eq!(layout.band_at(1e9), Some(2));
     }
 
@@ -275,6 +275,35 @@ mod tests {
         let layout = Layout::continuous(&[LETTER; 3]);
         let second = layout.page(1).expect("page 1");
         assert_eq!(layout.page_at(second.x0 + 5.0, second.y0 + 5.0), Some(1));
-        assert_eq!(layout.page_at(1.0, 1.0), None, "in the margin");
+        assert_eq!(layout.page_at(GAP * 0.5, GAP * 0.5), None, "in the margin");
+    }
+
+    #[test]
+    fn inter_page_gap_is_reduced_by_eighty_percent_both_axes() {
+        assert!(
+            (GAP - 1.6).abs() < 1e-6,
+            "GAP should be 1.6 pt (80% below 8.0 pt)"
+        );
+        let facing = Layout::new(
+            &[LETTER; 4],
+            Spec {
+                mode: Mode::Facing,
+                flow: Flow::Continuous,
+                direction: super::super::Direction::LeftToRight,
+            },
+        );
+        let p0 = facing.page(0).expect("page 0");
+        let p1 = facing.page(1).expect("page 1");
+        let p2 = facing.page(2).expect("page 2");
+        assert!(
+            ((p1.x0 - p0.x1) - 1.6).abs() < 1e-4,
+            "horizontal facing gap should be 1.6 pt, got {}",
+            p1.x0 - p0.x1
+        );
+        assert!(
+            ((p2.y0 - p0.y1) - 1.6).abs() < 1e-4,
+            "vertical row gap should be 1.6 pt, got {}",
+            p2.y0 - p0.y1
+        );
     }
 }

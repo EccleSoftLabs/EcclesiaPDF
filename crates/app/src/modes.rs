@@ -723,12 +723,12 @@ pub(crate) struct ZoomControl<F, G> {
     pub(crate) editing: Signal<bool>,
 }
 
-/// Bottom accent border thickness of the mode toolbar in logical points.
-const MODE_BAR_BORDER_PX: f32 = 2.0;
+/// Bottom accent border thickness of the mode toolbar in logical pixels (`0.7 pt` at 96 DPI).
+const MODE_BAR_BORDER_PX: f32 = 0.7 * (96.0 / 72.0);
 /// Corner radius for compact mode toolbar buttons and toggles.
 const TOOLBAR_BUTTON_RADIUS_PX: f32 = 5.0;
 
-/// Total mode bar height (including the `2 px` bottom accent line), trimming top and bottom
+/// Total mode bar height (including the `0.7 pt` bottom accent line), trimming top and bottom
 /// breathing room above and below icons by ~75% while preserving a crisp hairline around selected
 /// pills.
 #[must_use]
@@ -1438,13 +1438,25 @@ fn estimate_command_button_width(
     (16.0 + icon_part + text_part).max(btn_w)
 }
 
+/// Computes `(box_h, font_px, pad_x, edit_w)` for the inline zoom `%` pill, trimming the top,
+/// bottom, left, and right insets around the percentage label by 25% compared to the full toolbar
+/// button height while staying vertically centered with neighboring zoom buttons.
+#[must_use]
+fn zoom_box_metrics(icon_px: f32) -> (f32, f32, f32, f32) {
+    let btn_h = toolbar_button_height_px(icon_px);
+    let font_px = (icon_px * 0.54).clamp(10.5, 13.5);
+    let text_h = font_px * 1.15;
+    let pad_y = ((btn_h - text_h) * 0.5).max(0.0) * 0.75;
+    let box_h = (text_h + pad_y * 2.0).max(16.0);
+    let pad_x = ((btn_h - text_h) * 0.5).clamp(4.0, 6.5) * 0.75;
+    let edit_w = (font_px * 3.8 + pad_x * 2.0).clamp(40.0, 58.0);
+    (box_h, font_px, pad_x, edit_w)
+}
+
 /// Conservative rendered width in logical points of the inline editable zoom percentage box.
 #[must_use]
 fn estimate_zoom_box_width(icon_px: f32, scale: f32) -> f32 {
-    let btn_h = toolbar_button_height_px(icon_px);
-    let font_px = (icon_px * 0.54).clamp(10.5, 13.5);
-    let pad_x = ((btn_h - font_px * 1.15) * 0.5).clamp(4.0, 6.5);
-    let base_w = (font_px * 3.8 + pad_x * 2.0).clamp(44.0, 60.0);
+    let (_, _, _, base_w) = zoom_box_metrics(icon_px);
     (base_w * scale + 4.0).ceil()
 }
 
@@ -1974,10 +1986,7 @@ where
     G: Fn(f32) + Copy + 'static,
 {
     let btn_h = toolbar_button_height_px(icon_px);
-    let font_px = (icon_px * 0.54).clamp(10.5, 13.5);
-    // Match left/right padding to the visual top/bottom breathing room inside the pill.
-    let pad_x = ((btn_h - font_px * 1.15) * 0.5).clamp(4.0, 6.5);
-    let edit_w = (font_px * 3.8 + pad_x * 2.0).clamp(44.0, 60.0);
+    let (box_h, font_px, pad_x, edit_w) = zoom_box_metrics(icon_px);
     // Tinted duotone-style fill matching the adjacent zoom-out/zoom-in lens fill in both
     // light and dark themes so the percentage pill stands out clearly against the toolbar.
     let pill_bg = move || AdaptiveColor::from(color(theme().foreground).alpha(0.16));
@@ -2040,7 +2049,7 @@ where
                                 input_ref.focus();
                             }));
                         })
-                        .h(px(btn_h))
+                        .h(px(box_h))
                         .px(px(pad_x))
                         .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                         .border_1()
@@ -2072,7 +2081,7 @@ where
             move || {
                 view()
                     .w(px(edit_w))
-                    .h(px(btn_h))
+                    .h(px(box_h))
                     .rounded(px(TOOLBAR_BUTTON_RADIUS_PX))
                     .border_1()
                     .border_color(move || theme().ring)
@@ -3432,17 +3441,26 @@ mod tests {
 
     #[test]
     fn mode_bar_metrics_keep_compact_spacing_and_selected_inset() {
+        // Bottom accent border is 0.7 pt (0.9333 px at 96 DPI).
+        assert!(((MODE_BAR_BORDER_PX * 72.0 / 96.0) - 0.7).abs() < 1e-4);
+
         // Default 18 px icon: 1.75 px vertical inset (65% reduction from 5 px) and 2.5 px
         // top/bottom icon clearance (75% reduction from 10 px).
         assert!((toolbar_button_height_px(18.0) - 21.5).abs() < 1e-4);
         assert!((toolbar_icon_button_width_px(18.0) - 21.5).abs() < 1e-4);
         assert!((mode_toggle_width_px(18.0) - 22.0).abs() < 1e-4);
-        assert!((mode_bar_height_px(18.0) - 25.0).abs() < 1e-4);
+        assert!((mode_bar_height_px(18.0) - (23.0 + MODE_BAR_BORDER_PX)).abs() < 1e-4);
 
         // 24 px icon: selected box fits cleanly inside inner bar height (29 px) with hairline room.
         assert!((toolbar_button_height_px(24.0) - 27.5).abs() < 1e-4);
         assert!((mode_toggle_width_px(24.0) - 28.0).abs() < 1e-4);
-        assert!((mode_bar_height_px(24.0) - 31.0).abs() < 1e-4);
+        assert!((mode_bar_height_px(24.0) - (29.0 + MODE_BAR_BORDER_PX)).abs() < 1e-4);
+
+        // Zoom % box insets are 25% tighter on all four sides (top, bottom, left, right).
+        let (box_h_24, font_24, pad_x_24, _) = zoom_box_metrics(24.0);
+        let prev_pad_24 = (toolbar_button_height_px(24.0) - font_24 * 1.15) * 0.5;
+        assert!(((box_h_24 - font_24 * 1.15) * 0.5 - prev_pad_24 * 0.75).abs() < 1e-4);
+        assert!((pad_x_24 - prev_pad_24.clamp(4.0, 6.5) * 0.75).abs() < 1e-4);
 
         for icon_px in [14.0_f32, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0] {
             let inner = mode_bar_height_px(icon_px) - MODE_BAR_BORDER_PX;
@@ -3454,6 +3472,11 @@ mod tests {
             assert!(
                 btn_h > icon_px,
                 "button height ({btn_h}) must enclose icon ({icon_px})"
+            );
+            let (z_h, _, _, _) = zoom_box_metrics(icon_px);
+            assert!(
+                z_h < btn_h,
+                "tightened zoom box height ({z_h}) must be more compact than full button height ({btn_h}) at {icon_px}px"
             );
         }
     }
