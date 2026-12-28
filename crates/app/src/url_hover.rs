@@ -1,10 +1,11 @@
 //! Anchored full-URL hover popup (Options 1, 4, and 5) and per-part URL color customization.
 //!
 //! Renders a floating hover card anchored directly beside a hovered external hyperlink on the PDF
-//! page canvas, showing the full non-truncated URL with 3-state semantic safety coding:
-//! - `https://` in emerald green with a padlock icon (safe)
-//! - `http://`, `javascript:`, `data:`, and `vbscript:` in warning red with a warning triangle
-//! - `mailto:`, `file:`, `ftp:`, and other/schemeless URIs in neutral slate with a link icon
+//! page canvas, showing the full non-truncated URL as continuous text with 3-state semantic safety
+//! color coding and compact icon-only Copy/Open buttons:
+//! - `https://` in emerald green (safe)
+//! - `http://`, `javascript:`, `data:`, and `vbscript:` in warning red
+//! - `mailto:`, `file:`, `ftp:`, and other/schemeless URIs in neutral slate
 //! - Distinct per-style color palettes (Oceanic Sky for Clean Pill, Teal & Amber for Micro
 //!   Ribbon, Arc Indigo & Violet for Tokenized Pill)
 //! - Full user-customizable colors for every URL part (`https`, `http`, domain/host, path, query)
@@ -43,29 +44,22 @@ pub(crate) const URL_HOVER_COLOR_QUERY: &str = "url_hover_color_query";
 /// Floating popup minimum width in logical DIPs on narrow canvas viewports.
 const POPUP_MIN_WIDTH: f32 = 220.0;
 /// Floating popup max width in logical DIPs.
-const POPUP_MAX_WIDTH: f32 = 430.0;
+const POPUP_MAX_WIDTH: f32 = 460.0;
 /// Horizontal margin inside the canvas viewport in logical DIPs.
 const VIEWPORT_MARGIN: f32 = 10.0;
 /// Vertical gap between the hovered hyperlink rect and the floating popup in logical DIPs.
 const ANCHOR_GAP: f32 = 8.0;
 
-/// Crisp Phosphor overlapping-docs Copy SVG (matches the floating selection popup icon).
-const ICON_COPY_SVG: &[u8] = include_bytes!("../assets/icons/popup-copy.svg");
+/// Tight-cropped overlapping-docs Copy SVG matching `popup-copy.svg` with minimal viewBox margin
+/// so the glyph fills compact action buttons cleanly with a crisp ~1.5 px edge inset.
+const ICON_COPY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="1.5 1.5 21 21" fill="none"><rect x="8.2" y="7.6" width="12.8" height="13.4" rx="2.4" stroke="#ffffff" stroke-width="2.1"/><path d="M15.8 7.6V5.4c0-1.35-1.1-2.4-2.45-2.4H5.45C4.1 3.0 3.0 4.05 3.0 5.4v8.2c0 1.35 1.1 2.4 2.45 2.4H8.2" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/></svg>"##;
 
-/// Crisp white-on-transparent Checkmark SVG shown briefly after copying a URL.
-const ICON_CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"##;
+/// Canonical app-wide calligraphic checkmark SVG (`ws-check.svg`) shown briefly after copying.
+const ICON_CHECK_SVG: &[u8] = include_bytes!("../assets/icons/ws-check.svg");
 
-/// Crisp white-on-transparent Lock SVG for secure `https://` links.
-const ICON_LOCK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"##;
-
-/// Crisp white-on-transparent Warning Triangle SVG for unencrypted or script-bearing links.
-const ICON_WARN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"##;
-
-/// Crisp white-on-transparent Open-External diagonal-arrow SVG.
-const ICON_OPEN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5"/><path d="M10 14L19 5"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>"##;
-
-/// Crisp white-on-transparent Link Chain SVG for neutral non-HTTP/HTTPS links.
-const ICON_CHAIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"##;
+/// Tight-cropped Open-External diagonal-arrow SVG with minimal viewBox margin so the glyph fills
+/// compact action buttons cleanly with a crisp ~1.5 px edge inset.
+const ICON_OPEN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="2.4 3.4 18.2 18.2" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5"/><path d="M10 14L19 5"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>"##;
 
 fn svg_uri(bytes: &[u8]) -> String {
     format!(
@@ -84,24 +78,9 @@ fn check_icon_uri() -> String {
     SRC.get_or_init(|| svg_uri(ICON_CHECK_SVG)).clone()
 }
 
-fn lock_icon_uri() -> String {
-    static SRC: OnceLock<String> = OnceLock::new();
-    SRC.get_or_init(|| svg_uri(ICON_LOCK_SVG)).clone()
-}
-
-fn warn_icon_uri() -> String {
-    static SRC: OnceLock<String> = OnceLock::new();
-    SRC.get_or_init(|| svg_uri(ICON_WARN_SVG)).clone()
-}
-
 fn open_icon_uri() -> String {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| svg_uri(ICON_OPEN_SVG)).clone()
-}
-
-fn chain_icon_uri() -> String {
-    static SRC: OnceLock<String> = OnceLock::new();
-    SRC.get_or_init(|| svg_uri(ICON_CHAIN_SVG)).clone()
 }
 
 fn adaptive(light: u32, dark: u32) -> AdaptiveColor {
@@ -111,13 +90,15 @@ fn adaptive(light: u32, dark: u32) -> AdaptiveColor {
 /// Selectable visual designs for the anchored URL hover popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum UrlHoverStyle {
-    /// Option 1 (Default): Clean frosted pill with Oceanic Sky palette and flush line-2 wrap
-    /// beneath both the left lock icon and right Copy/Open icons.
+    /// Option 1 (Default): Clean frosted pill with Oceanic Sky palette, continuous color-coded
+    /// URL text, and icon-only Copy/Open buttons.
     #[default]
     CleanPill,
-    /// Option 4: Ultra-compact accent ribbon with Teal & Amber palette and inline Copy/Open chips.
+    /// Option 4: Compact accent ribbon with Teal & Amber palette, continuous color-coded URL text,
+    /// and icon-only Copy/Open buttons.
     MicroRibbon,
-    /// Option 5: Arc-style tokenized card with top host badge and Indigo & Violet anatomy.
+    /// Option 5: Arc-style tokenized card with top host badge, icon-only Copy/Open buttons, and
+    /// continuous Indigo & Violet URL anatomy.
     TokenizedPill,
     /// Disables the anchored hover popup (falls back to title-bar hint).
     Off,
@@ -464,87 +445,20 @@ fn build_url_runs(parsed: &ParsedUrl, colors: ResolvedUrlColors) -> Vec<UrlRun> 
     runs
 }
 
-/// Splits `runs` at `max_chars` characters so Line 1 fits cleanly between the left & right icons
-/// in Option 1 (`CleanPill`), and Line 2+ flows full-width underneath both icons!
-fn split_runs_at_char_budget(runs: &[UrlRun], max_chars: usize) -> (Vec<UrlRun>, Vec<UrlRun>) {
-    let mut head = Vec::new();
-    let mut tail = Vec::new();
-    let mut remaining = max_chars;
-
-    for run in runs {
-        let len = run.text.chars().count();
-        if remaining == 0 {
-            tail.push(run.clone());
-        } else if len <= remaining {
-            head.push(run.clone());
-            remaining -= len;
-        } else {
-            let split_byte = run
-                .text
-                .char_indices()
-                .nth(remaining)
-                .map_or(run.text.len(), |(b, _)| b);
-            let (first, rest) = run.text.split_at(split_byte);
-            if !first.is_empty() {
-                head.push(UrlRun {
-                    text: first.to_owned(),
-                    ..run.clone()
-                });
-            }
-            if !rest.is_empty() {
-                tail.push(UrlRun {
-                    text: rest.to_owned(),
-                    ..run.clone()
-                });
-            }
-            remaining = 0;
-        }
-    }
-    (head, tail)
-}
-
-/// Breaks long runs into wrap-friendly chunks (<= `chunk_chars` chars, preferring `/`, `&`, `?`,
-/// `-`, `_` boundaries) so NSH flexbox wraps full URLs cleanly with zero horizontal clipping.
-fn chunk_runs_for_wrap(runs: &[UrlRun], chunk_chars: usize) -> Vec<UrlRun> {
-    let chunk_chars = chunk_chars.max(1);
-    let mut out = Vec::new();
-    for run in runs {
-        let mut slice = run.text.as_str();
-        while !slice.is_empty() {
-            if slice.chars().count() <= chunk_chars {
-                out.push(UrlRun {
-                    text: slice.to_owned(),
-                    ..run.clone()
-                });
-                break;
-            }
-            let hard_byte = slice
-                .char_indices()
-                .nth(chunk_chars)
-                .map_or(slice.len(), |(b, _)| b);
-            let candidate = &slice[..hard_byte];
-            let split_byte = candidate
-                .rfind(['/', '&', '?', '=', '-', '_', '.'])
-                .filter(|&pos| pos > 2)
-                .map_or(hard_byte, |pos| pos + 1);
-            let (part, rest) = slice.split_at(split_byte);
-            out.push(UrlRun {
-                text: part.to_owned(),
-                ..run.clone()
-            });
-            slice = rest;
-        }
-    }
-    out
-}
-
-fn render_runs_flow(runs: Vec<UrlRun>, size_px: f32) -> View {
+/// Renders `runs` as a single continuous multi-styled inline [`Text`] element so URLs flow
+/// smoothly across lines with DirectWrite emergency-break wrapping and never insert artificial
+/// line breaks between scheme, host, path, and query segments.
+fn render_runs_continuous(runs: Vec<UrlRun>, size_px: f32) -> Text {
     runs.into_iter().fold(
-        view().flex_row().flex_wrap().items_center().gap_y(px(2.0)),
-        |row, run| {
-            let label = text(run.text)
+        text("")
+            .min_w(px(0.0))
+            .text_left()
+            .text_size(px(size_px))
+            .line_height(px(size_px * 1.42)),
+        |parent, run| {
+            let mut span = text(run.text)
                 .text_size(px(size_px))
-                .line_height(px(size_px * 1.48))
+                .line_height(px(size_px * 1.42))
                 .font_weight(if run.bold {
                     FontWeight::BOLD
                 } else {
@@ -552,46 +466,9 @@ fn render_runs_flow(runs: Vec<UrlRun>, size_px: f32) -> View {
                 })
                 .text_color(run.color);
             if let Some(bg) = run.bg {
-                row.child(
-                    view()
-                        .px(px(3.0))
-                        .py(px(0.5))
-                        .rounded(px(3.5))
-                        .bg(bg)
-                        .child(label),
-                )
-            } else {
-                row.child(label)
+                span = span.bg(bg).rounded(px(3.0));
             }
-        },
-    )
-}
-
-fn render_runs_single_line(runs: Vec<UrlRun>, size_px: f32) -> View {
-    runs.into_iter().fold(
-        view().flex_row().items_center().min_w(px(0.0)),
-        |row, run| {
-            let label = text(run.text)
-                .text_size(px(size_px))
-                .line_height(px(size_px * 1.48))
-                .font_weight(if run.bold {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(run.color);
-            if let Some(bg) = run.bg {
-                row.child(
-                    view()
-                        .px(px(3.0))
-                        .py(px(0.5))
-                        .rounded(px(3.5))
-                        .bg(bg)
-                        .child(label),
-                )
-            } else {
-                row.child(label)
-            }
+            parent.child(span)
         },
     )
 }
@@ -608,23 +485,16 @@ fn tinted_svg(uri: String, size_px: f32, tint: AdaptiveColor) -> AnyElement {
 /// Sizing mode for a rendered URL hover popup card.
 #[derive(Debug, Clone, Copy)]
 enum CardWidth {
-    /// Fixed width clamped to the active canvas viewport.
-    Fixed(f32),
-    /// Responsive width (`max_w` + `w_full`) for inline Settings previews.
+    /// Content-hugging width capped at the active canvas viewport budget.
+    Max(f32),
+    /// Responsive max-width for inline Settings previews.
     Responsive(f32),
 }
 
 impl CardWidth {
-    const fn budget_px(self) -> f32 {
-        match self {
-            Self::Fixed(width) | Self::Responsive(width) => width,
-        }
-    }
-
     fn apply(self, card: View) -> View {
         match self {
-            Self::Fixed(width) => card.w(px(width)),
-            Self::Responsive(max_width) => card.max_w(px(max_width)).w_full(),
+            Self::Max(max_width) | Self::Responsive(max_width) => card.max_w(px(max_width)),
         }
     }
 }
@@ -648,150 +518,98 @@ fn render_popup_card(
 ) -> View {
     let safety = parsed.scheme_safety();
     let runs = build_url_runs(parsed, colors);
-    let budget_px = card_width.budget_px();
-    let badge_tint = match safety {
-        SchemeSafety::Https => colors.https,
-        SchemeSafety::Warning => colors.http,
-        SchemeSafety::Neutral => adaptive(0x475569, 0x94A3B8),
-    };
-    let badge_bg = match safety {
-        SchemeSafety::Https => AdaptiveColor::new(
-            Hsla::from(rgb(0xECFDF5)),
-            Hsla::from(rgb(0x10B981)).alpha(0.18),
-        ),
-        SchemeSafety::Warning => AdaptiveColor::new(
-            Hsla::from(rgb(0xFEE2E2)),
-            Hsla::from(rgb(0xEF4444)).alpha(0.22),
-        ),
-        SchemeSafety::Neutral => AdaptiveColor::new(
-            Hsla::from(rgb(0xF1F5F9)),
-            Hsla::from(rgb(0x94A3B8)).alpha(0.18),
-        ),
-    };
-    let status_icon_uri = match safety {
-        SchemeSafety::Https => lock_icon_uri(),
-        SchemeSafety::Warning => warn_icon_uri(),
-        SchemeSafety::Neutral => chain_icon_uri(),
-    };
     let copy_a11y = String::from(if copied { "Copied link" } else { "Copy link" });
     let open_a11y = String::from("Open link");
 
+    let hover_wash = AdaptiveColor::new(
+        Hsla::from(rgb(0x0F172A)).alpha(0.08),
+        Hsla::from(rgb(0xFFFFFF)).alpha(0.11),
+    );
+
     match style {
         UrlHoverStyle::CleanPill | UrlHoverStyle::Off => {
-            // Option 1: Line 1 sits neatly between the left status icon and fixed-width right
-            // Copy/Open buttons; starting directly on Line 2, the remaining URL spans 100% of
-            // the card width underneath both icons.
-            let line1_budget = ((budget_px - 98.0).max(60.0) / 8.2).floor().max(8.0) as usize;
-            let rest_chunk_chars = ((budget_px - 24.0).max(120.0) / 7.5).floor().max(16.0) as usize;
-            let (line1, rest) = split_runs_at_char_budget(&runs, line1_budget);
-            let rest_chunks = chunk_runs_for_wrap(&rest, rest_chunk_chars);
+            // Option 1: Clean frosted pill with tight insets, continuous color-coded URL text,
+            // and borderless icon-only Copy and Open buttons on the right.
             let border_col = match safety {
                 SchemeSafety::Warning => adaptive(0xFCA5A5, 0x991B1B),
                 SchemeSafety::Https | SchemeSafety::Neutral => adaptive(0xCBD5E1, 0x384660),
             };
-            let btn_bg = adaptive(0xF8FAFC, 0x273247);
-            let btn_border = adaptive(0xD8E0EA, 0x384660);
-            let btn_tint = adaptive(0x334155, 0xCBD5E1);
-            let copy_btn_bg = if copied {
-                AdaptiveColor::new(
-                    Hsla::from(rgb(0xECFDF5)),
-                    Hsla::from(rgb(0x10B981)).alpha(0.20),
-                )
+            let copy_tint = if copied {
+                colors.https
             } else {
-                btn_bg
+                adaptive(0x475569, 0xCBD5E1)
             };
-            let copy_btn_border = if copied { colors.https } else { btn_border };
+            let open_tint = match safety {
+                SchemeSafety::Warning => colors.http,
+                SchemeSafety::Https | SchemeSafety::Neutral => adaptive(0x0369A1, 0x38BDF8),
+            };
 
-            let top_row = view()
+            card_width
+                .apply(view())
+                .pl(px(8.0))
+                .pr(px(5.0))
+                .py(px(4.5))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(border_col)
+                .bg(adaptive(0xFFFFFF, 0x1E2636))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .flex_1()
+                        .flex_shrink(1.0)
                         .min_w(px(0.0))
-                        .overflow_hidden()
-                        .gap(px(6.0))
-                        .child(
-                            view()
-                                .w(px(19.0))
-                                .h(px(19.0))
-                                .flex_shrink(0.0)
-                                .rounded(px(5.0))
-                                .items_center()
-                                .justify_center()
-                                .bg(badge_bg)
-                                .child(tinted_svg(status_icon_uri, 12.0, badge_tint)),
-                        )
-                        .child(render_runs_single_line(line1, 12.0)),
+                        .child(render_runs_continuous(runs, 12.0)),
                 )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .flex_shrink(0.0)
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .child(
                             button()
                                 .accessibility_label(copy_a11y)
+                                .cursor(Cursor::Pointer)
                                 .on_press(on_copy)
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(copy_btn_border)
-                                .bg(copy_btn_bg)
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(AdaptiveColor::TRANSPARENT)
+                                .hover(move |s| s.bg(hover_wash))
+                                .active(|s| s.opacity(0.70))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                                 .items_center()
                                 .justify_center()
                                 .child(if copied {
-                                    tinted_svg(check_icon_uri(), 12.0, colors.https)
+                                    tinted_svg(check_icon_uri(), 16.5, copy_tint)
                                 } else {
-                                    tinted_svg(copy_icon_uri(), 12.5, btn_tint)
+                                    tinted_svg(copy_icon_uri(), 17.5, copy_tint)
                                 }),
                         )
                         .child(
                             button()
                                 .accessibility_label(open_a11y)
+                                .cursor(Cursor::Pointer)
                                 .on_press(on_open)
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(btn_border)
-                                .bg(btn_bg)
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(AdaptiveColor::TRANSPARENT)
+                                .hover(move |s| s.bg(hover_wash))
+                                .active(|s| s.opacity(0.70))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                                 .items_center()
                                 .justify_center()
-                                .child(tinted_svg(open_icon_uri(), 11.5, btn_tint)),
+                                .child(tinted_svg(open_icon_uri(), 17.0, open_tint)),
                         ),
-                );
-
-            let mut card = card_width
-                .apply(view())
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(border_col)
-                .bg(adaptive(0xFFFFFF, 0x1E2636))
-                .gap(px(2.0))
-                .child(top_row);
-            if !rest_chunks.is_empty() {
-                card = card.child(render_runs_flow(rest_chunks, 12.0));
-            }
-            card
+                )
         }
 
         UrlHoverStyle::MicroRibbon => {
-            // Option 4: Ultra-compact accent ribbon with left safety stripe, inline lock / alert /
-            // link glyph, full edge-to-edge URL, and compact Copy / Open chips.
-            let accent = match safety {
-                SchemeSafety::Https => colors.https,
-                SchemeSafety::Warning => colors.http,
-                SchemeSafety::Neutral => adaptive(0x64748B, 0x94A3B8),
-            };
+            // Option 4: Compact ribbon with Teal & Amber palette, tight insets, continuous
+            // color-coded URL text, and borderless icon-only Copy and Open buttons.
             let border_col = match safety {
                 SchemeSafety::Warning => adaptive(0xFECACA, 0x7F1D1D),
                 SchemeSafety::Https | SchemeSafety::Neutral => adaptive(0xCBD5E1, 0x334155),
@@ -800,118 +618,87 @@ fn render_popup_card(
                 SchemeSafety::Warning => adaptive(0xFFFAFA, 0x23191E),
                 SchemeSafety::Https | SchemeSafety::Neutral => adaptive(0xFAFAF8, 0x1A222B),
             };
-            let open_bg = match safety {
-                SchemeSafety::Https => adaptive(0x0F766E, 0x14B8A6),
-                SchemeSafety::Warning => adaptive(0xDC2626, 0xEF4444),
-                SchemeSafety::Neutral => adaptive(0x475569, 0x64748B),
+            let copy_tint = if copied {
+                colors.https
+            } else {
+                adaptive(0x475569, 0xCBD5E1)
             };
-            let open_fg = match safety {
-                SchemeSafety::Https => adaptive(0xFFFFFF, 0x042F2E),
-                SchemeSafety::Warning | SchemeSafety::Neutral => adaptive(0xFFFFFF, 0xFFFFFF),
+            let open_tint = match safety {
+                SchemeSafety::Https => adaptive(0x0F766E, 0x2DD4BF),
+                SchemeSafety::Warning => colors.http,
+                SchemeSafety::Neutral => adaptive(0x475569, 0x94A3B8),
             };
-            let ribbon_chunk_chars =
-                ((budget_px - 44.0).max(100.0) / 7.5).floor().max(14.0) as usize;
-            let chunks = chunk_runs_for_wrap(&runs, ribbon_chunk_chars);
-            let mut flow = render_runs_flow(chunks, 11.8);
-            flow = flow.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pl(px(6.0))
-                    .child(
-                        button()
-                            .accessibility_label(copy_a11y)
-                            .on_press(on_copy)
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(adaptive(0xCBD5E1, 0x3B4A66))
-                            .bg(adaptive(0xFFFFFF, 0x253045))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(tinted_svg(
-                                        if copied {
-                                            check_icon_uri()
-                                        } else {
-                                            copy_icon_uri()
-                                        },
-                                        11.0,
-                                        if copied {
-                                            colors.https
-                                        } else {
-                                            adaptive(0x1E293B, 0xE2E8F0)
-                                        },
-                                    ))
-                                    .child(
-                                        text(if copied { "Copied" } else { "Copy" })
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(if copied {
-                                                colors.https
-                                            } else {
-                                                adaptive(0x1E293B, 0xE2E8F0)
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .accessibility_label(open_a11y)
-                            .on_press(on_open)
-                            .px(px(7.0))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(open_bg)
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        text("Open")
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(open_fg),
-                                    )
-                                    .child(tinted_svg(open_icon_uri(), 10.5, open_fg)),
-                            ),
-                    ),
-            );
 
             card_width
                 .apply(view())
-                .flex_row()
-                .rounded(px(8.0))
+                .pl(px(8.0))
+                .pr(px(5.0))
+                .py(px(4.5))
+                .rounded(px(11.0))
                 .border_1()
                 .border_color(border_col)
                 .bg(bg)
-                .overflow_hidden()
-                .child(view().w(px(3.5)).flex_shrink(0.0).bg(accent))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
                 .child(
                     view()
-                        .flex_1()
-                        .px(px(9.0))
-                        .py(px(7.0))
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .child(render_runs_continuous(runs, 11.8)),
+                )
+                .child(
+                    view()
                         .flex_row()
-                        .items_start()
-                        .gap(px(6.0))
-                        .child(view().pt(px(2.5)).flex_shrink(0.0).child(tinted_svg(
-                            status_icon_uri,
-                            12.5,
-                            accent,
-                        )))
-                        .child(view().flex_1().min_w(px(0.0)).child(flow)),
+                        .items_center()
+                        .flex_shrink(0.0)
+                        .gap(px(2.0))
+                        .child(
+                            button()
+                                .accessibility_label(copy_a11y)
+                                .cursor(Cursor::Pointer)
+                                .on_press(on_copy)
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(AdaptiveColor::TRANSPARENT)
+                                .hover(move |s| s.bg(hover_wash))
+                                .active(|s| s.opacity(0.70))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .items_center()
+                                .justify_center()
+                                .child(tinted_svg(
+                                    if copied {
+                                        check_icon_uri()
+                                    } else {
+                                        copy_icon_uri()
+                                    },
+                                    if copied { 16.5 } else { 17.5 },
+                                    copy_tint,
+                                )),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(open_a11y)
+                                .cursor(Cursor::Pointer)
+                                .on_press(on_open)
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(6.0))
+                                .bg(AdaptiveColor::TRANSPARENT)
+                                .hover(move |s| s.bg(hover_wash))
+                                .active(|s| s.opacity(0.70))
+                                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                                .items_center()
+                                .justify_center()
+                                .child(tinted_svg(open_icon_uri(), 17.0, open_tint)),
+                        ),
                 )
         }
 
         UrlHoverStyle::TokenizedPill => {
-            // Option 5: Top host badge with 3-state safety icon (lock, warning triangle, or link
-            // chain) + Copy/Open pills above the full color-coded URL anatomy.
+            // Option 5: Top host badge and borderless icon-only Copy/Open buttons above the
+            // continuous color-coded URL anatomy, with tight insets.
             let border_col = match safety {
                 SchemeSafety::Warning => adaptive(0xFCA5A5, 0x991B1B),
                 SchemeSafety::Https => adaptive(0xC7D2FE, 0x4C5686),
@@ -945,39 +732,43 @@ fn render_popup_card(
             } else {
                 parsed.host.clone()
             };
-            let tokenized_chunk_chars =
-                ((budget_px - 24.0).max(120.0) / 7.5).floor().max(16.0) as usize;
-            let chunks = chunk_runs_for_wrap(&runs, tokenized_chunk_chars);
+            let copy_tint = if copied {
+                colors.https
+            } else {
+                adaptive(0x4338CA, 0xC7D2FE)
+            };
+            let open_tint = match safety {
+                SchemeSafety::Warning => colors.http,
+                SchemeSafety::Https => adaptive(0x4338CA, 0x818CF8),
+                SchemeSafety::Neutral => adaptive(0x475569, 0x94A3B8),
+            };
 
             card_width
                 .apply(view())
-                .px(px(11.0))
-                .py(px(9.0))
-                .rounded(px(12.0))
+                .px(px(8.0))
+                .py(px(5.5))
+                .rounded(px(13.0))
                 .border_1()
                 .border_color(border_col)
                 .bg(adaptive(0xFFFFFF, 0x1F263A))
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .child(
                     view()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap(px(6.0))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .min_w(px(0.0))
-                                .gap(px(5.0))
-                                .px(px(9.0))
-                                .py(px(2.5))
+                                .px(px(7.0))
+                                .py(px(1.5))
                                 .rounded(px(99.0))
                                 .border_1()
                                 .border_color(border_col)
                                 .bg(host_pill_bg)
-                                .child(tinted_svg(status_icon_uri, 11.5, badge_tint))
                                 .child(
                                     text(host_label)
                                         .text_size(px(11.5))
@@ -990,76 +781,54 @@ fn render_popup_card(
                                 .flex_row()
                                 .items_center()
                                 .flex_shrink(0.0)
-                                .gap(px(5.0))
+                                .gap(px(2.0))
                                 .child(
                                     button()
                                         .accessibility_label(copy_a11y)
+                                        .cursor(Cursor::Pointer)
                                         .on_press(on_copy)
-                                        .px(px(9.0))
-                                        .py(px(2.5))
-                                        .rounded(px(99.0))
-                                        .border_1()
-                                        .border_color(adaptive(0xC7D2FE, 0x4C5686))
-                                        .bg(adaptive(0xFFFFFF, 0x262F47))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .child(tinted_svg(
-                                                    if copied {
-                                                        check_icon_uri()
-                                                    } else {
-                                                        copy_icon_uri()
-                                                    },
-                                                    11.0,
-                                                    if copied {
-                                                        colors.https
-                                                    } else {
-                                                        adaptive(0x4338CA, 0xE0E7FF)
-                                                    },
-                                                ))
-                                                .child(
-                                                    text(if copied { "Copied" } else { "Copy" })
-                                                        .text_size(px(10.8))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if copied {
-                                                            colors.https
-                                                        } else {
-                                                            adaptive(0x4338CA, 0xE0E7FF)
-                                                        }),
-                                                ),
-                                        ),
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .bg(AdaptiveColor::TRANSPARENT)
+                                        .hover(move |s| s.bg(hover_wash))
+                                        .active(|s| s.opacity(0.70))
+                                        .focus_visible(|s| {
+                                            s.border_1().border_color(move || theme().ring)
+                                        })
+                                        .items_center()
+                                        .justify_center()
+                                        .child(tinted_svg(
+                                            if copied {
+                                                check_icon_uri()
+                                            } else {
+                                                copy_icon_uri()
+                                            },
+                                            if copied { 16.0 } else { 16.5 },
+                                            copy_tint,
+                                        )),
                                 )
                                 .child(
                                     button()
                                         .accessibility_label(open_a11y)
+                                        .cursor(Cursor::Pointer)
                                         .on_press(on_open)
-                                        .px(px(9.0))
-                                        .py(px(2.5))
-                                        .rounded(px(99.0))
-                                        .bg(adaptive(0x4338CA, 0x6366F1))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    text("Open")
-                                                        .text_size(px(10.8))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(adaptive(0xFFFFFF, 0xFFFFFF)),
-                                                )
-                                                .child(tinted_svg(
-                                                    open_icon_uri(),
-                                                    10.5,
-                                                    adaptive(0xFFFFFF, 0xFFFFFF),
-                                                )),
-                                        ),
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .bg(AdaptiveColor::TRANSPARENT)
+                                        .hover(move |s| s.bg(hover_wash))
+                                        .active(|s| s.opacity(0.70))
+                                        .focus_visible(|s| {
+                                            s.border_1().border_color(move || theme().ring)
+                                        })
+                                        .items_center()
+                                        .justify_center()
+                                        .child(tinted_svg(open_icon_uri(), 16.0, open_tint)),
                                 ),
                         ),
                 )
-                .child(render_runs_flow(chunks, 11.8))
+                .child(render_runs_continuous(runs, 11.8))
         }
     }
 }
@@ -1148,7 +917,7 @@ pub(crate) fn url_hover_popup_overlay(link_state: LinkState, live: Live) -> impl
                 style,
                 &parsed,
                 colors,
-                CardWidth::Fixed(card_width),
+                CardWidth::Max(card_width),
                 is_copied,
                 on_copy,
                 on_open,
@@ -1557,14 +1326,19 @@ mod tests {
     }
 
     #[test]
-    fn chunk_runs_handles_zero_chunk_budget_safely() {
-        let parsed = ParsedUrl::parse("https://example.org/abc");
+    fn continuous_runs_preserve_full_url_without_splitting_or_newlines() {
+        let raw =
+            "https://example.org/courses/foundations-and-methods?utm_source=ecclesia&id=88421";
+        let parsed = ParsedUrl::parse(raw);
         let colors =
-            ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
+            ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::MicroRibbon);
         let runs = build_url_runs(&parsed, colors);
-        let chunked = chunk_runs_for_wrap(&runs, 0);
-        let rebuilt: String = chunked.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(rebuilt, "https://example.org/abc");
+        let rebuilt: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(rebuilt, raw);
+        assert!(
+            runs.iter().all(|r| !r.text.contains('\n')),
+            "continuous URL runs must never embed artificial linebreaks"
+        );
     }
 
     #[test]
@@ -1620,30 +1394,6 @@ mod tests {
         assert_eq!(parse_hex_rgb("dc2626"), Some(0xDC2626));
         assert_eq!(parse_hex_rgb("#12345"), None);
         assert_eq!(format_hex_rgb(0x0369A1), "#0369A1");
-    }
-
-    #[test]
-    fn split_runs_preserves_every_character_across_line1_and_remainder() {
-        let parsed = ParsedUrl::parse(
-            "https://jobs.micro1.ai/post/mathematics-expert-msc-phd-numerical-methods?utm_source=ecclesia&id=88421",
-        );
-        let colors =
-            ResolvedUrlColors::from_settings(&Settings::default(), UrlHoverStyle::CleanPill);
-        let runs = build_url_runs(&parsed, colors);
-        let (head, tail) = split_runs_at_char_budget(&runs, 40);
-        let rebuilt: String = head
-            .iter()
-            .chain(tail.iter())
-            .map(|r| r.text.as_str())
-            .collect();
-        assert_eq!(
-            rebuilt,
-            "https://jobs.micro1.ai/post/mathematics-expert-msc-phd-numerical-methods?utm_source=ecclesia&id=88421"
-        );
-        assert_eq!(
-            head.iter().map(|r| r.text.chars().count()).sum::<usize>(),
-            40
-        );
     }
 
     #[test]

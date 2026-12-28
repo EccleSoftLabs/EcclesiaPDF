@@ -5369,6 +5369,17 @@ struct CodeCardContext<FS, FF> {
     mono_font_family: FF,
 }
 
+/// Resolves the active application UI font family (`theme().font_sans` when customized in
+/// Settings, or `"system-ui"` to match the platform UI font) so interactive chrome mounted
+/// inside a Markdown `TextView` uses the app UI font rather than the document's reading font.
+#[must_use]
+fn app_ui_font_family() -> SharedString {
+    theme()
+        .font_sans
+        .clone()
+        .unwrap_or_else(|| SharedString::from("system-ui"))
+}
+
 /// Renders an interactive Markdown code block card with a header bar (`Code block`, optional
 /// `Pygments` badge, searchable language dropdown, `Wrap lines`/`Unwrap lines`, and `Copy`),
 /// line-numbered gutter, and hybrid Pygments + pure-Rust syntax highlighting.
@@ -5498,12 +5509,18 @@ where
         .flex_row()
         .items_center()
         .gap(px(5.0))
+        .font_family(app_ui_font_family)
+        .text_left()
+        .line_height(LineHeight::Multiple(1.35))
         .hover(move |s| s.bg(hover_bg))
         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
         .child(
             text(resolved_lang_label)
                 .max_w(px(170.0))
                 .truncate()
+                .font_family(app_ui_font_family)
+                .text_left()
+                .line_height(LineHeight::Multiple(1.35))
                 .text_size(px(12.0))
                 .text_color(muted_fg),
         )
@@ -5547,6 +5564,9 @@ where
                         .on_change(move |q: &str| lang_query.set(q.to_owned()))
                         .flex_1()
                         .min_w(px(0.0))
+                        .font_family(app_ui_font_family)
+                        .text_left()
+                        .line_height(LineHeight::Multiple(1.35))
                         .text_size(px(12.5))
                         .text_color(move || theme().foreground)
                         .placeholder_color(move || color(theme().muted_foreground))
@@ -5615,6 +5635,9 @@ where
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
+                            .font_family(app_ui_font_family)
+                            .text_left()
+                            .line_height(LineHeight::Multiple(1.35))
                             .text_size(px(12.5))
                             .text_color(move || {
                                 if is_selected() {
@@ -5638,6 +5661,9 @@ where
                     .items_center()
                     .child(
                         text(move || t!("markdown.code.no_languages"))
+                            .font_family(app_ui_font_family)
+                            .text_left()
+                            .line_height(LineHeight::Multiple(1.35))
                             .text_size(px(12.0))
                             .text_color(move || theme().muted_foreground),
                     ),
@@ -5661,6 +5687,9 @@ where
                 .border_1()
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
+                .font_family(app_ui_font_family)
+                .text_left()
+                .line_height(LineHeight::Multiple(1.35))
                 .shadow_lg()
                 .child(search_row)
                 .child(lang_list)
@@ -5705,6 +5734,9 @@ where
                     t!("markdown.code.wrap_lines")
                 }
             })
+            .font_family(app_ui_font_family)
+            .text_left()
+            .line_height(LineHeight::Multiple(1.35))
             .text_size(px(12.0))
             .text_color(muted_fg),
         );
@@ -5766,6 +5798,9 @@ where
                     t!("markdown.code.copy")
                 }
             })
+            .font_family(app_ui_font_family)
+            .text_left()
+            .line_height(LineHeight::Multiple(1.35))
             .text_size(px(12.0))
             .text_color(move || {
                 if copied.get() {
@@ -5787,6 +5822,9 @@ where
         .bg(header_bg)
         .border_b_1()
         .border_color(border_col)
+        .font_family(app_ui_font_family)
+        .text_left()
+        .line_height(LineHeight::Multiple(1.35))
         .child(
             view()
                 .flex_row()
@@ -5794,6 +5832,9 @@ where
                 .gap(px(6.0))
                 .child(
                     text(move || t!("markdown.code.title"))
+                        .font_family(app_ui_font_family)
+                        .text_left()
+                        .line_height(LineHeight::Multiple(1.35))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted_fg),
@@ -5808,6 +5849,9 @@ where
                             .bg(hover_bg)
                             .child(
                                 text(move || t!("markdown.code.pygments_active"))
+                                    .font_family(app_ui_font_family)
+                                    .text_left()
+                                    .line_height(LineHeight::Multiple(1.35))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(muted_fg),
@@ -5852,6 +5896,7 @@ where
         let mut rows = view()
             .flex_col()
             .direction(LayoutDirection::Ltr)
+            .text_left()
             .py(px(10.0))
             .pr(px(14.0))
             .pl(px(8.0));
@@ -6519,10 +6564,16 @@ where
         .flex_row()
         .items_center()
         .gap(px(5.0))
+        .font_family(app_ui_font_family)
+        .text_left()
+        .line_height(LineHeight::Multiple(1.35))
         .hover(move |s| s.bg(hover_bg))
         .focus_visible(|s| s.border_1().border_color(move || theme().ring))
         .child(
             text(move || t!(copy_format.get().label_key()))
+                .font_family(app_ui_font_family)
+                .text_left()
+                .line_height(LineHeight::Multiple(1.35))
                 .text_size(px(12.0))
                 .text_color(muted_fg),
         )
@@ -6566,6 +6617,9 @@ where
                         .on_change(move |q: &str| fmt_query.set(q.to_owned()))
                         .flex_1()
                         .min_w(px(0.0))
+                        .font_family(app_ui_font_family)
+                        .text_left()
+                        .line_height(LineHeight::Multiple(1.35))
                         .text_size(px(12.5))
                         .text_color(move || theme().foreground)
                         .placeholder_color(move || color(theme().muted_foreground))
@@ -6625,6 +6679,9 @@ where
                                 .focus_visible(|s| s.border_1().border_color(move || theme().ring))
                                 .child(
                                     text(move || t!(label_key))
+                                        .font_family(app_ui_font_family)
+                                        .text_left()
+                                        .line_height(LineHeight::Multiple(1.35))
                                         .text_size(px(12.5))
                                         .font_weight(if selected {
                                             FontWeight::SEMIBOLD
@@ -6656,6 +6713,9 @@ where
                 .border_1()
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
+                .font_family(app_ui_font_family)
+                .text_left()
+                .line_height(LineHeight::Multiple(1.35))
                 .shadow_lg()
                 .child(search_row)
                 .child(fmt_list)
@@ -6700,6 +6760,9 @@ where
                     t!("markdown.code.wrap_lines")
                 }
             })
+            .font_family(app_ui_font_family)
+            .text_left()
+            .line_height(LineHeight::Multiple(1.35))
             .text_size(px(12.0))
             .text_color(muted_fg),
         );
@@ -6767,6 +6830,9 @@ where
                     t!("markdown.code.copy")
                 }
             })
+            .font_family(app_ui_font_family)
+            .text_left()
+            .line_height(LineHeight::Multiple(1.35))
             .text_size(px(12.0))
             .text_color(move || {
                 if copied.get() {
@@ -6788,6 +6854,9 @@ where
         .bg(header_bg)
         .border_b_1()
         .border_color(border_col)
+        .font_family(app_ui_font_family)
+        .text_left()
+        .line_height(LineHeight::Multiple(1.35))
         .child(
             view()
                 .flex_row()
@@ -6796,6 +6865,9 @@ where
                 .child(md_card_icon(MdCardIcon::TableCard, 14.0, muted_fg))
                 .child(
                     text(move || t!("markdown.table.title"))
+                        .font_family(app_ui_font_family)
+                        .text_left()
+                        .line_height(LineHeight::Multiple(1.35))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted_fg),
@@ -6804,6 +6876,9 @@ where
                     move || col_count > 0,
                     move || {
                         text(format!("{row_count} x {col_count}"))
+                            .font_family(app_ui_font_family)
+                            .text_left()
+                            .line_height(LineHeight::Multiple(1.35))
                             .text_size(px(11.0))
                             .tabular_nums()
                             .text_color(move || {
