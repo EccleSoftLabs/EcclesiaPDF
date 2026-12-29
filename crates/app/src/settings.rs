@@ -9,8 +9,9 @@
 //! changes with it. A file that doesn't parse is never written over; once it is fixed, it is read in and kept again.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -244,15 +245,91 @@ pub(crate) fn mutate(f: impl FnOnce(&mut Settings)) {
     settings.save();
 }
 
-/// Writes `contents` to a temporary file beside `path`, then renames it over `path`, so a crash never leaves half a
-/// file.
+/// Writes `contents` to a unique temporary file beside `path` (keyed by full filename, PID, and
+/// monotonic counter so sibling files sharing a stem never collide), flushes and syncs it to disk,
+/// then atomically replaces `path` so a crash never leaves half a file.
 pub(crate) fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         fs::create_dir_all(dir)?;
     }
-    let temporary = path.with_extension("toml.tmp");
-    fs::write(&temporary, contents)?;
-    fs::rename(&temporary, path)
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file");
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents.as_ref())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomic(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> io::Result<()> {
+    fs::rename(tmp, dest)
 }
 
 /// Where the settings file is.
@@ -438,5 +515,32 @@ mod tests {
         );
         settings.set_value("paper_texture", None);
         assert_eq!(settings.entries().len(), 2);
+    }
+
+    #[test]
+    fn write_atomically_keeps_same_stem_files_distinct_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-settings-same-stem-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let pdf = dir.join("report.pdf");
+        let md = dir.join("report.md");
+
+        write_atomically(&pdf, b"pdf-v1").expect("write pdf v1");
+        write_atomically(&md, b"md-v1").expect("write md v1");
+        write_atomically(&pdf, b"pdf-v2").expect("replace pdf v2");
+        write_atomically(&md, b"md-v2").expect("replace md v2");
+
+        assert_eq!(fs::read(&pdf).expect("read pdf"), b"pdf-v2");
+        assert_eq!(fs::read(&md).expect("read md"), b"md-v2");
+        let leftover_tmps: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

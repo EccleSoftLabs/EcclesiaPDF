@@ -9,8 +9,10 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -273,7 +275,8 @@ pub fn apply_security_preset(
     let bytes = fs::read(pdf_path.as_ref()).map_err(|e| CertSignError::Io(e.to_string()))?;
     let encrypted =
         encrypt_pdf(&bytes, &policy).map_err(|e| CertSignError::Crypto(e.to_string()))?;
-    fs::write(out_path.as_ref(), encrypted).map_err(|e| CertSignError::Io(e.to_string()))?;
+    write_file_atomically(out_path.as_ref(), &encrypted)
+        .map_err(|e| CertSignError::Io(e.to_string()))?;
     Ok(())
 }
 
@@ -356,7 +359,8 @@ pub fn create_self_signed_digital_id(
     });
     let json_str =
         serde_json::to_string_pretty(&payload).map_err(|e| CertSignError::Json(e.to_string()))?;
-    fs::write(&file_path, json_str).map_err(|e| CertSignError::Io(e.to_string()))?;
+    write_file_atomically(&file_path, json_str.as_bytes())
+        .map_err(|e| CertSignError::Io(e.to_string()))?;
 
     let serial_hex = cert.serial_hex();
     Ok(DigitalIdSummary {
@@ -445,21 +449,8 @@ pub fn upgrade_digital_id_v1_to_v2(
         });
         let json_str = serde_json::to_string_pretty(&payload)
             .map_err(|e| CertSignError::Json(e.to_string()))?;
-
-        let rand_tag = os_random_array::<4>()?;
-        let tmp_name = format!(
-            ".{}.{}.tmp",
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("digital-id"),
-            to_hex(&rand_tag)
-        );
-        let tmp_path = p.with_file_name(tmp_name);
-        fs::write(&tmp_path, json_str).map_err(|e| CertSignError::Io(e.to_string()))?;
-        if let Err(err) = fs::rename(&tmp_path, p) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CertSignError::Io(err.to_string()));
-        }
+        write_file_atomically(p, json_str.as_bytes())
+            .map_err(|e| CertSignError::Io(e.to_string()))?;
     }
 
     Ok(DigitalIdSummary {
@@ -697,7 +688,8 @@ pub fn sign_pdf_with_saved_id(
     )
     .map_err(|e| CertSignError::Crypto(e.to_string()))?;
 
-    fs::write(out_path.as_ref(), signed).map_err(|e| CertSignError::Io(e.to_string()))?;
+    write_file_atomically(out_path.as_ref(), &signed)
+        .map_err(|e| CertSignError::Io(e.to_string()))?;
     Ok(())
 }
 
@@ -1256,14 +1248,15 @@ impl ESignEnvelope {
         })
     }
 
-    /// Saves this envelope as pretty-printed JSON to `path`.
+    /// Saves this envelope as pretty-printed JSON to `path` atomically.
     ///
     /// # Errors
     ///
     /// Returns [`CertSignError`] if serialization or writing fails.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
         let json = self.to_json()?;
-        fs::write(path.as_ref(), json).map_err(|e| CertSignError::Io(e.to_string()))
+        write_file_atomically(path.as_ref(), json.as_bytes())
+            .map_err(|e| CertSignError::Io(e.to_string()))
     }
 
     /// Loads an [`ESignEnvelope`] from a JSON file on disk.
@@ -1281,6 +1274,88 @@ impl ESignEnvelope {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Atomically writes `bytes` to `path` via a unique sibling temporary file, flushing and calling
+/// `sync_all()` before swapping it into place without deleting `path` first.
+pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("output");
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    replace_file_atomic(&tmp_path, path)
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dest)
+}
 
 fn inspect_exid_json(
     bytes: &[u8],

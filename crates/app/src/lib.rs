@@ -25,6 +25,7 @@ mod list_dialog;
 mod markdown_code;
 mod markdown_view;
 mod modes;
+mod network_guard;
 mod notebooks;
 mod onboarding;
 mod open;

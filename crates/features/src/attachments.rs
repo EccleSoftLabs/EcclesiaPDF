@@ -17,11 +17,11 @@ const RESERVED: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Extensions of files that run something when opened: they are saved, never opened (plan §14.2).
-const RUNNABLE: [&str; 33] = [
-    "exe", "com", "bat", "cmd", "msi", "msp", "msix", "appx", "ps1", "psm1", "vbs", "vbe", "js",
-    "jse", "wsf", "wsh", "hta", "scr", "pif", "cpl", "lnk", "url", "reg", "jar", "app", "command",
-    "sh", "py", "pl", "rb", "dll", "inf", "html",
+/// Passive document and image extensions that may be handed to the OS default viewer after
+/// explicit user confirmation. Every other extension is save-only (plan §14.2).
+const SAFE_OPEN_EXTENSIONS: [&str; 20] = [
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "txt", "md", "csv", "json",
+    "xml", "rtf", "epub", "xps", "djvu", "cbz", "cbr",
 ];
 
 /// `name` made safe to write as a file in a folder: its last path part only, without characters any desktop
@@ -87,14 +87,35 @@ pub fn target_in(folder: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> Pa
         .expect("some number is free")
 }
 
-/// Whether attachment `name` may be opened in the app the system gives its kind: never one that runs something.
+/// Whether attachment `name` may be opened in the app the system gives its kind: only extensions
+/// on the safe-open allowlist are eligible; every other type is save-only.
 #[must_use]
 pub fn can_open(name: &str) -> bool {
     let extension = Path::new(&safe_file_name(name))
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    extension.is_some_and(|e| !RUNNABLE.contains(&e.as_str()))
+    extension.is_some_and(|e| SAFE_OPEN_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// Applies the Windows Mark-of-the-Web NTFS Alternate Data Stream (`:Zone.Identifier`,
+/// `ZoneId=3` Internet Zone) to an extracted attachment at `path`. No-op on non-Windows platforms.
+///
+/// # Errors
+///
+/// On Windows, returns any I/O error encountered while writing the `:Zone.Identifier` stream.
+pub fn apply_mark_of_the_web(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut ads_path = path.as_os_str().to_os_string();
+        ads_path.push(":Zone.Identifier");
+        std::fs::write(ads_path, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -158,12 +179,82 @@ mod tests {
 
     #[test]
     fn programs_are_never_opened() {
-        assert!(can_open("report.pdf") && can_open("photo.JPG"));
-        assert!(!can_open("setup.exe") && !can_open("run.BAT") && !can_open("x.ps1"));
-        assert!(
-            !can_open("no extension"),
-            "an unknown kind is saved, not opened"
-        );
-        assert!(!can_open("invoice.pdf.exe"));
+        for safe in [
+            "report.pdf",
+            "photo.JPG",
+            "diagram.png",
+            "image.jpeg",
+            "anim.gif",
+            "pic.webp",
+            "scan.bmp",
+            "scan.tif",
+            "scan.tiff",
+            "notes.txt",
+            "readme.md",
+            "table.csv",
+            "config.json",
+            "feed.xml",
+            "memo.rtf",
+            "book.epub",
+            "doc.xps",
+            "manual.djvu",
+            "issue.cbz",
+            "issue.cbr",
+        ] {
+            assert!(can_open(safe), "allowlisted extension {safe} must open");
+        }
+
+        for blocked in [
+            "setup.exe",
+            "run.BAT",
+            "x.ps1",
+            "page.htm",
+            "page.html",
+            "vector.svg",
+            "script.pyw",
+            "console.msc",
+            "help.chm",
+            "clickonce.appref-ms",
+            "deploy.application",
+            "launch.jnlp",
+            "disk.iso",
+            "disk.img",
+            "disk.vhd",
+            "macro.docm",
+            "macro.xlsm",
+            "addin.xll",
+            "settings.settingcontent-ms",
+            "lib.library-ms",
+            "find.search-ms",
+            "cmd.scf",
+            "remote.rdp",
+            "no extension",
+            "invoice.pdf.exe",
+            "archive.zip",
+            "sheet.xlsx",
+        ] {
+            assert!(!can_open(blocked), "{blocked} must be save-only");
+        }
+    }
+
+    #[test]
+    fn mark_of_the_web_writes_zone_identifier_on_windows() {
+        let dir = std::env::temp_dir().join(format!("ecclesiapdf-motw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("sample.pdf");
+        std::fs::write(&file, b"%PDF-1.7\n").expect("write sample");
+
+        apply_mark_of_the_web(&file).expect("apply motw");
+
+        #[cfg(windows)]
+        {
+            let mut ads_path = file.as_os_str().to_os_string();
+            ads_path.push(":Zone.Identifier");
+            let zone = std::fs::read_to_string(&ads_path).expect("read Zone.Identifier");
+            assert_eq!(zone, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

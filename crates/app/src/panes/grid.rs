@@ -798,6 +798,7 @@ fn locked_pdf_card(panes: Option<Panes>, pane: Pane) -> impl IntoElement {
                         pane.canvas.command("unlocked", JsonValue::Null);
                     }
                     pane.editing.redraw();
+                    pane.editing.recover_after_unlock(&shown_path);
                 }
                 Ok(Ok(false)) => {
                     let _ = error_msg.try_set(Some(t!("document.locked.wrong_password")));

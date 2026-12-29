@@ -714,6 +714,54 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Atomically replaces `dest` with `tmp` without ever deleting `dest` first.
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically replaces `dest` with `tmp`.
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dest)
+}
+
 /// Atomically writes `bytes` to `dest` via a unique sibling `.tmp` file with RAII cleanup.
 fn write_file_atomic(
     dest: &Path,
@@ -736,18 +784,21 @@ fn write_file_atomic(
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
     {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
+        file.sync_all()?;
     }
 
     check_cancelled(cancel)?;
 
-    if dest.exists() {
-        fs::remove_file(dest)?;
-    }
-    fs::rename(&tmp_path, dest)?;
+    // Once the temp file is durably written and synced, never delete `dest` beforehand and never
+    // delete `tmp_path` if the atomic replace fails, so neither the old nor new file is lost.
     guard.disarm();
+    replace_file_atomic(&tmp_path, dest)?;
     Ok(())
 }
 
@@ -3130,7 +3181,8 @@ pub fn convert_djvu_file(
     })
 }
 
-/// Allocates a unique output path in `out_dir` for `input_path`, disambiguating colliding stems.
+/// Allocates a unique output path in `out_dir` for `input_path`, avoiding both in-batch stem
+/// collisions and existing files on disk (`book (2).pdf`, `book (3).pdf`, ...).
 fn allocate_batch_output_path(
     out_dir: &Path,
     input_path: &Path,
@@ -3152,13 +3204,14 @@ fn allocate_batch_output_path(
                 format!("{base_stem}.{}", format.extension())
             }
         } else if format.is_directory_output() {
-            format!("{base_stem}-{suffix}")
+            format!("{base_stem} ({suffix})")
         } else {
-            format!("{base_stem}-{suffix}.{}", format.extension())
+            format!("{base_stem} ({suffix}).{}", format.extension())
         };
+        let candidate = out_dir.join(&candidate_name);
         let lower_key = candidate_name.to_ascii_lowercase();
-        if used_names.insert(lower_key) {
-            return out_dir.join(candidate_name);
+        if !candidate.exists() && used_names.insert(lower_key) {
+            return candidate;
         }
         suffix += 1;
     }
@@ -4591,6 +4644,60 @@ mod tests {
             matches!(file_err, DjvuConvertError::PathTraversal(_)),
             "expected PathTraversal for outside file, got {file_err:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_picks_unique_numbered_name_instead_of_overwriting_existing_pdf() {
+        let dir = make_temp_dir("unique-naming");
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).expect("create in_dir");
+        fs::create_dir_all(&out_dir).expect("create out_dir");
+
+        let existing = out_dir.join("book.pdf");
+        let sentinel = b"EXISTING USER PDF MUST NOT BE OVERWRITTEN";
+        fs::write(&existing, sentinel).expect("write existing book.pdf");
+
+        let mut used = HashSet::new();
+        let first = allocate_batch_output_path(
+            &out_dir,
+            &in_dir.join("book.djvu"),
+            DjvuOutputFormat::Pdf,
+            &mut used,
+        );
+        assert_eq!(first, out_dir.join("book (2).pdf"));
+        let second = allocate_batch_output_path(
+            &out_dir,
+            &in_dir.join("book.djvu"),
+            DjvuOutputFormat::Pdf,
+            &mut used,
+        );
+        assert_eq!(second, out_dir.join("book (3).pdf"));
+
+        let djvu_in = in_dir.join("book.djvu");
+        fs::write(&djvu_in, SAMPLE_BILEVEL_DJVU).expect("write book.djvu");
+        let batch = convert_djvu_batch(
+            std::slice::from_ref(&djvu_in),
+            &out_dir,
+            false,
+            &DjvuConvertOptions::default(),
+            None,
+            None,
+        )
+        .expect("batch convert");
+        assert_eq!(batch.succeeded, 1);
+        assert_eq!(
+            batch.outcomes[0].output.as_deref(),
+            Some(out_dir.join("book (2).pdf").as_path())
+        );
+        assert_eq!(
+            fs::read(&existing).expect("read existing book.pdf"),
+            sentinel,
+            "existing book.pdf must remain untouched"
+        );
+        assert!(out_dir.join("book (2).pdf").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

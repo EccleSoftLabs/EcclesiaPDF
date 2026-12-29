@@ -1137,6 +1137,70 @@ fn estimate_request_tokens(request: &CompletionRequest) -> u64 {
     u64::try_from(chars / 4 + 1).unwrap_or(u64::MAX)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlScheme {
+    Http,
+    Https,
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn parse_http_url_host(url: &str) -> Option<(UrlScheme, &str)> {
+    let trimmed = url.trim();
+    let (scheme_raw, after_scheme) = trimmed.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
+        UrlScheme::Https
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        UrlScheme::Http
+    } else {
+        return None;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after_bracket) = rest.split_once(']')?;
+        if !after_bracket.is_empty() {
+            let port_str = after_bracket.strip_prefix(':')?;
+            if !is_valid_port(port_str) {
+                return None;
+            }
+        }
+        return Some((scheme, host));
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(port_str) = port_opt
+        && !is_valid_port(port_str)
+    {
+        return None;
+    }
+    Some((scheme, host))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 fn validate_endpoint_url(url: &str, locality: Locality) -> Result<String, ProviderError> {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1144,10 +1208,13 @@ fn validate_endpoint_url(url: &str, locality: Locality) -> Result<String, Provid
             "endpoint url cannot be empty".to_owned(),
         ));
     }
-    let is_https = trimmed.starts_with("https://");
-    let is_local_http = trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]");
+    let Some((scheme, host)) = parse_http_url_host(trimmed) else {
+        return Err(ProviderError::InvalidEndpoint(format!(
+            "invalid endpoint url: {trimmed}"
+        )));
+    };
+    let is_https = scheme == UrlScheme::Https;
+    let is_local_http = scheme == UrlScheme::Http && is_loopback_host(host);
     match locality {
         Locality::Local => {
             if is_https || is_local_http {
@@ -1171,16 +1238,9 @@ fn validate_endpoint_url(url: &str, locality: Locality) -> Result<String, Provid
 }
 
 fn infer_locality(base_url: &str) -> Locality {
-    let lower = base_url.trim().to_ascii_lowercase();
-    if lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("https://localhost")
-    {
-        Locality::Local
-    } else {
-        Locality::Cloud
+    match parse_http_url_host(base_url) {
+        Some((_, host)) if is_loopback_host(host) => Locality::Local,
+        _ => Locality::Cloud,
     }
 }
 
@@ -2223,5 +2283,71 @@ mod tests {
         .expect("gemini parses");
         assert_eq!(gemini.content, "gem");
         assert_eq!(gemini.usage.total_tokens(), 8);
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_spoofed_loopback_hosts_and_userinfo() {
+        for valid_local in [
+            "http://localhost:11434",
+            "http://LOCALHOST:8080/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "https://[::1]:8443/v1",
+            "https://localhost/v1",
+        ] {
+            assert_eq!(
+                infer_locality(valid_local),
+                Locality::Local,
+                "expected Local for {valid_local}"
+            );
+            assert!(
+                validate_endpoint_url(valid_local, Locality::Local).is_ok(),
+                "expected valid local endpoint: {valid_local}"
+            );
+        }
+
+        for spoofed_http in [
+            "http://localhost.evil.com/v1",
+            "http://localhost.evil.com:8080/v1",
+            "http://localhost@evil.com/v1",
+            "http://user:pass@localhost:8080/v1",
+            "http://127.0.0.1.evil.com/v1",
+            "http://127.0.0.1@evil.com/v1",
+            "http://[::1].evil.com/v1",
+            "http://[::1]@evil.com/v1",
+            "http://localhost\\evil.com/v1",
+            "http://localhost:0/v1",
+            "http://localhost:99999/v1",
+            "ftp://localhost/v1",
+        ] {
+            assert_eq!(
+                infer_locality(spoofed_http),
+                Locality::Cloud,
+                "spoofed URL must never be classified Local: {spoofed_http}"
+            );
+            assert!(
+                validate_endpoint_url(spoofed_http, Locality::Local).is_err(),
+                "spoofed URL must be rejected for Local provider: {spoofed_http}"
+            );
+            assert!(
+                OpenAiCompatibleProvider::llama_server(spoofed_http, "m").is_err(),
+                "llama_server must reject spoofed URL: {spoofed_http}"
+            );
+            assert!(
+                OpenAiCompatibleProvider::custom("c", "Custom", spoofed_http, None, "m").is_err(),
+                "custom provider must reject spoofed HTTP URL: {spoofed_http}"
+            );
+        }
+
+        // HTTPS spoofed host must be classified Cloud (not Local) so cloud consent still gates it.
+        let cloud = OpenAiCompatibleProvider::custom(
+            "c",
+            "Custom",
+            "https://localhost.evil.com/v1",
+            None,
+            "m",
+        )
+        .expect("valid https url parses as cloud");
+        assert_eq!(cloud.locality(), Locality::Cloud);
     }
 }

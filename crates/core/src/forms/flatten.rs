@@ -28,6 +28,11 @@ pub enum FlattenTarget {
 ///
 /// Returns [`FormError`] if `doc` is not a PDF or MuPDF fails to bake or write `dest`.
 pub fn save_flattened_forms(doc: &Document, dest: impl AsRef<Path>) -> Result<(), FormError> {
+    if doc.needs_password() {
+        return Err(FormError::PdfStructure(
+            "cannot flatten a password-locked PDF".to_owned(),
+        ));
+    }
     doc.save_flattened(dest.as_ref(), Forms::Flatten)?;
     Ok(())
 }
@@ -52,6 +57,11 @@ pub fn flatten_pdf_bytes(pdf_bytes: &[u8], target: FlattenTarget) -> Result<Vec<
     let result = (|| -> Result<Vec<u8>, FormError> {
         fs::write(&in_path, pdf_bytes)?;
         let doc = Document::open_pdf(&in_path)?;
+        if doc.needs_password() {
+            return Err(FormError::PdfStructure(
+                "cannot flatten a password-locked PDF".to_owned(),
+            ));
+        }
         let forms_mode = match target {
             FlattenTarget::FormsOnly | FlattenTarget::FormsAndAnnotations => Forms::Flatten,
         };

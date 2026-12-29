@@ -379,9 +379,24 @@ fn patches_0001_to_0007_all_corpus_formats_and_multithreaded_render_succeed() {
         rtl_doc.reads_right_to_left().expect("rtl flag"),
         "expected rtl-arabic-biditest.pdf to report R2L reading direction"
     );
+    let arabic_font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("vendor/mupdf/resources/fonts/noto/NotoNaskhArabic-Regular.otf");
+    assert!(
+        arabic_font_path.is_file(),
+        "vendored Arabic font missing: {}",
+        arabic_font_path.display()
+    );
+    let arabic_font_url = arabic_font_path.to_string_lossy().replace('\\', "/");
+    let arabic_css = format!(
+        "@font-face {{ font-family: \"TestArabic\"; src: url(\"{arabic_font_url}\"); }}\n\
+         body {{ font-family: \"TestArabic\", \"Segoe UI\", \"Arial\", sans-serif; }}"
+    );
     let arabic_pdf = html_to_a4_pdf(
         "<html dir=\"rtl\" lang=\"ar\"><body><p>مرحبا بالعالم</p></body></html>",
-        "body { font-family: \"Segoe UI\", \"Arial\", sans-serif; }",
+        &arabic_css,
         14.0,
     )
     .expect("render Arabic RTL HTML to A4 PDF");

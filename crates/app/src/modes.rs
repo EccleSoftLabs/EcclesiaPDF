@@ -254,8 +254,6 @@ fn default_words(mode: Mode) -> &'static [&'static str] {
             "document.camera_scan",
             "library.knowledge_graph",
             "workspace.sync_share",
-            "workspace.live_relay",
-            "tools.plugins",
             "view.full_screen",
         ],
         Mode::Annotate => &[
@@ -399,7 +397,6 @@ fn default_words(mode: Mode) -> &'static [&'static str] {
             "present.whiteboard",
             "present.curtain",
             "present.presenter_view",
-            "present.classroom",
             "tools.screencast",
             "|",
             "view.reading_ruler",
@@ -3221,7 +3218,7 @@ fn addable(
 ) -> impl IntoElement {
     let missing: Vec<CommandId> = COMMANDS
         .iter()
-        .filter(|command| !toolbar.contains(command.name))
+        .filter(|command| !command.id.is_hidden_unfinished() && !toolbar.contains(command.name))
         .map(|command| command.id)
         .collect();
     let rows = missing.into_iter().fold(view(), |rows, id| {

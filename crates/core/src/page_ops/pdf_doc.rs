@@ -1,12 +1,21 @@
 //! Shared pure-Rust PDF 1.7 parser, stream codec, and writer for `ecclesia-core` document tools.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::io::{Read as _, Write as _};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+
+/// Maximum nesting depth permitted when parsing PDF values or resolving indirect object chains.
+const MAX_NESTING_DEPTH: usize = 100;
+/// Maximum object count / `/Size` accepted in a PDF document.
+const MAX_OBJECTS: u32 = 2_000_000;
+/// Maximum decompressed stream size accepted (64 MiB).
+const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on initial `Vec::with_capacity` reservations derived from untrusted lengths.
+const MAX_INITIAL_ALLOC: usize = 65_536;
 
 /// Error returned when parsing or transforming raw PDF bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,11 +200,16 @@ pub(crate) fn deflate_bytes(data: &[u8], level: Compression) -> Result<Vec<u8>> 
 }
 
 pub(crate) fn inflate_bytes(data: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(data);
+    let mut decoder = ZlibDecoder::new(data).take((MAX_STREAM_BYTES as u64).saturating_add(1));
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
         .map_err(|e| PdfDocError::StreamCodec(e.to_string()))?;
+    if out.len() > MAX_STREAM_BYTES {
+        return Err(PdfDocError::StreamCodec(
+            "decompressed stream exceeds 64 MiB limit".into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -224,11 +238,20 @@ pub(crate) fn decode_stream_data(dict: &BTreeMap<String, PdfVal>, raw: &[u8]) ->
 }
 
 fn unfilter_png_predictor(data: &[u8], cols: usize) -> Result<Vec<u8>> {
-    let row_len = cols.saturating_add(1);
+    let Some(row_len) = cols.checked_add(1) else {
+        return Err(PdfDocError::StreamCodec(
+            "PNG predictor columns overflow".into(),
+        ));
+    };
     if row_len <= 1 || !data.len().is_multiple_of(row_len) {
         return Ok(data.to_vec());
     }
-    let mut out = Vec::with_capacity((data.len() / row_len) * cols);
+    let rows = data.len() / row_len;
+    let total = rows
+        .checked_mul(cols)
+        .filter(|&n| n <= MAX_STREAM_BYTES)
+        .ok_or_else(|| PdfDocError::StreamCodec("unfiltered PNG stream exceeds limit".into()))?;
+    let mut out = Vec::with_capacity(total.min(MAX_INITIAL_ALLOC));
     let mut prev = vec![0u8; cols];
     for row in data.chunks_exact(row_len) {
         let filt = row[0];
@@ -431,6 +454,13 @@ impl ParsedPdf {
                     let Some(count) = c.read_int().and_then(|v| u32::try_from(v).ok()) else {
                         break;
                     };
+                    if count > MAX_OBJECTS
+                        || (xref.len() as u32).saturating_add(count) > MAX_OBJECTS
+                    {
+                        return Err(PdfDocError::InvalidPdf(
+                            "xref subsection object count exceeds limit".into(),
+                        ));
+                    }
                     for i in 0..count {
                         c.skip_ws();
                         let Some(obj_off) = c.read_int().and_then(|v| usize::try_from(v).ok())
@@ -441,9 +471,16 @@ impl ParsedPdf {
                         let _gen = c.read_int();
                         c.skip_ws();
                         let flag = c.next_byte().unwrap_or(b'f');
+                        let Some(obj_id) = first.checked_add(i) else {
+                            return Err(PdfDocError::InvalidPdf("xref object id overflow".into()));
+                        };
+                        if obj_id >= MAX_OBJECTS {
+                            return Err(PdfDocError::InvalidPdf(
+                                "xref object id exceeds limit".into(),
+                            ));
+                        }
                         if flag == b'n' {
-                            xref.entry(first + i)
-                                .or_insert(ObjLocation::Offset(obj_off));
+                            xref.entry(obj_id).or_insert(ObjLocation::Offset(obj_off));
                         }
                     }
                 }
@@ -451,7 +488,13 @@ impl ParsedPdf {
                 if c.starts_with(b"trailer") {
                     c.pos += 7;
                     c.skip_ws();
-                    if let Some(PdfVal::Dict(trailer)) = c.parse_val() {
+                    let parsed_trailer = c.parse_val();
+                    if c.depth_exceeded {
+                        return Err(PdfDocError::InvalidPdf(
+                            "PDF trailer nesting depth exceeded".into(),
+                        ));
+                    }
+                    if let Some(PdfVal::Dict(trailer)) = parsed_trailer {
                         if root_id.is_none() {
                             root_id = trailer.get("Root").and_then(PdfVal::as_ref_id);
                         }
@@ -461,10 +504,15 @@ impl ParsedPdf {
                         if encrypt_id.is_none() {
                             encrypt_id = trailer.get("Encrypt").and_then(PdfVal::as_ref_id);
                         }
-                        if let Some(s) = trailer.get("Size").and_then(PdfVal::as_i64)
-                            && let Ok(s32) = u32::try_from(s)
-                        {
-                            max_size = max_size.max(s32);
+                        if let Some(s) = trailer.get("Size").and_then(PdfVal::as_i64) {
+                            if s < 0 || s > i64::from(MAX_OBJECTS) {
+                                return Err(PdfDocError::InvalidPdf(
+                                    "PDF trailer /Size exceeds object limit".into(),
+                                ));
+                            }
+                            if let Ok(s32) = u32::try_from(s) {
+                                max_size = max_size.max(s32);
+                            }
                         }
                         next_xref = trailer
                             .get("Prev")
@@ -484,7 +532,7 @@ impl ParsedPdf {
                         dict,
                         data: stm_data,
                     },
-                )) = parse_indirect_at(data, offset)
+                )) = parse_indirect_at(data, offset)?
                     && dict.get("Type").and_then(PdfVal::as_name) == Some("XRef")
                 {
                     if root_id.is_none() {
@@ -496,20 +544,25 @@ impl ParsedPdf {
                     if encrypt_id.is_none() {
                         encrypt_id = dict.get("Encrypt").and_then(PdfVal::as_ref_id);
                     }
-                    if let Some(s) = dict.get("Size").and_then(PdfVal::as_i64)
-                        && let Ok(s32) = u32::try_from(s)
-                    {
-                        max_size = max_size.max(s32);
+                    if let Some(s) = dict.get("Size").and_then(PdfVal::as_i64) {
+                        if s < 0 || s > i64::from(MAX_OBJECTS) {
+                            return Err(PdfDocError::InvalidPdf(
+                                "PDF XRef stream /Size exceeds object limit".into(),
+                            ));
+                        }
+                        if let Ok(s32) = u32::try_from(s) {
+                            max_size = max_size.max(s32);
+                        }
                     }
                     if let Ok(decoded) = decode_stream_data(&dict, &stm_data) {
-                        parse_xref_stream_entries(&dict, &decoded, &mut xref);
+                        parse_xref_stream_entries(&dict, &decoded, &mut xref)?;
                     }
                     next_xref = dict
                         .get("Prev")
                         .and_then(PdfVal::as_i64)
                         .and_then(|p| usize::try_from(p).ok());
                 } else {
-                    scan_indirect_objects(data, &mut xref, &mut root_id, &mut max_size);
+                    scan_indirect_objects(data, &mut xref, &mut root_id, &mut max_size)?;
                     break;
                 }
             }
@@ -517,16 +570,48 @@ impl ParsedPdf {
 
         let root_id = root_id
             .ok_or_else(|| PdfDocError::InvalidPdf("PDF trailer missing /Root reference".into()))?;
-        let highest = xref.keys().copied().max().unwrap_or(0) + 1;
+        let highest = xref
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| PdfDocError::InvalidPdf("PDF object id overflow".into()))?;
+        let size = max_size.max(highest);
+        if size > MAX_OBJECTS || xref.len() > MAX_OBJECTS as usize {
+            return Err(PdfDocError::InvalidPdf(
+                "PDF object count exceeds limit".into(),
+            ));
+        }
         let mut parsed = Self {
             data: data.to_vec(),
             xref,
             root_id,
             info_id,
             encrypt_id,
-            size: max_size.max(highest),
+            size,
             objstm_cache: HashMap::new(),
         };
+        if let Some(ObjLocation::Offset(root_off)) = parsed.xref.get(&root_id).copied() {
+            let mut probe_cursor = Cursor::new(&parsed.data, root_off);
+            probe_cursor.skip_ws();
+            if probe_cursor.read_int().is_some() {
+                probe_cursor.skip_ws();
+                if probe_cursor.read_int().is_some() {
+                    probe_cursor.skip_ws();
+                    if probe_cursor.starts_with(b"obj") {
+                        probe_cursor.pos += 3;
+                        probe_cursor.skip_ws();
+                        let _ = probe_cursor.parse_val();
+                        if probe_cursor.depth_exceeded {
+                            return Err(PdfDocError::InvalidPdf(
+                                "PDF nesting depth exceeded".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         parsed.load_object_streams();
         Ok(parsed)
     }
@@ -541,18 +626,24 @@ impl ParsedPdf {
             })
             .collect();
         for stm_id in stm_ids {
-            if let Some(PdfVal::Stream { dict, data }) = self.resolve_direct_only(stm_id)
+            let mut visited = HashSet::new();
+            if let Some(PdfVal::Stream { dict, data }) =
+                self.resolve_direct_only_guarded(stm_id, &mut visited)
                 && dict.get("Type").and_then(PdfVal::as_name) == Some("ObjStm")
                 && let (Some(n), Some(first)) = (
                     dict.get("N").and_then(PdfVal::as_i64),
                     dict.get("First").and_then(PdfVal::as_i64),
                 )
+                && n >= 0
+                && n <= i64::from(MAX_OBJECTS)
+                && let Ok(first_usize) = usize::try_from(first)
                 && let Ok(decoded) = decode_stream_data(&dict, &data)
+                && first_usize <= decoded.len()
             {
                 let mut entries = BTreeMap::new();
                 let mut c = Cursor::new(&decoded, 0);
                 let mut pairs = Vec::new();
-                for _ in 0..n.max(0) {
+                for _ in 0..n {
                     c.skip_ws();
                     let Some(oid) = c.read_int().and_then(|v| u32::try_from(v).ok()) else {
                         break;
@@ -561,7 +652,9 @@ impl ParsedPdf {
                     let Some(off) = c.read_int().and_then(|v| usize::try_from(v).ok()) else {
                         break;
                     };
-                    pairs.push((oid, first as usize + off));
+                    if let Some(abs_off) = first_usize.checked_add(off) {
+                        pairs.push((oid, abs_off));
+                    }
                 }
                 for (oid, off) in pairs {
                     if off < decoded.len() {
@@ -584,15 +677,37 @@ impl ParsedPdf {
         self.xref.keys().copied().collect()
     }
 
-    fn resolve_direct_only(&self, id: u32) -> Option<PdfVal> {
-        let &loc = self.xref.get(&id)?;
-        let ObjLocation::Offset(offset) = loc else {
+    fn resolve_direct_only_guarded(&self, id: u32, visited: &mut HashSet<u32>) -> Option<PdfVal> {
+        if visited.len() >= MAX_NESTING_DEPTH || !visited.insert(id) {
             return None;
+        }
+        let result = match self.xref.get(&id).copied() {
+            Some(ObjLocation::Offset(offset)) => self.parse_object_at_guarded(offset, visited),
+            _ => None,
         };
-        self.parse_object_at(offset)
+        visited.remove(&id);
+        result
     }
 
-    fn parse_object_at(&self, offset: usize) -> Option<PdfVal> {
+    fn resolve_obj_guarded(&self, id: u32, visited: &mut HashSet<u32>) -> Option<PdfVal> {
+        if visited.len() >= MAX_NESTING_DEPTH || !visited.insert(id) {
+            return None;
+        }
+        let result = match self.xref.get(&id).copied() {
+            Some(ObjLocation::Offset(offset)) => self.parse_object_at_guarded(offset, visited),
+            Some(ObjLocation::Compressed { stm_id, .. }) => {
+                self.objstm_cache.get(&stm_id)?.get(&id).cloned()
+            }
+            None => None,
+        };
+        visited.remove(&id);
+        result
+    }
+
+    fn parse_object_at_guarded(&self, offset: usize, visited: &mut HashSet<u32>) -> Option<PdfVal> {
+        if offset >= self.data.len() {
+            return None;
+        }
         let mut c = Cursor::new(&self.data, offset);
         c.skip_ws();
         let _obj_num = c.read_int()?;
@@ -616,18 +731,19 @@ impl ParsedPdf {
                     c.pos += 1;
                 }
                 let start = c.pos;
-                let length = dict.get("Length").and_then(|v| match v {
-                    PdfVal::Int(n) => usize::try_from(*n).ok(),
-                    PdfVal::Ref(r, _) => self
-                        .resolve_direct_only(*r)?
-                        .as_i64()
-                        .and_then(|n| usize::try_from(n).ok()),
+                let length = match dict.get("Length") {
+                    Some(PdfVal::Int(n)) => usize::try_from(*n).ok(),
+                    Some(PdfVal::Ref(r, _)) => {
+                        let resolved = self.resolve_obj_guarded(*r, visited)?;
+                        resolved.as_i64().and_then(|n| usize::try_from(n).ok())
+                    }
                     _ => None,
-                });
+                };
                 let data = if let Some(len) = length
-                    && start + len <= self.data.len()
+                    && let Some(end) = start.checked_add(len)
+                    && end <= self.data.len()
                 {
-                    self.data[start..start + len].to_vec()
+                    self.data[start..end].to_vec()
                 } else if let Some(rel) = find_first_subslice(&self.data[start..], b"endstream") {
                     let mut slice = &self.data[start..start + rel];
                     while slice.ends_with(b"\n") || slice.ends_with(b"\r") {
@@ -645,18 +761,32 @@ impl ParsedPdf {
     }
 
     pub(crate) fn resolve_obj(&self, id: u32) -> Option<PdfVal> {
-        match *self.xref.get(&id)? {
-            ObjLocation::Offset(offset) => self.parse_object_at(offset),
-            ObjLocation::Compressed { stm_id, .. } => {
-                self.objstm_cache.get(&stm_id)?.get(&id).cloned()
-            }
-        }
+        let mut visited = HashSet::new();
+        self.resolve_obj_guarded(id, &mut visited)
     }
 
     pub(crate) fn resolve_val(&self, val: &PdfVal) -> Option<PdfVal> {
-        match val {
-            PdfVal::Ref(id, _) => self.resolve_obj(*id),
-            other => Some(other.clone()),
+        let mut current = match val {
+            PdfVal::Ref(id, _) => *id,
+            other => return Some(other.clone()),
+        };
+        let mut visited = HashSet::new();
+        loop {
+            if visited.len() >= MAX_NESTING_DEPTH || !visited.insert(current) {
+                return None;
+            }
+            let resolved = match self.xref.get(&current).copied()? {
+                ObjLocation::Offset(offset) => {
+                    self.parse_object_at_guarded(offset, &mut visited)?
+                }
+                ObjLocation::Compressed { stm_id, .. } => {
+                    self.objstm_cache.get(&stm_id)?.get(&current)?.clone()
+                }
+            };
+            match resolved {
+                PdfVal::Ref(next_id, _) => current = next_id,
+                other => return Some(other),
+            }
         }
     }
 
@@ -680,18 +810,28 @@ impl ParsedPdf {
     pub(crate) fn page_objects(&self) -> Result<Vec<u32>> {
         let pages_root = self.pages_root_id()?;
         let mut out = Vec::new();
-        self.collect_pages(pages_root, &mut out, 0)?;
+        let mut visited = HashSet::new();
+        self.collect_pages(pages_root, &mut visited, &mut out, 0)?;
         Ok(out)
     }
 
-    fn collect_pages(&self, node_id: u32, out: &mut Vec<u32>, depth: usize) -> Result<()> {
-        if depth > 64 {
+    fn collect_pages(
+        &self,
+        node_id: u32,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<u32>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_NESTING_DEPTH {
             return Err(PdfDocError::InvalidPdf("page tree recursion limit".into()));
+        }
+        if !visited.insert(node_id) {
+            return Err(PdfDocError::InvalidPdf("cyclic page tree node".into()));
         }
         let dict = self
             .get_dict(node_id)
             .ok_or_else(|| PdfDocError::InvalidPdf(format!("missing page node {node_id}")))?;
-        match dict.get("Type").and_then(PdfVal::as_name) {
+        let res = match dict.get("Type").and_then(PdfVal::as_name) {
             Some("Page") => {
                 out.push(node_id);
                 Ok(())
@@ -704,7 +844,7 @@ impl ParsedPdf {
                     };
                     for kid in kids {
                         if let Some(kid_id) = kid.as_ref_id() {
-                            self.collect_pages(kid_id, out, depth + 1)?;
+                            self.collect_pages(kid_id, visited, out, depth + 1)?;
                         }
                     }
                 }
@@ -717,7 +857,7 @@ impl ParsedPdf {
                     {
                         for kid in kids {
                             if let Some(kid_id) = kid.as_ref_id() {
-                                self.collect_pages(kid_id, out, depth + 1)?;
+                                self.collect_pages(kid_id, visited, out, depth + 1)?;
                             }
                         }
                     }
@@ -726,15 +866,16 @@ impl ParsedPdf {
                 }
                 Ok(())
             }
-        }
+        };
+        visited.remove(&node_id);
+        res
     }
 
     pub(crate) fn effective_box(&self, page_id: u32, key: &str) -> Result<[f32; 4]> {
         let mut cur = Some(page_id);
-        let mut guard = 0usize;
+        let mut visited = HashSet::new();
         while let Some(id) = cur {
-            guard += 1;
-            if guard > 64 {
+            if visited.len() >= MAX_NESTING_DEPTH || !visited.insert(id) {
                 break;
             }
             let Some(dict) = self.get_dict(id) else {
@@ -754,10 +895,9 @@ impl ParsedPdf {
 
     pub(crate) fn effective_resources(&self, page_id: u32) -> Option<PdfVal> {
         let mut cur = Some(page_id);
-        let mut guard = 0usize;
+        let mut visited = HashSet::new();
         while let Some(id) = cur {
-            guard += 1;
-            if guard > 64 {
+            if visited.len() >= MAX_NESTING_DEPTH || !visited.insert(id) {
                 break;
             }
             let dict = self.get_dict(id)?;
@@ -794,19 +934,32 @@ impl ParsedPdf {
     }
 }
 
-fn parse_indirect_at(data: &[u8], offset: usize) -> Option<(u32, PdfVal)> {
+fn parse_indirect_at(data: &[u8], offset: usize) -> Result<Option<(u32, PdfVal)>> {
+    if offset >= data.len() {
+        return Ok(None);
+    }
     let mut c = Cursor::new(data, offset);
     c.skip_ws();
-    let obj_num = c.read_int().and_then(|v| u32::try_from(v).ok())?;
+    let Some(obj_num) = c.read_int().and_then(|v| u32::try_from(v).ok()) else {
+        return Ok(None);
+    };
     c.skip_ws();
-    let _gen_num = c.read_int()?;
+    if c.read_int().is_none() {
+        return Ok(None);
+    }
     c.skip_ws();
     if !c.starts_with(b"obj") {
-        return None;
+        return Ok(None);
     }
     c.pos += 3;
     c.skip_ws();
-    let val = c.parse_val()?;
+    let val = c.parse_val();
+    if c.depth_exceeded {
+        return Err(PdfDocError::InvalidPdf("PDF nesting depth exceeded".into()));
+    }
+    let Some(val) = val else {
+        return Ok(None);
+    };
     if let PdfVal::Dict(dict) = val {
         c.skip_ws();
         if c.starts_with(b"stream") {
@@ -823,52 +976,63 @@ fn parse_indirect_at(data: &[u8], offset: usize) -> Option<(u32, PdfVal)> {
                 .and_then(PdfVal::as_i64)
                 .and_then(|n| usize::try_from(n).ok());
             let stream_bytes = if let Some(l) = len
-                && start + l <= data.len()
+                && let Some(end) = start.checked_add(l)
+                && end <= data.len()
             {
-                data[start..start + l].to_vec()
+                data[start..end].to_vec()
             } else if let Some(rel) = find_first_subslice(&data[start..], b"endstream") {
                 data[start..start + rel].to_vec()
             } else {
                 Vec::new()
             };
-            return Some((
+            return Ok(Some((
                 obj_num,
                 PdfVal::Stream {
                     dict,
                     data: stream_bytes,
                 },
-            ));
+            )));
         }
-        return Some((obj_num, PdfVal::Dict(dict)));
+        return Ok(Some((obj_num, PdfVal::Dict(dict))));
     }
-    Some((obj_num, val))
+    Ok(Some((obj_num, val)))
 }
 
 fn parse_xref_stream_entries(
     dict: &BTreeMap<String, PdfVal>,
     decoded: &[u8],
     xref: &mut BTreeMap<u32, ObjLocation>,
-) {
+) -> Result<()> {
     let Some(PdfVal::Array(w_arr)) = dict.get("W") else {
-        return;
+        return Ok(());
     };
     if w_arr.len() != 3 {
-        return;
+        return Ok(());
     }
     let w = [
         w_arr[0].as_i64().unwrap_or(0).max(0) as usize,
         w_arr[1].as_i64().unwrap_or(0).max(0) as usize,
         w_arr[2].as_i64().unwrap_or(0).max(0) as usize,
     ];
-    let entry_len = w[0] + w[1] + w[2];
-    if entry_len == 0 {
-        return;
+    if w[0] > 8 || w[1] > 8 || w[2] > 8 {
+        return Err(PdfDocError::InvalidPdf(
+            "XRef stream /W field width exceeds 8 bytes".into(),
+        ));
     }
-    let size = dict
-        .get("Size")
-        .and_then(PdfVal::as_i64)
-        .unwrap_or(0)
-        .max(0) as u32;
+    let entry_len = w[0]
+        .checked_add(w[1])
+        .and_then(|s| s.checked_add(w[2]))
+        .ok_or_else(|| PdfDocError::InvalidPdf("XRef stream /W overflow".into()))?;
+    if entry_len == 0 {
+        return Ok(());
+    }
+    let size_raw = dict.get("Size").and_then(PdfVal::as_i64).unwrap_or(0);
+    if size_raw < 0 || size_raw > i64::from(MAX_OBJECTS) {
+        return Err(PdfDocError::InvalidPdf(
+            "XRef stream /Size exceeds object limit".into(),
+        ));
+    }
+    let size = size_raw as u32;
     let index_pairs: Vec<(u32, u32)> = match dict.get("Index") {
         Some(PdfVal::Array(arr)) => arr
             .as_chunks::<2>()
@@ -892,9 +1056,17 @@ fn parse_xref_stream_entries(
     };
     let mut pos = 0usize;
     for (start, count) in index_pairs {
+        if count > MAX_OBJECTS {
+            return Err(PdfDocError::InvalidPdf(
+                "XRef stream /Index count exceeds object limit".into(),
+            ));
+        }
         for i in 0..count {
-            if pos + entry_len > decoded.len() {
-                return;
+            let Some(next_pos) = pos.checked_add(entry_len) else {
+                return Ok(());
+            };
+            if next_pos > decoded.len() {
+                return Ok(());
             }
             let f0 = if w[0] == 0 {
                 1
@@ -902,22 +1074,33 @@ fn parse_xref_stream_entries(
                 read_be(&decoded[pos..pos + w[0]])
             };
             let f1 = read_be(&decoded[pos + w[0]..pos + w[0] + w[1]]);
-            let _f2 = read_be(&decoded[pos + w[0] + w[1]..pos + entry_len]);
-            pos += entry_len;
-            let obj_id = start + i;
+            let _f2 = read_be(&decoded[pos + w[0] + w[1]..next_pos]);
+            pos = next_pos;
+            let obj_id = start
+                .checked_add(i)
+                .ok_or_else(|| PdfDocError::InvalidPdf("XRef stream object id overflow".into()))?;
+            if obj_id >= MAX_OBJECTS || xref.len() >= MAX_OBJECTS as usize {
+                return Err(PdfDocError::InvalidPdf(
+                    "XRef stream exceeds object limit".into(),
+                ));
+            }
             match f0 {
                 1 => {
-                    xref.entry(obj_id)
-                        .or_insert(ObjLocation::Offset(f1 as usize));
+                    if let Ok(off) = usize::try_from(f1) {
+                        xref.entry(obj_id).or_insert(ObjLocation::Offset(off));
+                    }
                 }
                 2 => {
-                    xref.entry(obj_id)
-                        .or_insert(ObjLocation::Compressed { stm_id: f1 as u32 });
+                    if let Ok(stm_id) = u32::try_from(f1) {
+                        xref.entry(obj_id)
+                            .or_insert(ObjLocation::Compressed { stm_id });
+                    }
                 }
                 _ => {}
             }
         }
     }
+    Ok(())
 }
 
 fn scan_indirect_objects(
@@ -925,12 +1108,14 @@ fn scan_indirect_objects(
     xref: &mut BTreeMap<u32, ObjLocation>,
     root_id: &mut Option<u32>,
     max_size: &mut u32,
-) {
+) -> Result<()> {
     let mut i = 0;
     while i < data.len() {
         if (i == 0 || data[i - 1] == b'\n' || data[i - 1] == b'\r') && data[i].is_ascii_digit() {
             let mut c = Cursor::new(data, i);
-            if let Some(num) = c.read_int().and_then(|v| u32::try_from(v).ok()) {
+            if let Some(num) = c.read_int().and_then(|v| u32::try_from(v).ok())
+                && num < MAX_OBJECTS
+            {
                 c.skip_ws();
                 if c.read_int().is_some() {
                     c.skip_ws();
@@ -939,11 +1124,22 @@ fn scan_indirect_objects(
                             .get(c.pos + 3)
                             .is_none_or(|b| is_ws(*b) || *b == b'<' || *b == b'[')
                     {
+                        if xref.len() >= MAX_OBJECTS as usize {
+                            return Err(PdfDocError::InvalidPdf(
+                                "scanned PDF exceeds object limit".into(),
+                            ));
+                        }
                         xref.insert(num, ObjLocation::Offset(i));
-                        *max_size = (*max_size).max(num + 1);
+                        *max_size = (*max_size).max(num.saturating_add(1));
                         c.pos += 3;
                         c.skip_ws();
-                        if let Some(PdfVal::Dict(d)) = c.parse_val()
+                        let val = c.parse_val();
+                        if c.depth_exceeded {
+                            return Err(PdfDocError::InvalidPdf(
+                                "PDF nesting depth exceeded".into(),
+                            ));
+                        }
+                        if let Some(PdfVal::Dict(d)) = val
                             && d.get("Type").and_then(PdfVal::as_name) == Some("Catalog")
                         {
                             *root_id = Some(num);
@@ -954,6 +1150,7 @@ fn scan_indirect_objects(
         }
         i += 1;
     }
+    Ok(())
 }
 
 /// Pure-Rust PDF 1.7 file writer.
@@ -995,7 +1192,7 @@ impl RawPdfWriter {
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
 
-        let total = self.next_id as usize;
+        let total = (self.next_id as usize).min((MAX_OBJECTS as usize).saturating_add(1));
         let mut offsets = vec![0usize; total];
         for (&id, body) in &self.objects {
             if (id as usize) < offsets.len() {
@@ -1089,11 +1286,18 @@ pub(crate) fn rewrite_clean(
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: usize,
+    depth_exceeded: bool,
 }
 
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos }
+        Self {
+            data,
+            pos,
+            depth: 0,
+            depth_exceeded: false,
+        }
     }
 
     fn is_eof(&self) -> bool {
@@ -1111,7 +1315,9 @@ impl<'a> Cursor<'a> {
     }
 
     fn starts_with(&self, pat: &[u8]) -> bool {
-        self.data[self.pos..].starts_with(pat)
+        self.data
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(pat))
     }
 
     fn skip_ws(&mut self) {
@@ -1158,24 +1364,33 @@ impl<'a> Cursor<'a> {
         let b = self.peek()?;
         match b {
             b'<' if self.starts_with(b"<<") => {
-                self.pos += 2;
-                let mut map = BTreeMap::new();
-                loop {
-                    self.skip_ws();
-                    if self.starts_with(b">>") {
-                        self.pos += 2;
-                        break;
-                    }
-                    if self.is_eof() {
-                        break;
-                    }
-                    let PdfVal::Name(key) = self.parse_val()? else {
-                        break;
-                    };
-                    let val = self.parse_val()?;
-                    map.insert(key, val);
+                if self.depth >= MAX_NESTING_DEPTH {
+                    self.depth_exceeded = true;
+                    return None;
                 }
-                Some(PdfVal::Dict(map))
+                self.depth += 1;
+                self.pos += 2;
+                let res = (|| {
+                    let mut map = BTreeMap::new();
+                    loop {
+                        self.skip_ws();
+                        if self.starts_with(b">>") {
+                            self.pos += 2;
+                            break;
+                        }
+                        if self.is_eof() {
+                            break;
+                        }
+                        let PdfVal::Name(key) = self.parse_val()? else {
+                            break;
+                        };
+                        let val = self.parse_val()?;
+                        map.insert(key, val);
+                    }
+                    Some(PdfVal::Dict(map))
+                })();
+                self.depth -= 1;
+                res
             }
             b'<' => {
                 self.pos += 1;
@@ -1191,7 +1406,7 @@ impl<'a> Cursor<'a> {
                 if hex.len() % 2 == 1 {
                     hex.push(b'0');
                 }
-                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                let mut bytes = Vec::with_capacity((hex.len() / 2).min(MAX_INITIAL_ALLOC));
                 for pair in hex.as_chunks::<2>().0 {
                     if let Ok(s) = std::str::from_utf8(pair)
                         && let Ok(byte) = u8::from_str_radix(s, 16)
@@ -1202,20 +1417,29 @@ impl<'a> Cursor<'a> {
                 Some(PdfVal::HexStr(bytes))
             }
             b'[' => {
-                self.pos += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.skip_ws();
-                    if self.peek() == Some(b']') {
-                        self.pos += 1;
-                        break;
-                    }
-                    if self.is_eof() {
-                        break;
-                    }
-                    items.push(self.parse_val()?);
+                if self.depth >= MAX_NESTING_DEPTH {
+                    self.depth_exceeded = true;
+                    return None;
                 }
-                Some(PdfVal::Array(items))
+                self.depth += 1;
+                self.pos += 1;
+                let res = (|| {
+                    let mut items = Vec::new();
+                    loop {
+                        self.skip_ws();
+                        if self.peek() == Some(b']') {
+                            self.pos += 1;
+                            break;
+                        }
+                        if self.is_eof() {
+                            break;
+                        }
+                        items.push(self.parse_val()?);
+                    }
+                    Some(PdfVal::Array(items))
+                })();
+                self.depth -= 1;
+                res
             }
             b'(' => {
                 self.pos += 1;
@@ -1405,24 +1629,80 @@ pub(crate) fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> Res
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, bytes).map_err(|e| {
-        PdfDocError::InvalidOperation(format!("failed to write {}: {e}", tmp_path.display()))
-    })?;
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // On Windows, rename fails if target exists; fall back to direct replace.
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-        }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(PdfDocError::InvalidOperation(format!(
-            "failed to commit {}: {err}",
-            path.display()
+            "failed to write {}: {err}",
+            tmp_path.display()
         )));
     }
+
+    // Atomically replace `path` without ever deleting the existing destination first, and keep
+    // `tmp_path` intact if replacement fails so newly written data is never lost.
+    replace_file_atomic(&tmp_path, path).map_err(|err| {
+        PdfDocError::InvalidOperation(format!(
+            "failed to commit {} (new data preserved at {}): {err}",
+            path.display(),
+            tmp_path.display()
+        ))
+    })
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dest)
 }
 
 pub(crate) fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1441,4 +1721,78 @@ pub(crate) fn find_first_subslice(haystack: &[u8], needle: &[u8]) -> Option<usiz
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_rejects_deeply_nested_pdf_over_100_levels() {
+        let mut nested = String::new();
+        for _ in 0..150 {
+            nested.push_str("<< /A ");
+        }
+        nested.push('1');
+        for _ in 0..150 {
+            nested.push_str(" >>");
+        }
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let obj1_off = pdf.len();
+        pdf.extend_from_slice(format!("1 0 obj\n{nested}\nendobj\n").as_bytes());
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{obj1_off:010} 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert!(ParsedPdf::parse(&pdf).is_err());
+
+        // Also test deeply nested array in Cursor directly.
+        let mut deep_arr = vec![b'['; 150];
+        deep_arr.extend(std::iter::repeat_n(b']', 150));
+        let mut cur = Cursor::new(&deep_arr, 0);
+        assert!(cur.parse_val().is_none());
+        assert!(cur.depth_exceeded);
+    }
+
+    #[test]
+    fn parser_rejects_self_referential_length_and_four_billion_object_claim() {
+        // 1. Self-referential `/Length 1 0 R` must terminate cleanly without stack overflow.
+        let mut cyclic = b"%PDF-1.7\n".to_vec();
+        let obj1_off = cyclic.len();
+        cyclic.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Length 1 0 R >>\nstream\nhello\nendstream\nendobj\n",
+        );
+        let xref_off = cyclic.len();
+        cyclic.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{obj1_off:010} 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let parsed = ParsedPdf::parse(&cyclic).expect("xref parses");
+        assert!(
+            parsed.resolve_obj(1).is_none(),
+            "self-referential /Length must be rejected cleanly"
+        );
+
+        // 2. 4-billion `/Size` claim must fail cleanly without OOM.
+        let mut huge_pdf = b"%PDF-1.7\n".to_vec();
+        let catalog_off = huge_pdf.len();
+        huge_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let huge_xref_off = huge_pdf.len();
+        huge_pdf.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{catalog_off:010} 00000 n \ntrailer\n<< /Size 4000000000 /Root 1 0 R >>\nstartxref\n{huge_xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let err = ParsedPdf::parse(&huge_pdf).expect_err("4-billion /Size must fail");
+        assert!(
+            matches!(err, PdfDocError::InvalidPdf(ref msg) if msg.contains("limit")),
+            "expected InvalidPdf limit error, got {err:?}"
+        );
+    }
 }

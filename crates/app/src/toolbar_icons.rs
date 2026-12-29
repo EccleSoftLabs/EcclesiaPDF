@@ -691,35 +691,6 @@ pub(crate) fn with_right_tooltip(
         .child(trigger)
 }
 
-/// Wraps a left-sidebar rail button with a reactive right-side hover/focus tooltip.
-pub(crate) fn with_right_tooltip_fn(
-    label: impl Fn() -> String + 'static,
-    trigger: impl IntoElement,
-) -> View {
-    view()
-        .flex_shrink_0()
-        .tooltip(
-            tooltip()
-                .placement(Placement::Right)
-                .delay(250.0)
-                .offset(px(6.0))
-                .px_2()
-                .py_1()
-                .rounded(px(6.0))
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .shadow_md()
-                .child(
-                    text(label)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().popover_foreground),
-                ),
-        )
-        .child(trigger)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

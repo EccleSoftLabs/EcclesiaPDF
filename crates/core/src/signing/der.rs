@@ -848,7 +848,8 @@ impl TrustStore {
         &self.anchors
     }
 
-    /// Evaluates whether `leaf` chains to any anchor in `self` via `intermediates`.
+    /// Evaluates whether `leaf` chains to any anchor in `self` via `intermediates`, falling back
+    /// to the Windows system `ROOT` certificate store on Windows when no explicit anchor matches.
     #[must_use]
     pub fn evaluate_chain(
         &self,
@@ -887,17 +888,23 @@ impl TrustStore {
                 };
             }
             if current.issuer == current.subject {
-                // Self-signed and not in anchors.
+                if current.raw_der != leaf.raw_der {
+                    let sys = evaluate_system_trust_store(leaf, intermediates, check_time);
+                    if !matches!(sys, ChainTrust::UnknownIssuer) {
+                        return sys;
+                    }
+                }
+                // Self-signed and not in explicit anchors.
                 if let Err(err) = current.verify_issued_by(current) {
                     return ChainTrust::Tampered(err.to_string());
                 }
-                return ChainTrust::UnknownIssuer;
+                return evaluate_system_trust_store(leaf, intermediates, check_time);
             }
             let Some(next) = intermediates
                 .iter()
                 .find(|c| c.subject == current.issuer && c.raw_der != current.raw_der)
             else {
-                return ChainTrust::UnknownIssuer;
+                return evaluate_system_trust_store(leaf, intermediates, check_time);
             };
             if let Err(err) = current.verify_issued_by(next) {
                 return ChainTrust::Tampered(err.to_string());
@@ -911,7 +918,415 @@ impl TrustStore {
             }
             current = next;
         }
-        ChainTrust::UnknownIssuer
+        evaluate_system_trust_store(leaf, intermediates, check_time)
+    }
+}
+
+#[cfg(windows)]
+fn evaluate_system_trust_store(
+    leaf: &X509Certificate,
+    intermediates: &[X509Certificate],
+    check_time: Option<i64>,
+) -> ChainTrust {
+    win_cryptoapi::verify_chain_against_windows_root_store(leaf, intermediates, check_time)
+}
+
+#[cfg(not(windows))]
+fn evaluate_system_trust_store(
+    _leaf: &X509Certificate,
+    _intermediates: &[X509Certificate],
+    _check_time: Option<i64>,
+) -> ChainTrust {
+    ChainTrust::UnknownIssuer
+}
+
+#[cfg(windows)]
+mod win_cryptoapi {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr;
+
+    use super::{ChainTrust, X509Certificate};
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CERT_ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    const CERT_STORE_PROV_MEMORY: *const u8 = 2usize as *const u8;
+    const CERT_STORE_ADD_USE_EXISTING: u32 = 2;
+    const CERT_CHAIN_POLICY_BASE: *const u8 = 1usize as *const u8;
+    const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
+    const CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE: u32 = 0x0000_0100;
+    const USAGE_MATCH_TYPE_AND: u32 = 0;
+    const CERT_E_REVOKED: u32 = 0x800B_010C;
+    /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix epoch (1970-01-01).
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        _dw_low_date_time: u32,
+        _dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct CertEnhkeyUsage {
+        _c_usage_identifier: u32,
+        _rgpsz_usage_identifier: *mut *mut u8,
+    }
+
+    #[repr(C)]
+    struct CertUsageMatch {
+        _dw_type: u32,
+        _usage: CertEnhkeyUsage,
+    }
+
+    #[repr(C)]
+    struct CertChainPara {
+        _cb_size: u32,
+        _requested_usage: CertUsageMatch,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CertTrustStatus {
+        _dw_error_status: u32,
+        _dw_info_status: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct CertContext {
+        _dw_cert_encoding_type: u32,
+        pub(super) pb_cert_encoded: *const u8,
+        pub(super) cb_cert_encoded: u32,
+        _p_cert_info: *const c_void,
+        _h_cert_store: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CertChainElement {
+        _cb_size: u32,
+        p_cert_context: *const CertContext,
+        _trust_status: CertTrustStatus,
+        _p_revocation_info: *const c_void,
+        _p_issuance_usage: *const c_void,
+        _p_application_usage: *const c_void,
+        _pwsz_extended_error_info: *const u16,
+    }
+
+    #[repr(C)]
+    struct CertSimpleChain {
+        _cb_size: u32,
+        _trust_status: CertTrustStatus,
+        c_element: u32,
+        rgp_element: *const *const CertChainElement,
+        _p_trust_list_info: *const c_void,
+        _f_has_revocation_freshness_time: i32,
+        _dw_revocation_freshness_time: u32,
+    }
+
+    #[repr(C)]
+    struct CertChainContext {
+        _cb_size: u32,
+        _trust_status: CertTrustStatus,
+        c_chain: u32,
+        rgp_chain: *const *const CertSimpleChain,
+    }
+
+    #[repr(C)]
+    struct CertChainPolicyPara {
+        _cb_size: u32,
+        _dw_flags: u32,
+        _pv_extra_policy_para: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CertChainPolicyStatus {
+        _cb_size: u32,
+        dw_error: u32,
+        _l_chain_index: i32,
+        _l_element_index: i32,
+        _pv_extra_policy_status: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertCreateCertificateContext(
+            dw_cert_encoding_type: u32,
+            pb_cert_encoded: *const u8,
+            cb_cert_encoded: u32,
+        ) -> *const CertContext;
+
+        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
+
+        fn CertOpenStore(
+            lpsz_store_provider: *const u8,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+
+        fn CertAddEncodedCertificateToStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            pb_cert_encoded: *const u8,
+            cb_cert_encoded: u32,
+            dw_add_disposition: u32,
+            pp_cert_context: *mut *const CertContext,
+        ) -> i32;
+
+        fn CertGetCertificateChain(
+            h_chain_engine: *mut c_void,
+            p_cert_context: *const CertContext,
+            p_time: *mut FileTime,
+            h_additional_store: *mut c_void,
+            p_chain_para: *mut CertChainPara,
+            dw_flags: u32,
+            pv_reserved: *mut c_void,
+            pp_chain_context: *mut *const CertChainContext,
+        ) -> i32;
+
+        fn CertFreeCertificateChain(p_chain_context: *const CertChainContext);
+
+        fn CertVerifyCertificateChainPolicy(
+            psz_policy_oid: *const u8,
+            p_chain_context: *const CertChainContext,
+            p_policy_para: *mut CertChainPolicyPara,
+            p_policy_status: *mut CertChainPolicyStatus,
+        ) -> i32;
+
+        #[cfg(test)]
+        pub(super) fn CertOpenSystemStoreW(
+            h_prov: usize,
+            sz_subsystem_protocol: *const u16,
+        ) -> *mut c_void;
+
+        #[cfg(test)]
+        pub(super) fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+    }
+
+    struct CertContextGuard(*const CertContext);
+
+    impl Drop for CertContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CertCreateCertificateContext` and is freed once.
+                unsafe {
+                    CertFreeCertificateContext(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct CertStoreGuard(pub(super) *mut c_void);
+
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid `HCERTSTORE` opened by `CertOpenStore` / `CertOpenSystemStoreW`.
+                unsafe {
+                    CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct CertChainGuard(*const CertChainContext);
+
+    impl Drop for CertChainGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `CertGetCertificateChain` and is freed once.
+                unsafe {
+                    CertFreeCertificateChain(self.0);
+                }
+            }
+        }
+    }
+
+    fn unix_to_filetime(unix_secs: i64) -> Option<FileTime> {
+        let win_secs = unix_secs.checked_add(WINDOWS_TO_UNIX_EPOCH_SECS)?;
+        let win_secs_u64 = u64::try_from(win_secs).ok()?;
+        let ticks = win_secs_u64.checked_mul(TICKS_PER_SEC)?;
+        Some(FileTime {
+            _dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+            _dw_high_date_time: (ticks >> 32) as u32,
+        })
+    }
+
+    fn extract_root_anchor_cn(chain_ctx: *const CertChainContext) -> Option<String> {
+        // SAFETY: `chain_ctx` is a valid non-null `PCCERT_CHAIN_CONTEXT` returned by CryptoAPI.
+        let ctx = unsafe { &*chain_ctx };
+        if ctx.c_chain == 0 || ctx.rgp_chain.is_null() {
+            return None;
+        }
+        // SAFETY: `c_chain >= 1`, so reading the first `PCERT_SIMPLE_CHAIN` pointer is in bounds.
+        let simple_ptr = unsafe { *ctx.rgp_chain };
+        if simple_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `simple_ptr` is a non-null `PCERT_SIMPLE_CHAIN` owned by `chain_ctx`.
+        let simple = unsafe { &*simple_ptr };
+        if simple.c_element == 0 || simple.rgp_element.is_null() {
+            return None;
+        }
+        let last_idx = usize::try_from(simple.c_element - 1).ok()?;
+        // SAFETY: `last_idx < simple.c_element`, so reading the root element pointer is in bounds.
+        let elem_ptr = unsafe { *simple.rgp_element.add(last_idx) };
+        if elem_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `elem_ptr` is a valid `PCERT_CHAIN_ELEMENT` owned by `chain_ctx`.
+        let cert_ptr = unsafe { (*elem_ptr).p_cert_context };
+        if cert_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `cert_ptr` is a valid `PCCERT_CONTEXT` whose `pb_cert_encoded` spans `cb_cert_encoded` bytes.
+        let der_slice = unsafe {
+            let c = &*cert_ptr;
+            if c.pb_cert_encoded.is_null() || c.cb_cert_encoded == 0 {
+                return None;
+            }
+            core::slice::from_raw_parts(c.pb_cert_encoded, c.cb_cert_encoded as usize)
+        };
+        let parsed = X509Certificate::from_der(der_slice).ok()?;
+        if parsed.subject.common_name.is_empty() {
+            None
+        } else {
+            Some(parsed.subject.common_name)
+        }
+    }
+
+    /// Evaluates `leaf` + `intermediates` against the Windows system `ROOT` certificate store
+    /// using Win32 CryptoAPI (`CertCreateCertificateContext`, `CertGetCertificateChain`,
+    /// `CertVerifyCertificateChainPolicy`) strictly offline (cache-only URL retrieval).
+    pub(super) fn verify_chain_against_windows_root_store(
+        leaf: &X509Certificate,
+        intermediates: &[X509Certificate],
+        check_time: Option<i64>,
+    ) -> ChainTrust {
+        let Ok(leaf_len) = u32::try_from(leaf.raw_der.len()) else {
+            return ChainTrust::UnknownIssuer;
+        };
+        if leaf_len == 0 {
+            return ChainTrust::UnknownIssuer;
+        }
+
+        // SAFETY: `leaf.raw_der` is valid for `leaf_len` bytes during the call; the returned
+        // `PCCERT_CONTEXT` is immediately wrapped in `CertContextGuard`.
+        let leaf_ctx_ptr =
+            unsafe { CertCreateCertificateContext(CERT_ENCODING, leaf.raw_der.as_ptr(), leaf_len) };
+        if leaf_ctx_ptr.is_null() {
+            return ChainTrust::UnknownIssuer;
+        }
+        let leaf_guard = CertContextGuard(leaf_ctx_ptr);
+
+        let mut store_guard = CertStoreGuard(ptr::null_mut());
+        if !intermediates.is_empty() {
+            // SAFETY: Opens an isolated in-memory certificate store; wrapped in `CertStoreGuard`.
+            let mem_store = unsafe { CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, ptr::null()) };
+            if !mem_store.is_null() {
+                store_guard = CertStoreGuard(mem_store);
+                for cert in intermediates {
+                    if cert.raw_der == leaf.raw_der {
+                        continue;
+                    }
+                    if let Ok(clen) = u32::try_from(cert.raw_der.len())
+                        && clen > 0
+                    {
+                        // SAFETY: `mem_store` is a valid store handle and `cert.raw_der` spans `clen` bytes.
+                        let _ = unsafe {
+                            CertAddEncodedCertificateToStore(
+                                store_guard.0,
+                                CERT_ENCODING,
+                                cert.raw_der.as_ptr(),
+                                clen,
+                                CERT_STORE_ADD_USE_EXISTING,
+                                ptr::null_mut(),
+                            )
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut ft_storage = check_time.and_then(unix_to_filetime);
+        let time_ptr = ft_storage.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
+
+        let mut chain_para = CertChainPara {
+            _cb_size: size_of::<CertChainPara>() as u32,
+            _requested_usage: CertUsageMatch {
+                _dw_type: USAGE_MATCH_TYPE_AND,
+                _usage: CertEnhkeyUsage {
+                    _c_usage_identifier: 0,
+                    _rgpsz_usage_identifier: ptr::null_mut(),
+                },
+            },
+        };
+
+        let mut chain_ctx_ptr: *const CertChainContext = ptr::null();
+        let flags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
+        // SAFETY: `leaf_guard.0`, `time_ptr` (optional), `store_guard.0` (optional), `chain_para`,
+        // and `chain_ctx_ptr` are valid for the duration of the call; any returned chain context is
+        // immediately owned by `CertChainGuard`.
+        let got_chain = unsafe {
+            CertGetCertificateChain(
+                ptr::null_mut(),
+                leaf_guard.0,
+                time_ptr,
+                store_guard.0,
+                &mut chain_para,
+                flags,
+                ptr::null_mut(),
+                &mut chain_ctx_ptr,
+            )
+        };
+        if got_chain == 0 || chain_ctx_ptr.is_null() {
+            return ChainTrust::UnknownIssuer;
+        }
+        let chain_guard = CertChainGuard(chain_ctx_ptr);
+
+        let mut policy_para = CertChainPolicyPara {
+            _cb_size: size_of::<CertChainPolicyPara>() as u32,
+            _dw_flags: 0,
+            _pv_extra_policy_para: ptr::null_mut(),
+        };
+        let mut policy_status = CertChainPolicyStatus {
+            _cb_size: size_of::<CertChainPolicyStatus>() as u32,
+            dw_error: 0,
+            _l_chain_index: 0,
+            _l_element_index: 0,
+            _pv_extra_policy_status: ptr::null_mut(),
+        };
+
+        // SAFETY: `chain_guard.0`, `policy_para`, and `policy_status` are valid initialized structs.
+        let verified = unsafe {
+            CertVerifyCertificateChainPolicy(
+                CERT_CHAIN_POLICY_BASE,
+                chain_guard.0,
+                &mut policy_para,
+                &mut policy_status,
+            )
+        };
+        if verified == 0 {
+            return ChainTrust::UnknownIssuer;
+        }
+
+        if policy_status.dw_error == 0 {
+            let anchor_common_name = extract_root_anchor_cn(chain_guard.0)
+                .unwrap_or_else(|| leaf.issuer.common_name.clone());
+            ChainTrust::Trusted { anchor_common_name }
+        } else if policy_status.dw_error == CERT_E_REVOKED {
+            ChainTrust::Tampered("signer certificate has been revoked".to_owned())
+        } else {
+            ChainTrust::UnknownIssuer
+        }
     }
 }
 
@@ -2809,5 +3224,82 @@ mod tests {
             ec384_store.evaluate_chain(&ec384_leaf, &[], Some(1_760_000_000)),
             ChainTrust::Trusted { .. }
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_store_trusts_system_ca_and_rejects_untrusted_self_signed() {
+        use core::ptr;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // 1. An untrusted self-signed Ed25519 cert must stay UnknownIssuer against system ROOT.
+        let key = SigningKey::from_bytes(&[0x55; 32]);
+        let self_signed = X509Certificate::issue_ed25519(
+            &DistinguishedName::with_common_name("Untrusted Local Signer"),
+            &key.verifying_key(),
+            None,
+            &key,
+            CertValidity::default(),
+            CertRole::EndEntity,
+            901,
+        )
+        .expect("self-signed cert");
+        assert_eq!(
+            TrustStore::new().evaluate_chain(&self_signed, &[], None),
+            ChainTrust::UnknownIssuer
+        );
+
+        // 2. Pick a currently-valid SHA-2 RSA/ECDSA root certificate installed in the Windows
+        // system ROOT store and confirm `TrustStore::new()` evaluates it as `ChainTrust::Trusted`.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let root_wide: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        // SAFETY: `root_wide` is NUL-terminated UTF-16; returned handle is owned by `CertStoreGuard`.
+        let store_ptr = unsafe { win_cryptoapi::CertOpenSystemStoreW(0, root_wide.as_ptr()) };
+        assert!(!store_ptr.is_null(), "Windows ROOT store should open");
+        let store_guard = win_cryptoapi::CertStoreGuard(store_ptr);
+
+        let mut verified_system_root = false;
+        let mut cursor = ptr::null();
+        loop {
+            // SAFETY: `store_guard.0` is an open store and `cursor` is NULL or the previous handle
+            // returned by `CertEnumCertificatesInStore` (which frees `cursor` automatically).
+            cursor = unsafe { win_cryptoapi::CertEnumCertificatesInStore(store_guard.0, cursor) };
+            if cursor.is_null() {
+                break;
+            }
+            // SAFETY: `cursor` is a valid `PCCERT_CONTEXT` owned by the enumeration until the next call.
+            let der = unsafe {
+                let c = &*cursor;
+                if c.pb_cert_encoded.is_null() || c.cb_cert_encoded == 0 {
+                    continue;
+                }
+                core::slice::from_raw_parts(c.pb_cert_encoded, c.cb_cert_encoded as usize)
+            };
+            let Ok(cert) = X509Certificate::from_der(der) else {
+                continue;
+            };
+            let supported_alg = cert.signature_algorithm_oid == OID_SHA256_WITH_RSA
+                || cert.signature_algorithm_oid == OID_SHA384_WITH_RSA
+                || cert.signature_algorithm_oid == OID_ECDSA_WITH_SHA256
+                || cert.signature_algorithm_oid == OID_ECDSA_WITH_SHA384;
+            if !verified_system_root
+                && supported_alg
+                && cert.not_before <= now
+                && now <= cert.not_after
+                && cert.verify_issued_by(&cert).is_ok()
+                && matches!(
+                    TrustStore::new().evaluate_chain(&cert, &[], None),
+                    ChainTrust::Trusted { .. }
+                )
+            {
+                verified_system_root = true;
+            }
+        }
+        assert!(
+            verified_system_root,
+            "at least one currently-valid Windows ROOT store CA must verify as Trusted"
+        );
     }
 }

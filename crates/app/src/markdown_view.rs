@@ -160,11 +160,14 @@ impl BinaryReason {
     }
 }
 
+/// UTF-8 Byte Order Mark (`U+FEFF`).
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
 /// Result of decoding raw Markdown file bytes into text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecodedMarkdown {
-    /// Valid UTF-8 (with any leading UTF-8 BOM stripped); safe to edit and save in place.
-    Utf8(String),
+    /// Valid UTF-8 (with any leading UTF-8 BOM stripped and tracked); safe to edit and save in place.
+    Utf8 { text: String, has_bom: bool },
     /// Decoded from UTF-16 or Windows-1252 / Latin-1; must remain strictly read-only.
     ReadOnlyLegacy {
         text: String,
@@ -230,12 +233,15 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
 /// Pure-Rust decoder for raw Markdown bytes that handles BOMs, UTF-8, UTF-16 LE/BE, binary NUL
 /// detection, and Windows-1252 / Latin-1 read-only fallback without losing source text.
 fn decode_markdown_bytes(bytes: &[u8]) -> DecodedMarkdown {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+    if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
         if rest.contains(&0x00) {
             return DecodedMarkdown::BinaryOrUnreadable(BinaryReason::BinaryFile);
         }
         return match std::str::from_utf8(rest) {
-            Ok(s) => DecodedMarkdown::Utf8(s.to_owned()),
+            Ok(s) => DecodedMarkdown::Utf8 {
+                text: s.to_owned(),
+                has_bom: true,
+            },
             Err(_) => DecodedMarkdown::ReadOnlyLegacy {
                 text: decode_windows_1252(rest),
                 encoding: LegacyEncoding::Windows1252,
@@ -264,11 +270,27 @@ fn decode_markdown_bytes(bytes: &[u8]) -> DecodedMarkdown {
         return DecodedMarkdown::BinaryOrUnreadable(BinaryReason::BinaryFile);
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => DecodedMarkdown::Utf8(s.to_owned()),
+        Ok(s) => DecodedMarkdown::Utf8 {
+            text: s.to_owned(),
+            has_bom: false,
+        },
         Err(_) => DecodedMarkdown::ReadOnlyLegacy {
             text: decode_windows_1252(bytes),
             encoding: LegacyEncoding::Windows1252,
         },
+    }
+}
+
+/// Encodes `content` as UTF-8 bytes, prepending the UTF-8 BOM when `preserve_bom` is `true`
+/// unless `content` already starts with `U+FEFF`.
+fn encode_markdown_bytes(content: &str, preserve_bom: bool) -> Vec<u8> {
+    if preserve_bom && !content.starts_with('\u{feff}') {
+        let mut out = Vec::with_capacity(UTF8_BOM.len() + content.len());
+        out.extend_from_slice(UTF8_BOM);
+        out.extend_from_slice(content.as_bytes());
+        out
+    } else {
+        content.as_bytes().to_vec()
     }
 }
 
@@ -329,7 +351,9 @@ fn probe_markdown_file(path: &Path, file_len: u64) -> io::Result<ProbeEncoding> 
 fn read_markdown_text_for_export(path: &Path) -> io::Result<String> {
     let bytes = fs::read(path)?;
     match decode_markdown_bytes(&bytes) {
-        DecodedMarkdown::Utf8(text) | DecodedMarkdown::ReadOnlyLegacy { text, .. } => Ok(text),
+        DecodedMarkdown::Utf8 { text, .. } | DecodedMarkdown::ReadOnlyLegacy { text, .. } => {
+            Ok(text)
+        }
         DecodedMarkdown::BinaryOrUnreadable(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file is binary or not valid text",
@@ -569,6 +593,34 @@ fn drafts() -> &'static Mutex<HashMap<String, MarkdownDraft>> {
     DRAFTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Process-wide set of normalized paths whose opened UTF-8 source began with a UTF-8 BOM
+/// (`0xEF 0xBB 0xBF`), so saving re-prepends the BOM instead of silently stripping it.
+fn utf8_bom_paths() -> &'static Mutex<HashSet<String>> {
+    static UTF8_BOM_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    UTF8_BOM_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Records whether `path` had a leading UTF-8 BOM when loaded.
+fn set_path_utf8_bom(path: &Path, has_bom: bool) {
+    let key = draft_key(path);
+    if let Ok(mut set) = utf8_bom_paths().lock() {
+        if has_bom {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+}
+
+/// Returns whether `path` should re-prepend a UTF-8 BOM when saved.
+fn path_has_utf8_bom(path: &Path) -> bool {
+    let key = draft_key(path);
+    utf8_bom_paths()
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(&key))
+}
+
 /// Process-wide set of normalized paths locked strictly read-only due to load errors or non-UTF-8
 /// encodings. Any path in this set is barred from storing drafts or being written in place.
 fn locked_read_only() -> &'static Mutex<HashSet<String>> {
@@ -686,10 +738,21 @@ fn mark_draft_saved(path: &Path, written: &SharedString, new_version: DiskVersio
 }
 
 /// Verifies `expected` against disk (when `mode` is [`SaveMode::Checked`]) and writes `content`
-/// atomically to `path`, returning the refreshed [`DiskVersion`].
+/// atomically to `path` (re-prepending the UTF-8 BOM when `path` originally had one), returning
+/// the refreshed [`DiskVersion`].
 fn write_markdown_checked(
     path: &Path,
     content: &str,
+    expected: Option<&DiskVersion>,
+    mode: SaveMode,
+) -> MarkdownSaveOutcome {
+    write_markdown_checked_with_bom(path, content, path_has_utf8_bom(path), expected, mode)
+}
+
+fn write_markdown_checked_with_bom(
+    path: &Path,
+    content: &str,
+    preserve_bom: bool,
     expected: Option<&DiskVersion>,
     mode: SaveMode,
 ) -> MarkdownSaveOutcome {
@@ -702,8 +765,9 @@ fn write_markdown_checked(
             Err(err) => return MarkdownSaveOutcome::Io(err),
         }
     }
-    match write_markdown_atomic(path, content) {
-        Ok(()) => MarkdownSaveOutcome::Saved(DiskVersion::from_bytes(path, content.as_bytes())),
+    let encoded = encode_markdown_bytes(content, preserve_bom);
+    match write_bytes_atomic(path, &encoded) {
+        Ok(()) => MarkdownSaveOutcome::Saved(DiskVersion::from_bytes(path, &encoded)),
         Err(err) => MarkdownSaveOutcome::Io(err),
     }
 }
@@ -711,6 +775,7 @@ fn write_markdown_checked(
 /// Writes `content` to a unique sibling `<stem>.conflict.<ext>` copy without overwriting any
 /// existing file so neither external disk edits nor unsaved drafts are lost on close/quit.
 fn write_conflict_sibling(original: &Path, content: &str) -> io::Result<PathBuf> {
+    let encoded = encode_markdown_bytes(content, path_has_utf8_bom(original));
     let parent = original
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -733,10 +798,7 @@ fn write_conflict_sibling(original: &Path, content: &str) -> io::Result<PathBuf>
             .open(&candidate)
         {
             Ok(mut file) => {
-                if let Err(err) = file
-                    .write_all(content.as_bytes())
-                    .and_then(|()| file.sync_all())
-                {
+                if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
                     drop(file);
                     let _ = fs::remove_file(&candidate);
                     return Err(err);
@@ -1343,6 +1405,7 @@ impl MarkdownState {
                             shared: SharedString,
                             ranges: Vec<Range<u64>>,
                             disk_version: DiskVersion,
+                            has_bom: bool,
                         },
                         Legacy {
                             shared: SharedString,
@@ -1357,12 +1420,16 @@ impl MarkdownState {
                         let raw_bytes = fs::read(&path_bg)?;
                         let disk_version = DiskVersion::from_bytes(&path_bg, &raw_bytes);
                         match decode_markdown_bytes(&raw_bytes) {
-                            DecodedMarkdown::Utf8(content) => {
+                            DecodedMarkdown::Utf8 {
+                                text: content,
+                                has_bom,
+                            } => {
                                 let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
                                 Ok(EditLoad::Utf8 {
                                     shared: SharedString::from(content),
                                     ranges,
                                     disk_version,
+                                    has_bom,
                                 })
                             }
                             DecodedMarkdown::ReadOnlyLegacy { text, encoding } => {
@@ -1389,8 +1456,10 @@ impl MarkdownState {
                             shared,
                             ranges,
                             disk_version,
+                            has_bom,
                         })) => {
                             unlock_path_read_only(&path);
+                            set_path_utf8_bom(&path, has_bom);
                             let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
                             batch(|| {
                                 self.loading.set(false);
@@ -1709,6 +1778,7 @@ impl MarkdownState {
                         ranges: Vec<Range<u64>>,
                         stats: (usize, usize),
                         disk_version: DiskVersion,
+                        has_bom: bool,
                     },
                     InMemoryLegacy {
                         shared: SharedString,
@@ -1816,7 +1886,10 @@ impl MarkdownState {
                     let raw_bytes = fs::read(&path_stage1)?;
                     let disk_version = DiskVersion::from_bytes(&path_stage1, &raw_bytes);
                     match decode_markdown_bytes(&raw_bytes) {
-                        DecodedMarkdown::Utf8(content) => {
+                        DecodedMarkdown::Utf8 {
+                            text: content,
+                            has_bom,
+                        } => {
                             let ranges = split_markdown_ranges(&content, VIRTUAL_CHUNK_BYTES);
                             let stats = compute_stats(&content);
                             Ok(StageOneDoc::InMemoryUtf8 {
@@ -1824,6 +1897,7 @@ impl MarkdownState {
                                 ranges,
                                 stats,
                                 disk_version,
+                                has_bom,
                             })
                         }
                         DecodedMarkdown::ReadOnlyLegacy { text, encoding } => {
@@ -1852,9 +1926,11 @@ impl MarkdownState {
                         ranges,
                         stats,
                         disk_version,
+                        has_bom,
                     })) => {
                         self.load_task.replace(None);
                         unlock_path_read_only(&path);
+                        set_path_utf8_bom(&path, has_bom);
                         let _ = self.disk_version.try_with(|v| *v = Some(disk_version));
                         batch(|| {
                             self.loading.set(false);
@@ -2324,12 +2400,28 @@ impl MarkdownState {
                     return;
                 };
                 let target_bg = target.clone();
+                let preserve_bom = path_has_utf8_bom(&original);
                 let written = blocking(move || -> std::io::Result<()> {
                     match in_memory {
-                        Some(content) => write_markdown_atomic(&target_bg, &content),
+                        Some(content) => {
+                            let encoded = encode_markdown_bytes(&content, preserve_bom);
+                            write_bytes_atomic(&target_bg, &encoded)
+                        }
                         None => {
-                            let content = read_markdown_text_for_export(&original)?;
-                            write_markdown_atomic(&target_bg, &content)
+                            let raw = fs::read(&original)?;
+                            let has_bom = preserve_bom || raw.starts_with(UTF8_BOM);
+                            let content = match decode_markdown_bytes(&raw) {
+                                DecodedMarkdown::Utf8 { text, .. }
+                                | DecodedMarkdown::ReadOnlyLegacy { text, .. } => text,
+                                DecodedMarkdown::BinaryOrUnreadable(_) => {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "file is binary or not valid text",
+                                    ));
+                                }
+                            };
+                            let encoded = encode_markdown_bytes(&content, has_bom);
+                            write_bytes_atomic(&target_bg, &encoded)
                         }
                     }
                 })
@@ -3527,10 +3619,6 @@ pub(crate) fn normalize_latex_environments(chunk: &str) -> String {
         out.push_str("$$\n");
     }
     out
-}
-
-fn write_markdown_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    write_bytes_atomic(path, content.as_bytes())
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file (`create_new`, `sync_all`,
@@ -8005,10 +8093,13 @@ mod tests {
                 encoding: LegacyEncoding::Windows1252,
             }
         );
-        // UTF-8 BOM strips cleanly as editable UTF-8; NUL bytes are rejected as binary.
+        // UTF-8 BOM strips cleanly as editable UTF-8 while recording BOM presence; NUL bytes are rejected as binary.
         assert_eq!(
             decode_markdown_bytes(b"\xEF\xBB\xBF# Title\n"),
-            DecodedMarkdown::Utf8("# Title\n".to_owned())
+            DecodedMarkdown::Utf8 {
+                text: "# Title\n".to_owned(),
+                has_bom: true,
+            }
         );
         assert_eq!(
             decode_markdown_bytes(b"abc\x00def"),
@@ -8211,6 +8302,77 @@ mod tests {
 
         discard_draft(&path);
         unlock_path_read_only(&path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_bom_is_preserved_when_saving_markdown() {
+        let _guard = draft_test_lock();
+        let dir =
+            std::env::temp_dir().join(format!("ecclesiapdf-md-bom-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+
+        // 1. File opened with a UTF-8 BOM preserves the BOM across edit + save and keeps DiskVersion aligned.
+        let bom_path = dir.join("with-bom.md");
+        let seeded = b"\xEF\xBB\xBF# Heading\n\nBody\n";
+        fs::write(&bom_path, seeded).expect("seed bom file");
+        let raw = fs::read(&bom_path).expect("read bom file");
+        let loaded_ver = DiskVersion::from_bytes(&bom_path, &raw);
+        let (decoded_text, has_bom) = match decode_markdown_bytes(&raw) {
+            DecodedMarkdown::Utf8 { text, has_bom } => (text, has_bom),
+            other => panic!("expected Utf8, got {other:?}"),
+        };
+        assert!(has_bom);
+        assert_eq!(decoded_text, "# Heading\n\nBody\n");
+
+        set_path_utf8_bom(&bom_path, has_bom);
+        let edited = "# Heading\n\nUpdated body\n";
+        let fresh_ver =
+            match write_markdown_checked(&bom_path, edited, Some(&loaded_ver), SaveMode::Checked) {
+                MarkdownSaveOutcome::Saved(v) => v,
+                other => panic!("expected Saved, got {other:?}"),
+            };
+        assert_eq!(
+            fs::read(&bom_path).expect("read saved bom file"),
+            b"\xEF\xBB\xBF# Heading\n\nUpdated body\n"
+        );
+        assert!(
+            fresh_ver
+                .is_unchanged_on_disk(&bom_path)
+                .expect("disk version check")
+        );
+
+        // 2. Subsequent draft flush also preserves the BOM.
+        let saved_buf = SharedString::from(edited);
+        let draft_buf = SharedString::from("# Heading\n\nDraft flush\n");
+        upsert_draft(&bom_path, &draft_buf, &saved_buf, Some(fresh_ver));
+        assert!(save_draft_sync(&bom_path));
+        assert_eq!(
+            fs::read(&bom_path).expect("read flushed bom file"),
+            b"\xEF\xBB\xBF# Heading\n\nDraft flush\n"
+        );
+
+        // 3. A plain UTF-8 file without BOM does not gain one on save.
+        let plain_path = dir.join("plain.md");
+        fs::write(&plain_path, "# Plain\n").expect("seed plain file");
+        set_path_utf8_bom(&plain_path, false);
+        assert!(matches!(
+            write_markdown_checked(
+                &plain_path,
+                "# Plain edited\n",
+                None,
+                SaveMode::ForceOverwrite
+            ),
+            MarkdownSaveOutcome::Saved(_)
+        ));
+        assert_eq!(
+            fs::read(&plain_path).expect("read saved plain file"),
+            b"# Plain edited\n"
+        );
+
+        set_path_utf8_bom(&bom_path, false);
+        discard_draft(&bom_path);
         let _ = fs::remove_dir_all(&dir);
     }
 

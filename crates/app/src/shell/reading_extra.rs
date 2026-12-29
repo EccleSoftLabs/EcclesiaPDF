@@ -8,6 +8,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use ecclesia_core::formats_extra::{
     ChmDocument, ComicArchive, DjVuDocument, ExtraDocument, ExtraFormat,
@@ -485,6 +488,56 @@ pub(crate) fn synctex_dialog(
     list_dialog(t!("command.synctex"), close, card(body))
 }
 
+/// Extracts a safe single-segment filename from a remote PDF URL.
+fn sanitized_download_filename(url: &str) -> String {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let candidate = without_query.rsplit('/').next().map_or("", str::trim);
+    let cleaned: String = candidate
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() || cleaned == ".." {
+        "remote.pdf".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Resolves a unique destination path inside `downloads_dir` for `filename`, appending ` (2)`,
+/// ` (3)`, ... before the extension whenever an earlier download already occupies that name.
+fn unique_download_path(downloads_dir: &Path, filename: &str) -> PathBuf {
+    let initial = downloads_dir.join(filename);
+    if !initial.exists() {
+        return initial;
+    }
+    let file_path = Path::new(filename);
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("remote");
+    let ext = file_path.extension().and_then(|e| e.to_str());
+    for idx in 2_u64..=100_000 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
+            _ => format!("{stem} ({idx})"),
+        };
+        let candidate = downloads_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    initial
+}
+
 /// Open URL with progressive download dialog (plan R.30).
 pub(crate) fn open_url_dialog(
     state: ReadingExtraState,
@@ -501,49 +554,66 @@ pub(crate) fn open_url_dialog(
         if trimmed.is_empty() || untracked(|| busy.get()) {
             return;
         }
-        let is_loopback = trimmed.starts_with("http://127.0.0.1")
-            || trimmed.starts_with("http://localhost")
-            || trimmed.starts_with("http://[::1]");
-        if !is_loopback && crate::updater::is_offline_mode(&settings::shared()) {
-            progress_text.set(t!("reading.url.offline_blocked"));
+        if let Err(err) = crate::network_guard::check_outbound_allowed_shared(&trimmed) {
+            progress_text.set(err);
             return;
         }
         busy.set(true);
         progress_text.set(t!("reading.url.connecting"));
-        let mut cache = match RemoteStreamCache::new(&trimmed, UreqTransport) {
-            Ok(c) => c,
-            Err(err) => {
-                busy.set(false);
-                progress_text.set(err.to_string());
-                return;
+
+        let downloaded_bytes = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let bytes_for_poll = Arc::clone(&downloaded_bytes);
+        let running_for_poll = Arc::clone(&running);
+        spawn(async move {
+            while running_for_poll.load(Ordering::Acquire) {
+                let current = bytes_for_poll.load(Ordering::Relaxed);
+                if current > 0
+                    && progress_text
+                        .try_set(t!("reading.url.progress", bytes = current))
+                        .is_err()
+                {
+                    break;
+                }
+                let _ = blocking(|| std::thread::sleep(Duration::from_millis(120))).await;
             }
-        };
-        let filename = trimmed
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("remote.pdf")
-            .split('?')
-            .next()
-            .unwrap_or("remote.pdf")
-            .to_owned();
-        let dest = settings::folder()
-            .unwrap_or_else(|| std::env::temp_dir().join("ecclesiapdf-downloads"))
-            .join("downloads")
-            .join(filename);
-        match cache.save_copy(&dest, |prog| {
-            progress_text.set(t!("reading.url.progress", bytes = prog.downloaded_bytes));
-        }) {
-            Ok(()) => {
-                busy.set(false);
-                close();
-                open_path(dest);
+        });
+
+        let bytes_for_worker = Arc::clone(&downloaded_bytes);
+        let running_for_worker = Arc::clone(&running);
+        spawn(async move {
+            let res = blocking(move || -> Result<PathBuf, String> {
+                let downloads_dir = settings::folder()
+                    .unwrap_or_else(|| std::env::temp_dir().join("ecclesiapdf-downloads"))
+                    .join("downloads");
+                let filename = sanitized_download_filename(&trimmed);
+                let dest = unique_download_path(&downloads_dir, &filename);
+                let mut cache =
+                    RemoteStreamCache::new(&trimmed, UreqTransport).map_err(|e| e.to_string())?;
+                cache
+                    .save_copy(&dest, |prog| {
+                        bytes_for_worker.store(prog.downloaded_bytes, Ordering::Relaxed);
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(dest)
+            })
+            .await;
+            running_for_worker.store(false, Ordering::Release);
+            let _ = busy.try_set(false);
+            match res {
+                Ok(Ok(dest)) => {
+                    close();
+                    open_path(dest);
+                }
+                Ok(Err(err)) => {
+                    let _ = progress_text.try_set(err);
+                }
+                Err(err) => {
+                    let _ = progress_text.try_set(err.to_string());
+                }
             }
-            Err(err) => {
-                busy.set(false);
-                progress_text.set(err.to_string());
-            }
-        }
+        });
     };
 
     let body = view()
@@ -766,5 +836,38 @@ mod tests {
         assert!(is_extra_non_mupdf_container(Path::new("manual.chm")));
         assert!(is_extra_non_mupdf_container(Path::new("issue.cbr")));
         assert!(!is_extra_non_mupdf_container(Path::new("paper.pdf")));
+    }
+
+    #[test]
+    fn download_filename_sanitizes_and_disambiguates_collisions() {
+        assert_eq!(
+            sanitized_download_filename("https://example.org/papers/doc.pdf?dl=1#page=2"),
+            "doc.pdf"
+        );
+        assert_eq!(
+            sanitized_download_filename("https://example.org/"),
+            "remote.pdf"
+        );
+        assert_eq!(
+            sanitized_download_filename("https://example.org/.."),
+            "remote.pdf"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ecclesia_url_dl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp downloads dir");
+
+        let first = unique_download_path(&dir, "doc.pdf");
+        assert_eq!(first, dir.join("doc.pdf"));
+        fs::write(&first, b"%PDF-1.4").expect("write first");
+
+        let second = unique_download_path(&dir, "doc.pdf");
+        assert_eq!(second, dir.join("doc (2).pdf"));
+        fs::write(&second, b"%PDF-1.4").expect("write second");
+
+        let third = unique_download_path(&dir, "doc.pdf");
+        assert_eq!(third, dir.join("doc (3).pdf"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

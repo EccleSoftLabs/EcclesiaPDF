@@ -10,11 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use zip::ZipArchive;
 
 /// Default GitHub Releases URL for EcclesiaPDF's self-contained portable Windows x64 Tesseract ZIP
 /// (`tesseract.exe` + companion DLLs + `tessdata/eng.traineddata`).
 pub const DEFAULT_TESSERACT_ZIP_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/ocr-assets/tesseract-win-x64.zip";
+
+/// Pinned SHA-256 hex digest for [`DEFAULT_TESSERACT_ZIP_URL`].
+///
+/// Intentionally empty until the `ocr-assets` GitHub release archive is published and pinned;
+/// [`download_portable_tesseract`] fails closed whenever this digest is empty or mismatched.
+pub const DEFAULT_TESSERACT_ZIP_SHA256: &str = "";
 
 /// Base URL for official lightweight Tesseract LSTM language models (`tessdata_fast`).
 pub const TESSDATA_FAST_BASE_URL: &str = "https://github.com/tesseract-ocr/tessdata_fast/raw/main";
@@ -370,21 +378,114 @@ pub fn extract_portable_tesseract_zip(
     })
 }
 
-/// Downloads and extracts a self-contained portable Tesseract ZIP from HTTPS `url` into
-/// `managed_dir`, then verifies the binary with `--version`.
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let clean = hex.trim();
+    if clean.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Returns `true` when [`DEFAULT_TESSERACT_ZIP_SHA256`] contains a valid 64-hex pinned SHA-256
+/// checksum for the portable Tesseract archive.
+#[must_use]
+pub fn has_pinned_tesseract_sha256() -> bool {
+    parse_sha256_hex(DEFAULT_TESSERACT_ZIP_SHA256).is_some()
+}
+
+/// Looks up a pinned SHA-256 checksum for a `tessdata_fast` language pack, if published.
+fn pinned_tessdata_sha256(_lang_code: &str) -> Option<&'static str> {
+    None
+}
+
+/// Verifies `bytes` against `expected_sha256_hex` using constant-time digest comparison.
+///
+/// Always fails closed if `expected_sha256_hex` is empty, malformed, or does not match the
+/// computed SHA-256 digest of `bytes`.
 ///
 /// # Errors
 ///
-/// Returns [`OcrError`] on non-HTTPS URLs, network failures, oversize payloads, invalid ZIPs,
-/// or if the extracted binary fails `--version`.
-pub fn download_portable_tesseract(
+/// Returns [`OcrError::InvalidInput`] if `expected_sha256_hex` is empty/invalid or mismatches.
+pub fn verify_sha256_hex(
+    bytes: &[u8],
+    expected_sha256_hex: &str,
+    artifact_label: &str,
+) -> Result<(), OcrError> {
+    let Some(expected) = parse_sha256_hex(expected_sha256_hex) else {
+        return Err(OcrError::InvalidInput(format!(
+            "refusing unverified download for {artifact_label}: expected SHA-256 checksum is empty or invalid"
+        )));
+    };
+    let actual = Sha256::digest(bytes);
+    if bool::from(actual.as_slice().ct_eq(&expected)) {
+        Ok(())
+    } else {
+        Err(OcrError::InvalidInput(format!(
+            "SHA-256 checksum mismatch for {artifact_label}: expected {}, got {}",
+            expected_sha256_hex.trim().to_ascii_lowercase(),
+            format_sha256_hex(actual.as_slice())
+        )))
+    }
+}
+
+/// Verifies the SHA-256 digest of `zip_bytes` before extracting a portable Tesseract ZIP archive
+/// into `dest_dir`.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] if `expected_sha256_hex` is empty/mismatched or extraction fails.
+pub fn extract_verified_portable_tesseract_zip(
+    zip_bytes: &[u8],
+    expected_sha256_hex: &str,
+    dest_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), OcrError> {
+    verify_sha256_hex(zip_bytes, expected_sha256_hex, "portable Tesseract archive")?;
+    extract_portable_tesseract_zip(zip_bytes, dest_dir)
+}
+
+/// Downloads, SHA-256 verifies, and extracts a self-contained portable Tesseract ZIP from HTTPS
+/// `url` into `managed_dir`, then checks the binary with `--version`.
+///
+/// Fails closed before opening any network connection if `expected_sha256_hex` is empty or invalid.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] on non-HTTPS URLs, missing/invalid/mismatched SHA-256 checksums, network
+/// failures, oversize payloads, invalid ZIPs, or if the extracted binary fails `--version`.
+pub fn download_portable_tesseract_verified(
     url: &str,
+    expected_sha256_hex: &str,
     managed_dir: &Path,
 ) -> Result<TesseractStatus, OcrError> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {
         return Err(OcrError::InvalidInput(
             "Tesseract download URL must use HTTPS".to_owned(),
+        ));
+    }
+    if parse_sha256_hex(expected_sha256_hex).is_none() {
+        if trimmed == DEFAULT_TESSERACT_ZIP_URL && expected_sha256_hex.trim().is_empty() {
+            return Err(OcrError::BackendUnavailable(
+                "Portable Tesseract OCR release asset is not published with a pinned SHA-256 checksum yet. Install Tesseract OCR locally and use 'Locate Folder with tesseract.exe...' or 'Pick tesseract.exe...' to configure it."
+                    .to_owned(),
+            ));
+        }
+        return Err(OcrError::InvalidInput(
+            "refusing unverified Tesseract download: a valid 64-hex SHA-256 checksum is required"
+                .to_owned(),
         ));
     }
     let response = ureq::get(trimmed).call().map_err(|e| {
@@ -402,7 +503,8 @@ pub fn download_portable_tesseract(
         ));
     }
 
-    let (exe, tessdata) = extract_portable_tesseract_zip(&bytes, managed_dir)?;
+    let (exe, tessdata) =
+        extract_verified_portable_tesseract_zip(&bytes, expected_sha256_hex, managed_dir)?;
     let version = probe_tesseract_version(&exe).ok_or_else(|| {
         OcrError::BackendUnavailable(format!(
             "extracted {} failed to run --version (missing DLLs or incompatible architecture)",
@@ -417,6 +519,20 @@ pub fn download_portable_tesseract(
         source: TesseractSource::ManagedAppData,
         version: Some(version),
     })
+}
+
+/// Downloads and extracts the default portable Tesseract ZIP from HTTPS `url` into `managed_dir`,
+/// enforcing [`DEFAULT_TESSERACT_ZIP_SHA256`] verification before unpacking or execution.
+///
+/// # Errors
+///
+/// Returns [`OcrError`] when no pinned SHA-256 checksum is published yet, on checksum mismatch,
+/// network failures, invalid archives, or binary verification failure.
+pub fn download_portable_tesseract(
+    url: &str,
+    managed_dir: &Path,
+) -> Result<TesseractStatus, OcrError> {
+    download_portable_tesseract_verified(url, DEFAULT_TESSERACT_ZIP_SHA256, managed_dir)
 }
 
 /// Validates a Tesseract language pack code (e.g. `"eng"`, `"ara"`, `"chi_sim"`).
@@ -439,16 +555,27 @@ pub fn validate_tessdata_lang_code(lang_code: &str) -> Result<String, OcrError> 
     Ok(clean.to_owned())
 }
 
-/// Downloads a single `.traineddata` model for `lang_code` from `tessdata_fast` into `tessdata_dir`.
+/// Downloads and SHA-256 verifies a single `.traineddata` model for `lang_code` from
+/// `tessdata_fast` into `tessdata_dir`.
+///
+/// Fails closed before making any network request if `expected_sha256_hex` is empty or invalid.
 ///
 /// # Errors
 ///
-/// Returns [`OcrError`] on invalid language codes, network errors, or write failures.
-pub fn download_tessdata_language(
+/// Returns [`OcrError`] on invalid language codes, missing/mismatched SHA-256 checksums, network
+/// errors, oversize payloads, or write failures.
+pub fn download_tessdata_language_verified(
     lang_code: &str,
+    expected_sha256_hex: &str,
     tessdata_dir: &Path,
 ) -> Result<PathBuf, OcrError> {
     let clean = validate_tessdata_lang_code(lang_code)?;
+    if parse_sha256_hex(expected_sha256_hex).is_none() {
+        return Err(OcrError::BackendUnavailable(format!(
+            "Automatic download of '{clean}.traineddata' requires a pinned SHA-256 checksum. Install the '{clean}' language pack via your Tesseract OCR installer or place '{clean}.traineddata' into '{}'.",
+            tessdata_dir.display()
+        )));
+    }
     let url = format!("{TESSDATA_FAST_BASE_URL}/{clean}.traineddata");
     let response = ureq::get(&url).call().map_err(|e| {
         OcrError::BackendUnavailable(format!("failed downloading {clean}.traineddata: {e}"))
@@ -465,8 +592,11 @@ pub fn download_tessdata_language(
         )));
     }
 
+    let artifact_name = format!("{clean}.traineddata");
+    verify_sha256_hex(&bytes, expected_sha256_hex, &artifact_name)?;
+
     fs::create_dir_all(tessdata_dir)?;
-    let dest = tessdata_dir.join(format!("{clean}.traineddata"));
+    let dest = tessdata_dir.join(&artifact_name);
     let tmp = tessdata_dir.join(format!(".{clean}.traineddata.tmp-{}", std::process::id()));
     fs::write(&tmp, &bytes)?;
     if dest.exists() {
@@ -474,6 +604,22 @@ pub fn download_tessdata_language(
     }
     fs::rename(&tmp, &dest)?;
     Ok(dest)
+}
+
+/// Downloads a single `.traineddata` model for `lang_code` into `tessdata_dir`, enforcing a pinned
+/// SHA-256 checksum (failing closed when no pinned digest is configured).
+///
+/// # Errors
+///
+/// Returns [`OcrError`] on invalid language codes, missing/mismatched checksums, network errors,
+/// or write failures.
+pub fn download_tessdata_language(
+    lang_code: &str,
+    tessdata_dir: &Path,
+) -> Result<PathBuf, OcrError> {
+    let clean = validate_tessdata_lang_code(lang_code)?;
+    let expected = pinned_tessdata_sha256(&clean).unwrap_or_default();
+    download_tessdata_language_verified(&clean, expected, tessdata_dir)
 }
 
 use super::model::{
@@ -1716,5 +1862,81 @@ mod tests {
                 pack.code
             );
         }
+    }
+
+    #[test]
+    fn sha256_verification_fails_closed_on_empty_invalid_or_mismatch() {
+        let payload = b"tesseract-verified-payload";
+        let expected = format_sha256_hex(Sha256::digest(payload).as_slice());
+
+        assert!(verify_sha256_hex(payload, &expected, "test.zip").is_ok());
+        assert!(verify_sha256_hex(payload, &expected.to_ascii_uppercase(), "test.zip").is_ok());
+        assert!(verify_sha256_hex(payload, "", "test.zip").is_err());
+        assert!(verify_sha256_hex(payload, "not-a-hash", "test.zip").is_err());
+        assert!(verify_sha256_hex(b"tampered", &expected, "test.zip").is_err());
+    }
+
+    #[test]
+    fn default_ocr_downloads_fail_closed_with_actionable_guidance_without_pinned_sha256() {
+        let dest = std::env::temp_dir().join("ecclesia_ocr_fail_closed_test");
+        let err = download_portable_tesseract(DEFAULT_TESSERACT_ZIP_URL, &dest)
+            .expect_err("unpinned portable Tesseract download must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SHA-256") && msg.contains("tesseract.exe"),
+            "error should explain pinned SHA-256 requirement and local install path: {msg}"
+        );
+
+        let lang_err = download_tessdata_language("eng", &dest)
+            .expect_err("unpinned tessdata download must fail closed");
+        let lang_msg = lang_err.to_string();
+        assert!(
+            lang_msg.contains("SHA-256") && lang_msg.contains("eng.traineddata"),
+            "language pack error should explain pinned SHA-256 and manual install: {lang_msg}"
+        );
+    }
+
+    #[test]
+    fn extract_verified_portable_tesseract_zip_enforces_sha256_before_unpacking() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use zip::write::SimpleFileOptions;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!("ecclesia_tess_verified_{nanos}"));
+        let exe_name = if cfg!(windows) {
+            "tesseract.exe"
+        } else {
+            "tesseract"
+        };
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            zw.start_file(
+                format!("tesseract-win-x64/{exe_name}"),
+                SimpleFileOptions::default(),
+            )
+            .expect("start exe");
+            zw.write_all(b"portable-bin").expect("write exe");
+            zw.finish().expect("finish zip");
+        }
+        let zip_bytes = cursor.into_inner();
+        let good_sha = format_sha256_hex(Sha256::digest(&zip_bytes).as_slice());
+        let bad_sha = "0".repeat(64);
+
+        assert!(extract_verified_portable_tesseract_zip(&zip_bytes, "", &dest).is_err());
+        assert!(!dest.exists(), "empty SHA-256 must never unpack files");
+
+        assert!(extract_verified_portable_tesseract_zip(&zip_bytes, &bad_sha, &dest).is_err());
+        assert!(!dest.exists(), "mismatched SHA-256 must never unpack files");
+
+        let (exe, _) = extract_verified_portable_tesseract_zip(&zip_bytes, &good_sha, &dest)
+            .expect("matching SHA-256 unpacks cleanly");
+        assert!(exe.is_file());
+
+        let _ = fs::remove_dir_all(&dest);
     }
 }

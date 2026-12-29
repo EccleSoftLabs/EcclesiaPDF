@@ -61,8 +61,6 @@ const READ_TOOLBAR_IDS: &[&str] = &[
     "document.camera_scan",
     "library.knowledge_graph",
     "workspace.sync_share",
-    "workspace.live_relay",
-    "tools.plugins",
     "view.full_screen",
 ];
 

@@ -3631,14 +3631,28 @@ pub(crate) fn find(name: &str) -> Option<CommandId> {
     COMMANDS.iter().find(|c| c.name == name).map(|c| c.id)
 }
 
+impl CommandId {
+    /// Returns `true` for placeholder features kept hidden from menus, toolbars, and the command
+    /// palette until backed by real multi-machine networking or runtime support.
+    #[must_use]
+    pub(crate) const fn is_hidden_unfinished(self) -> bool {
+        matches!(
+            self,
+            Self::LiveRelay | Self::LiveClassroom | Self::PluginsManager
+        )
+    }
+}
+
 /// Commands offered in the command palette for `has_document`, in table order.
 ///
 /// [`CommandId::OpenPalette`] is excluded because the palette is already open when
-/// these rows are presented.
+/// these rows are presented, and unfinished placeholder commands are hidden.
 fn palette_commands(has_document: bool) -> impl Iterator<Item = &'static Command> {
-    COMMANDS
-        .iter()
-        .filter(move |c| c.id != CommandId::OpenPalette && c.id.is_available(has_document))
+    COMMANDS.iter().filter(move |c| {
+        c.id != CommandId::OpenPalette
+            && !c.id.is_hidden_unfinished()
+            && c.id.is_available(has_document)
+    })
 }
 
 /// The command palette's items: every command available now, in table order.
@@ -3964,8 +3978,10 @@ mod tests {
                 "palette must still list available commands (has_document={has_document})"
             );
             assert!(
-                items.iter().all(|c| c.id != CommandId::OpenPalette),
-                "CommandId::OpenPalette must not appear in palette items (has_document={has_document})"
+                items
+                    .iter()
+                    .all(|c| c.id != CommandId::OpenPalette && !c.id.is_hidden_unfinished()),
+                "OpenPalette and unfinished placeholder commands must not appear in palette items (has_document={has_document})"
             );
             assert_ne!(
                 items[0].id,

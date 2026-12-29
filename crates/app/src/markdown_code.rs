@@ -1068,27 +1068,44 @@ fn first_fence_token(raw: &str) -> &str {
         .map_or("", str::trim)
 }
 
+/// Returns an application-controlled working directory for external helper processes so
+/// Python/Pygments never inherits an untrusted document directory as its CWD.
+fn safe_helper_cwd() -> PathBuf {
+    if let Some(dir) = crate::settings::folder()
+        && (dir.is_dir() || fs::create_dir_all(&dir).is_ok())
+    {
+        return dir;
+    }
+    std::env::temp_dir()
+}
+
 /// Discovered external Pygments executable backend.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PygmentsBackend {
     /// Direct `pygmentize` CLI executable.
     PygmentizeCli(PathBuf),
-    /// Python interpreter invoked as `python -m pygments`.
+    /// Python interpreter invoked as `python -I -m pygments`.
     PythonModule(PathBuf),
 }
 
 impl PygmentsBackend {
-    /// Constructs a background subprocess command with UTF-8 stdio and no console flash.
+    /// Constructs a background subprocess command with isolated Python mode, safe working
+    /// directory, UTF-8 stdio, and no console flash.
     fn command(&self) -> Command {
         let mut cmd = match self {
             Self::PygmentizeCli(exe) => Command::new(exe),
             Self::PythonModule(python) => {
                 let mut python_cmd = Command::new(python);
-                python_cmd.args(["-m", "pygments"]);
+                python_cmd.args(["-I", "-m", "pygments"]);
                 python_cmd
             }
         };
-        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        cmd.current_dir(safe_helper_cwd())
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONSAFEPATH", "1")
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONSTARTUP");
         suppress_console_window(&mut cmd);
         cmd
     }
@@ -1365,14 +1382,24 @@ fn is_windows_store_stub(path: &Path) -> bool {
         .contains("windowsapps")
 }
 
-fn probe_python_has_pygments(python: &Path) -> bool {
+fn build_python_probe_command(python: &Path) -> Command {
     let mut cmd = Command::new(python);
-    cmd.args(["-c", "import pygments"])
+    cmd.args(["-I", "-c", "import pygments"])
+        .current_dir(safe_helper_cwd())
+        .env("PYTHONSAFEPATH", "1")
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONSTARTUP")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     suppress_console_window(&mut cmd);
-    cmd.status().is_ok_and(|status| status.success())
+    cmd
+}
+
+fn probe_python_has_pygments(python: &Path) -> bool {
+    build_python_probe_command(python)
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Parses `pygmentize -l <lang> -f raw` output into valid, non-overlapping UTF-8 byte ranges
@@ -3010,5 +3037,37 @@ Lexers:
             tsv,
             "Name\tNotes\tScore\nAlice\ta, \"b\"\\nc|d\t95\nBob\tx\\ty\t100"
         );
+    }
+
+    #[test]
+    fn pygments_and_python_commands_use_isolated_mode_and_safe_cwd() {
+        let expected_cwd = safe_helper_cwd();
+
+        let py_cmd = PygmentsBackend::PythonModule(PathBuf::from("python")).command();
+        let py_args: Vec<&std::ffi::OsStr> = py_cmd.get_args().collect();
+        assert_eq!(
+            py_args,
+            vec![
+                std::ffi::OsStr::new("-I"),
+                std::ffi::OsStr::new("-m"),
+                std::ffi::OsStr::new("pygments"),
+            ]
+        );
+        assert_eq!(py_cmd.get_current_dir(), Some(expected_cwd.as_path()));
+
+        let probe_cmd = build_python_probe_command(Path::new("python"));
+        let probe_args: Vec<&std::ffi::OsStr> = probe_cmd.get_args().collect();
+        assert_eq!(
+            probe_args,
+            vec![
+                std::ffi::OsStr::new("-I"),
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("import pygments"),
+            ]
+        );
+        assert_eq!(probe_cmd.get_current_dir(), Some(expected_cwd.as_path()));
+
+        let cli_cmd = PygmentsBackend::PygmentizeCli(PathBuf::from("pygmentize")).command();
+        assert_eq!(cli_cmd.get_current_dir(), Some(expected_cwd.as_path()));
     }
 }

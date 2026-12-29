@@ -4250,11 +4250,14 @@ int ex_save_flattened(fz_context *ctx, fz_document *doc, const char *path, int f
 	fz_try(ctx)
 	{
 		pdf_document *pdf = ex_pdf(ctx, doc);
-		/* The document as it is now, edits and all, written to memory and opened again: the copy is baked, never the
-		 * open original. */
+		if (pdf_needs_password(ctx, pdf))
+			fz_throw(ctx, FZ_ERROR_GENERIC, "cannot flatten a password-locked PDF");
+		/* The document as it is now, edits and all, written decrypted to memory and opened again: the copy is baked,
+		 * never the open original. */
 		buf = fz_new_buffer(ctx, 64 * 1024);
 		output = fz_new_output_with_buffer(ctx, buf);
 		pdf_write_options opts = pdf_default_write_options;
+		opts.do_encrypt = PDF_ENCRYPT_NONE;
 		pdf_write_document(ctx, pdf, output, &opts);
 		fz_close_output(ctx, output);
 		stream = fz_open_buffer(ctx, buf);
@@ -4567,6 +4570,468 @@ static int ex_is_ocg_hidden_default(fz_context *ctx, pdf_obj *props, pdf_obj *oc
 	return 0;
 }
 
+/* Returns 1 if `oc` (an OCG or OCMD dictionary or name) is hidden in the default View state. */
+static int ex_is_oc_hidden(fz_context *ctx, pdf_document *pdf, pdf_resource_stack *rstack, pdf_obj *ocprops, pdf_obj *oc)
+{
+	if (!oc)
+		return 0;
+	if (pdf_is_ocg_hidden(ctx, pdf, rstack, "View", oc))
+		return 1;
+	if (pdf_is_name(ctx, oc) && rstack)
+		oc = pdf_lookup_resource(ctx, rstack, PDF_NAME(Properties), pdf_to_name(ctx, oc));
+	return ex_is_ocg_hidden_default(ctx, ocprops, oc);
+}
+
+/* Content stream filter processor that strips all drawing/text/image/form operations belonging
+ * to hidden Optional Content Groups (/OC ... BDC ... EMC) and strips /OC marked-content tags
+ * cleanly before /OCProperties is removed from the catalog. */
+typedef struct ex_ocg_strip_proc {
+	pdf_processor super;
+	pdf_document *doc;
+	pdf_obj *ocprops;
+	/* Bit 0: this BDC/BMC tag itself was suppressed (do not forward its matching EMC).
+	 * Bit 1: this BDC incremented `extra_hidden` (fallback when MuPDF's OCG table missed it). */
+	unsigned char *mc_stack;
+	int mc_len;
+	int mc_cap;
+	int extra_hidden;
+} ex_ocg_strip_proc;
+
+static int ex_ocg_proc_hidden(const ex_ocg_strip_proc *p)
+{
+	return p->super.hidden > 0 || p->extra_hidden > 0;
+}
+
+static void ex_ocg_mc_push(fz_context *ctx, ex_ocg_strip_proc *p, unsigned char flags)
+{
+	if (p->mc_len >= p->mc_cap)
+	{
+		int next_cap = p->mc_cap > 0 ? p->mc_cap * 2 : 16;
+		p->mc_stack = fz_realloc_array(ctx, p->mc_stack, (size_t)next_cap, unsigned char);
+		p->mc_cap = next_cap;
+	}
+	p->mc_stack[p->mc_len++] = flags;
+}
+
+static unsigned char ex_ocg_mc_pop(ex_ocg_strip_proc *p)
+{
+	if (p->mc_len <= 0)
+		return 0;
+	return p->mc_stack[--p->mc_len];
+}
+
+static void ex_ocg_drop(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	fz_free(ctx, p->mc_stack);
+	p->mc_stack = NULL;
+	p->mc_len = 0;
+	p->mc_cap = 0;
+	pdf_drop_obj(ctx, p->ocprops);
+	p->ocprops = NULL;
+	pdf_drop_document(ctx, p->doc);
+	p->doc = NULL;
+}
+
+static void ex_ocg_reset(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	p->mc_len = 0;
+	p->extra_hidden = 0;
+	p->super.hidden = 0;
+	if (p->super.chain)
+		pdf_reset_processor(ctx, p->super.chain);
+}
+
+static void ex_ocg_drop_or_end_path(fz_context *ctx, pdf_processor *proc)
+{
+	if (proc->chain && proc->chain->op_n)
+		proc->chain->op_n(ctx, proc->chain);
+}
+
+static void ex_ocg_op_S(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_S)
+		proc->chain->op_S(ctx, proc->chain);
+}
+
+static void ex_ocg_op_s(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_s)
+		proc->chain->op_s(ctx, proc->chain);
+}
+
+static void ex_ocg_op_F(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_F)
+		proc->chain->op_F(ctx, proc->chain);
+}
+
+static void ex_ocg_op_f(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_f)
+		proc->chain->op_f(ctx, proc->chain);
+}
+
+static void ex_ocg_op_fstar(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_fstar)
+		proc->chain->op_fstar(ctx, proc->chain);
+}
+
+static void ex_ocg_op_B(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_B)
+		proc->chain->op_B(ctx, proc->chain);
+}
+
+static void ex_ocg_op_Bstar(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_Bstar)
+		proc->chain->op_Bstar(ctx, proc->chain);
+}
+
+static void ex_ocg_op_b(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_b)
+		proc->chain->op_b(ctx, proc->chain);
+}
+
+static void ex_ocg_op_bstar(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		ex_ocg_drop_or_end_path(ctx, proc);
+	else if (proc->chain && proc->chain->op_bstar)
+		proc->chain->op_bstar(ctx, proc->chain);
+}
+
+static void ex_ocg_op_TJ(fz_context *ctx, pdf_processor *proc, pdf_obj *array)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (proc->chain && proc->chain->op_TJ)
+		proc->chain->op_TJ(ctx, proc->chain, array);
+}
+
+static void ex_ocg_op_Tj(fz_context *ctx, pdf_processor *proc, char *str, size_t len)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (proc->chain && proc->chain->op_Tj)
+		proc->chain->op_Tj(ctx, proc->chain, str, len);
+}
+
+static void ex_ocg_op_squote(fz_context *ctx, pdf_processor *proc, char *str, size_t len)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+	{
+		if (proc->chain && proc->chain->op_Tstar)
+			proc->chain->op_Tstar(ctx, proc->chain);
+		return;
+	}
+	if (proc->chain && proc->chain->op_squote)
+		proc->chain->op_squote(ctx, proc->chain, str, len);
+}
+
+static void ex_ocg_op_dquote(fz_context *ctx, pdf_processor *proc, float aw, float ac, char *str, size_t len)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+	{
+		if (proc->chain && proc->chain->op_Tw)
+			proc->chain->op_Tw(ctx, proc->chain, aw);
+		if (proc->chain && proc->chain->op_Tc)
+			proc->chain->op_Tc(ctx, proc->chain, ac);
+		if (proc->chain && proc->chain->op_Tstar)
+			proc->chain->op_Tstar(ctx, proc->chain);
+		return;
+	}
+	if (proc->chain && proc->chain->op_dquote)
+		proc->chain->op_dquote(ctx, proc->chain, aw, ac, str, len);
+}
+
+static void ex_ocg_op_BI(fz_context *ctx, pdf_processor *proc, fz_image *image, const char *colorspace_name)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (proc->chain && proc->chain->op_BI)
+		proc->chain->op_BI(ctx, proc->chain, image, colorspace_name);
+}
+
+static void ex_ocg_op_sh(fz_context *ctx, pdf_processor *proc, const char *name, fz_shade *shade)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (proc->chain && proc->chain->op_sh)
+		proc->chain->op_sh(ctx, proc->chain, name, shade);
+}
+
+static void ex_ocg_op_Do_image(fz_context *ctx, pdf_processor *proc, const char *name, fz_image *image)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	pdf_obj *xobj;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	xobj = pdf_lookup_resource(ctx, proc->rstack, PDF_NAME(XObject), name);
+	if (xobj && ex_is_oc_hidden(ctx, p->doc, proc->rstack, p->ocprops, pdf_dict_get(ctx, xobj, PDF_NAME(OC))))
+		return;
+	if (proc->chain && proc->chain->op_Do_image)
+		proc->chain->op_Do_image(ctx, proc->chain, name, image);
+}
+
+static void ex_ocg_op_Do_form(fz_context *ctx, pdf_processor *proc, const char *name, pdf_obj *form)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (form && ex_is_oc_hidden(ctx, p->doc, proc->rstack, p->ocprops, pdf_dict_get(ctx, form, PDF_NAME(OC))))
+		return;
+	if (proc->chain && proc->chain->op_Do_form)
+		proc->chain->op_Do_form(ctx, proc->chain, name, form);
+}
+
+static void ex_ocg_op_MP(fz_context *ctx, pdf_processor *proc, const char *tag)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+		return;
+	if (proc->chain && proc->chain->op_MP)
+		proc->chain->op_MP(ctx, proc->chain, tag);
+}
+
+static void ex_ocg_op_DP(fz_context *ctx, pdf_processor *proc, const char *tag, pdf_obj *raw, pdf_obj *cooked)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p) || (tag && strcmp(tag, "OC") == 0))
+		return;
+	if (proc->chain && proc->chain->op_DP)
+		proc->chain->op_DP(ctx, proc->chain, tag, raw, cooked);
+}
+
+static void ex_ocg_op_BMC(fz_context *ctx, pdf_processor *proc, const char *tag)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	if (ex_ocg_proc_hidden(p))
+	{
+		ex_ocg_mc_push(ctx, p, 1);
+		return;
+	}
+	ex_ocg_mc_push(ctx, p, 0);
+	if (proc->chain && proc->chain->op_BMC)
+		proc->chain->op_BMC(ctx, proc->chain, tag);
+}
+
+static void ex_ocg_op_BDC(fz_context *ctx, pdf_processor *proc, const char *tag, pdf_obj *raw, pdf_obj *cooked)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	int already_hidden = ex_ocg_proc_hidden(p);
+	int is_oc = (tag && strcmp(tag, "OC") == 0);
+	unsigned char stack_flags = 0;
+
+	if (already_hidden)
+	{
+		stack_flags = 1;
+	}
+	else if (is_oc)
+	{
+		/* pdf_process_BDC will increment proc->hidden right after op_BDC returns whenever
+		 * pdf_is_ocg_hidden returns 1; only track extra_hidden when our default fallback catches
+		 * an OCG not registered in MuPDF's /OCGs table. */
+		int mupdf_hidden = pdf_is_ocg_hidden(ctx, p->doc, proc->rstack, "View", raw);
+		if (!mupdf_hidden && ex_is_ocg_hidden_default(ctx, p->ocprops, cooked))
+		{
+			p->extra_hidden++;
+			stack_flags = 3;
+		}
+		else
+		{
+			stack_flags = 1;
+		}
+	}
+
+	ex_ocg_mc_push(ctx, p, stack_flags);
+	if ((stack_flags & 1) == 0 && proc->chain && proc->chain->op_BDC)
+		proc->chain->op_BDC(ctx, proc->chain, tag, raw, cooked);
+}
+
+static void ex_ocg_op_EMC(fz_context *ctx, pdf_processor *proc)
+{
+	ex_ocg_strip_proc *p = (ex_ocg_strip_proc *)proc;
+	unsigned char stack_flags = ex_ocg_mc_pop(p);
+	if (stack_flags & 2)
+		p->extra_hidden--;
+	if ((stack_flags & 1) == 0 && proc->chain && proc->chain->op_EMC)
+		proc->chain->op_EMC(ctx, proc->chain);
+}
+
+static pdf_processor *ex_new_ocg_strip_filter(fz_context *ctx, pdf_document *doc, pdf_processor *chain,
+	int struct_parents, fz_matrix transform, pdf_filter_options *options, void *factory_options)
+{
+	ex_ocg_strip_proc *proc = pdf_new_processor(ctx, (int)sizeof(*proc));
+	(void)struct_parents;
+	(void)transform;
+	(void)options;
+
+	proc->super.usage = "View";
+	proc->super.chain = chain;
+	proc->super.requirements = chain ? chain->requirements : (pdf_processor_requirements)0;
+	proc->super.drop_processor = ex_ocg_drop;
+	proc->super.reset_processor = ex_ocg_reset;
+
+	proc->super.op_S = ex_ocg_op_S;
+	proc->super.op_s = ex_ocg_op_s;
+	proc->super.op_F = ex_ocg_op_F;
+	proc->super.op_f = ex_ocg_op_f;
+	proc->super.op_fstar = ex_ocg_op_fstar;
+	proc->super.op_B = ex_ocg_op_B;
+	proc->super.op_Bstar = ex_ocg_op_Bstar;
+	proc->super.op_b = ex_ocg_op_b;
+	proc->super.op_bstar = ex_ocg_op_bstar;
+	proc->super.op_TJ = ex_ocg_op_TJ;
+	proc->super.op_Tj = ex_ocg_op_Tj;
+	proc->super.op_squote = ex_ocg_op_squote;
+	proc->super.op_dquote = ex_ocg_op_dquote;
+	proc->super.op_BI = ex_ocg_op_BI;
+	proc->super.op_sh = ex_ocg_op_sh;
+	proc->super.op_Do_image = ex_ocg_op_Do_image;
+	proc->super.op_Do_form = ex_ocg_op_Do_form;
+	proc->super.op_MP = ex_ocg_op_MP;
+	proc->super.op_DP = ex_ocg_op_DP;
+	proc->super.op_BMC = ex_ocg_op_BMC;
+	proc->super.op_BDC = ex_ocg_op_BDC;
+	proc->super.op_EMC = ex_ocg_op_EMC;
+
+	proc->doc = pdf_keep_document(ctx, doc);
+	proc->ocprops = pdf_keep_obj(ctx, (pdf_obj *)factory_options);
+	return &proc->super;
+}
+
+/* Recursively removes hidden-layer XObjects and OCG/OCMD property entries from `res` so garbage
+ * collection deletes unreferenced hidden streams when saving. */
+static void ex_scrub_hidden_ocg_resources(fz_context *ctx, pdf_document *pdf, pdf_obj *ocprops,
+	pdf_obj *res, pdf_cycle_list *cycle_up)
+{
+	pdf_cycle_list cycle;
+	pdf_obj *xobjs, *props, *pats, *gs;
+	int i;
+
+	if (!pdf_is_dict(ctx, res))
+		return;
+	if (pdf_cycle(ctx, &cycle, cycle_up, res))
+		return;
+
+	xobjs = pdf_dict_get(ctx, res, PDF_NAME(XObject));
+	if (pdf_is_dict(ctx, xobjs))
+	{
+		for (i = pdf_dict_len(ctx, xobjs) - 1; i >= 0; i--)
+		{
+			pdf_obj *key = pdf_dict_get_key(ctx, xobjs, i);
+			pdf_obj *xobj = pdf_dict_get_val(ctx, xobjs, i);
+			pdf_obj *oc = pdf_dict_get(ctx, xobj, PDF_NAME(OC));
+			if (oc && ex_is_oc_hidden(ctx, pdf, NULL, ocprops, oc))
+			{
+				pdf_dict_del(ctx, xobjs, key);
+				continue;
+			}
+			if (oc)
+				pdf_dict_del(ctx, xobj, PDF_NAME(OC));
+			if (pdf_name_eq(ctx, pdf_dict_get(ctx, xobj, PDF_NAME(Subtype)), PDF_NAME(Form)))
+				ex_scrub_hidden_ocg_resources(ctx, pdf, ocprops, pdf_dict_get(ctx, xobj, PDF_NAME(Resources)), &cycle);
+		}
+	}
+
+	props = pdf_dict_get(ctx, res, PDF_NAME(Properties));
+	if (pdf_is_dict(ctx, props))
+	{
+		for (i = pdf_dict_len(ctx, props) - 1; i >= 0; i--)
+		{
+			pdf_obj *key = pdf_dict_get_key(ctx, props, i);
+			pdf_obj *val = pdf_dict_get_val(ctx, props, i);
+			pdf_obj *type = pdf_dict_get(ctx, val, PDF_NAME(Type));
+			if (pdf_name_eq(ctx, type, PDF_NAME(OCG)) || pdf_name_eq(ctx, type, PDF_NAME(OCMD)))
+				pdf_dict_del(ctx, props, key);
+		}
+	}
+
+	pats = pdf_dict_get(ctx, res, PDF_NAME(Pattern));
+	if (pdf_is_dict(ctx, pats))
+	{
+		for (i = pdf_dict_len(ctx, pats) - 1; i >= 0; i--)
+		{
+			pdf_obj *pat = pdf_dict_get_val(ctx, pats, i);
+			if (pat && pdf_dict_get_int(ctx, pat, PDF_NAME(PatternType)) == 1)
+				ex_scrub_hidden_ocg_resources(ctx, pdf, ocprops, pdf_dict_get(ctx, pat, PDF_NAME(Resources)), &cycle);
+		}
+	}
+
+	gs = pdf_dict_get(ctx, res, PDF_NAME(ExtGState));
+	if (pdf_is_dict(ctx, gs))
+	{
+		for (i = pdf_dict_len(ctx, gs) - 1; i >= 0; i--)
+		{
+			pdf_obj *smask = pdf_dict_get(ctx, pdf_dict_get_val(ctx, gs, i), PDF_NAME(SMask));
+			pdf_obj *g = pdf_dict_get(ctx, smask, PDF_NAME(G));
+			if (pdf_is_dict(ctx, g))
+				ex_scrub_hidden_ocg_resources(ctx, pdf, ocprops, pdf_dict_get(ctx, g, PDF_NAME(Resources)), &cycle);
+		}
+	}
+}
+
+/* Strips hidden OCG content from `page`'s content stream and nested Form XObjects, then scrubs
+ * hidden XObject/OCG entries from its resource dictionaries. */
+static void ex_strip_hidden_ocg_from_page(fz_context *ctx, pdf_document *pdf, pdf_page *page, pdf_obj *ocprops)
+{
+	pdf_obj *contents = pdf_page_contents(ctx, page);
+	if (contents)
+	{
+		pdf_filter_factory filters[2];
+		pdf_filter_options fopts;
+		memset(&fopts, 0, sizeof fopts);
+		filters[0].filter = ex_new_ocg_strip_filter;
+		filters[0].options = ocprops;
+		filters[1].filter = NULL;
+		filters[1].options = NULL;
+		fopts.recurse = 1;
+		fopts.instance_forms = 0;
+		fopts.ascii = 0;
+		fopts.no_update = 0;
+		fopts.filters = filters;
+		fopts.newlines = 1;
+		pdf_filter_page_contents(ctx, pdf, page, &fopts);
+	}
+	ex_scrub_hidden_ocg_resources(ctx, pdf, ocprops, pdf_page_resources(ctx, page), NULL);
+}
+
 int ex_pdf_redact_and_save(fz_context *ctx, const unsigned char *data, size_t len,
 	const ex_redact_rect *rects, int rect_count, const ex_redact_flags *flags,
 	fz_buffer **out, ex_error *err)
@@ -4683,7 +5148,7 @@ int ex_pdf_redact_and_save(fz_context *ctx, const unsigned char *data, size_t le
 					if (!drop_it && saved_ocprops)
 					{
 						pdf_obj *oc = pdf_dict_get(ctx, a, PDF_NAME(OC));
-						if (oc && ex_is_ocg_hidden_default(ctx, saved_ocprops, oc))
+						if (oc && ex_is_oc_hidden(ctx, pdf, NULL, saved_ocprops, oc))
 							drop_it = 1;
 					}
 					if (drop_it)
@@ -4695,13 +5160,19 @@ int ex_pdf_redact_and_save(fz_context *ctx, const unsigned char *data, size_t le
 				}
 			}
 
-			if (page_rect_count > 0)
+			if (page_rect_count > 0 || saved_ocprops != NULL)
 				need_load = 1;
 
 			if (!need_load)
 				continue;
 
 			page = pdf_load_page(ctx, pdf, p);
+
+			/* Strip hidden OCG content and hidden Form/Image XObjects BEFORE deleting /OCProperties. */
+			if (saved_ocprops != NULL)
+				ex_strip_hidden_ocg_from_page(ctx, pdf, page, saved_ocprops);
+
+			if (page_rect_count > 0)
 			{
 				fz_matrix page_ctm, inv_ctm;
 				int idx = 0;

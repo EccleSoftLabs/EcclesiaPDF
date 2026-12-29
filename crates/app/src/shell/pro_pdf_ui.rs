@@ -32,8 +32,8 @@ use ecclesia_core::print_prod::{
     inspect_separations, preflight_page, read_output_intents, summarize_pixmap_ink,
 };
 use ecclesia_core::redact::{
-    PatternCase, RedactionMark, RedactionOptions, RedactionPattern, apply_redactions,
-    mark_from_text_layout, verify_redaction,
+    PatternCase, RedactionMark, RedactionOptions, RedactionPattern, RedactionVerification,
+    VerificationHit, apply_redactions, mark_from_text_layout, verify_redaction,
 };
 use ecclesia_features::compare::{compare_pdfs, export_compare_html, export_compare_pdf};
 use ecclesia_features::extract::{
@@ -843,6 +843,91 @@ fn build_mark_verification_patterns(marks: &[RedactionMark]) -> Vec<RedactionPat
         .collect()
 }
 
+/// Outcome of applying redactions and verifying the rewritten PDF bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedactionApplyOutcome {
+    /// Output written; every page had extractable text and zero surviving hits were found.
+    VerifiedClean,
+    /// Output written with zero surviving hits, but one or more pages have no text layer
+    /// and require visual inspection.
+    CleanWithScannedPages { scanned_pages: Vec<usize> },
+    /// Surviving hits were detected; output file was not written.
+    VerificationFailed { hit_count: usize, locations: String },
+    /// Verification checked zero targets; output file was not written.
+    NoVerificationTargets,
+}
+
+/// Formats one verification hit location for user-facing status messages, converting zero-based
+/// `"page:N"` identifiers to one-based `"page N+1"` labels.
+#[must_use]
+fn format_verification_location(raw: &str) -> String {
+    if let Some(page_str) = raw.strip_prefix("page:")
+        && let Ok(page_idx) = page_str.parse::<usize>()
+    {
+        return format!("page {}", page_idx + 1);
+    }
+    raw.to_owned()
+}
+
+/// Summarizes unique surviving hit locations in first-seen order (capped for status readability).
+#[must_use]
+fn format_verification_hit_locations(hits: &[VerificationHit]) -> String {
+    const MAX_SHOWN: usize = 8;
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for hit in hits {
+        let label = format_verification_location(&hit.location);
+        if seen.insert(label.clone()) {
+            unique.push(label);
+        }
+    }
+    if unique.is_empty() {
+        return "unknown location".to_owned();
+    }
+    if unique.len() <= MAX_SHOWN {
+        unique.join(", ")
+    } else {
+        let shown = unique[..MAX_SHOWN].join(", ");
+        format!("{shown} (+{} more)", unique.len() - MAX_SHOWN)
+    }
+}
+
+/// Formats zero-based page indices as a comma-separated one-based page list (e.g. `"2, 5"`).
+#[must_use]
+fn format_page_number_list(pages: &[usize]) -> String {
+    const MAX_SHOWN: usize = 8;
+    let mut unique = BTreeSet::new();
+    for &page in pages {
+        unique.insert(page + 1);
+    }
+    let labels: Vec<String> = unique.into_iter().map(|p| p.to_string()).collect();
+    if labels.len() <= MAX_SHOWN {
+        labels.join(", ")
+    } else {
+        let shown = labels[..MAX_SHOWN].join(", ");
+        format!("{shown} (+{} more)", labels.len() - MAX_SHOWN)
+    }
+}
+
+/// Classifies a [`RedactionVerification`] report into an honest UI outcome.
+#[must_use]
+fn classify_redaction_verification(verification: &RedactionVerification) -> RedactionApplyOutcome {
+    if !verification.remaining_hits.is_empty() {
+        RedactionApplyOutcome::VerificationFailed {
+            hit_count: verification.remaining_hits.len(),
+            locations: format_verification_hit_locations(&verification.remaining_hits),
+        }
+    } else if verification.targets_checked == 0 {
+        RedactionApplyOutcome::NoVerificationTargets
+    } else if verification.has_unverified_scanned_pages() {
+        RedactionApplyOutcome::CleanWithScannedPages {
+            scanned_pages: verification.scanned_pages_without_text.clone(),
+        }
+    } else {
+        RedactionApplyOutcome::VerifiedClean
+    }
+}
+
 fn edit_redact_view(
     state: ProPdfUiState,
     panes: Panes,
@@ -980,36 +1065,62 @@ fn edit_redact_view(
             let _ = state.status.try_set(t!("pro_tools.hub.working"));
             let src_for_worker = path.clone();
             let dest_for_worker = dest.clone();
-            let res = blocking(move || -> Result<(), String> {
+            let res = blocking(move || -> Result<RedactionApplyOutcome, String> {
                 let bytes = std::fs::read(&src_for_worker).map_err(|e| e.to_string())?;
-                let out_bytes =
-                    apply_redactions(&bytes, &marks, &RedactionOptions::default())
-                        .map_err(|e| e.to_string())?;
+                let out_bytes = apply_redactions(&bytes, &marks, &RedactionOptions::default())
+                    .map_err(|e| e.to_string())?;
                 let verification =
                     verify_redaction(&out_bytes, &verify_patterns).map_err(|e| e.to_string())?;
-                if !verification.is_clean() {
-                    return Err(format!(
-                        "Redaction verification failed: {} surviving hit(s) remain; output file was not written.",
-                        verification.remaining_hits.len()
-                    ));
+                let outcome = classify_redaction_verification(&verification);
+                match outcome {
+                    RedactionApplyOutcome::VerifiedClean
+                    | RedactionApplyOutcome::CleanWithScannedPages { .. } => {
+                        write_atomically(&dest_for_worker, &out_bytes)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    RedactionApplyOutcome::VerificationFailed { .. }
+                    | RedactionApplyOutcome::NoVerificationTargets => {}
                 }
-                write_atomically(&dest_for_worker, &out_bytes).map_err(|e| e.to_string())?;
-                Ok(())
+                Ok(outcome)
             })
             .await;
             let _ = state.redact_busy.try_set(false);
             match res {
-                Ok(Ok(())) => {
+                Ok(Ok(RedactionApplyOutcome::VerifiedClean)) => {
+                    state.redact_marks.with(|by_doc| {
+                        by_doc.remove(&path);
+                    });
+                    state.redact_rev.update(|r| *r = r.wrapping_add(1));
+                    let _ = state
+                        .status
+                        .try_set(t!("pro.redact.applied_verified", count = marks_count));
+                    workspaces.open_paths(vec![dest]);
+                }
+                Ok(Ok(RedactionApplyOutcome::CleanWithScannedPages { scanned_pages })) => {
                     state.redact_marks.with(|by_doc| {
                         by_doc.remove(&path);
                     });
                     state.redact_rev.update(|r| *r = r.wrapping_add(1));
                     let _ = state.status.try_set(t!(
-                        "pro.redact.applied",
+                        "pro.redact.applied_scanned_warning",
                         count = marks_count,
-                        verified = true
+                        scanned_count = scanned_pages.len(),
+                        pages = format_page_number_list(&scanned_pages)
                     ));
                     workspaces.open_paths(vec![dest]);
+                }
+                Ok(Ok(RedactionApplyOutcome::VerificationFailed {
+                    hit_count,
+                    locations,
+                })) => {
+                    let _ = state.status.try_set(t!(
+                        "pro.redact.verify_failed_locations",
+                        count = hit_count,
+                        locations = locations
+                    ));
+                }
+                Ok(Ok(RedactionApplyOutcome::NoVerificationTargets)) => {
+                    let _ = state.status.try_set(t!("pro.redact.verify_failed_empty"));
                 }
                 Ok(Err(err)) => {
                     let _ = state.status.try_set(err);
@@ -1154,18 +1265,24 @@ fn edit_redact_view(
                 .child(pill_button(t!("pro.redact.mark_text"), false, move || {
                     mark_pattern(None)
                 }))
-                .child(pill_button("SSN", false, move || {
+                .child(pill_button(t!("pro.redact.preset_ssn"), false, move || {
                     mark_pattern(Some(RedactionPattern::Ssn))
                 }))
-                .child(pill_button("Email", false, move || {
-                    mark_pattern(Some(RedactionPattern::Email))
-                }))
-                .child(pill_button("Phone", false, move || {
-                    mark_pattern(Some(RedactionPattern::Phone))
-                }))
-                .child(pill_button("Card", false, move || {
-                    mark_pattern(Some(RedactionPattern::CreditCard))
-                }))
+                .child(pill_button(
+                    t!("pro.redact.preset_email"),
+                    false,
+                    move || mark_pattern(Some(RedactionPattern::Email)),
+                ))
+                .child(pill_button(
+                    t!("pro.redact.preset_phone"),
+                    false,
+                    move || mark_pattern(Some(RedactionPattern::Phone)),
+                ))
+                .child(pill_button(
+                    t!("pro.redact.preset_card"),
+                    false,
+                    move || mark_pattern(Some(RedactionPattern::CreditCard)),
+                ))
                 .child(clear_button)
                 .child(apply_button),
         )
@@ -2697,6 +2814,72 @@ mod tests {
                     case: PatternCase::Insensitive,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn classify_redaction_verification_distinguishes_clean_scanned_and_leaks() {
+        let leaked = RedactionVerification {
+            pages_checked: 2,
+            targets_checked: 1,
+            remaining_hits: vec![
+                VerificationHit {
+                    location: "page:0".to_owned(),
+                    matched: "123-45-6789".to_owned(),
+                },
+                VerificationHit {
+                    location: "outline:obj 7".to_owned(),
+                    matched: "123-45-6789".to_owned(),
+                },
+                VerificationHit {
+                    location: "page:0".to_owned(),
+                    matched: "123-45-6789".to_owned(),
+                },
+            ],
+            scanned_pages_without_text: vec![1],
+        };
+        assert_eq!(
+            classify_redaction_verification(&leaked),
+            RedactionApplyOutcome::VerificationFailed {
+                hit_count: 3,
+                locations: "page 1, outline:obj 7".to_owned(),
+            }
+        );
+
+        let scanned_only = RedactionVerification {
+            pages_checked: 3,
+            targets_checked: 2,
+            remaining_hits: Vec::new(),
+            scanned_pages_without_text: vec![1, 2],
+        };
+        assert_eq!(
+            classify_redaction_verification(&scanned_only),
+            RedactionApplyOutcome::CleanWithScannedPages {
+                scanned_pages: vec![1, 2],
+            }
+        );
+        assert_eq!(format_page_number_list(&[1, 2]), "2, 3");
+
+        let clean = RedactionVerification {
+            pages_checked: 2,
+            targets_checked: 2,
+            remaining_hits: Vec::new(),
+            scanned_pages_without_text: Vec::new(),
+        };
+        assert_eq!(
+            classify_redaction_verification(&clean),
+            RedactionApplyOutcome::VerifiedClean
+        );
+
+        let empty = RedactionVerification {
+            pages_checked: 2,
+            targets_checked: 0,
+            remaining_hits: Vec::new(),
+            scanned_pages_without_text: Vec::new(),
+        };
+        assert_eq!(
+            classify_redaction_verification(&empty),
+            RedactionApplyOutcome::NoVerificationTargets
         );
     }
 }

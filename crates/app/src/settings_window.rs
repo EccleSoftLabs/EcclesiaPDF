@@ -771,20 +771,6 @@ impl SettingsSection {
                 ("settings.guide", "settings.guide_hint"),
             ],
             Self::Advanced => &[
-                ("settings.sandbox.status", "settings.sandbox.status_hint"),
-                ("settings.sandbox.strict", "settings.sandbox.strict_hint"),
-                (
-                    "settings.sandbox.max_pages",
-                    "settings.sandbox.max_pages_hint",
-                ),
-                (
-                    "settings.sandbox.memory_mb",
-                    "settings.sandbox.memory_mb_hint",
-                ),
-                (
-                    "settings.sandbox.timeout_s",
-                    "settings.sandbox.timeout_s_hint",
-                ),
                 ("settings.link_protocols", "settings.link_protocols_hint"),
                 (
                     "settings.ref_preview_delay",
@@ -823,8 +809,12 @@ impl SettingsSection {
             ],
             Self::About => &[
                 ("about.version_label", "about.version_hint"),
-                ("settings.offline_mode", "settings.offline_mode_hint"),
+                (
+                    "settings.update_notifications",
+                    "settings.update_notifications_hint",
+                ),
                 ("about.updates_title", "about.updates_hint"),
+                ("settings.offline_mode", "settings.offline_mode_hint"),
             ],
         }
     }
@@ -859,13 +849,17 @@ impl SettingsSection {
             Self::Shortcuts => &["settings.section.shortcuts"],
             Self::Help => &["settings.section.help"],
             Self::Advanced => &[
-                "settings.section.sandbox",
+                "settings.section.links_security",
                 "settings.section.packs",
                 "settings.section.advanced",
                 "settings.section.ai_pro",
                 "settings.group.toml_inspector",
             ],
-            Self::About => &["about.card.application", "about.card.updates"],
+            Self::About => &[
+                "about.card.application",
+                "about.card.updates",
+                "about.card.privacy",
+            ],
         }
     }
 
@@ -6566,17 +6560,11 @@ fn phase6_7_card(live: Live, query: Option<&str>) -> Option<View> {
 }
 
 // ---------------------------------------------------------------------------
-// Advanced Card 1: Security, Sandbox & Low-Level Link Controls
+// Advanced Card 1: Low-Level Link & Reference Preview Controls
 // ---------------------------------------------------------------------------
 
-/// Phase 8/9 sandbox worker status, `SecurityLimits` preferences (`K.22`, `K.23`),
-/// allowed external link protocols, and reference hover preview delay.
+/// Allowed external link protocols and reference hover preview limits.
 fn security_card(live: Live, query: Option<&str>) -> Option<View> {
-    use crate::shell::ecosystem_ui::{
-        SANDBOX_MAX_PAGES, SANDBOX_MEMORY_CAP_MB, SANDBOX_STRICT_MODE, SANDBOX_TIMEOUT_SECS,
-        sandbox_status_summary,
-    };
-
     let saved_protocols = move || {
         live.read(|s| s.text(PROTOCOLS_KEY).map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_PROTOCOLS.to_owned())
@@ -6596,66 +6584,12 @@ fn security_card(live: Live, query: Option<&str>) -> Option<View> {
         });
     };
 
-    let effective_query = query.filter(|q| !matches_query(&t!("settings.section.sandbox"), q));
+    let effective_query =
+        query.filter(|q| !matches_query(&t!("settings.section.links_security"), q));
     card_from_rows(
-        "settings.section.sandbox",
+        "settings.section.links_security",
         effective_query,
         vec![
-            RowItem::new(
-                "settings.sandbox.status",
-                "settings.sandbox.status_hint",
-                text(move || sandbox_status_summary(live))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
-            ),
-            RowItem::new(
-                "settings.sandbox.strict",
-                "settings.sandbox.strict_hint",
-                on_off(
-                    "settings.sandbox.strict",
-                    move || live.read(|s| s.flag(SANDBOX_STRICT_MODE).unwrap_or(false)),
-                    move |on| live.change(|s| s.set_flag(SANDBOX_STRICT_MODE, Some(on))),
-                ),
-            ),
-            RowItem::new(
-                "settings.sandbox.max_pages",
-                "settings.sandbox.max_pages_hint",
-                number_field(
-                    live,
-                    "settings.sandbox.max_pages",
-                    SANDBOX_MAX_PAGES,
-                    50_000.0,
-                    (100.0, 200_000.0),
-                    1_000.0,
-                    "settings.sandbox.pages_unit",
-                ),
-            ),
-            RowItem::new(
-                "settings.sandbox.memory_mb",
-                "settings.sandbox.memory_mb_hint",
-                number_field(
-                    live,
-                    "settings.sandbox.memory_mb",
-                    SANDBOX_MEMORY_CAP_MB,
-                    1024.0,
-                    (128.0, 8192.0),
-                    128.0,
-                    "settings.sandbox.mb_unit",
-                ),
-            ),
-            RowItem::new(
-                "settings.sandbox.timeout_s",
-                "settings.sandbox.timeout_s_hint",
-                number_field(
-                    live,
-                    "settings.sandbox.timeout_s",
-                    SANDBOX_TIMEOUT_SECS,
-                    30.0,
-                    (5.0, 300.0),
-                    5.0,
-                    "settings.sandbox.secs_unit",
-                ),
-            ),
             RowItem::new(
                 "settings.link_protocols",
                 "settings.link_protocols_hint",
@@ -7723,31 +7657,26 @@ fn about_cards(
 
     let show_updates_card = query.is_none_or(|needle| {
         matches_query(&t!("about.card.updates"), needle)
-            || matches_query(&t!("settings.offline_mode"), needle)
-            || matches_query(&t!("settings.offline_mode_hint"), needle)
+            || matches_query(&t!("settings.update_notifications"), needle)
+            || matches_query(&t!("settings.update_notifications_hint"), needle)
             || matches_query(&t!("about.updates_title"), needle)
             || matches_query(&t!("about.updates_hint"), needle)
     });
 
     if show_updates_card {
-        let offline_row = card_row(
+        let notifications_row = card_row(
             RowDivider::First,
-            "settings.offline_mode",
-            "settings.offline_mode_hint",
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(crate::updater::network_status_pill(updater))
-                .child(on_off(
-                    "settings.offline_mode",
-                    move || live.read(crate::updater::is_offline_mode),
-                    move |on| {
-                        live.change(|s| {
-                            s.set_flag(crate::updater::OFFLINE_MODE, (!on).then_some(false));
-                        });
-                    },
-                )),
+            "settings.update_notifications",
+            "settings.update_notifications_hint",
+            on_off(
+                "settings.update_notifications",
+                move || live.read(crate::updater::update_notifications_enabled),
+                move |on| {
+                    live.change(|s| {
+                        s.set_flag(crate::updater::UPDATE_NOTIFICATIONS, on.then_some(true));
+                    });
+                },
+            ),
         );
 
         let updates_row = view()
@@ -7779,8 +7708,38 @@ fn about_cards(
 
         cards.push(settings_card(
             "about.card.updates",
-            vec![offline_row, updates_row],
+            vec![notifications_row, updates_row],
         ));
+    }
+
+    let show_privacy_card = query.is_none_or(|needle| {
+        matches_query(&t!("about.card.privacy"), needle)
+            || matches_query(&t!("settings.offline_mode"), needle)
+            || matches_query(&t!("settings.offline_mode_hint"), needle)
+    });
+
+    if show_privacy_card {
+        let offline_row = card_row(
+            RowDivider::First,
+            "settings.offline_mode",
+            "settings.offline_mode_hint",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::updater::network_status_pill(updater))
+                .child(on_off(
+                    "settings.offline_mode",
+                    move || live.read(crate::updater::is_offline_mode),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(crate::updater::OFFLINE_MODE, (!on).then_some(false));
+                        });
+                    },
+                )),
+        );
+
+        cards.push(settings_card("about.card.privacy", vec![offline_row]));
     }
 
     cards
@@ -9616,6 +9575,10 @@ mod tests {
                 "missing laser search row {pair:?}"
             );
         }
+        assert!(SettingsSection::About.row_keys().contains(&(
+            "settings.update_notifications",
+            "settings.update_notifications_hint",
+        )));
         assert!(
             SettingsSection::About
                 .row_keys()

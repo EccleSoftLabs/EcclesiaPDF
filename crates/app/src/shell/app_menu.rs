@@ -1020,7 +1020,6 @@ pub(crate) fn app_menu_button(
         Some(CommandId::OcrDocument),
         Some(CommandId::ComparePdfs),
         Some(CommandId::AiPanel),
-        Some(CommandId::PluginsManager),
     ];
     let window_items = vec![
         Some(CommandId::Pane(PaneAction::Split(Side::Right))),

@@ -785,7 +785,8 @@ pub fn apply_accessibility_fixes(
 
     store.set(store.root_id, PdfVal::Dict(catalog));
     let out_bytes = store.save_clean();
-    fs::write(out_path.as_ref(), out_bytes).map_err(|e| AccessibilityError::Io(e.to_string()))?;
+    crate::cert_sign::write_file_atomically(out_path.as_ref(), &out_bytes)
+        .map_err(|e| AccessibilityError::Io(e.to_string()))?;
     Ok(report)
 }
 

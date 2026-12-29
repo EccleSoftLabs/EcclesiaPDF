@@ -189,6 +189,14 @@ impl Read {
     /// The names of the operations the document has that its saved file doesn't, in the order they were made: what
     /// recovery brings back (A.15).
     pub(crate) fn restored(&self) -> Vec<String> {
+        self.unsaved_operations()
+            .into_iter()
+            .map(|operation| operation.name.clone())
+            .collect()
+    }
+
+    /// The active operations applied after the last recorded save, in the order they were made.
+    pub(crate) fn unsaved_operations(&self) -> Vec<&Operation> {
         let done = &self.history.done;
         let from = self
             .history
@@ -202,7 +210,7 @@ impl Read {
                     Record::Operation {
                         id: logged,
                         operation,
-                    } if *logged == id => Some(operation.name.clone()),
+                    } if *logged == id => Some(operation),
                     _ => None,
                 })
             })
@@ -502,6 +510,75 @@ impl Log {
         })
     }
 
+    /// Atomically replaces `path` with a new log starting at `base` containing `operations`
+    /// already replayed onto `base`.
+    ///
+    /// Writes to a sibling temporary file, syncs it, and renames it over `path` so any failure
+    /// leaves an existing recovery log on disk intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if staging, syncing, renaming, or starting the writer thread fails.
+    pub(crate) fn replace_with_replayed(
+        path: PathBuf,
+        base: Fingerprint,
+        operations: &[&Operation],
+    ) -> io::Result<Self> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let temp = temp_sibling_path(&path, ".replacing");
+        let mut history = History::default();
+        let written_len = (|| -> io::Result<u64> {
+            let mut file = File::create(&temp)?;
+            let mut start =
+                json!({"kind": "start", "schema": SCHEMA, "file": base.to_json()}).to_string();
+            start.push('\n');
+            file.write_all(start.as_bytes())?;
+            let mut total = start.len() as u64;
+            for &operation in operations {
+                let id = history.next;
+                let mut record = Map::new();
+                record.insert("kind".into(), "operation".into());
+                record.insert("op".into(), id.into());
+                record.insert("time".into(), now().into());
+                operation.write_json(&mut record);
+                let mut line = Value::Object(record).to_string();
+                line.push('\n');
+                file.write_all(line.as_bytes())?;
+                total += line.len() as u64;
+                let followed = history.play(&Record::Operation {
+                    id,
+                    operation: operation.clone(),
+                });
+                debug_assert!(followed, "the next id follows");
+            }
+            file.sync_data()?;
+            Ok(total)
+        })();
+        let len = match written_len {
+            Ok(len) => len,
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        };
+        if let Err(err) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.seek(SeekFrom::End(0))?;
+        let writer = Writer::spawn(file, len)?;
+        Ok(Self {
+            path,
+            base,
+            writer: Some(writer),
+            broken: false,
+            history,
+        })
+    }
+
     /// The undo history it records.
     pub(crate) fn history(&self) -> &History {
         &self.history
@@ -598,6 +675,7 @@ impl Log {
 
     fn ensure_writer(&mut self) -> io::Result<&Writer> {
         if self.writer.is_none() {
+            preserve_conflicted_log(&self.path, self.base);
             let mut start =
                 json!({"kind": "start", "schema": SCHEMA, "file": self.base.to_json()}).to_string();
             start.push('\n');
@@ -636,6 +714,57 @@ impl Log {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+/// Builds a sibling path beside `path` by appending `suffix` to its full file name.
+fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// If `path` already holds unapplied edits belonging to a different file version than
+/// `incoming_base`, moves (or copies) it to a sibling `.conflict-<secs>.oplog` backup so creating
+/// a new log never silently erases unresolved conflicted edits.
+fn preserve_conflicted_log(path: &Path, incoming_base: Fingerprint) {
+    let Ok(Some(existing)) = read(path) else {
+        return;
+    };
+    if !existing.history.unsaved() || existing.last == incoming_base {
+        return;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "recovery".to_owned());
+    let mut backup = path.with_file_name(format!("{stem}.conflict-{stamp}.oplog"));
+    let mut suffix = 2u32;
+    while backup.exists() {
+        backup = path.with_file_name(format!("{stem}.conflict-{stamp}-{suffix}.oplog"));
+        suffix = suffix.saturating_add(1);
+    }
+    if fs::rename(path, &backup).is_ok() {
+        log::warn!(
+            "oplog: preserved conflicted unsaved log {} at {}",
+            path.display(),
+            backup.display()
+        );
+    } else if fs::copy(path, &backup).is_ok() {
+        log::warn!(
+            "oplog: copied conflicted unsaved log {} to {}",
+            path.display(),
+            backup.display()
+        );
+    } else {
+        log::warn!(
+            "oplog: could not back up conflicted unsaved log {}",
+            path.display()
+        );
     }
 }
 
@@ -886,5 +1015,76 @@ mod tests {
             operation: rename("C")
         }));
         assert!(!history.play(&Record::Redo), "nothing undone");
+    }
+
+    #[test]
+    fn new_log_for_different_base_preserves_existing_unsaved_oplog() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia-oplog-preserve-conflict-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("doc.oplog");
+
+        let mut first = Log::new(path.clone(), BASE);
+        first.operation(&rename("Conflicted edit")).expect("write");
+        first.flush().expect("flush");
+        drop(first);
+
+        let other_base = Fingerprint {
+            size: BASE.size + 42,
+            modified: BASE.modified + 100,
+            sample: BASE.sample ^ 0xff,
+        };
+        let mut second = Log::new(path.clone(), other_base);
+        second.operation(&rename("New edit")).expect("write new");
+        second.flush().expect("flush new");
+        drop(second);
+
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("doc.conflict-") && n.ends_with(".oplog"))
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "existing unsaved oplog for a different file version must be backed up before overwrite"
+        );
+        let preserved = read(&backups[0])
+            .expect("read backup")
+            .expect("valid backup oplog");
+        assert_eq!(preserved.base, BASE);
+        assert_eq!(preserved.restored(), ["Rename"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_operations_skips_saved_and_undone_steps() {
+        let path = temp("unsaved-ops.oplog");
+        let _ = fs::remove_file(&path);
+        {
+            let mut log = Log::new(path.clone(), BASE);
+            log.operation(&rename("Saved")).expect("op 0");
+            log.saved(Fingerprint { size: 1001, ..BASE }).expect("save");
+            log.operation(&rename("Kept")).expect("op 1");
+            log.operation(&rename("Undone")).expect("op 2");
+            log.undo().expect("undo");
+            log.flush().expect("flush");
+        }
+        let parsed = read(&path).expect("read").expect("valid log");
+        let ops = parsed.unsaved_operations();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].name, "Rename");
+        assert_eq!(parsed.restored(), ["Rename"]);
+        let _ = fs::remove_file(&path);
     }
 }

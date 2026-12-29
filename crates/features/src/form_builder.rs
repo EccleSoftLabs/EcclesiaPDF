@@ -215,7 +215,8 @@ pub fn apply_fill_sign_marks(
     }
 
     let out_bytes = store.save_clean();
-    fs::write(out_path.as_ref(), out_bytes).map_err(|e| FormBuilderError::Io(e.to_string()))?;
+    crate::cert_sign::write_file_atomically(out_path.as_ref(), &out_bytes)
+        .map_err(|e| FormBuilderError::Io(e.to_string()))?;
     Ok(applied)
 }
 
@@ -912,7 +913,8 @@ pub fn write_prepared_form_fields(
     store.set(store.root_id, PdfVal::Dict(catalog));
 
     let out_bytes = store.save_clean();
-    fs::write(out_path.as_ref(), out_bytes).map_err(|e| FormBuilderError::Io(e.to_string()))?;
+    crate::cert_sign::write_file_atomically(out_path.as_ref(), &out_bytes)
+        .map_err(|e| FormBuilderError::Io(e.to_string()))?;
     Ok(ordered.len())
 }
 

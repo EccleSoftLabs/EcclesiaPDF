@@ -1,16 +1,21 @@
-//! Over-the-air (OTA) application updates powered by `nsh-updater` (NSH v0.11.1) and strict
-//! offline-by-default privacy controls.
+//! Over-the-air (OTA) application updates powered by `nsh-updater` (NSH v0.11.1), opt-in
+//! automatic update notifications, and strict offline-by-default privacy controls.
 //!
-//! All outbound internet access is blocked by default (`offline_mode = true`). When the user
-//! explicitly triggers an update (via the bottom-left Update icon on the left sidebar rail or
-//! **Settings -> About -> Check for updates**), a scoped RAII [`OnlineUpdateSession`] temporarily
-//! permits HTTPS access strictly to EcclesiaPDF's GitHub Releases manifest and verified release
-//! asset, then immediately returns the application to offline mode as soon as the check or
-//! download completes, fails, or is cancelled.
+//! All outbound internet access is blocked by default (`offline_mode = true`), and automatic
+//! update notifications are off by default (`update_notifications = false`). When the user
+//! explicitly triggers a manual update check (via the bottom-left Update icon on the left sidebar
+//! rail or **Settings -> About -> Check for updates**), or opts into automatic startup update
+//! notifications, a scoped RAII [`OnlineUpdateSession`] temporarily permits HTTPS access strictly
+//! to EcclesiaPDF's GitHub Releases manifest and verified release asset, then immediately returns
+//! the application to offline mode as soon as the check or download completes, fails, or is
+//! cancelled. Manual checks always run regardless of `offline_mode`, `update_notifications`, or
+//! `skipped_update_version`.
 //!
 //! Verification, delta patching, directory swapping, and leftover cleanup delegate directly to
-//! [`nsh_updater`] (`0.11.1`), and clean restart / install-on-quit integrate with
-//! [`nsh_core::restart`] and [`nsh_core::element::desktop::restart`].
+//! [`nsh_updater`] (`0.11.1`), guarded by [`is_safe_dedicated_install_dir`] so in-place updates
+//! never touch sibling user files or shared directories, and clean restart / install-on-quit
+//! integrate with [`nsh_core::restart`] and [`nsh_core::element::desktop::restart`] only after
+//! every open window's edits save cleanly.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -21,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use nsh_base::{OpenChangeReason, PopoverEvent, button, popover, progress, theme};
+use nsh_base::{OpenChangeReason, PopoverEvent, button, popover, progress, theme, tooltip};
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::AdaptiveColor;
 use nsh_core::element::desktop::{OpenChange, WindowRef, open_window};
@@ -36,6 +41,27 @@ use crate::shell::app_menu::{ShellIcon, check_mark, shell_icon};
 
 /// `settings.toml` key controlling offline-by-default network blocking (`true` when absent).
 pub(crate) const OFFLINE_MODE: &str = "offline_mode";
+
+/// `settings.toml` key toggling opt-in automatic update checks on startup (`false` when absent).
+pub(crate) const UPDATE_NOTIFICATIONS: &str = "update_notifications";
+
+/// `settings.toml` key storing a release version skipped by the user for automatic notifications
+/// (manual update checks always ignore this value).
+pub(crate) const SKIPPED_UPDATE_VERSION: &str = "skipped_update_version";
+
+/// Directory names belonging to shared user or OS locations that must never be swapped in place.
+const FORBIDDEN_INSTALL_DIRS: &[&str] = &[
+    "downloads",
+    "desktop",
+    "documents",
+    "temp",
+    "tmp",
+    "public",
+    "users",
+];
+
+/// MSVC C++ runtime DLLs bundled alongside `ecclesiapdf.exe` in Windows release archives.
+const BUNDLED_CRT_DLLS: &[&str] = &["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 
 /// GitHub `owner/repo` publishing signed `latest.json` manifests and release archives.
 pub(crate) const GITHUB_REPO: &str = "EccleSoftLabs/EcclesiaPDF";
@@ -78,8 +104,9 @@ const PROGRESS_INDICATOR: &str = "h-full rounded-full bg-primary";
 /// Tailwind classes for an indeterminate progress indicator bar.
 const PROGRESS_INDETERMINATE: &str = "h-full w-1/3 rounded-full bg-primary";
 
-/// Auto-dismiss duration for the compact non-blocking Up-to-date pill beside the left rail.
-const UP_TO_DATE_DISMISS: Duration = Duration::from_millis(3500);
+/// Auto-dismiss duration for the Up-to-date popup beside the left rail (also dismissible via
+/// its OK button, clicking outside, or pressing Escape).
+const UP_TO_DATE_DISMISS: Duration = Duration::from_secs(8);
 
 /// Frame interval for the inline rotating loading ring while checking, downloading, or staging.
 const SPINNER_TICK: Duration = Duration::from_millis(65);
@@ -115,6 +142,79 @@ pub(crate) fn is_offline_mode(settings: &Settings) -> bool {
 #[must_use]
 pub(crate) fn internet_allowed_for_feature(settings: &Settings) -> bool {
     !is_offline_mode(settings)
+}
+
+/// Returns whether opt-in automatic startup update notifications are enabled (`false` by default).
+#[must_use]
+pub(crate) fn update_notifications_enabled(settings: &Settings) -> bool {
+    settings.flag(UPDATE_NOTIFICATIONS).unwrap_or(false)
+}
+
+/// Returns the release version string the user asked to skip for automatic notifications, if any.
+#[must_use]
+pub(crate) fn skipped_update_version(settings: &Settings) -> Option<String> {
+    settings
+        .text(SKIPPED_UPDATE_VERSION)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Normalizes a release version tag by trimming whitespace and a single optional leading `v`/`V`.
+#[must_use]
+fn normalize_version(version: &str) -> &str {
+    let trimmed = version.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+/// Returns `true` when `candidate_version` matches the persisted `skipped_update_version` setting.
+///
+/// Manual update checks must ignore this filter so users can always retrieve a skipped release on
+/// demand.
+#[must_use]
+pub(crate) fn is_version_skipped(settings: &Settings, candidate_version: &str) -> bool {
+    let Some(skipped) = skipped_update_version(settings) else {
+        return false;
+    };
+    let normalized_skipped = normalize_version(&skipped);
+    let normalized_candidate = normalize_version(candidate_version);
+    !normalized_skipped.is_empty() && normalized_skipped.eq_ignore_ascii_case(normalized_candidate)
+}
+
+/// Returns whether an update check result for `candidate_version` should prompt the user given how
+/// the check was initiated (`CheckOrigin::AutoStartup` honors `skipped_update_version`, whereas
+/// manual checks always surface available updates).
+#[must_use]
+fn should_notify_update(settings: &Settings, candidate_version: &str, origin: CheckOrigin) -> bool {
+    origin.is_manual() || !is_version_skipped(settings, candidate_version)
+}
+
+/// Resolves the best URL to open when the user chooses **Download Installer** on a build that
+/// cannot self-replace in place: returns `update.url` directly if it already points to a native
+/// installer, otherwise opens the GitHub Release tag page hosting the platform MSI/installer.
+#[must_use]
+pub(crate) fn installer_download_url(update: &AvailableUpdate) -> String {
+    let lower = update.url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    if path.ends_with(".msi")
+        || path.ends_with(".exe")
+        || path.ends_with(".pkg")
+        || path.ends_with(".dmg")
+        || path.ends_with(".deb")
+        || path.ends_with(".rpm")
+        || path.ends_with(".appimage")
+    {
+        return update.url.clone();
+    }
+    let ver = normalize_version(&update.version);
+    if ver.is_empty() {
+        RELEASES_URL.to_owned()
+    } else {
+        format!("{RELEASES_URL}/tag/v{ver}")
+    }
 }
 
 /// Returns whether a user-initiated scoped OTA update session currently holds temporary online
@@ -202,35 +302,158 @@ pub(crate) fn is_dev_build_exe(exe: &Path) -> bool {
         .any(|c| c.as_os_str().eq_ignore_ascii_case("deps"))
 }
 
+/// Resolves the candidate installation root directory for `exe` (the `.app` bundle on macOS when
+/// packaged inside one, otherwise `exe.parent()`).
+fn install_root_for_exe(exe: &Path) -> Option<&Path> {
+    if cfg!(target_os = "macos")
+        && let Some(bundle) = exe.parent().and_then(Path::parent).and_then(Path::parent)
+        && bundle.extension().is_some_and(|e| e == "app")
+    {
+        return Some(bundle);
+    }
+    exe.parent()
+}
+
+/// Fail-closed check ensuring `root` is a dedicated EcclesiaPDF installation directory whose
+/// contents may be replaced safely by `nsh-updater` without ever touching user or sibling files.
+///
+/// Refuses:
+/// - Cargo development build directories (`is_dev_build_exe`),
+/// - filesystem roots (`root.parent().is_none()`), user home directories, the OS temp root, or
+///   shared directory names (`Downloads`, `Desktop`, `Documents`, `Temp`, `tmp`, `Public`,
+///   `Users`),
+/// - any unreadable directory, symlink, non-UTF-8 entry, portable data file (`settings.toml`,
+///   `library.db`), user file, or unexpected subdirectory.
+fn is_safe_dedicated_install_dir_inner(
+    root: &Path,
+    exe: &Path,
+    allow_packaged_entries: bool,
+) -> bool {
+    if is_dev_build_exe(exe) {
+        return false;
+    }
+    if exe.strip_prefix(root).is_err() {
+        return false;
+    }
+    let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if root.parent().is_none() {
+        return false;
+    }
+    let Some(dir_name) = root.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if FORBIDDEN_INSTALL_DIRS
+        .iter()
+        .any(|bad| dir_name.eq_ignore_ascii_case(bad))
+    {
+        return false;
+    }
+    if root == std::env::temp_dir() {
+        return false;
+    }
+    for env_var in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(env_var)
+            && Path::new(&home) == root
+        {
+            return false;
+        }
+    }
+
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+
+    let is_macos_bundle = cfg!(target_os = "macos") && root.extension().is_some_and(|e| e == "app");
+    let mut saw_exe = false;
+    let mut saw_bundle_contents = false;
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if file_type.is_symlink() {
+            return false;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return false;
+        };
+
+        if name_str.starts_with(".nsh-updater-") {
+            continue;
+        }
+        if file_type.is_file() && name_str.eq_ignore_ascii_case(exe_name) {
+            saw_exe = true;
+            continue;
+        }
+        if file_type.is_file()
+            && BUNDLED_CRT_DLLS
+                .iter()
+                .any(|dll| name_str.eq_ignore_ascii_case(dll))
+        {
+            continue;
+        }
+        if allow_packaged_entries
+            && ((file_type.is_dir() && name_str.eq_ignore_ascii_case("nsh"))
+                || (file_type.is_file() && name_str.eq_ignore_ascii_case("app.json")))
+        {
+            continue;
+        }
+        if allow_packaged_entries && is_macos_bundle && file_type.is_dir() && name_str == "Contents"
+        {
+            saw_bundle_contents = true;
+            continue;
+        }
+        return false;
+    }
+
+    saw_exe || (saw_bundle_contents && exe.is_file())
+}
+
+/// Returns `true` only when `root` is a verified, dedicated EcclesiaPDF installation directory
+/// containing exclusively EcclesiaPDF-owned binaries, bundled MSVC CRT DLLs, and `.nsh-updater-*`
+/// entries (never shared folders like `Downloads` or portable folders holding user data).
+#[must_use]
+pub(crate) fn is_safe_dedicated_install_dir(root: &Path, exe: &Path) -> bool {
+    is_safe_dedicated_install_dir_inner(root, exe, false)
+}
+
+/// Resolves a safe [`Installation`] for `exe` suitable for `nsh-updater` in-place replacement, or
+/// returns `None` for dev builds, shared folders, portable folders, or any directory containing
+/// non-EcclesiaPDF files or subdirectories.
+#[must_use]
+pub(crate) fn installation_for_exe(exe: &Path) -> Option<Installation> {
+    if is_dev_build_exe(exe) {
+        return None;
+    }
+    let root = install_root_for_exe(exe)?;
+    let config_bytes = serde_json::to_vec(&updater_config()).ok();
+    if let Some(bytes) = config_bytes.as_deref()
+        && let Some(packaged) = Installation::of(exe, crate::APP_ID, bytes)
+    {
+        return is_safe_dedicated_install_dir_inner(root, exe, true).then_some(packaged);
+    }
+    if !is_safe_dedicated_install_dir(root, exe) {
+        return None;
+    }
+    Installation::directory(root, exe)
+}
+
 /// Resolves the running [`Installation`] suitable for `nsh-updater` self-replacement, or `None`
-/// for Cargo development builds.
+/// for Cargo development builds, shared folders, or directories containing sibling files.
 #[must_use]
 pub(crate) fn current_installation() -> Option<Installation> {
     let exe = std::env::current_exe().ok()?;
-    if is_dev_build_exe(&exe) {
-        return None;
-    }
-    let config_bytes = serde_json::to_vec(&updater_config()).ok();
-    if let Some(bytes) = config_bytes.as_deref()
-        && let Some(packaged) = Installation::current(crate::APP_ID, bytes)
-    {
-        return Some(packaged);
-    }
-    let root = if cfg!(target_os = "macos") {
-        let bundle = exe.parent()?.parent()?.parent()?;
-        if bundle.extension().is_some_and(|e| e == "app") {
-            bundle
-        } else {
-            exe.parent()?
-        }
-    } else {
-        exe.parent()?
-    };
-    Installation::directory(root, &exe)
+    installation_for_exe(&exe)
 }
 
-/// Returns whether this running build can replace itself in place without elevation (per-user
-/// installs, portable folders, and macOS/Linux user bundles).
+/// Returns whether this running build can replace itself in place without elevation inside a
+/// verified dedicated EcclesiaPDF install folder.
 #[must_use]
 pub(crate) fn can_self_install() -> bool {
     current_installation().is_some_and(|inst| inst.can_install())
@@ -249,15 +472,16 @@ pub(crate) fn install_location_summary() -> String {
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| exe.display().to_string());
-    if can_self_install() {
-        t!("about.install_writable", path = dir)
-    } else {
-        t!("about.install_readonly", path = dir)
+    match installation_for_exe(&exe) {
+        Some(inst) if inst.can_install() => t!("about.install_writable", path = dir),
+        Some(_) => t!("about.install_readonly", path = dir),
+        None => t!("about.install_shared", path = dir),
     }
 }
 
 /// Cleans up `.nsh-updater-old-*` and orphaned `.nsh-updater-staged-*` directories left after a
-/// prior OTA swap on Windows. Call once during desktop startup.
+/// prior OTA swap on Windows, strictly gated on [`current_installation`]. Call once during
+/// desktop startup.
 pub(crate) fn cleanup_leftovers() {
     if let Some(inst) = current_installation() {
         inst.remove_leftovers();
@@ -641,12 +865,44 @@ fn has_staged() -> bool {
         || SCHEDULED_ON_QUIT.lock().is_ok_and(|g| g.is_some())
 }
 
-/// Completes the staged OTA installation now and asks NSH to restart the application cleanly.
-fn finish_and_restart_now(before_restart: impl FnOnce()) -> Result<(), String> {
-    let Some((version, staged)) = take_staged() else {
+/// Takes a staged entry from `primary` (falling back to `fallback`), executes `before_restart`,
+/// and restores the entry back into `primary` if saving fails so the update is never swapped over
+/// unsaved work and does not need to be re-downloaded.
+fn take_after_verified_save<T>(
+    primary: &Mutex<Option<(String, T)>>,
+    fallback: &Mutex<Option<(String, T)>>,
+    before_restart: impl FnOnce() -> Result<(), String>,
+) -> Result<(String, T), String> {
+    let taken = primary
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .or_else(|| fallback.lock().ok().and_then(|mut g| g.take()));
+    let Some((version, staged)) = taken else {
         return Err("no staged update is ready to install".to_owned());
     };
-    before_restart();
+    if let Err(err) = before_restart() {
+        if let Ok(mut guard) = primary.lock() {
+            *guard = Some((version, staged));
+        }
+        return Err(err);
+    }
+    Ok((version, staged))
+}
+
+/// Completes the staged OTA installation now and asks NSH to restart the application cleanly.
+///
+/// Refuses to swap or restart if `before_restart()` fails (restoring the staged update for retry)
+/// or if [`current_installation`] reports that the install directory is no longer safe (TOCTOU
+/// defense right before `staged.finish()`).
+fn finish_and_restart_now(
+    before_restart: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let (version, staged) =
+        take_after_verified_save(&STAGED_UPDATE, &SCHEDULED_ON_QUIT, before_restart)?;
+    if current_installation().is_none() {
+        return Err(t!("updater.error.unsafe_install_dir"));
+    }
     nsh_core::restart::remember_program();
     let _new_exe = staged.finish().map_err(|err| err.to_string())?;
     log::info!("updater: installed v{version}; requesting clean restart");
@@ -665,10 +921,17 @@ fn schedule_install_on_quit() -> Result<String, String> {
     Ok(version)
 }
 
-/// Completes any update deferred via **Install on Quit** right before the desktop process exits.
+/// Completes any update deferred via **Install on Quit** right before the desktop process exits,
+/// after re-verifying that the install directory is still a safe dedicated folder.
 pub(crate) fn finish_scheduled_on_exit() {
     let pending = SCHEDULED_ON_QUIT.lock().ok().and_then(|mut g| g.take());
     if let Some((version, staged)) = pending {
+        if current_installation().is_none() {
+            log::error!(
+                "updater: aborted install-on-quit swap for v{version} because install directory is not a safe dedicated folder"
+            );
+            return;
+        }
         if let Err(err) = staged.finish() {
             log::error!("updater: install-on-quit swap for v{version} failed: {err}");
         } else {
@@ -824,6 +1087,24 @@ impl UpdatePhase {
     }
 }
 
+/// How an OTA update check was initiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckOrigin {
+    /// User clicked the bottom-left Update rail icon (or ran Check for updates while rail visible).
+    ManualRail,
+    /// User clicked Check for updates in Settings -> About or the standalone Update window.
+    ManualWindow,
+    /// Silent background check triggered shortly after startup when `update_notifications = true`.
+    AutoStartup,
+}
+
+impl CheckOrigin {
+    /// Returns `true` when the user explicitly requested the check.
+    const fn is_manual(self) -> bool {
+        !matches!(self, Self::AutoStartup)
+    }
+}
+
 /// Reactive handle to the application's OTA updater state, anchored rail popover, and standalone
 /// resizable Update window.
 #[derive(Clone, Copy)]
@@ -837,7 +1118,9 @@ pub(crate) struct UpdaterState {
     cancel: Stored<Arc<AtomicBool>>,
     window: Stored<Option<WindowRef>>,
     fallback_open: Signal<bool>,
-    save_before_restart: Stored<Option<Rc<dyn Fn()>>>,
+    save_before_restart: Stored<Option<Rc<dyn Fn() -> Result<(), String>>>>,
+    rail_visible: Stored<Option<Rc<dyn Fn() -> bool>>>,
+    auto_check_ran: Stored<bool>,
 }
 
 impl UpdaterState {
@@ -854,6 +1137,8 @@ impl UpdaterState {
             window: stored(None),
             fallback_open: signal(false),
             save_before_restart: stored(None),
+            rail_visible: stored(None),
+            auto_check_ran: stored(false),
         }
     }
 
@@ -868,9 +1153,17 @@ impl UpdaterState {
     }
 
     /// Registers the callback invoked to flush open drafts and PDF edits right before restarting
-    /// into an installed update.
-    pub(crate) fn set_save_before_restart(self, save: impl Fn() + 'static) {
+    /// into an installed update. Returning `Err(reason)` aborts the swap and restart while keeping
+    /// the staged update intact for retry.
+    pub(crate) fn set_save_before_restart(self, save: impl Fn() -> Result<(), String> + 'static) {
         let _ = self.save_before_restart.replace(Some(Rc::new(save)));
+    }
+
+    /// Registers a probe reporting whether the left icon rail is currently visible so background
+    /// automatic update notifications open beside the rail icon or fall back to the standalone
+    /// Update window when the rail is hidden.
+    pub(crate) fn set_rail_visible_probe(self, probe: impl Fn() -> bool + 'static) {
+        let _ = self.rail_visible.replace(Some(Rc::new(probe)));
     }
 
     /// Current reactive [`UpdatePhase`].
@@ -1007,18 +1300,17 @@ impl UpdaterState {
         });
     }
 
-    /// Explicit check-only flow (used by **Settings -> About -> Check for updates**): temporarily
-    /// opens an [`OnlineUpdateSession`], checks GitHub Releases, and immediately returns to
-    /// offline mode.
+    /// Explicit manual check-only flow (used by **Settings -> About -> Check for updates**):
+    /// always checks GitHub Releases regardless of offline mode, update notifications, or skipped
+    /// versions, and immediately returns to offline mode.
     pub(crate) fn check_only(self) {
-        self.start_check(false);
+        self.start_check(CheckOrigin::ManualWindow);
     }
 
     /// Flow triggered by clicking the bottom-left Update rail icon (or `CheckForUpdates` while the
-    /// rail is visible): shows an inline loading ring on the rail icon and a compact non-blocking
-    /// pill while checking, auto-dismisses if up to date, or opens the anchored **Update
-    /// Available** card prompting the user to **Download & Install** (returning to offline mode
-    /// automatically after each network step).
+    /// rail is visible): always checks regardless of offline mode, update notifications, or
+    /// skipped versions, displays the inline rotating ring while checking, and shows the clear
+    /// result popup beside the rail icon.
     pub(crate) fn trigger_from_rail(self) {
         let current = self.phase.get_untracked();
         if current.is_busy() || current.has_update() {
@@ -1027,11 +1319,11 @@ impl UpdaterState {
             return;
         }
         self.rail_popover_open.set(true);
-        self.start_check(true);
+        self.start_check(CheckOrigin::ManualRail);
     }
 
     /// Flow triggered when the left rail is hidden (e.g. via Command Palette or Help menu): opens
-    /// the standalone resizable Update window and runs a scoped check.
+    /// the standalone resizable Update window and runs a manual scoped check.
     pub(crate) fn trigger_in_window(self) {
         self.rail_popover_open.set(false);
         self.open_window();
@@ -1039,11 +1331,55 @@ impl UpdaterState {
         if current.is_busy() || current.has_update() {
             return;
         }
-        self.start_check(false);
+        self.start_check(CheckOrigin::ManualWindow);
     }
 
-    fn start_check(self, from_rail: bool) {
-        if self.phase.get_untracked().is_busy() {
+    /// Runs a silent one-time background update check shortly after startup when the user opted in
+    /// via **Automatic update notifications** (`update_notifications = true`).
+    ///
+    /// Stays completely silent (`UpdatePhase::Idle`, no popup or error) when notifications are
+    /// disabled, up to date, offline/failed, or when the latest release matches
+    /// `skipped_update_version`.
+    pub(crate) fn maybe_auto_check_on_startup(self) {
+        let already_ran = self
+            .auto_check_ran
+            .try_with(|ran| std::mem::replace(ran, true))
+            .unwrap_or(true);
+        if already_ran {
+            return;
+        }
+        if !untracked(|| self.live.read(update_notifications_enabled)) {
+            return;
+        }
+        if self.last_checked.get_untracked().is_some() {
+            return;
+        }
+        self.start_check(CheckOrigin::AutoStartup);
+    }
+
+    /// Persists `version` in `settings.toml` (`skipped_update_version`) so automatic startup
+    /// notifications stay quiet for that release, closes the rail popover, and clears the active
+    /// available-update prompt.
+    pub(crate) fn skip_version(self, version: &str) {
+        let trimmed = version.trim();
+        if !trimmed.is_empty() {
+            let owned = trimmed.to_owned();
+            self.live.change(|s| {
+                s.set_text(SKIPPED_UPDATE_VERSION, Some(&owned));
+            });
+        }
+        let _ = self.rail_popover_open.try_set(false);
+        if matches!(self.phase.get_untracked(), UpdatePhase::Available(_)) {
+            let _ = self.phase.try_set(UpdatePhase::Idle);
+        }
+    }
+
+    fn start_check(self, origin: CheckOrigin) {
+        let current = self.phase.get_untracked();
+        if current.is_busy() {
+            return;
+        }
+        if !origin.is_manual() && current.has_update() {
             return;
         }
         let gen_id = self.check_gen.get_untracked().wrapping_add(1);
@@ -1055,8 +1391,10 @@ impl UpdaterState {
             .read(|s| s.text(crate::l10n::LANGUAGE_KEY).unwrap_or("en").to_owned());
         let config = updater_config();
 
-        self.phase.set(UpdatePhase::Checking);
-        self.online_active.set(true);
+        if origin.is_manual() {
+            self.phase.set(UpdatePhase::Checking);
+            self.online_active.set(true);
+        }
 
         spawn(async move {
             let checked = blocking(move || {
@@ -1068,7 +1406,36 @@ impl UpdaterState {
             .await;
 
             let _ = self.online_active.try_set(is_online_for_update());
+            let still_current = untracked(|| self.check_gen.try_get()) == Some(gen_id);
+            if !still_current {
+                return;
+            }
+
+            if !origin.is_manual() {
+                if let Ok(Ok(CheckResult::Available(update))) = checked {
+                    let should_prompt = untracked(|| {
+                        self.live.read(|s| {
+                            update_notifications_enabled(s)
+                                && should_notify_update(s, &update.version, origin)
+                        })
+                    });
+                    if should_prompt {
+                        let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+                        let _ = self.phase.try_set(UpdatePhase::Available(update));
+                        let rail_probe = self.rail_visible.try_with(|slot| slot.clone()).flatten();
+                        let show_rail = rail_probe.is_none_or(|f| f());
+                        if show_rail {
+                            let _ = self.rail_popover_open.try_set(true);
+                        } else {
+                            self.open_window();
+                        }
+                    }
+                }
+                return;
+            }
+
             let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+            let from_rail = origin == CheckOrigin::ManualRail;
 
             let schedule_auto_dismiss = move || {
                 if !from_rail {
@@ -1122,8 +1489,13 @@ impl UpdaterState {
         if self.phase.get_untracked().is_busy() {
             return;
         }
+        if untracked(|| self.live.read(|s| is_version_skipped(s, &update.version))) {
+            self.live
+                .change(|s| s.set_text(SKIPPED_UPDATE_VERSION, None));
+        }
         if !update.can_self_install {
-            self.open_release_url(&update.url);
+            let installer_url = installer_download_url(&update);
+            self.open_release_url(&installer_url);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1207,17 +1579,16 @@ impl UpdaterState {
                 }
             };
 
-            // Step 2: Offline unpacking and verification with `nsh_updater::install::Installation`.
+            // Step 2: Re-verify safe dedicated install dir before offline staging with `nsh-updater`.
             let version = update.version.clone();
             let notes = update.notes.clone();
             let _ = self.phase.try_set(UpdatePhase::Staging {
                 version: version.clone(),
             });
             let ver_stage = version.clone();
+            let unsafe_msg = t!("updater.error.unsafe_install_dir");
             let staged = blocking(move || {
-                let inst = current_installation().ok_or_else(|| {
-                    "cannot install in place for a development or unmanaged build".to_owned()
-                })?;
+                let inst = current_installation().ok_or(unsafe_msg)?;
                 let staged = inst.stage(&archive_path).map_err(|err| err.to_string())?;
                 store_staged(ver_stage, staged);
                 Ok::<(), String>(())
@@ -1240,7 +1611,8 @@ impl UpdaterState {
         });
     }
 
-    /// Applies the staged update now and restarts EcclesiaPDF cleanly.
+    /// Applies the staged update now and restarts EcclesiaPDF cleanly, aborting safely if any
+    /// open window fails to save or if the install folder is no longer safe.
     pub(crate) fn install_and_relaunch(self) {
         if !has_staged() {
             return;
@@ -1249,10 +1621,9 @@ impl UpdaterState {
             .save_before_restart
             .try_with(|slot| slot.clone())
             .flatten();
-        let res = finish_and_restart_now(move || {
-            if let Some(save) = save_cb {
-                save();
-            }
+        let res = finish_and_restart_now(move || match save_cb {
+            Some(save) => save(),
+            None => Ok(()),
         });
         if let Err(err) = res {
             let _ = self.phase.try_set(UpdatePhase::Failed(err));
@@ -1434,62 +1805,85 @@ pub(crate) fn rail_update_widget(
         }
     };
 
-    let trigger = crate::toolbar_icons::with_right_tooltip_fn(
-        move || updater.rail_tooltip(),
-        button()
-            .accessibility_label(t!("command.check_for_updates"))
-            .relative()
-            .w(px(btn_side))
-            .h(px(btn_side))
-            .rounded(px(6.0))
-            .items_center()
-            .justify_center()
-            .style_when(highlighted, |s| s.bg(move || theme().sidebar_accent))
-            .hover(|s| s.bg(move || theme().sidebar_accent))
-            .active(|s| s.opacity(0.75))
-            .focus_visible(|s| s.border_1().border_color(move || theme().ring))
-            .child(dynamic(move || {
-                let sz = inner_icon();
-                untracked(move || {
-                    shell_icon(ShellIcon::RailUpdate, sz, move || {
-                        if crate::toolbar_icons::active_color_mode(live).is_luminous() {
-                            if highlighted() {
-                                jewel_active
-                            } else {
-                                jewel_rest
-                            }
-                        } else if is_busy() || has_update() {
-                            teal_active
+    // Single pressable `view()` trigger (NO nested `button()`) so `popover()`'s own `.on_press`
+    // handler receives 100% of mouse and keyboard activations directly.
+    let trigger = view()
+        .flex_shrink_0()
+        .role(AccessibilityRole::Button)
+        .label(t!("command.check_for_updates"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .relative()
+        .w(px(btn_side))
+        .h(px(btn_side))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .style_when(highlighted, |s| s.bg(move || theme().sidebar_accent))
+        .hover(|s| s.bg(move || theme().sidebar_accent))
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+        .tooltip(
+            tooltip()
+                .placement(Placement::Right)
+                .delay(250.0)
+                .offset(px(6.0))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_md()
+                .child(
+                    text(move || updater.rail_tooltip())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+        .child(dynamic(move || {
+            let sz = inner_icon();
+            untracked(move || {
+                shell_icon(ShellIcon::RailUpdate, sz, move || {
+                    if crate::toolbar_icons::active_color_mode(live).is_luminous() {
+                        if highlighted() {
+                            jewel_active
                         } else {
-                            theme().muted_foreground
+                            jewel_rest
                         }
-                    })
-                    .into_element()
+                    } else if is_busy() || has_update() {
+                        teal_active
+                    } else {
+                        theme().muted_foreground
+                    }
                 })
-            }))
-            .child(when(is_busy, move || {
+                .into_element()
+            })
+        }))
+        .child(when(is_busy, move || {
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(spinner_ring(ring_size, spinner_frame, move || teal_active))
+        }))
+        .child(when(
+            move || has_update() && !is_busy(),
+            move || {
                 view()
                     .absolute()
-                    .inset(px(0.0))
-                    .items_center()
-                    .justify_center()
+                    .top(px(3.0))
+                    .right(px(3.0))
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded_full()
                     .pointer_events(PointerEvents::None)
-                    .child(spinner_ring(ring_size, spinner_frame, move || teal_active))
-            }))
-            .child(when(
-                move || has_update() && !is_busy(),
-                move || {
-                    view()
-                        .absolute()
-                        .top(px(3.0))
-                        .right(px(3.0))
-                        .w(px(6.5))
-                        .h(px(6.5))
-                        .rounded_full()
-                        .bg(move || teal_active)
-                },
-            )),
-    );
+                    .bg(move || teal_active)
+            },
+        ));
 
     popover()
         .open(move || Some(updater.is_rail_popover_open()))
@@ -1525,8 +1919,9 @@ fn rail_popover_surface(
         .adaptive(crate::toolbar_icons::IconColorState::Normal);
     let dismiss = move || state.set_rail_popover_open(false);
 
-    let pill_shell = || {
+    let pill_shell = move || {
         view()
+            .direction(move || state.live.read(crate::l10n::direction))
             .flex_row()
             .items_center()
             .gap(px(9.0))
@@ -1539,8 +1934,9 @@ fn rail_popover_surface(
             .shadow_md()
     };
 
-    let card_shell = |width: f32| {
+    let card_shell = move |width: f32| {
         view()
+            .direction(move || state.live.read(crate::l10n::direction))
             .w(px(width))
             .p(px(14.0))
             .gap(px(10.0))
@@ -1549,6 +1945,30 @@ fn rail_popover_surface(
             .border_color(move || theme().border)
             .bg(move || theme().popover)
             .shadow_lg()
+    };
+
+    let dismiss_pill_button = move || {
+        button()
+            .accessibility_label(t!("updater.action.dismiss"))
+            .on_press(dismiss)
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().secondary)
+            .items_center()
+            .justify_center()
+            .hover(|s| s.opacity(0.9))
+            .active(|s| s.opacity(0.75))
+            .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+            .child(
+                text(move || t!("updater.action.dismiss"))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .text_color(move || theme().secondary_foreground),
+            )
     };
 
     let offline_chip = move || {
@@ -1588,7 +2008,7 @@ fn rail_popover_surface(
                     .text_color(move || theme().popover_foreground),
             )
             .child(network_status_pill(state)),
-        UpdatePhase::UpToDate => pill_shell()
+        UpdatePhase::UpToDate | UpdatePhase::NoReleaseYet => pill_shell()
             .child(check_mark(13.0, move || emerald_accent))
             .child(
                 text(move || t!("updater.pill.up_to_date", version = CURRENT_VERSION))
@@ -1597,35 +2017,16 @@ fn rail_popover_surface(
                     .whitespace_nowrap()
                     .text_color(move || theme().popover_foreground),
             )
-            .child(
-                text(move || format!("\u{00B7} {}", t!("updater.badge.offline")))
-                    .text_size(px(11.5))
-                    .whitespace_nowrap()
-                    .text_color(move || theme().muted_foreground),
-            ),
-        UpdatePhase::NoReleaseYet => pill_shell()
-            .child(check_mark(13.0, move || teal_accent))
-            .child(
-                text(move || t!("updater.pill.no_release_yet", version = CURRENT_VERSION))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .text_color(move || theme().popover_foreground),
-            )
-            .child(
-                text(move || format!("\u{00B7} {}", t!("updater.badge.offline")))
-                    .text_size(px(11.5))
-                    .whitespace_nowrap()
-                    .text_color(move || theme().muted_foreground),
-            ),
+            .child(dismiss_pill_button()),
         UpdatePhase::Available(update) => {
             let ver = update.version.clone();
+            let skip_ver = update.version.clone();
             let notes = update.notes.clone().filter(|n| !n.trim().is_empty());
             let can_install = update.can_self_install;
             let dl_update = update.clone();
-            let release_url = update.url.clone();
+            let installer_url = installer_download_url(&update);
 
-            let mut card = card_shell(340.0).child(
+            let mut card = card_shell(380.0).child(
                 view()
                     .flex_row()
                     .items_center()
@@ -1695,7 +2096,7 @@ fn rail_popover_surface(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0));
-            let mut left_btns = view().flex_row().items_center().gap(px(8.0));
+            let mut left_btns = view().flex_row().flex_wrap().items_center().gap(px(8.0));
             if can_install {
                 left_btns = left_btns.child(updater_button(
                     || t!("updater.action.download_install"),
@@ -1705,21 +2106,28 @@ fn rail_popover_surface(
                 ));
             } else {
                 left_btns = left_btns.child(updater_button(
-                    || t!("updater.action.open_download"),
+                    || t!("updater.action.download_installer"),
                     true,
                     || false,
                     move || {
                         dismiss();
-                        state.open_release_url(&release_url);
+                        state.open_release_url(&installer_url);
                     },
                 ));
             }
-            left_btns = left_btns.child(updater_button(
-                || t!("updater.action.later"),
-                false,
-                || false,
-                dismiss,
-            ));
+            left_btns = left_btns
+                .child(updater_button(
+                    || t!("updater.action.skip_update"),
+                    false,
+                    || false,
+                    move || state.skip_version(&skip_ver),
+                ))
+                .child(updater_button(
+                    || t!("updater.action.later"),
+                    false,
+                    || false,
+                    dismiss,
+                ));
             actions = actions.child(left_btns).child(
                 button()
                     .accessibility_label(t!("updater.action.open_window"))
@@ -1731,6 +2139,7 @@ fn rail_popover_surface(
                     .py(px(4.0))
                     .rounded(px(5.0))
                     .hover(|s| s.bg(move || theme().muted))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
                     .child(
                         text(move || t!("updater.action.details"))
                             .text_size(px(11.5))
@@ -1973,45 +2382,53 @@ fn rail_popover_surface(
                         dismiss,
                     )),
             ),
-        UpdatePhase::Failed(err) => card_shell(336.0)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        text(move || t!("updater.status.failed", reason = err.clone()))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(12.5))
-                            .text_color(move || theme().destructive),
-                    )
-                    .child(offline_chip()),
-            )
-            .child(
-                text(move || t!("updater.status.returned_offline"))
-                    .text_size(px(11.5))
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(updater_button(
-                        || t!("updater.action.retry"),
-                        true,
-                        || false,
-                        move || state.start_check(true),
-                    ))
-                    .child(updater_button(
-                        || t!("updater.action.later"),
-                        false,
-                        || false,
-                        dismiss,
-                    )),
-            ),
+        UpdatePhase::Failed(err) => {
+            let staged_ready = has_staged();
+            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if staged_ready {
+                actions = actions.child(updater_button(
+                    || t!("updater.action.install_relaunch"),
+                    true,
+                    || false,
+                    move || state.install_and_relaunch(),
+                ));
+            } else {
+                actions = actions.child(updater_button(
+                    || t!("updater.action.retry"),
+                    true,
+                    || false,
+                    move || state.start_check(CheckOrigin::ManualRail),
+                ));
+            }
+            actions = actions.child(updater_button(
+                || t!("updater.action.later"),
+                false,
+                || false,
+                dismiss,
+            ));
+            card_shell(356.0)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || t!("updater.status.failed", reason = err.clone()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(offline_chip()),
+                )
+                .child(
+                    text(move || t!("updater.status.returned_offline"))
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(actions)
+        }
     }
 }
 
@@ -2193,10 +2610,11 @@ where
         }
         UpdatePhase::Available(update) => {
             let ver = update.version.clone();
+            let skip_ver = update.version.clone();
             let notes = update.notes.clone().filter(|n| !n.trim().is_empty());
             let can_install = update.can_self_install;
             let dl_update = update.clone();
-            let release_url = update.url.clone();
+            let installer_url = installer_download_url(&update);
             col = col.child(
                 text(move || t!("updater.status.available_detail", version = ver.clone()))
                     .text_size(px(13.5))
@@ -2240,18 +2658,38 @@ where
                 ));
             } else {
                 actions = actions.child(updater_button(
-                    || t!("updater.action.open_download"),
+                    || t!("updater.action.download_installer"),
                     true,
                     || false,
-                    move || state.open_release_url(&release_url),
+                    move || state.open_release_url(&installer_url),
                 ));
             }
             actions = actions.child(updater_button(
-                || t!("updater.action.view_releases"),
+                || t!("updater.action.skip_update"),
                 false,
                 || false,
-                move || state.open_release_url(RELEASES_URL),
+                move || {
+                    state.skip_version(&skip_ver);
+                    if let Some(close) = close {
+                        close();
+                    }
+                },
             ));
+            if let Some(close) = close {
+                actions = actions.child(updater_button(
+                    || t!("updater.action.later"),
+                    false,
+                    || false,
+                    close,
+                ));
+            } else {
+                actions = actions.child(updater_button(
+                    || t!("updater.action.view_releases"),
+                    false,
+                    || false,
+                    move || state.open_release_url(RELEASES_URL),
+                ));
+            }
             col = col.child(actions);
         }
         UpdatePhase::Downloading {
@@ -2398,6 +2836,37 @@ where
                 );
         }
         UpdatePhase::Failed(err) => {
+            let staged_ready = has_staged();
+            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if staged_ready {
+                actions = actions
+                    .child(updater_button(
+                        || t!("updater.action.install_relaunch"),
+                        true,
+                        || false,
+                        move || state.install_and_relaunch(),
+                    ))
+                    .child(updater_button(
+                        || t!("updater.action.check_again"),
+                        false,
+                        || false,
+                        move || state.check_only(),
+                    ));
+            } else {
+                actions = actions
+                    .child(updater_button(
+                        || t!("updater.action.retry"),
+                        true,
+                        || false,
+                        move || state.check_only(),
+                    ))
+                    .child(updater_button(
+                        || t!("updater.action.view_releases"),
+                        false,
+                        || false,
+                        move || state.open_release_url(RELEASES_URL),
+                    ));
+            }
             col = col
                 .child(
                     text(move || t!("updater.status.failed", reason = err.clone()))
@@ -2409,25 +2878,7 @@ where
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(updater_button(
-                            || t!("updater.action.retry"),
-                            true,
-                            || false,
-                            move || state.check_only(),
-                        ))
-                        .child(updater_button(
-                            || t!("updater.action.view_releases"),
-                            false,
-                            || false,
-                            move || state.open_release_url(RELEASES_URL),
-                        )),
-                );
+                .child(actions);
         }
     }
 
@@ -2614,5 +3065,235 @@ mod tests {
                 parsed.unknown()
             );
         }
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ecclesiapdf-updater-{name}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn safe_install_dir_refuses_downloads_and_preserves_sibling_files() {
+        let scratch = TempDirGuard::new("downloads-guard");
+        let downloads_dir = scratch.path.join("Downloads");
+        let photos_dir = downloads_dir.join("Family photos");
+        fs::create_dir_all(&photos_dir).expect("create Family photos");
+
+        let exe = downloads_dir.join("ecclesiapdf.exe");
+        let thesis = downloads_dir.join("thesis.docx");
+        let photo = photos_dir.join("baby.jpg");
+        let settings_file = downloads_dir.join("settings.toml");
+        let library_db = downloads_dir.join("library.db");
+
+        fs::write(&exe, b"exe").expect("write exe");
+        fs::write(&thesis, b"important thesis").expect("write thesis");
+        fs::write(&photo, b"jpeg-bytes").expect("write photo");
+        fs::write(&settings_file, b"theme = \"neutral\"\n").expect("write settings");
+        fs::write(&library_db, b"sqlite-db").expect("write library db");
+
+        assert!(!is_safe_dedicated_install_dir(&downloads_dir, &exe));
+        assert!(installation_for_exe(&exe).is_none());
+
+        assert_eq!(
+            fs::read(&thesis).expect("thesis intact"),
+            b"important thesis"
+        );
+        assert_eq!(fs::read(&photo).expect("photo intact"), b"jpeg-bytes");
+        assert_eq!(
+            fs::read(&settings_file).expect("settings intact"),
+            b"theme = \"neutral\"\n"
+        );
+        assert_eq!(fs::read(&library_db).expect("db intact"), b"sqlite-db");
+    }
+
+    #[test]
+    fn safe_install_dir_refuses_portable_and_extra_sibling_entries() {
+        for (case, sibling_rel) in [
+            ("portable-settings", "settings.toml"),
+            ("portable-library", "library.db"),
+            ("user-doc", "thesis.docx"),
+            ("nested-dir", "Family photos/baby.jpg"),
+        ] {
+            let scratch = TempDirGuard::new(case);
+            let app_dir = scratch.path.join("EcclesiaPDF");
+            fs::create_dir_all(&app_dir).expect("create app dir");
+
+            let exe = app_dir.join("ecclesiapdf.exe");
+            fs::write(&exe, b"exe").expect("write exe");
+            for dll in BUNDLED_CRT_DLLS {
+                fs::write(app_dir.join(dll), b"dll").expect("write crt dll");
+            }
+
+            let sibling = app_dir.join(sibling_rel);
+            if let Some(parent) = sibling.parent() {
+                fs::create_dir_all(parent).expect("create sibling parent");
+            }
+            fs::write(&sibling, b"preserve-me").expect("write sibling");
+
+            assert!(
+                !is_safe_dedicated_install_dir(&app_dir, &exe),
+                "case {case} must be rejected"
+            );
+            assert!(
+                installation_for_exe(&exe).is_none(),
+                "case {case} must not yield an Installation"
+            );
+            assert_eq!(
+                fs::read(&sibling).expect("sibling untouched"),
+                b"preserve-me"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_install_dir_accepts_dedicated_ecclesiapdf_folder() {
+        let scratch = TempDirGuard::new("dedicated-ok");
+        let app_dir = scratch.path.join("EcclesiaPDF");
+        fs::create_dir_all(&app_dir).expect("create dedicated install dir");
+
+        let exe = app_dir.join("ecclesiapdf.exe");
+        fs::write(&exe, b"exe").expect("write exe");
+        for dll in BUNDLED_CRT_DLLS {
+            fs::write(app_dir.join(dll), b"dll").expect("write crt dll");
+        }
+        // Updater leftovers inside a dedicated install directory are permitted.
+        fs::write(app_dir.join(".nsh-updater-old-ecclesiapdf.exe"), b"old")
+            .expect("write updater leftover");
+
+        assert!(is_safe_dedicated_install_dir(&app_dir, &exe));
+        assert!(installation_for_exe(&exe).is_some());
+    }
+
+    #[test]
+    fn safe_install_dir_refuses_forbidden_folder_names_even_when_clean() {
+        for forbidden in FORBIDDEN_INSTALL_DIRS {
+            let scratch = TempDirGuard::new(forbidden);
+            let dir = scratch.path.join(forbidden);
+            fs::create_dir_all(&dir).expect("create forbidden dir");
+            let exe = dir.join("ecclesiapdf.exe");
+            fs::write(&exe, b"exe").expect("write exe");
+
+            assert!(
+                !is_safe_dedicated_install_dir(&dir, &exe),
+                "forbidden folder {forbidden} must be rejected"
+            );
+            assert!(installation_for_exe(&exe).is_none());
+        }
+    }
+
+    #[test]
+    fn update_notifications_and_skipped_version_respect_manual_override() {
+        let mut settings = Settings::default();
+        assert!(!update_notifications_enabled(&settings));
+        assert_eq!(skipped_update_version(&settings), None);
+        assert!(!is_version_skipped(&settings, "0.2.0"));
+        assert!(should_notify_update(
+            &settings,
+            "0.2.0",
+            CheckOrigin::AutoStartup
+        ));
+
+        settings.set_flag(UPDATE_NOTIFICATIONS, Some(true));
+        assert!(update_notifications_enabled(&settings));
+
+        settings.set_text(SKIPPED_UPDATE_VERSION, Some(" v0.2.0 "));
+        assert_eq!(skipped_update_version(&settings).as_deref(), Some("v0.2.0"));
+        assert!(is_version_skipped(&settings, "0.2.0"));
+        assert!(is_version_skipped(&settings, "V0.2.0"));
+        assert!(!is_version_skipped(&settings, "0.2.1"));
+
+        // Auto startup checks suppress the skipped release, while newer versions notify.
+        assert!(!should_notify_update(
+            &settings,
+            "0.2.0",
+            CheckOrigin::AutoStartup
+        ));
+        assert!(should_notify_update(
+            &settings,
+            "0.3.0",
+            CheckOrigin::AutoStartup
+        ));
+
+        // Manual checks ALWAYS ignore skipped_update_version and offline_mode.
+        assert!(should_notify_update(
+            &settings,
+            "0.2.0",
+            CheckOrigin::ManualRail
+        ));
+        assert!(should_notify_update(
+            &settings,
+            "0.2.0",
+            CheckOrigin::ManualWindow
+        ));
+
+        settings.set_text(SKIPPED_UPDATE_VERSION, Some("   "));
+        assert_eq!(skipped_update_version(&settings), None);
+        assert!(!is_version_skipped(&settings, "0.2.0"));
+    }
+
+    #[test]
+    fn take_after_verified_save_restores_staged_update_on_failure() {
+        let primary: Mutex<Option<(String, &'static str)>> =
+            Mutex::new(Some(("0.2.0".to_owned(), "staged-v0.2.0")));
+        let fallback: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+
+        let err = take_after_verified_save(&primary, &fallback, || {
+            Err("could not save thesis.pdf".to_owned())
+        })
+        .expect_err("failed save must abort restart");
+        assert_eq!(err, "could not save thesis.pdf");
+        assert_eq!(
+            *primary.lock().expect("lock primary"),
+            Some(("0.2.0".to_owned(), "staged-v0.2.0")),
+            "staged update must be restored when saving fails"
+        );
+
+        let (version, staged) = take_after_verified_save(&primary, &fallback, || Ok(()))
+            .expect("clean save must proceed");
+        assert_eq!(version, "0.2.0");
+        assert_eq!(staged, "staged-v0.2.0");
+        assert!(primary.lock().expect("lock primary").is_none());
+        assert!(fallback.lock().expect("lock fallback").is_none());
+    }
+
+    #[test]
+    fn installer_download_url_prefers_native_installer_or_release_tag() {
+        let zip_update = AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: None,
+            url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-windows-x86_64.zip".to_owned(),
+            sha256: Some("abc".to_owned()),
+            size: Some(1024),
+            can_self_install: false,
+        };
+        assert_eq!(
+            installer_download_url(&zip_update),
+            "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.0"
+        );
+
+        let msi_update = AvailableUpdate {
+            url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-x64.msi".to_owned(),
+            ..zip_update
+        };
+        assert_eq!(installer_download_url(&msi_update), msi_update.url);
     }
 }

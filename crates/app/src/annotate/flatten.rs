@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-use ecclesia_core::document::SharedMupdf;
 use ecclesia_mupdf::Forms;
 use nsh_core::prelude::*;
 
@@ -41,18 +40,13 @@ impl AnnotateState {
                 show_message(t!("flatten.same"), t!("flatten.same_detail"));
                 return;
             }
-            let mupdf = match document.mupdf() {
-                Ok(mupdf) => mupdf,
-                Err(err) => {
-                    show_message(
-                        t!("flatten.failed", name = file_name(&path)),
-                        err.to_string(),
-                    );
-                    return;
-                }
-            };
             let target = path.clone();
-            let written = blocking(move || write(&mupdf, &target)).await;
+            let written = blocking(move || {
+                document
+                    .save_flattened(&target, Forms::Keep)
+                    .map_err(|err| err.to_string())
+            })
+            .await;
             match written
                 .map_err(|err| err.to_string())
                 .and_then(|result| result)
@@ -68,20 +62,6 @@ impl AnnotateState {
             }
         });
     }
-}
-
-/// Writes the flattened copy beside `path`, then renames it over `path`, so a failure never leaves half a file.
-fn write(mupdf: &SharedMupdf, path: &Path) -> Result<(), String> {
-    let temporary = path.with_extension("pdf.tmp");
-    let saved = mupdf
-        .lock()
-        .expect("document lock poisoned")
-        .save_flattened(&temporary, Forms::Keep);
-    if let Err(err) = saved {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(err.to_string());
-    }
-    std::fs::rename(&temporary, path).map_err(|err| err.to_string())
 }
 
 /// Whether `a` and `b` name the same file, however they are spelled.

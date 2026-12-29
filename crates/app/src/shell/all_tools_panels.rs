@@ -80,8 +80,9 @@ use ecclesia_features::form_builder::{
 use ecclesia_features::measure::{LengthUnit, MeasureTool, ortho_constrain};
 use ecclesia_features::modes::Mode;
 use ecclesia_features::ocr::{
-    DEFAULT_TESSERACT_ZIP_URL, TesseractStatus, WindowsOcrEngine, discover_tesseract,
-    download_portable_tesseract, download_tessdata_language, resolve_tesseract_in_path,
+    DEFAULT_TESSERACT_ZIP_URL, TESSDATA_FAST_BASE_URL, TesseractStatus, WindowsOcrEngine,
+    discover_tesseract, download_portable_tesseract, download_tessdata_language,
+    resolve_tesseract_in_path,
 };
 use ecclesia_features::pro_edit::{
     ImageTransformOp, TextStyleOverride, apply_text_block_edit, inspect_editable_page,
@@ -182,7 +183,7 @@ pub(crate) fn render_tool_panel(
 }
 
 /// Shared card surface wrapping sections inside a tool workspace.
-fn section_card(title: &str, body: impl IntoElement) -> View {
+fn section_card(title: impl Into<String>, body: impl IntoElement) -> View {
     view()
         .w_full()
         .p_4()
@@ -192,7 +193,7 @@ fn section_card(title: &str, body: impl IntoElement) -> View {
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .child(
-            text(title.to_owned())
+            text(title.into())
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
@@ -201,8 +202,8 @@ fn section_card(title: &str, body: impl IntoElement) -> View {
 }
 
 /// Compact toggle chip for boolean flags inside tool panels.
-fn toggle_chip(label: &str, active: Signal<bool>) -> impl IntoElement {
-    let text_str = label.to_owned();
+fn toggle_chip(label: impl Into<String>, active: Signal<bool>) -> impl IntoElement {
+    let text_str = label.into();
     let a11y = text_str.clone();
     button()
         .accessibility_label(a11y)
@@ -461,7 +462,7 @@ fn panel_01_create_pdf(state: AllToolsUiState, workspaces: Workspaces) -> impl I
         ));
 
     section_card(
-        "Create a New PDF Document",
+        t!("pro_tools.section.create_pdf"),
         view()
             .gap_3()
             .child(mode_bar)
@@ -1036,7 +1037,7 @@ fn panel_02_active_pdf_section(state: AllToolsUiState, panes: Panes) -> impl Int
             }));
 
     section_card(
-        "Target Format & Export Settings (All 10 Formats)",
+        t!("pro_tools.section.export_pdf"),
         view()
             .gap_3()
             .child(format_chips)
@@ -1573,7 +1574,7 @@ fn panel_02_djvu_section(
     );
 
     view().w_full().gap_4().child(section_card(
-        "DjVu Multi-Format Converter (MRC PDF, EPUB 3, CBZ, TIFF, Images, Text)",
+        t!("pro_tools.section.djvu_convert"),
         view()
             .gap_3()
             .child(
@@ -1650,7 +1651,7 @@ fn panel_02_djvu_section(
                     .child(pill_button("Convert...", true, run_djvu_convert))
                     .child(when(
                         move || state.djvu_running.get(),
-                        move || pill_button("Cancel", false, cancel_djvu),
+                        move || pill_button(t!("action.cancel"), false, cancel_djvu),
                     ))
                     .child(when(
                         move || state.djvu_last_pdf.get().is_some(),
@@ -1931,7 +1932,7 @@ fn panel_02_ebook_section(state: AllToolsUiState, workspaces: Workspaces) -> imp
         ));
 
     section_card(
-        "Ebook & Document -> Vector PDF (EPUB, MOBI, PRC, FB2, XPS, CBZ, SVG, MD, HTML)",
+        t!("pro_tools.section.ebook_convert"),
         view()
             .gap_3()
             .child(
@@ -2131,7 +2132,7 @@ fn panel_03_combine_files(
     };
 
     section_card(
-        "Staged Multi-File Combine & Auto-Bookmarks",
+        t!("pro_tools.section.combine_files"),
         view()
             .gap_3()
             .child(
@@ -2308,7 +2309,7 @@ fn panel_04_pdf_portfolio(
     };
 
     section_card(
-        "ISO 32000 PDF Portfolio (/Collection + /EmbeddedFiles)",
+        t!("pro_tools.section.pdf_portfolio"),
         view()
             .gap_3()
             .child(labeled_field(
@@ -2553,7 +2554,7 @@ fn panel_05_edit_pdf(
         .w_full()
         .gap_3()
         .child(section_card(
-            "Direct Text Block & Embedded Image Editor",
+            t!("pro_tools.section.edit_pdf"),
             view()
                 .gap_2p5()
                 .child(labeled_field(
@@ -2591,7 +2592,7 @@ fn panel_05_edit_pdf(
                 ),
         ))
         .child(section_card(
-            "Detected Blocks & Embedded Images",
+            t!("pro_tools.section.edit_pdf_detected"),
             view()
                 .gap_2()
                 .child(report_box(move || {
@@ -2743,7 +2744,7 @@ fn panel_06_edit_links(
     };
 
     section_card(
-        "Link Annotations & Automatic URL Detection",
+        t!("pro_tools.section.edit_links"),
         view()
             .gap_3()
             .child(labeled_field(
@@ -2981,7 +2982,7 @@ fn panel_07_crop_boxes(
     }));
 
     section_card(
-        "Crop Margins, Page Boxes (Media/Crop/Bleed/Trim/Art) & Scale",
+        t!("pro_tools.section.crop_boxes"),
         view()
             .gap_3()
             .child(box_seg)
@@ -3105,7 +3106,7 @@ fn panel_08_header_footer(
     };
 
     section_card(
-        "6-Zone Header & Footer Templates ({page}, {pages}, {date}, {filename})",
+        t!("pro_tools.section.header_footer"),
         view()
             .gap_3()
             .child(
@@ -3317,7 +3318,7 @@ fn panel_09_watermark(
     };
 
     section_card(
-        "Text & Image Watermark",
+        t!("pro_tools.section.watermark"),
         view()
             .gap_3()
             .child(labeled_field(
@@ -3465,7 +3466,7 @@ fn panel_10_background(
     };
 
     section_card(
-        "Solid Color & Image Page Background",
+        t!("pro_tools.section.background"),
         view()
             .gap_3()
             .child(
@@ -3609,7 +3610,7 @@ fn panel_11_bates(
     };
 
     section_card(
-        "Legal Bates Numbering (Single & Multi-File Batch)",
+        t!("pro_tools.section.bates"),
         view()
             .gap_3()
             .child(
@@ -3776,7 +3777,7 @@ fn panel_12_attachments(
     };
 
     section_card(
-        "Embedded File Attachments Manager",
+        t!("pro_tools.section.attachments"),
         view()
             .gap_3()
             .child(
@@ -3891,7 +3892,7 @@ fn panel_13_article_threads(
     };
 
     section_card(
-        "Article Threads & Reading Flow Beads (/Threads)",
+        t!("pro_tools.section.article_threads"),
         view()
             .gap_3()
             .child(
@@ -4025,7 +4026,7 @@ fn panel_14_organize_pages(
     };
 
     section_card(
-        "Organize Pages, Replace Pages & Split by File Size (MB)",
+        t!("pro_tools.section.organize_pages"),
         view()
             .gap_3()
             .child(
@@ -4101,7 +4102,7 @@ fn panel_15_enhance_scans(
     };
 
     section_card(
-        "Pure-Rust Scan Enhancement Pipeline",
+        t!("pro_tools.section.enhance_scans"),
         view()
             .gap_3()
             .child(
@@ -4216,6 +4217,16 @@ fn panel_16_recognize_text(
     refresh_probe();
 
     let download_tesseract = move || {
+        if let Err(err) =
+            crate::network_guard::check_outbound_allowed(live, DEFAULT_TESSERACT_ZIP_URL)
+        {
+            state.set_err(err);
+            return;
+        }
+        if !ecclesia_features::ocr::engine::has_pinned_tesseract_sha256() {
+            state.set_err(t!("ocr.panel.download_unpinned"));
+            return;
+        }
         let managed = managed_tesseract_dir();
         state.set_working();
         spawn(async move {
@@ -4230,15 +4241,19 @@ fn panel_16_recognize_text(
                     let _ = tess_probe.try_set(Some(info));
                     state.set_ok(msg);
                 }
-                Ok(Err(err)) => state.set_err(format!("Tesseract download failed: {err}")),
-                Err(err) => state.set_err(format!("Tesseract download failed: {err}")),
+                Ok(Err(err)) => {
+                    state.set_err(t!("ocr.panel.download_failed", error = err));
+                }
+                Err(err) => {
+                    state.set_err(t!("ocr.panel.download_failed", error = err));
+                }
             }
         });
     };
 
     let locate_tesseract_folder = move || {
         let pick = file_dialog()
-            .title("Select Folder Containing tesseract.exe")
+            .title(t!("ocr.panel.pick_folder_title"))
             .open_folder();
         spawn(async move {
             let Ok(Some(dir)) = pick.await else {
@@ -4262,7 +4277,7 @@ fn panel_16_recognize_text(
 
     let pick_tesseract_exe = move || {
         let pick = file_dialog()
-            .title("Select tesseract.exe")
+            .title(t!("ocr.panel.pick_exe_title"))
             .filter(FileFilter::new("Executable", ["exe"]))
             .open_file();
         spawn(async move {
@@ -4288,11 +4303,16 @@ fn panel_16_recognize_text(
     let clear_custom_tesseract = move || {
         live.change(|s| s.set_text(OCR_TESSERACT_PATH_KEY, None));
         refresh_probe();
-        state.set_ok("Cleared custom Tesseract path; reverted to automatic detection.");
+        state.set_ok(t!("ocr.panel.custom_path_cleared"));
     };
 
     let download_lang_pack = move || {
         let lang = state.ocr_lang.get_untracked();
+        let lang_url = format!("{TESSDATA_FAST_BASE_URL}/{}.traineddata", lang.trim());
+        if let Err(err) = crate::network_guard::check_outbound_allowed(live, &lang_url) {
+            state.set_err(err);
+            return;
+        }
         let custom = configured_tesseract_path(live);
         let managed = managed_tesseract_dir();
         let cached_dir =
@@ -4310,10 +4330,7 @@ fn panel_16_recognize_text(
             .await;
             match res {
                 Ok(Ok(path)) => {
-                    state.set_ok(format!(
-                        "Downloaded OCR language model to {}",
-                        path.display()
-                    ));
+                    state.set_ok(t!("ocr.panel.lang_downloaded", path = path.display()));
                 }
                 Ok(Err(err)) => state.set_err(err),
                 Err(err) => state.set_err(err.to_string()),
@@ -4355,7 +4372,7 @@ fn panel_16_recognize_text(
                 Ok(Ok(session)) => {
                     let count = session.suspects.len();
                     let summary = if count == 0 {
-                        "Zero low-confidence OCR suspects detected in active PDF.".to_owned()
+                        t!("ocr.panel.zero_suspects")
                     } else {
                         session
                             .suspects
@@ -4374,7 +4391,7 @@ fn panel_16_recognize_text(
                             .join("\n")
                     };
                     state.ocr_suspects_summary.set(summary);
-                    state.set_ok(format!("Reviewed OCR suspects: {count} flagged."));
+                    state.set_ok(t!("ocr.panel.reviewed_suspects", count = count));
                 }
                 Ok(Err(err)) => state.set_err(err),
                 Err(err) => state.set_err(err.to_string()),
@@ -4392,14 +4409,14 @@ fn panel_16_recognize_text(
         let custom_tess = configured_tesseract_path(live);
         let managed_dir = managed_tesseract_dir();
         let pick_in = file_dialog()
-            .title("Select Input Folder of PDFs for OCR")
+            .title(t!("ocr.panel.batch_in_title"))
             .open_folder();
         spawn(async move {
             let Ok(Some(in_dir)) = pick_in.await else {
                 return;
             };
             let Ok(Some(out_dir)) = file_dialog()
-                .title("Select Output Folder for Batch OCR")
+                .title(t!("ocr.panel.batch_out_title"))
                 .open_folder()
                 .await
             else {
@@ -4432,7 +4449,7 @@ fn panel_16_recognize_text(
         .w_full()
         .gap_4()
         .child(section_card(
-            "OCR Engine Status & Optional Tesseract Setup",
+            t!("pro_tools.section.ocr_setup"),
             dynamic(move || {
                 let probe = tess_probe.get();
                 let win = win_ocr_probe.get();
@@ -4556,31 +4573,31 @@ fn panel_16_recognize_text(
                     .gap_2()
                     .child(pill_button(
                         if tess_available {
-                            "Re-download Portable Tesseract (GitHub)"
+                            t!("ocr.setup.redownload")
                         } else {
-                            "Download Tesseract OCR (GitHub)"
+                            t!("ocr.setup.download")
                         },
                         highlight_download,
                         download_tesseract,
                     ))
                     .child(pill_button(
-                        "Locate Folder with tesseract.exe...",
+                        t!("ocr.setup.locate_folder"),
                         false,
                         locate_tesseract_folder,
                     ))
                     .child(pill_button(
-                        "Pick tesseract.exe...",
+                        t!("ocr.panel.pick_exe_btn"),
                         false,
                         pick_tesseract_exe,
                     ))
                     .child(pill_button(
-                        "Download Language Pack",
+                        t!("ocr.panel.download_lang_btn"),
                         false,
                         download_lang_pack,
                     ));
                 if has_custom {
                     row = row.child(pill_button(
-                        "Reset Custom Path",
+                        t!("ocr.panel.reset_custom_path"),
                         false,
                         clear_custom_tesseract,
                     ));
@@ -4594,7 +4611,7 @@ fn panel_16_recognize_text(
             }),
         ))
         .child(section_card(
-            "Recognize Text (OCR), Suspect Reviewer & Batch Queue",
+            t!("pro_tools.section.ocr_run"),
             view()
                 .gap_3()
                 .child(
@@ -4605,13 +4622,13 @@ fn panel_16_recognize_text(
                             move || state.ocr_lang.get(),
                             move |v| state.ocr_lang.set(v),
                             "eng".to_owned(),
-                            "OCR Language Code".to_owned(),
+                            t!("ocr.panel.lang_code_label"),
                         )))
                         .child(view().flex_1().child(labeled_field(
                             move || state.ocr_conf_threshold.get(),
                             move |v| state.ocr_conf_threshold.set(v),
                             "80".to_owned(),
-                            "Suspect confidence threshold (%)".to_owned(),
+                            t!("ocr.panel.suspect_threshold_label"),
                         ))),
                 )
                 .child(
@@ -4619,16 +4636,26 @@ fn panel_16_recognize_text(
                         .flex_row()
                         .flex_wrap()
                         .gap_2()
-                        .child(toggle_chip("Editable Text Mode", state.ocr_editable_mode))
-                        .child(pill_button("Run OCR on Active PDF", true, launch_ocr))
-                        .child(pill_button("Scan OCR Suspects", false, review_suspects))
-                        .child(pill_button("Batch OCR Folder...", false, batch_folder)),
+                        .child(toggle_chip(
+                            t!("ocr.panel.editable_mode"),
+                            state.ocr_editable_mode,
+                        ))
+                        .child(pill_button(t!("ocr.panel.run_active"), true, launch_ocr))
+                        .child(pill_button(
+                            t!("ocr.panel.scan_suspects"),
+                            false,
+                            review_suspects,
+                        ))
+                        .child(pill_button(
+                            t!("ocr.panel.batch_folder"),
+                            false,
+                            batch_folder,
+                        )),
                 )
                 .child(report_box(move || {
                     let s = state.ocr_suspects_summary.get();
                     if s.is_empty() {
-                        "Run OCR, scan for suspect words, or batch-process an entire folder of scanned PDFs."
-                            .to_owned()
+                        t!("ocr.panel.empty_hint")
                     } else {
                         s
                     }
@@ -4748,7 +4775,7 @@ fn panel_17_fill_sign(
             }));
 
     section_card(
-        "Quick Fill & Sign Marks (Flat or Annotation-Backed)",
+        t!("pro_tools.section.fill_sign"),
         view()
             .gap_3()
             .child(kinds)
@@ -4954,7 +4981,7 @@ fn panel_18_prepare_form(
             }));
 
     section_card(
-        "Prepare AcroForm Fields & Auto-Detection",
+        t!("pro_tools.section.prepare_form"),
         view()
             .gap_3()
             .child(kinds)
@@ -5055,7 +5082,7 @@ fn panel_19_form_data(
     };
 
     section_card(
-        "Import / Export FDF, XFDF, CSV, JSON & Batch Merge to CSV",
+        t!("pro_tools.section.form_data"),
         view()
             .gap_3()
             .child(
@@ -5199,7 +5226,7 @@ fn panel_20_certificates(
     let cert_pw_revealed = signal(false);
 
     section_card(
-        "Digital IDs, PKCS#12 & PAdES Digital Signatures",
+        t!("pro_tools.section.certificates"),
         view()
             .gap_3()
             .child(
@@ -5361,7 +5388,7 @@ fn panel_21_request_esign(state: AllToolsUiState, panes: Panes) -> impl IntoElem
     };
 
     section_card(
-        "Zero-Cloud Local E-Sign Request Package (.exsign)",
+        t!("pro_tools.section.request_esign"),
         view()
             .gap_3()
             .child(labeled_field(
@@ -5413,7 +5440,7 @@ fn panel_21_request_esign(state: AllToolsUiState, panes: Panes) -> impl IntoElem
 
 fn panel_22_protect_pdf(state: AllToolsUiState, panes: Panes) -> impl IntoElement {
     section_card(
-        &t!("pro.security.section_title"),
+        t!("pro.security.section_title"),
         security_panel_body(state.security, panes),
     )
 }
@@ -5527,7 +5554,7 @@ fn panel_23_redact_pdf(
             .with(|by_doc| by_doc.get(&path).cloned().unwrap_or_default());
         let selected_count = candidates.iter().filter(|c| c.selected).count();
         if selected_count == 0 {
-            state.set_err("Scan and stage at least one redaction candidate first.");
+            state.set_err(t!("pro.redact.scan_required"));
             return;
         }
         let overlay = state.redact_overlay.get_untracked();
@@ -5639,17 +5666,24 @@ fn panel_23_redact_pdf(
             return;
         };
         let suggested = derived_pdf_filename(&path, "sanitized");
-        save_pdf_via_writer(
-            state,
-            workspaces,
-            "Save Sanitized PDF",
-            suggested,
-            move |dest| {
-                if paths_refer_to_same_file(&path, &dest) {
-                    return Err(
-                        "Choose a new file path instead of overwriting the open PDF.".to_owned(),
-                    );
-                }
+        let same_file_err = t!("pro.security.same_file_refused");
+        let save_title = t!("pro.redact.save_sanitized_title");
+        let answer = file_dialog()
+            .title(save_title)
+            .file_name(suggested)
+            .filter(FileFilter::new(t!("filter.pdf"), ["pdf"]))
+            .save_file();
+        spawn(async move {
+            let Ok(Some(dest)) = answer.await else {
+                return;
+            };
+            if paths_refer_to_same_file(&path, &dest) {
+                state.set_err(same_file_err);
+                return;
+            }
+            state.set_working();
+            let dest_open = dest.clone();
+            match blocking(move || -> Result<String, String> {
                 let rep = sanitize_selected(&path, &dest, &SanitizeSelection::default())
                     .map_err(|e| e.to_string())?;
                 Ok(format!(
@@ -5660,8 +5694,17 @@ fn panel_23_redact_pdf(
                         rep.categories_stripped.join(", ")
                     }
                 ))
-            },
-        );
+            })
+            .await
+            {
+                Ok(Ok(summary)) => {
+                    state.set_ok(summary);
+                    workspaces.open_paths(vec![dest_open]);
+                }
+                Ok(Err(err)) => state.set_err(err),
+                Err(err) => state.set_err(err.to_string()),
+            }
+        });
     };
 
     let preset_chips =
@@ -5706,7 +5749,7 @@ fn panel_23_redact_pdf(
             }));
 
     let apply_redact_btn = button()
-        .accessibility_label("Permanently Redact...")
+        .accessibility_label(t!("pro.redact.apply"))
         .disabled(move || staged_selected_count() == 0)
         .style_when(move || staged_selected_count() == 0, |s| s.opacity(0.45))
         .on_press(run_redact)
@@ -5720,7 +5763,7 @@ fn panel_23_redact_pdf(
         .active(|s| s.opacity(0.75))
         .focus_visible(|s| s.border_2().border_color(move || theme().ring))
         .child(
-            text("Permanently Redact...")
+            text(move || t!("pro.redact.apply"))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().primary_foreground),
@@ -5748,7 +5791,7 @@ fn panel_23_redact_pdf(
         );
 
     section_card(
-        "Pattern Redaction & Hidden Information Inspector",
+        t!("pro_tools.section.redact_pdf"),
         view()
             .gap_3()
             .child(preset_chips)
@@ -5759,14 +5802,14 @@ fn panel_23_redact_pdf(
                     .child(view().flex_1().child(labeled_field(
                         move || state.redact_custom.get(),
                         move |v| state.redact_custom.set(v),
-                        "Comma-separated words or phrases".to_owned(),
-                        "Custom Word List".to_owned(),
+                        t!("pro.redact.custom_placeholder"),
+                        t!("pro.redact.custom_label"),
                     )))
                     .child(view().flex_1().child(labeled_field(
                         move || state.redact_overlay.get(),
                         move |v| state.redact_overlay.set(v),
                         "REDACTED".to_owned(),
-                        "Overlay Label".to_owned(),
+                        t!("pro.redact.overlay_label"),
                     ))),
             )
             .child(
@@ -5774,11 +5817,23 @@ fn panel_23_redact_pdf(
                     .flex_row()
                     .flex_wrap()
                     .gap_2()
-                    .child(pill_button("Scan Candidates", false, scan_candidates))
+                    .child(pill_button(
+                        t!("pro.redact.scan_btn"),
+                        false,
+                        scan_candidates,
+                    ))
                     .child(clear_staged_btn)
                     .child(apply_redact_btn)
-                    .child(pill_button("Inspect Hidden Info", false, inspect_hidden))
-                    .child(pill_button("Sanitize Hidden Info...", false, run_sanitize)),
+                    .child(pill_button(
+                        t!("pro.redact.inspect_hidden_btn"),
+                        false,
+                        inspect_hidden,
+                    ))
+                    .child(pill_button(
+                        t!("pro.redact.sanitize_btn"),
+                        false,
+                        run_sanitize,
+                    )),
             )
             .child(status_caption(move || {
                 let count = staged_selected_count();
@@ -5931,7 +5986,7 @@ fn panel_24_optimize_pdf(
         ));
 
     section_card(
-        "Audit Space Usage & Granular PDF Optimizer",
+        t!("pro_tools.section.optimize_pdf"),
         view()
             .gap_3()
             .child(prof_seg)
@@ -6070,7 +6125,7 @@ fn panel_25_pdf_standards(
     }));
 
     section_card(
-        "Convert & Save as PDF/A-2b (Archival) or PDF/X-4 (Print)",
+        t!("pro_tools.section.pdf_standards"),
         view()
             .gap_3()
             .child(seg)
@@ -6100,7 +6155,7 @@ fn panel_26_comment_markup(
     run: impl Fn(CommandId) + Copy + 'static,
 ) -> impl IntoElement {
     section_card(
-        "Comment, Highlight & Review Markup",
+        t!("pro_tools.section.comment_markup"),
         view()
             .gap_3()
             .child(status_caption(|| {
@@ -6199,7 +6254,7 @@ fn panel_27_compare_files(
     };
 
     section_card(
-        "Side-by-Side Visual & Text Diff Engine",
+        t!("pro_tools.section.compare_files"),
         view()
             .gap_3()
             .child(
@@ -6293,7 +6348,7 @@ fn panel_28_measure_tool(
         ));
 
     section_card(
-        "Calibrated Vector Measurement, Ortho & Snap",
+        t!("pro_tools.section.measure_tool"),
         view()
             .gap_3()
             .child(tools_seg)
@@ -6421,7 +6476,7 @@ fn panel_29_print_production(
     };
 
     section_card(
-        "Output Preview (CMYK/TAC), Preflight Fixups, Printer Marks & Hairlines",
+        t!("pro_tools.section.print_production"),
         view()
             .gap_3()
             .child(
@@ -6561,7 +6616,7 @@ fn panel_30_accessibility(
     };
 
     section_card(
-        "Accessibility (WCAG / PDF-UA) Audit, Autotag, Alt-Text & Reading Order",
+        t!("pro_tools.section.accessibility"),
         view()
             .gap_3()
             .child(
@@ -6745,7 +6800,7 @@ fn panel_31_custom_tool(state: AllToolsUiState, live: Live) -> impl IntoElement 
         .w_full()
         .gap_4()
         .child(section_card(
-            "Create or Update Custom Tool Set",
+            t!("pro_tools.section.custom_tool_create"),
             view()
                 .gap_3()
                 .child(
@@ -6783,7 +6838,7 @@ fn panel_31_custom_tool(state: AllToolsUiState, live: Live) -> impl IntoElement 
                 ),
         ))
         .child(section_card(
-            "Saved Custom Tool Sets",
+            t!("pro_tools.section.custom_tool_saved"),
             dynamic(move || {
                 let _rev = state.custom_sets_rev.get();
                 let icon_pack = ProToolIconPack::from_live(live);
@@ -7072,7 +7127,7 @@ fn panel_32_action_wizard(
         .w_full()
         .gap_4()
         .child(section_card(
-            "Select Action Wizard Pipeline Preset",
+            t!("pro_tools.section.action_wizard_preset"),
             view()
                 .gap_3()
                 .child(preset_bar)
@@ -7091,7 +7146,7 @@ fn panel_32_action_wizard(
                 })),
         ))
         .child(section_card(
-            "Batch Input Queue & Execution",
+            t!("pro_tools.section.action_wizard_queue"),
             view()
                 .gap_3()
                 .child(
@@ -7265,7 +7320,7 @@ fn panel_33_index(
         .w_full()
         .gap_4()
         .child(section_card(
-            "Build or Load Multi-PDF Full-Text Catalog Index",
+            t!("pro_tools.section.index_build"),
             view()
                 .gap_3()
                 .child(labeled_field(
@@ -7295,7 +7350,7 @@ fn panel_33_index(
                 })),
         ))
         .child(section_card(
-            "Instant Multi-PDF Catalog Search",
+            t!("pro_tools.section.index_search"),
             view()
                 .gap_3()
                 .child(labeled_field(
@@ -7601,7 +7656,7 @@ fn panel_34_javascript(
         .w_full()
         .gap_4()
         .child(section_card(
-            "Document JavaScript Editor & Lifecycle Triggers",
+            t!("pro_tools.section.javascript"),
             view()
                 .gap_3()
                 .child(labeled_field(

@@ -337,6 +337,7 @@ pub(crate) fn library_dialog(
         }
     };
 
+    let fetching_meta = signal(false);
     let fetch_meta_action = {
         let doc = active_doc.clone();
         move || {
@@ -360,18 +361,44 @@ pub(crate) fn library_dialog(
                 }
                 return;
             }
-            let res = if ident.contains('/') {
-                fetch_crossref_metadata(&ident, consent)
-            } else {
-                fetch_arxiv_metadata(&ident, consent)
-            };
-            match res {
-                Ok(meta) => {
-                    let title = meta.title.unwrap_or_else(|| ident.clone());
-                    status_msg.set(title);
-                }
-                Err(err) => status_msg.set(err.to_string()),
+            if untracked(|| fetching_meta.get()) {
+                return;
             }
+            let target_url = if ident.contains('/') {
+                "https://api.crossref.org/works"
+            } else {
+                "https://export.arxiv.org/api/query"
+            };
+            if let Err(err) = crate::network_guard::check_outbound_allowed_shared(target_url) {
+                status_msg.set(err);
+                return;
+            }
+            fetching_meta.set(true);
+            status_msg.set(t!("library.metadata.fetching"));
+            spawn(async move {
+                let res = blocking(move || -> Result<String, String> {
+                    let meta = if ident.contains('/') {
+                        fetch_crossref_metadata(&ident, consent)
+                    } else {
+                        fetch_arxiv_metadata(&ident, consent)
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok(meta.title.unwrap_or(ident))
+                })
+                .await;
+                let _ = fetching_meta.try_set(false);
+                match res {
+                    Ok(Ok(title)) => {
+                        let _ = status_msg.try_set(title);
+                    }
+                    Ok(Err(err)) => {
+                        let _ = status_msg.try_set(err);
+                    }
+                    Err(err) => {
+                        let _ = status_msg.try_set(err.to_string());
+                    }
+                }
+            });
         }
     };
 
@@ -887,7 +914,11 @@ pub(crate) fn citations_dialog(state: LibraryUiState) -> impl IntoElement {
         });
     };
 
+    let syncing_zotero = signal(false);
     let sync_zotero = move || {
+        if untracked(|| syncing_zotero.get()) {
+            return;
+        }
         let uid = untracked(|| zotero_user.get());
         let key = untracked(|| zotero_key.get());
         let base = untracked(|| zotero_url.get());
@@ -898,16 +929,40 @@ pub(crate) fn citations_dialog(state: LibraryUiState) -> impl IntoElement {
                 base_url: base.trim().to_owned(),
             }
         };
-        let client = ZoteroClient::new(source);
-        match client.fetch_items(25) {
-            Ok(items) => {
-                let list: Vec<CitationEntry> = items.into_iter().map(|i| i.citation).collect();
-                raw_text.set(export_bibtex(&list));
-                entries.set(list);
-                parse_input();
+        let target_url = match &source {
+            ZoteroSource::LocalHttp { base_url } | ZoteroSource::WebApi { base_url, .. } => {
+                base_url.as_str()
             }
-            Err(err) => preview.set(err.to_string()),
+        };
+        if let Err(err) = crate::network_guard::check_outbound_allowed_shared(target_url) {
+            preview.set(err);
+            return;
         }
+        syncing_zotero.set(true);
+        preview.set(t!("library.zotero.syncing"));
+        spawn(async move {
+            let res = blocking(move || -> Result<Vec<CitationEntry>, String> {
+                let client = ZoteroClient::new(source);
+                let items = client.fetch_items(25).map_err(|e| e.to_string())?;
+                Ok(items.into_iter().map(|i| i.citation).collect())
+            })
+            .await;
+            let _ = syncing_zotero.try_set(false);
+            match res {
+                Ok(Ok(list)) => {
+                    let bib = export_bibtex(&list);
+                    if raw_text.try_set(bib).is_ok() && entries.try_set(list).is_ok() {
+                        parse_input();
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = preview.try_set(err);
+                }
+                Err(err) => {
+                    let _ = preview.try_set(err.to_string());
+                }
+            }
+        });
     };
 
     let body = view()

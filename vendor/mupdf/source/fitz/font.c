@@ -497,12 +497,69 @@ fz_font *fz_load_system_fallback_font(fz_context *ctx, int script, int language,
 	return font;
 }
 
+/* EcclesiaPDF: thread-safe read/install helpers for shared ctx->font cache slots.
+ * Never call fz_new_font_* or fz_drop_font while holding FZ_LOCK_ALLOC so lock
+ * ordering (FZ_LOCK_FREETYPE -> FZ_LOCK_ALLOC) is strictly preserved. */
+static fz_font *
+ec_font_slot_get_kept(fz_context *ctx, fz_font **slot)
+{
+	fz_font *font;
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	font = *slot;
+	if (font)
+		fz_keep_imp_locked(ctx, font, &font->refs);
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+	return font;
+}
+
+static fz_font *
+ec_font_slot_get_borrowed(fz_context *ctx, fz_font **slot)
+{
+	fz_font *font;
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	font = *slot;
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+	return font;
+}
+
+/* Atomically installs candidate (consuming caller ownership) into *slot if still
+ * NULL; otherwise drops candidate outside FZ_LOCK_ALLOC. Returns a kept reference
+ * when keep_result is non-zero, or the borrowed slot pointer otherwise. */
+static fz_font *
+ec_font_slot_install(fz_context *ctx, fz_font **slot, fz_font *candidate, int keep_result)
+{
+	fz_font *winner;
+	fz_font *loser = NULL;
+
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*slot)
+	{
+		winner = *slot;
+		loser = candidate;
+	}
+	else
+	{
+		*slot = candidate;
+		winner = candidate;
+	}
+	if (keep_result && winner)
+		fz_keep_imp_locked(ctx, winner, &winner->refs);
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+
+	if (loser)
+		fz_drop_font(ctx, loser);
+	return winner;
+}
+
 fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int serif, int bold, int italic)
 {
 	fz_font **fontp;
 	fz_font **boldp = NULL;
+	fz_font *font = NULL;
+	fz_font *candidate = NULL;
 	const unsigned char *data;
 	int ordering = FZ_ADOBE_JAPAN;
+	int is_han;
 	int index;
 	int subfont;
 	int size;
@@ -529,6 +586,15 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
 			index = UCDN_LAST_SCRIPT + 5;
 	}
 
+	is_han = (script == UCDN_SCRIPT_HAN);
+	switch (script)
+	{
+	case UCDN_SCRIPT_HANGUL: is_han = 1; ordering = FZ_ADOBE_KOREA; break;
+	case UCDN_SCRIPT_HIRAGANA: is_han = 1; ordering = FZ_ADOBE_JAPAN; break;
+	case UCDN_SCRIPT_KATAKANA: is_han = 1; ordering = FZ_ADOBE_JAPAN; break;
+	case UCDN_SCRIPT_BOPOMOFO: is_han = 1; ordering = FZ_ADOBE_CNS; break;
+	}
+
 	if (serif)
 		fontp = &ctx->font->fallback[index].serif;
 	else
@@ -540,121 +606,140 @@ fz_font *fz_load_fallback_font(fz_context *ctx, int script, int language, int se
 	if (bold)
 	{
 		boldp = serif ? &ctx->font->fallback[index].serif_bold : &ctx->font->fallback[index].sans_bold;
-		if (!*boldp)
-			*boldp = fz_load_system_fallback_font(ctx, script, language, serif, bold, italic);
-		if (*boldp)
-			fontp = boldp;
+		font = ec_font_slot_get_borrowed(ctx, boldp);
+		if (font)
+			return font;
+		candidate = fz_load_system_fallback_font(ctx, script, language, serif, bold, italic);
+		if (candidate)
+		{
+			if (is_han)
+			{
+				candidate->flags.cjk = 1;
+				candidate->flags.cjk_lang = ordering;
+			}
+			return ec_font_slot_install(ctx, boldp, candidate, 0);
+		}
 	}
 
-	if (!*fontp)
+	font = ec_font_slot_get_borrowed(ctx, fontp);
+	if (!font)
 	{
-		*fontp = fz_load_system_fallback_font(ctx, script, language, serif, 0, italic);
-		if (!*fontp)
+		candidate = fz_load_system_fallback_font(ctx, script, language, serif, 0, italic);
+		if (!candidate)
 		{
 			data = fz_lookup_noto_font(ctx, script, language, &size, &subfont);
 			if (data)
 			{
-				*fontp = fz_new_font_from_memory(ctx, NULL, data, size, subfont, 0);
+				candidate = fz_new_font_from_memory(ctx, NULL, data, size, subfont, 0);
 				/* Noto fonts can be embedded. */
-				fz_set_font_embedding(ctx, *fontp, 1);
+				fz_set_font_embedding(ctx, candidate, 1);
 			}
 		}
-	}
-	if (boldp && !*boldp)
-		*boldp = fz_keep_font(ctx, *fontp);
-
-	switch (script)
-	{
-	case UCDN_SCRIPT_HANGUL: script = UCDN_SCRIPT_HAN; ordering = FZ_ADOBE_KOREA; break;
-	case UCDN_SCRIPT_HIRAGANA: script = UCDN_SCRIPT_HAN; ordering = FZ_ADOBE_JAPAN; break;
-	case UCDN_SCRIPT_KATAKANA: script = UCDN_SCRIPT_HAN; ordering = FZ_ADOBE_JAPAN; break;
-	case UCDN_SCRIPT_BOPOMOFO: script = UCDN_SCRIPT_HAN; ordering = FZ_ADOBE_CNS; break;
-	}
-	if (*fontp && (script == UCDN_SCRIPT_HAN))
-	{
-		(*fontp)->flags.cjk = 1;
-		(*fontp)->flags.cjk_lang = ordering;
+		if (candidate)
+		{
+			if (is_han)
+			{
+				candidate->flags.cjk = 1;
+				candidate->flags.cjk_lang = ordering;
+			}
+			font = ec_font_slot_install(ctx, fontp, candidate, 0);
+		}
 	}
 
-	return *fontp;
+	if (boldp && font)
+		return ec_font_slot_install(ctx, boldp, fz_keep_font(ctx, font), 0);
+
+	return font;
 }
 
 static fz_font *fz_load_fallback_math_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->math)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->math);
+	if (!font)
 	{
 		data = fz_lookup_noto_math_font(ctx, &size);
 		if (data)
-			ctx->font->math = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->math,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->math;
+	return font;
 }
 
 static fz_font *fz_load_fallback_music_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->music)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->music);
+	if (!font)
 	{
 		data = fz_lookup_noto_music_font(ctx, &size);
 		if (data)
-			ctx->font->music = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->music,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->music;
+	return font;
 }
 
 static fz_font *fz_load_fallback_symbol1_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->symbol1)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->symbol1);
+	if (!font)
 	{
 		data = fz_lookup_noto_symbol1_font(ctx, &size);
 		if (data)
-			ctx->font->symbol1 = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->symbol1,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->symbol1;
+	return font;
 }
 
 static fz_font *fz_load_fallback_symbol2_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->symbol2)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->symbol2);
+	if (!font)
 	{
 		data = fz_lookup_noto_symbol2_font(ctx, &size);
 		if (data)
-			ctx->font->symbol2 = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->symbol2,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->symbol2;
+	return font;
 }
 
 static fz_font *fz_load_fallback_emoji_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->emoji)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->emoji);
+	if (!font)
 	{
 		data = fz_lookup_noto_emoji_font(ctx, &size);
 		if (data)
-			ctx->font->emoji = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->emoji,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->emoji;
+	return font;
 }
 
 static fz_font *fz_load_fallback_boxes_font(fz_context *ctx)
 {
 	const unsigned char *data;
 	int size;
-	if (!ctx->font->boxes)
+	fz_font *font = ec_font_slot_get_borrowed(ctx, &ctx->font->boxes);
+	if (!font)
 	{
 		data = fz_lookup_noto_boxes_font(ctx, &size);
 		if (data)
-			ctx->font->boxes = fz_new_font_from_memory(ctx, NULL, data, size, 0, 0);
+			font = ec_font_slot_install(ctx, &ctx->font->boxes,
+				fz_new_font_from_memory(ctx, NULL, data, size, 0, 0), 0);
 	}
-	return ctx->font->boxes;
+	return font;
 }
 
 static const struct ft_error ft_errors[] =
@@ -943,18 +1028,19 @@ fz_new_base14_font(fz_context *ctx, const char *name)
 	int x = find_base14_index(name);
 	if (x >= 0)
 	{
-		if (ctx->font->base14[x])
-			return fz_keep_font(ctx, ctx->font->base14[x]);
+		fz_font *font = ec_font_slot_get_kept(ctx, &ctx->font->base14[x]);
+		if (font)
+			return font;
 		data = fz_lookup_base14_font(ctx, name, &size);
 		if (data)
 		{
-			ctx->font->base14[x] = fz_new_font_from_memory(ctx, name, data, size, 0, 1);
-			ctx->font->base14[x]->flags.is_serif = (name[0] == 'T'); /* Times-Roman */
+			font = fz_new_font_from_memory(ctx, name, data, size, 0, 1);
+			font->flags.is_serif = (name[0] == 'T'); /* Times-Roman */
 			/* Ideally we should not embed base14 fonts by default, but we have to
 			 * allow it for now until we have written code in pdf-device to output
 			 * base14s in a 'special' manner. */
-			fz_set_font_embedding(ctx, ctx->font->base14[x], 1);
-			return fz_keep_font(ctx, ctx->font->base14[x]);
+			fz_set_font_embedding(ctx, font, 1);
+			return ec_font_slot_install(ctx, &ctx->font->base14[x], font, 1);
 		}
 	}
 	fz_throw(ctx, FZ_ERROR_ARGUMENT, "cannot find builtin font with name '%s'", name);
@@ -968,8 +1054,9 @@ fz_new_cjk_font(fz_context *ctx, int ordering)
 	fz_font *font;
 	if (ordering >= 0 && ordering < (int)nelem(ctx->font->cjk))
 	{
-		if (ctx->font->cjk[ordering])
-			return fz_keep_font(ctx, ctx->font->cjk[ordering]);
+		font = ec_font_slot_get_kept(ctx, &ctx->font->cjk[ordering]);
+		if (font)
+			return font;
 		data = fz_lookup_cjk_font(ctx, ordering, &size, &index);
 		if (data)
 			font = fz_new_font_from_memory(ctx, NULL, data, size, index, 0);
@@ -980,8 +1067,7 @@ fz_new_cjk_font(fz_context *ctx, int ordering)
 		{
 			font->flags.cjk = 1;
 			font->flags.cjk_lang = ordering;
-			ctx->font->cjk[ordering] = font;
-			return fz_keep_font(ctx, ctx->font->cjk[ordering]);
+			return ec_font_slot_install(ctx, &ctx->font->cjk[ordering], font, 1);
 		}
 	}
 	fz_throw(ctx, FZ_ERROR_ARGUMENT, "cannot find builtin CJK font");
@@ -1333,24 +1419,37 @@ static fz_rect *
 get_gid_bbox(fz_context *ctx, fz_font *font, int gid)
 {
 	int i;
+	fz_rect *result = NULL;
 
 	if (gid < 0 || gid >= font->glyph_count || !font->use_glyph_bbox)
 		return NULL;
 
-	if (font->bbox_table == NULL) {
-		i = (font->glyph_count + 255)/256;
-		font->bbox_table = Memento_label(fz_malloc_array(ctx, i, fz_rect *), "bbox_table(top)");
-		memset(font->bbox_table, 0, sizeof(fz_rect *) * i);
-	}
-
-	if (font->bbox_table[gid>>8] == NULL) {
-		font->bbox_table[gid>>8] = Memento_label(fz_malloc_array(ctx, 256, fz_rect), "bbox_table");
-		for (i = 0; i < 256; i++) {
-			font->bbox_table[gid>>8][i] = fz_empty_rect;
+	fz_ft_lock(ctx);
+	fz_try(ctx)
+	{
+		if (font->bbox_table == NULL) {
+			i = (font->glyph_count + 255)/256;
+			font->bbox_table = Memento_label(fz_malloc_array(ctx, i, fz_rect *), "bbox_table(top)");
+			memset(font->bbox_table, 0, sizeof(fz_rect *) * i);
 		}
-	}
 
-	return &font->bbox_table[gid>>8][gid & 255];
+		if (font->bbox_table[gid>>8] == NULL) {
+			font->bbox_table[gid>>8] = Memento_label(fz_malloc_array(ctx, 256, fz_rect), "bbox_table");
+			for (i = 0; i < 256; i++) {
+				font->bbox_table[gid>>8][i] = fz_empty_rect;
+			}
+		}
+
+		result = &font->bbox_table[gid>>8][gid & 255];
+	}
+	fz_catch(ctx)
+	{
+		fz_ft_unlock(ctx);
+		fz_rethrow(ctx);
+	}
+	fz_ft_unlock(ctx);
+
+	return result;
 }
 
 static fz_rect *
@@ -2047,16 +2146,25 @@ fz_encode_character(fz_context *ctx, fz_font *font, int ucs)
 		{
 			int pg = ucs >> 8;
 			int ix = ucs & 0xFF;
+			fz_ft_lock(ctx);
 			if (!font->encoding_cache[pg])
 			{
+				uint16_t *table = NULL;
 				int i;
-				font->encoding_cache[pg] = fz_malloc_array(ctx, 256, uint16_t);
-				fz_ft_lock(ctx);
+				fz_try(ctx)
+					table = fz_malloc_array(ctx, 256, uint16_t);
+				fz_catch(ctx)
+				{
+					fz_ft_unlock(ctx);
+					fz_rethrow(ctx);
+				}
 				for (i = 0; i < 256; ++i)
-					font->encoding_cache[pg][i] = FT_Get_Char_Index(font->ft_face, (pg << 8) + i);
-				fz_ft_unlock(ctx);
+					table[i] = FT_Get_Char_Index(font->ft_face, (pg << 8) + i);
+				font->encoding_cache[pg] = table;
 			}
-			return font->encoding_cache[pg][ix];
+			idx = font->encoding_cache[pg][ix];
+			fz_ft_unlock(ctx);
+			return idx;
 		}
 		fz_ft_lock(ctx);
 		idx = FT_Get_Char_Index(font->ft_face, ucs);

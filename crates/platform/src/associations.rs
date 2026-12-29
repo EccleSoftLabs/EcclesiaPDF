@@ -171,6 +171,32 @@ pub fn entries(exe: &Path, extensions: &[&str], description: &str) -> Vec<Entry>
     entries_with_style(exe, extensions, description, FileTypeIconStyle::default())
 }
 
+/// Extracts the trailing file name from a Windows or POSIX executable path so registry entries
+/// build identically on non-Windows test hosts.
+fn path_file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+/// Extracts the parent directory from a Windows or POSIX executable path so `App Paths` entries
+/// build identically on non-Windows test hosts.
+fn path_parent_dir(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let idx = trimmed.rfind(['\\', '/'])?;
+    let parent = &trimmed[..idx];
+    if parent.is_empty() {
+        None
+    } else if parent.ends_with(':') {
+        Some(&trimmed[..=idx])
+    } else {
+        Some(parent)
+    }
+}
+
 /// What registering `exe` for `extensions` (without dots) writes under `style`; `description` names the app
 /// in Default Apps and falls back for unknown extensions.
 #[must_use]
@@ -181,10 +207,7 @@ pub fn entries_with_style(
     style: FileTypeIconStyle,
 ) -> Vec<Entry> {
     let exe_text = exe.display().to_string();
-    let exe_name = exe.file_name().map_or_else(
-        || exe_text.clone(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let exe_name = path_file_name(&exe_text).to_owned();
     let command = format!("\"{exe_text}\" \"%1\"");
     let legacy_prog_id = format!("{APP}.Document");
     let classes = r"Software\Classes";
@@ -263,11 +286,11 @@ pub fn entries_with_style(
             exe_text.clone(),
         ),
     ];
-    if let Some(parent) = exe.parent() {
+    if let Some(parent) = path_parent_dir(&exe_text) {
         entries.push(entry(
             format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"),
             Some("Path"),
-            parent.display().to_string(),
+            parent,
         ));
     }
 

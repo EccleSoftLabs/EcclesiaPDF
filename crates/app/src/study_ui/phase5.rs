@@ -744,9 +744,10 @@ pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
         });
     }
 
+    let translating = signal(false);
     let run_translate = move || {
         let text_in = untracked(|| source_text.get());
-        if text_in.trim().is_empty() {
+        if text_in.trim().is_empty() || untracked(|| translating.get()) {
             return;
         }
         let target_lang = SUPPORTED_LANGUAGES
@@ -754,28 +755,56 @@ pub(crate) fn translate_dialog(state: StudyState) -> impl IntoElement {
             .map_or("es", |l| l.code)
             .to_owned();
         let allowed = untracked(|| online_consent.get());
-        let catalog = BergamotPackCatalog::load_from_dir(&bergamot_packs_dir())
-            .unwrap_or_else(|_| BergamotPackCatalog::new());
-        let translator = SelectionTranslator::new(catalog);
-        let req = TranslateRequest {
-            text: text_in,
-            source_lang: "auto".to_owned(),
-            target_lang,
-            engine: if allowed {
-                TranslateEngine::Google
-            } else {
-                TranslateEngine::OfflineBergamot
-            },
-            consent: if allowed {
-                ConsentPolicy::OnlineConsented
-            } else {
-                ConsentPolicy::OfflineOnly
-            },
-        };
-        match translator.translate(&req) {
-            Ok(resp) => translated.set(resp.translated_text),
-            Err(err) => translated.set(err.to_string()),
+        if allowed
+            && let Err(err) = crate::network_guard::check_outbound_allowed_shared(
+                "https://translate.googleapis.com",
+            )
+        {
+            translated.set(err);
+            return;
         }
+        translating.set(true);
+        translated.set(t!("study.translate.loading"));
+        let packs_dir = bergamot_packs_dir();
+        spawn(async move {
+            let res = blocking(move || -> Result<String, String> {
+                let catalog = BergamotPackCatalog::load_from_dir(&packs_dir)
+                    .unwrap_or_else(|_| BergamotPackCatalog::new());
+                let translator = SelectionTranslator::new(catalog);
+                let req = TranslateRequest {
+                    text: text_in,
+                    source_lang: "auto".to_owned(),
+                    target_lang,
+                    engine: if allowed {
+                        TranslateEngine::Google
+                    } else {
+                        TranslateEngine::OfflineBergamot
+                    },
+                    consent: if allowed {
+                        ConsentPolicy::OnlineConsented
+                    } else {
+                        ConsentPolicy::OfflineOnly
+                    },
+                };
+                translator
+                    .translate(&req)
+                    .map(|resp| resp.translated_text)
+                    .map_err(|err| err.to_string())
+            })
+            .await;
+            let _ = translating.try_set(false);
+            match res {
+                Ok(Ok(text)) => {
+                    let _ = translated.try_set(text);
+                }
+                Ok(Err(err)) => {
+                    let _ = translated.try_set(err);
+                }
+                Err(err) => {
+                    let _ = translated.try_set(err.to_string());
+                }
+            }
+        });
     };
 
     let body = view()

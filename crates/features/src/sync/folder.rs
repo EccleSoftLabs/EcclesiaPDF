@@ -10,8 +10,11 @@ use base64::Engine as _;
 use ecclesia_store::Store;
 use ecclesia_store::workspace::{self, Panes, SavedGroup, SavedTab, Tabs};
 use ecclesia_store::workspaces::{self, Look};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
+use ring::hmac::{self, HMAC_SHA256};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::SyncError;
 use super::crdt::{
@@ -26,7 +29,8 @@ pub enum PayloadSecurity {
     /// Store plain JSON operation lines.
     #[default]
     Plaintext,
-    /// Encrypt each operation line with SHA-256-CTR + HMAC-SHA256 authentication using a 32-byte key.
+    /// Encrypt each operation line with AES-256-GCM authenticated encryption using a 32-byte key
+    /// and a fresh random 96-bit CSPRNG nonce per line.
     Sealed {
         /// Key identifier label.
         key_id: String,
@@ -154,8 +158,8 @@ impl FolderSync {
             .append(true)
             .open(self.device_oplog_path())?;
 
-        for (idx, op) in ops.iter().enumerate() {
-            let line = encode_oplog_line(op, &self.security, idx as u64)?;
+        for op in ops {
+            let line = encode_oplog_line(op, &self.security)?;
             writeln!(file, "{line}")?;
         }
         file.flush()?;
@@ -391,37 +395,68 @@ pub fn import_workspaces_from_sync(
     Ok(count)
 }
 
-/// Seals arbitrary plaintext bytes with SHA-256-CTR + HMAC-SHA256 using `key` and `nonce`.
-pub(crate) fn seal_bytes(key: &[u8; 32], nonce: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(plaintext.len());
-    for (block_idx, chunk) in plaintext.chunks(32).enumerate() {
-        let mut h = Sha256::new();
-        h.update(b"ecclesia-ctr-v1");
-        h.update(key);
-        h.update(nonce);
-        h.update((block_idx as u64).to_le_bytes());
-        let mask = h.finalize();
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ mask[i]);
-        }
+struct HkdfLen32;
+
+impl KeyType for HkdfLen32 {
+    fn len(&self) -> usize {
+        32
     }
+}
+
+fn derive_subkey(key: &[u8; 32], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let salt = Salt::new(HKDF_SHA256, salt);
+    let prk = salt.extract(key);
+    let mut out = Zeroizing::new([0_u8; 32]);
+    let info_slices = [info];
+    let okm = prk
+        .expand(&info_slices, HkdfLen32)
+        .expect("HKDF-SHA256 32-byte expand cannot fail");
+    okm.fill(out.as_mut_slice())
+        .expect("HKDF-SHA256 32-byte fill cannot fail");
     out
 }
 
-pub(crate) fn compute_mac(key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ecclesia-mac-v1");
-    h.update(key);
-    h.update(nonce);
-    h.update(ciphertext);
-    h.finalize().into()
+/// Applies AES-256-CTR keystream XOR (derived via HKDF-SHA256 + `ring::aead::AES_256_GCM`) to
+/// `plaintext` using `key` and `nonce`. Because XOR is involutive, callers use this for both
+/// encryption and decryption alongside [`compute_mac`].
+pub(crate) fn seal_bytes(key: &[u8; 32], nonce: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let subkey = derive_subkey(key, nonce, b"ecclesia-relay-ctr-v2");
+    let unbound = UnboundKey::new(&AES_256_GCM, subkey.as_slice())
+        .expect("32-byte AES-256-GCM key is always valid");
+    let aead = LessSafeKey::new(unbound);
+    let gcm_nonce = Nonce::assume_unique_for_key([0_u8; 12]);
+    let mut keystream = vec![0_u8; plaintext.len()];
+    aead.seal_in_place_append_tag(gcm_nonce, Aad::empty(), &mut keystream)
+        .expect("AES-256-GCM keystream generation within size bounds");
+    keystream.truncate(plaintext.len());
+    for (ks, &p) in keystream.iter_mut().zip(plaintext) {
+        *ks ^= p;
+    }
+    keystream
 }
 
-fn encode_oplog_line(
-    op: &SyncOp,
-    security: &PayloadSecurity,
-    seq_hint: u64,
-) -> Result<String, SyncError> {
+/// Computes an HMAC-SHA256 authentication tag over `nonce` and `ciphertext` using an independent
+/// HKDF-derived MAC subkey.
+pub(crate) fn compute_mac(key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+    let mac_subkey = derive_subkey(key, nonce, b"ecclesia-relay-mac-v2");
+    let hmac_key = hmac::Key::new(HMAC_SHA256, mac_subkey.as_slice());
+    let mut ctx = hmac::Context::with_key(&hmac_key);
+    ctx.update(b"ecclesia-mac-v2");
+    ctx.update(nonce);
+    ctx.update(ciphertext);
+    let tag = ctx.sign();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+const OPLOG_SEALED_VERSION_V2: u64 = 2;
+
+fn oplog_aad(key_id: &str) -> String {
+    format!("ecclesia-oplog-v2:{key_id}")
+}
+
+fn encode_oplog_line(op: &SyncOp, security: &PayloadSecurity) -> Result<String, SyncError> {
     let plain = serde_json::to_vec(&op.to_json())
         .map_err(|e| SyncError::InvalidFormat(format!("encode op: {e}")))?;
     match security {
@@ -429,24 +464,26 @@ fn encode_oplog_line(
             String::from_utf8(plain).map_err(|e| SyncError::InvalidFormat(e.to_string()))
         }
         PayloadSecurity::Sealed { key_id, key } => {
-            let mut nonce = [0_u8; 16];
-            let mut nh = Sha256::new();
-            nh.update(op.stamp.wall_ms.to_le_bytes());
-            nh.update(op.stamp.logical.to_le_bytes());
-            nh.update(op.stamp.device_id.as_bytes());
-            nh.update(seq_hint.to_le_bytes());
-            let ndigest = nh.finalize();
-            nonce.copy_from_slice(&ndigest[..16]);
+            let mut nonce_bytes = [0_u8; 12];
+            getrandom::fill(&mut nonce_bytes)
+                .map_err(|e| SyncError::Crypto(format!("OS CSPRNG failure: {e}")))?;
 
-            let cipher = seal_bytes(key, &nonce, &plain);
-            let mac = compute_mac(key, &nonce, &cipher);
+            let unbound = UnboundKey::new(&AES_256_GCM, key)
+                .map_err(|_| SyncError::Crypto("invalid AES-256-GCM key".to_owned()))?;
+            let aead = LessSafeKey::new(unbound);
+            let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+            let aad_str = oplog_aad(key_id);
+            let mut in_out = plain;
+            aead.seal_in_place_append_tag(nonce, Aad::from(aad_str.as_bytes()), &mut in_out)
+                .map_err(|_| SyncError::Crypto("oplog AES-256-GCM seal failed".to_owned()))?;
+
             let b64 = base64::engine::general_purpose::STANDARD;
             let env = json!({
-                "sealed": 1,
+                "sealed": OPLOG_SEALED_VERSION_V2,
+                "alg": "AES-256-GCM",
                 "key_id": key_id,
-                "nonce": b64.encode(nonce),
-                "ct": b64.encode(cipher),
-                "mac": b64.encode(mac),
+                "nonce": b64.encode(nonce_bytes),
+                "ct": b64.encode(&in_out),
             });
             serde_json::to_string(&env).map_err(|e| SyncError::Crypto(e.to_string()))
         }
@@ -460,13 +497,22 @@ fn decode_oplog_line(line: &str, security: &PayloadSecurity) -> Result<Option<Sy
         Err(_) => return Ok(None),
     };
 
-    if val.get("sealed").is_some() {
+    if let Some(version) = val.get("sealed") {
         let PayloadSecurity::Sealed { key, .. } = security else {
             return Err(SyncError::Crypto(
                 "encrypted oplog encountered without key".to_owned(),
             ));
         };
+        if version.as_u64() != Some(OPLOG_SEALED_VERSION_V2) {
+            return Err(SyncError::Crypto(format!(
+                "unsupported oplog encryption envelope version: {version}"
+            )));
+        }
         let b64 = base64::engine::general_purpose::STANDARD;
+        let key_id = val
+            .get("key_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SyncError::Crypto("missing key_id".to_owned()))?;
         let nonce_bytes = b64
             .decode(
                 val.get("nonce")
@@ -474,32 +520,28 @@ fn decode_oplog_line(line: &str, security: &PayloadSecurity) -> Result<Option<Sy
                     .ok_or_else(|| SyncError::Crypto("missing nonce".to_owned()))?,
             )
             .map_err(|e| SyncError::Crypto(e.to_string()))?;
-        let nonce: [u8; 16] = nonce_bytes
+        let nonce_arr: [u8; 12] = nonce_bytes
             .try_into()
-            .map_err(|_| SyncError::Crypto("invalid nonce length".to_owned()))?;
-        let ct = b64
+            .map_err(|_| SyncError::Crypto("invalid AES-256-GCM nonce length".to_owned()))?;
+        let mut ct = b64
             .decode(
                 val.get("ct")
                     .and_then(Value::as_str)
                     .ok_or_else(|| SyncError::Crypto("missing ciphertext".to_owned()))?,
             )
             .map_err(|e| SyncError::Crypto(e.to_string()))?;
-        let mac_bytes = b64
-            .decode(
-                val.get("mac")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| SyncError::Crypto("missing mac".to_owned()))?,
-            )
-            .map_err(|e| SyncError::Crypto(e.to_string()))?;
-        let expected = compute_mac(key, &nonce, &ct);
-        if mac_bytes.as_slice() != expected {
-            return Err(SyncError::Crypto(
-                "oplog MAC verification failed".to_owned(),
-            ));
-        }
-        let plain = seal_bytes(key, &nonce, &ct);
+
+        let unbound = UnboundKey::new(&AES_256_GCM, key)
+            .map_err(|_| SyncError::Crypto("invalid AES-256-GCM key".to_owned()))?;
+        let aead = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(nonce_arr);
+        let aad_str = oplog_aad(key_id);
+        let plain = aead
+            .open_in_place(nonce, Aad::from(aad_str.as_bytes()), &mut ct)
+            .map_err(|_| SyncError::Crypto("oplog AES-256-GCM verification failed".to_owned()))?;
+
         let inner: Value =
-            serde_json::from_slice(&plain).map_err(|e| SyncError::InvalidFormat(e.to_string()))?;
+            serde_json::from_slice(plain).map_err(|e| SyncError::InvalidFormat(e.to_string()))?;
         return SyncOp::from_json(&inner).map(Some);
     }
 
@@ -552,4 +594,74 @@ fn strip_prefix_case_aware<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_oplog_uses_aes_256_gcm_with_random_nonces_and_rejects_tampering() {
+        let op = SyncOp {
+            stamp: HlcTimestamp::new("dev-a", 1234),
+            kind: SyncOpKind::UpsertAnnotation {
+                doc_id: "doc-1".to_owned(),
+                annot_id: "a-1".to_owned(),
+                payload: json!({"note": "secret"}),
+            },
+        };
+        let sec = PayloadSecurity::Sealed {
+            key_id: "key-1".to_owned(),
+            key: [0x5A_u8; 32],
+        };
+
+        let line1 = encode_oplog_line(&op, &sec).expect("encode 1");
+        let line2 = encode_oplog_line(&op, &sec).expect("encode 2");
+        assert_ne!(
+            line1, line2,
+            "fresh random nonces must produce distinct ciphertexts for identical ops"
+        );
+
+        let env: Value = serde_json::from_str(&line1).expect("parse env");
+        assert_eq!(env["sealed"], OPLOG_SEALED_VERSION_V2);
+        assert_eq!(env["alg"], "AES-256-GCM");
+
+        let decoded = decode_oplog_line(&line1, &sec)
+            .expect("decode")
+            .expect("op");
+        assert_eq!(decoded, op);
+
+        // Tampering with AAD (`key_id`) must fail GCM authentication.
+        let mut tampered_aad = env.clone();
+        tampered_aad["key_id"] = Value::String("key-2".to_owned());
+        let tampered_aad_line = serde_json::to_string(&tampered_aad).expect("serialize");
+        assert!(matches!(
+            decode_oplog_line(&tampered_aad_line, &sec),
+            Err(SyncError::Crypto(_))
+        ));
+
+        // Wrong key must fail GCM authentication.
+        let wrong_sec = PayloadSecurity::Sealed {
+            key_id: "key-1".to_owned(),
+            key: [0xA5_u8; 32],
+        };
+        assert!(matches!(
+            decode_oplog_line(&line1, &wrong_sec),
+            Err(SyncError::Crypto(_))
+        ));
+
+        // Tampering with ciphertext must fail GCM authentication.
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut ct_bytes = b64
+            .decode(env["ct"].as_str().expect("ct"))
+            .expect("decode ct");
+        ct_bytes[0] ^= 0x01;
+        let mut tampered_ct = env;
+        tampered_ct["ct"] = Value::String(b64.encode(&ct_bytes));
+        let tampered_ct_line = serde_json::to_string(&tampered_ct).expect("serialize");
+        assert!(matches!(
+            decode_oplog_line(&tampered_ct_line, &sec),
+            Err(SyncError::Crypto(_))
+        ));
+    }
 }

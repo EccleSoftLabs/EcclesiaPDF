@@ -32,6 +32,12 @@ const MODEL_IO_ID: i64 = 1_700_100_000_003;
 
 /// Maximum uncompressed size read from a single `.apkg` entry (64 MiB).
 const MAX_APKG_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total uncompressed size allowed across all entries of one `.apkg` deck (128 MiB).
+const MAX_APKG_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of ZIP entries allowed in an `.apkg` archive.
+const MAX_APKG_ENTRIES: usize = 5_000;
+/// Upper bound on initial `Vec::with_capacity` pre-allocation per `.apkg` entry (64 KiB).
+const MAX_APKG_INITIAL_ALLOC: usize = 64 * 1024;
 
 /// Errors returned while importing or exporting an Anki `.apkg` archive.
 #[derive(Debug)]
@@ -395,18 +401,40 @@ pub fn export_apkg(deck_name: &str, cards: &[Flashcard], now: i64) -> Result<Vec
 /// Returns [`AnkiError`] if the ZIP is malformed, lacks `collection.anki2`, or contains invalid SQLite/JSON metadata.
 pub fn import_apkg(bytes: &[u8], deck_id: &str, now: i64) -> Result<ImportedAnkiDeck, AnkiError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() > MAX_APKG_ENTRIES {
+        return Err(AnkiError::InvalidArchive(format!(
+            "archive exceeds maximum entry count ({MAX_APKG_ENTRIES})"
+        )));
+    }
+    let mut remaining_budget = MAX_APKG_TOTAL_BYTES;
 
-    let db_bytes = read_zip_entry(&mut archive, "collection.anki21")
-        .or_else(|_| read_zip_entry(&mut archive, "collection.anki2"))?;
-
-    let media_manifest: HashMap<String, String> = match read_zip_entry(&mut archive, "media") {
-        Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-        Err(_) => HashMap::new(),
+    let db_bytes = match read_zip_entry(&mut archive, "collection.anki21", &mut remaining_budget) {
+        Ok(bytes) => bytes,
+        Err(AnkiError::Zip(zip::result::ZipError::FileNotFound)) => {
+            read_zip_entry(&mut archive, "collection.anki2", &mut remaining_budget)?
+        }
+        Err(err) => return Err(err),
     };
+
+    let media_manifest: HashMap<String, String> =
+        match read_zip_entry(&mut archive, "media", &mut remaining_budget) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
+            Err(AnkiError::Zip(zip::result::ZipError::FileNotFound)) => HashMap::new(),
+            Err(err) => return Err(err),
+        };
+    if media_manifest.len() > MAX_APKG_ENTRIES {
+        return Err(AnkiError::InvalidArchive(format!(
+            "media manifest exceeds maximum entry count ({MAX_APKG_ENTRIES})"
+        )));
+    }
     let mut media_by_name: HashMap<String, Vec<u8>> = HashMap::new();
     for (zip_key, filename) in media_manifest {
-        if let Ok(blob) = read_zip_entry(&mut archive, &zip_key) {
-            media_by_name.insert(filename, blob);
+        match read_zip_entry(&mut archive, &zip_key, &mut remaining_budget) {
+            Ok(blob) => {
+                media_by_name.insert(filename, blob);
+            }
+            Err(AnkiError::Zip(zip::result::ZipError::FileNotFound)) => {}
+            Err(err) => return Err(err),
         }
     }
 
@@ -876,22 +904,30 @@ fn build_models_json(now: i64) -> Value {
 fn read_zip_entry(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
+    remaining_budget: &mut usize,
 ) -> Result<Vec<u8>, AnkiError> {
     let entry = archive.by_name(name)?;
-    if usize::try_from(entry.size()).unwrap_or(usize::MAX) > MAX_APKG_ENTRY_BYTES {
+    let limit = MAX_APKG_ENTRY_BYTES.min(*remaining_budget);
+    let declared_size = entry.size();
+    if declared_size > limit as u64 {
         return Err(AnkiError::InvalidArchive(format!(
-            "entry {name} exceeds 64 MiB limit"
+            "entry {name} exceeds uncompressed archive budget"
         )));
     }
-    let mut buf = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+    let initial_cap = usize::try_from(declared_size)
+        .unwrap_or(MAX_APKG_INITIAL_ALLOC)
+        .min(MAX_APKG_INITIAL_ALLOC)
+        .min(limit);
+    let mut buf = Vec::with_capacity(initial_cap);
     entry
-        .take(MAX_APKG_ENTRY_BYTES as u64 + 1)
+        .take((limit as u64).saturating_add(1))
         .read_to_end(&mut buf)?;
-    if buf.len() > MAX_APKG_ENTRY_BYTES {
+    if buf.len() > limit {
         return Err(AnkiError::InvalidArchive(format!(
-            "entry {name} exceeds 64 MiB limit"
+            "entry {name} exceeds uncompressed archive budget"
         )));
     }
+    *remaining_budget = remaining_budget.saturating_sub(buf.len());
     Ok(buf)
 }
 
@@ -1113,6 +1149,52 @@ mod tests {
         assert_eq!(
             imported.cards[4].source.as_ref().expect("io source").page,
             14
+        );
+    }
+
+    #[test]
+    fn import_apkg_enforces_total_uncompressed_budget_and_entry_cap() {
+        // 1. Three 50 MiB deflated media entries (each under 64 MiB per-entry cap, total 150 MiB > 128 MiB).
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("collection.anki2", opts).expect("db");
+            zip.write_all(b"placeholder").expect("write db");
+            zip.start_file("media", opts).expect("media");
+            zip.write_all(br#"{"0":"a.bin","1":"b.bin","2":"c.bin"}"#)
+                .expect("write media");
+            let one_mb = vec![0u8; 1024 * 1024];
+            for key in ["0", "1", "2"] {
+                zip.start_file(key, opts).expect("media blob");
+                for _ in 0..50 {
+                    zip.write_all(&one_mb).expect("write zeros");
+                }
+            }
+            zip.finish().expect("finish");
+        }
+        let err = import_apkg(&cursor.into_inner(), "deck-bomb", 0)
+            .expect_err("deck exceeding 128 MiB total uncompressed budget must fail");
+        assert!(
+            matches!(err, AnkiError::InvalidArchive(_)),
+            "expected InvalidArchive, got {err:?}"
+        );
+
+        // 2. Archive exceeding MAX_APKG_ENTRIES (5,000) must fail immediately.
+        let mut many_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut many_cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for i in 0..=MAX_APKG_ENTRIES {
+                zip.start_file(format!("f{i}"), opts).expect("entry");
+            }
+            zip.finish().expect("finish");
+        }
+        let err = import_apkg(&many_cursor.into_inner(), "deck-many", 0)
+            .expect_err("deck exceeding max entry count must fail");
+        assert!(
+            matches!(err, AnkiError::InvalidArchive(_)),
+            "expected InvalidArchive, got {err:?}"
         );
     }
 }

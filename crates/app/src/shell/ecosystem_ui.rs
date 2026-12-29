@@ -1,17 +1,15 @@
-//! Phase 8 & 9 Ecosystem, Tablet Scanner, Spatial Excerpt Board, Knowledge Graph, Sync & Relay,
-//! Live Classroom, Sandboxed Plugins, and Sandbox Limits UI
-//! (`O.21`, `X.1`–`X.4`, `F.14`, `Y.1`–`Y.4`, `W.13`, `G.14`, `G.15`, `E.5`, `K.22`, `K.23`).
+//! Phase 8 & 9 Ecosystem, Tablet Scanner, Spatial Excerpt Board, Knowledge Graph, Sync & Share,
+//! and Sandbox Limits UI
+//! (`O.21`, `X.1`–`X.4`, `F.14`, `Y.1`–`Y.3`, `W.13`, `K.22`, `K.23`).
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::export_doc::PdfPaperSize;
-use ecclesia_core::sandbox::{
-    OsSandboxConfig, OsSandboxGuard, PlatformSandboxKind, SandboxAttachment, SecurityLimits,
-    TokenState,
-};
+#[cfg(test)]
+use ecclesia_core::sandbox::{PlatformSandboxKind, SandboxAttachment, SecurityLimits, TokenState};
 use ecclesia_features::camera_scan::{
     CleanupPreset, KeystoneTarget, RawImage, ScanPdfOptions, ScanPixelFormat, ScanSource,
     build_scanned_pdf, detect_document_quads,
@@ -27,18 +25,10 @@ use ecclesia_features::canvas_board::{
     ArgumentRole, BoardCard, BoardConnector, BoardRect, CanvasBoard, CardKind, ConnectorKind,
     DocumentAnchor,
 };
-use ecclesia_features::classroom::poll::{PollHistogram, QuickPoll, VotePrivacy};
-use ecclesia_features::classroom::protocol::{FollowMode, JoinCode};
-use ecclesia_features::classroom::transport::InMemoryClassroomBus;
-use ecclesia_features::classroom::{ClassroomHost, ClassroomStudent};
 use ecclesia_features::graph::layout::LayoutConfig;
 use ecclesia_features::graph::query::{GraphFilter, OrphanVisibility, filter_graph};
 use ecclesia_features::graph::{DocumentGraphInput, GraphNodeKind, KnowledgeGraph};
 use ecclesia_features::notes::Notes;
-use ecclesia_features::plugins::PluginRegistry;
-use ecclesia_features::plugins::manifest::{
-    PluginCapability, PluginHook, PluginManifest, pack_signed_plugin, verify_signed_plugin,
-};
 use ecclesia_features::sync::bundle::{
     BundleNote, BundleVerification, ShareBundle, pack_exbundle, unpack_exbundle,
 };
@@ -47,11 +37,9 @@ use ecclesia_features::sync::folder::{
     DevicePathMap, FolderSync, PayloadSecurity, export_workspaces_to_sync,
     import_workspaces_from_sync,
 };
-use ecclesia_features::sync::relay::{CoEditPeer, InviteLink, LocalRelayHub, PresenceCursor};
 use ecclesia_features::sync::settings::{TargetOs, materialize_for_os, sanitize_local_settings};
 use ecclesia_mupdf::{Background, Matrix};
 use ecclesia_store::library::{LibraryFilter, list_items};
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
@@ -59,18 +47,9 @@ use super::ai_ui::{labeled_field, pill_button, status_caption};
 use crate::library as app_library;
 use crate::list_dialog::{card, list_dialog};
 use crate::panes::Panes;
-use crate::settings::{Live, write_atomically};
+use crate::settings::{self, Live, write_atomically};
 use crate::settings_window::{segment_owned, segmented};
 use crate::workspaces::Workspaces;
-
-/// `settings.toml` key selecting strict `SecurityLimits` vs standard limits (`K.23`).
-pub(crate) const SANDBOX_STRICT_MODE: &str = "sandbox_strict_mode";
-/// `settings.toml` key overriding maximum permitted PDF page count (`K.23`).
-pub(crate) const SANDBOX_MAX_PAGES: &str = "sandbox_max_pages";
-/// `settings.toml` key overriding sandboxed worker memory cap in MiB (`K.22`).
-pub(crate) const SANDBOX_MEMORY_CAP_MB: &str = "sandbox_memory_cap_mb";
-/// `settings.toml` key overriding sandboxed worker watchdog timeout in seconds (`K.22`).
-pub(crate) const SANDBOX_TIMEOUT_SECS: &str = "sandbox_timeout_secs";
 
 /// Which Phase 8/9 dialog is currently active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,21 +81,12 @@ pub(crate) enum SyncTab {
     FolderSync,
     /// `Y.2` OS-portable settings sanitizer/exporter.
     PortableSettings,
-    /// `Y.3` Signed `.exbundle` package export/import.
+    /// `Y.3` SHA-256 verified `.exbundle` package export/import.
     ShareBundle,
 }
 
-#[derive(Clone)]
-struct PendingPluginReview {
-    manifest: PluginManifest,
-    archive_bytes: Vec<u8>,
-    verifying_key: VerifyingKey,
-    approved_caps: BTreeSet<PluginCapability>,
-}
-
 /// Lazily allocated reactive state backing Phase 8 & 9 ecosystem dialogs.
-/// Heavy domain engines (`CanvasBoard`, `KnowledgeGraph`, `LocalRelayHub`, `InMemoryClassroomBus`,
-/// `PluginRegistry`) remain `None` until their specific dialog is opened.
+/// Heavy domain engines (`CanvasBoard`, `KnowledgeGraph`) remain `None` until opened.
 #[derive(Clone, Copy)]
 struct EcosystemInner {
     status: Signal<String>,
@@ -139,39 +109,11 @@ struct EcosystemInner {
     graph_kind: Signal<Option<GraphNodeKind>>,
     graph_search: Signal<String>,
     graph_hide_orphans: Signal<bool>,
-    // Y.1-Y.4 & W.13 Sync / Relay
+    // Y.1-Y.3 & W.13 Sync / Share
     sync_tab: Signal<SyncTab>,
     sync_folder: Signal<String>,
     sync_device_id: Signal<String>,
     sync_target_os: Signal<TargetOs>,
-    relay_url: Signal<String>,
-    relay_invite_uri: Signal<String>,
-    relay_hub: Stored<Option<LocalRelayHub>>,
-    relay_peer: Stored<Option<CoEditPeer>>,
-    relay_rev: Signal<u64>,
-    // G.14-G.15 Live Classroom
-    classroom_is_host: Signal<bool>,
-    classroom_title: Signal<String>,
-    classroom_code: Signal<String>,
-    classroom_bus: Stored<Option<InMemoryClassroomBus>>,
-    classroom_host: Stored<
-        Option<ClassroomHost<ecclesia_features::classroom::transport::InMemoryHostTransport>>,
-    >,
-    classroom_student: Stored<
-        Option<ClassroomStudent<ecclesia_features::classroom::transport::InMemoryStudentTransport>>,
-    >,
-    classroom_follow: Signal<FollowMode>,
-    classroom_poll_question: Signal<String>,
-    classroom_poll_options: Signal<String>,
-    classroom_poll_named: Signal<bool>,
-    classroom_last_histogram: Stored<Option<PollHistogram>>,
-    classroom_rev: Signal<u64>,
-    // E.5 Plugins
-    plugins_registry: Stored<Option<PluginRegistry>>,
-    plugins_pending: Stored<Option<PendingPluginReview>>,
-    plugins_ids: Stored<Vec<String>>,
-    plugins_key_hex: Signal<String>,
-    plugins_rev: Signal<u64>,
 }
 
 impl EcosystemInner {
@@ -198,28 +140,6 @@ impl EcosystemInner {
             sync_folder: signal(String::new()),
             sync_device_id: signal("desktop-1".to_owned()),
             sync_target_os: signal(current_target_os()),
-            relay_url: signal("wss://relay.ecclesiapdf.local/ws".to_owned()),
-            relay_invite_uri: signal(String::new()),
-            relay_hub: stored(None),
-            relay_peer: stored(None),
-            relay_rev: signal(0),
-            classroom_is_host: signal(true),
-            classroom_title: signal("Lecture Session".to_owned()),
-            classroom_code: signal(String::new()),
-            classroom_bus: stored(None),
-            classroom_host: stored(None),
-            classroom_student: stored(None),
-            classroom_follow: signal(FollowMode::LockedToTeacher),
-            classroom_poll_question: signal("Ready for the next section?".to_owned()),
-            classroom_poll_options: signal("Yes; Need review; Example please".to_owned()),
-            classroom_poll_named: signal(false),
-            classroom_last_histogram: stored(None),
-            classroom_rev: signal(0),
-            plugins_registry: stored(None),
-            plugins_pending: stored(None),
-            plugins_ids: stored(Vec::new()),
-            plugins_key_hex: signal(String::new()),
-            plugins_rev: signal(0),
         }
     }
 
@@ -232,21 +152,6 @@ impl EcosystemInner {
     fn with_graph<R>(self, f: impl FnOnce(&mut KnowledgeGraph) -> R) -> R {
         self.graph
             .with(|slot| f(slot.get_or_insert_with(KnowledgeGraph::new)))
-    }
-
-    fn with_relay_hub<R>(self, f: impl FnOnce(&mut LocalRelayHub) -> R) -> R {
-        self.relay_hub
-            .with(|slot| f(slot.get_or_insert_with(LocalRelayHub::new)))
-    }
-
-    fn with_classroom_bus<R>(self, f: impl FnOnce(&mut InMemoryClassroomBus) -> R) -> R {
-        self.classroom_bus
-            .with(|slot| f(slot.get_or_insert_with(InMemoryClassroomBus::new)))
-    }
-
-    fn with_plugins_registry<R>(self, f: impl FnOnce(&mut PluginRegistry) -> R) -> R {
-        self.plugins_registry
-            .with(|slot| f(slot.get_or_insert_with(PluginRegistry::new)))
     }
 }
 
@@ -285,31 +190,27 @@ impl EcosystemUiState {
     }
 
     /// Opens `dialog`, lazily initializing state and refreshing graph/session data from `panes`.
+    ///
+    /// Unfinished placeholder dialogs (`LiveRelay`, `Classroom`, `Plugins`) stay hidden until
+    /// backed by real networking and runtime implementations.
     pub(crate) fn open_dialog(self, dialog: EcoDialog, panes: Panes) {
+        if matches!(
+            dialog,
+            EcoDialog::LiveRelay | EcoDialog::Classroom | EcoDialog::Plugins
+        ) {
+            self.active_dialog.set(EcoDialog::None);
+            return;
+        }
         let inner = self.ensure_initialized();
         inner.status.set(String::new());
         match dialog {
             EcoDialog::KnowledgeGraph => rebuild_knowledge_graph(inner, panes),
             EcoDialog::SyncAndShare => {
                 if inner.sync_folder.get_untracked().is_empty() {
-                    inner.sync_folder.set(
-                        std::env::temp_dir()
-                            .join("EcclesiaPDF-Sync")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    inner
+                        .sync_folder
+                        .set(default_sync_folder().to_string_lossy().into_owned());
                 }
-            }
-            EcoDialog::Classroom if inner.classroom_code.get_untracked().is_empty() => {
-                inner
-                    .classroom_code
-                    .set(JoinCode::from_seed(2026).to_string());
-            }
-            EcoDialog::Plugins if inner.plugins_key_hex.get_untracked().is_empty() => {
-                let seed_key = SigningKey::from_bytes(&[0x5Au8; 32]);
-                inner
-                    .plugins_key_hex
-                    .set(bytes_to_hex(seed_key.verifying_key().as_bytes()));
             }
             _ => {}
         }
@@ -317,50 +218,7 @@ impl EcosystemUiState {
     }
 }
 
-/// Active sandbox limits read from `live` settings (`K.22`, `K.23`).
-pub(crate) fn security_limits_from_live(live: Live) -> SecurityLimits {
-    live.read(|s| {
-        let mut limits = if s.flag(SANDBOX_STRICT_MODE).unwrap_or(false) {
-            SecurityLimits::strict()
-        } else {
-            SecurityLimits::default()
-        };
-        if let Some(pages) = s.number(SANDBOX_MAX_PAGES)
-            && pages >= 1.0
-        {
-            limits.max_pages = pages as usize;
-        }
-        if let Some(mb) = s.number(SANDBOX_MEMORY_CAP_MB)
-            && mb >= 64.0
-        {
-            limits.worker_memory_cap_bytes = (mb as u64).saturating_mul(1024 * 1024);
-        }
-        if let Some(secs) = s.number(SANDBOX_TIMEOUT_SECS)
-            && secs >= 1.0
-        {
-            limits.worker_timeout = std::time::Duration::from_secs(secs as u64);
-        }
-        limits
-    })
-}
-
-/// Human-readable summary of plugin OS containment and PDF preflight limits (`K.22`, `K.23`).
-#[must_use]
-pub(crate) fn sandbox_status_summary(live: Live) -> String {
-    let limits = security_limits_from_live(live);
-    let os_cfg = OsSandboxConfig {
-        memory_cap_bytes: limits.worker_memory_cap_bytes,
-        ..OsSandboxConfig::default()
-    };
-    match OsSandboxGuard::create(os_cfg) {
-        Ok(guard) => format_sandbox_summary(guard.attachment(), &limits),
-        Err(err) => format!(
-            "Plugin OS containment unavailable ({err}); PDF preflight: max {} pages (documents render in-process)",
-            limits.max_pages
-        ),
-    }
-}
-
+#[cfg(test)]
 fn format_sandbox_summary(attachment: &SandboxAttachment, limits: &SecurityLimits) -> String {
     let containment = match attachment.kind {
         PlatformSandboxKind::WindowsJobAndRestrictedToken => "Windows Job Object",
@@ -393,7 +251,10 @@ pub(crate) fn ecosystem_dialogs(
         move || state.any_dialog_open(),
         move || {
             dynamic(move || match state.active_dialog.get() {
-                EcoDialog::None => view().into_element(),
+                EcoDialog::None
+                | EcoDialog::LiveRelay
+                | EcoDialog::Classroom
+                | EcoDialog::Plugins => view().into_element(),
                 EcoDialog::CameraScan => camera_scan_dialog(state, workspaces).into_element(),
                 EcoDialog::ExcerptBoard => {
                     excerpt_board_dialog(state, panes, workspaces).into_element()
@@ -404,12 +265,30 @@ pub(crate) fn ecosystem_dialogs(
                 EcoDialog::SyncAndShare => {
                     sync_share_dialog(state, panes, workspaces, live).into_element()
                 }
-                EcoDialog::LiveRelay => live_relay_dialog(state, panes).into_element(),
-                EcoDialog::Classroom => classroom_dialog(state, panes).into_element(),
-                EcoDialog::Plugins => plugins_dialog(state).into_element(),
             })
         },
     )
+}
+
+/// Monotonic sequence counter ensuring every extracted `.exbundle` PDF receives a unique path.
+static BUNDLE_EXTRACT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default persistent directory for folder-based workspace sync (stored under the app data folder
+/// rather than the OS temporary directory so Windows Temp cleanup cannot remove synced state).
+fn default_sync_folder() -> PathBuf {
+    settings::folder()
+        .unwrap_or_else(|| std::env::temp_dir().join("ecclesiapdf"))
+        .join("workspace-sync")
+}
+
+/// Allocates a unique app-generated filename inside `temp_dir()/ecclesiapdf-bundles` for an
+/// extracted `.exbundle` PDF, never trusting `bundle_id` in filesystem paths.
+fn next_extracted_bundle_pdf_path() -> PathBuf {
+    let seq = BUNDLE_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = now_ms();
+    std::env::temp_dir()
+        .join("ecclesiapdf-bundles")
+        .join(format!("bundle-{ts}-{seq}.pdf"))
 }
 
 fn now_ms() -> u64 {
@@ -426,29 +305,6 @@ fn current_target_os() -> TargetOs {
     } else {
         TargetOs::Windows
     }
-}
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-fn parse_verifying_key_hex(hex: &str) -> Result<VerifyingKey, String> {
-    let cleaned: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-    if cleaned.len() != 64 {
-        return Err("Ed25519 verifying key must be 64 hex chars".to_owned());
-    }
-    let mut arr = [0u8; 32];
-    for (i, slot) in arr.iter_mut().enumerate() {
-        let pair = &cleaned[i * 2..i * 2 + 2];
-        *slot = u8::from_str_radix(pair, 16)
-            .map_err(|_| "invalid hex byte in verifying key".to_owned())?;
-    }
-    VerifyingKey::from_bytes(&arr).map_err(|e| e.to_string())
 }
 
 fn decode_path_to_raw_image(path: &PathBuf) -> Result<RawImage, String> {
@@ -1144,6 +1000,11 @@ fn sync_share_dialog(
 ) -> impl IntoElement {
     let close = move || state.close();
     let state = state.ensure_initialized();
+    if state.sync_folder.get_untracked().is_empty() {
+        state
+            .sync_folder
+            .set(default_sync_folder().to_string_lossy().into_owned());
+    }
 
     let pick_sync_dir = move || {
         let answer = file_dialog()
@@ -1250,11 +1111,15 @@ fn sync_share_dialog(
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "bundle".to_owned());
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document.pdf".to_owned());
         let dev = state.sync_device_id.get_untracked();
         let bundle = ShareBundle {
             bundle_id: new_id(),
             title: title.clone(),
-            doc_id: path.to_string_lossy().into_owned(),
+            doc_id: file_name.clone(),
             author_device: dev.clone(),
             created_at: (now_ms() / 1000) as i64,
             pdf_bytes,
@@ -1262,7 +1127,7 @@ fn sync_share_dialog(
             notes: vec![BundleNote {
                 note_id: new_id(),
                 title: title.clone(),
-                body: format!("Shared from {}", path.display()),
+                body: format!("Shared from {file_name}"),
                 file_token: None,
                 page: Some(panes.active().pages.current()),
                 tags: Vec::new(),
@@ -1271,8 +1136,7 @@ fn sync_share_dialog(
             boards: std::collections::BTreeMap::new(),
             audio_clips: std::collections::BTreeMap::new(),
         };
-        let key = SigningKey::from_bytes(&[0x33u8; 32]);
-        let Ok(zip_bytes) = pack_exbundle(&bundle, Some(&key)) else {
+        let Ok(zip_bytes) = pack_exbundle(&bundle, None) else {
             return;
         };
         let answer = file_dialog()
@@ -1303,7 +1167,7 @@ fn sync_share_dialog(
             };
             match unpack_exbundle(&bytes, BundleVerification::DigestOnly) {
                 Ok(bundle) => {
-                    let out_pdf = std::env::temp_dir().join(format!("{}.pdf", bundle.bundle_id));
+                    let out_pdf = next_extracted_bundle_pdf_path();
                     if write_atomically(&out_pdf, &bundle.pdf_bytes).is_ok() {
                         workspaces.open_paths(vec![out_pdf]);
                         state.status.set(t!(
@@ -1437,655 +1301,38 @@ fn sync_share_dialog(
     list_dialog(t!("eco.sync.title"), close, body)
 }
 
-fn live_relay_dialog(state: EcosystemUiState, panes: Panes) -> impl IntoElement {
-    let close = move || state.close();
-    let state = state.ensure_initialized();
-
-    let host_room = move || {
-        let link = InviteLink {
-            relay_url: state.relay_url.get_untracked(),
-            room_id: format!("room-{}", &new_id()[..8]),
-            key: [0x7Bu8; 32],
-        };
-        let uri = link.to_uri();
-        state.relay_invite_uri.set(uri);
-        let dev = state.sync_device_id.get_untracked();
-        let peer = CoEditPeer::from_invite(&dev, &link);
-        state.with_relay_hub(|h| h.join_room(&link.room_id, &dev));
-        state.relay_peer.with(|slot| *slot = Some(peer));
-        state.relay_rev.update(|r| *r = r.wrapping_add(1));
-        state.status.set(t!("eco.relay.hosted"));
-    };
-
-    let join_invite = move || {
-        let raw = state.relay_invite_uri.get_untracked();
-        match InviteLink::parse(raw.trim()) {
-            Ok(link) => {
-                let dev = state.sync_device_id.get_untracked();
-                let peer = CoEditPeer::from_invite(&dev, &link);
-                state.with_relay_hub(|h| h.join_room(&link.room_id, &dev));
-                state.relay_peer.with(|slot| *slot = Some(peer));
-                state.relay_rev.update(|r| *r = r.wrapping_add(1));
-                state.status.set(t!("eco.relay.joined"));
-            }
-            Err(err) => state.status.set(err.to_string()),
-        }
-    };
-
-    let broadcast_cursor = move || {
-        let page = panes.active().pages.current();
-        let dev = state.sync_device_id.get_untracked();
-        let res = state.relay_peer.with(|opt| {
-            let Some(peer) = opt else {
-                return Err(t!("eco.relay.not_joined"));
-            };
-            let cursor = PresenceCursor {
-                device_id: dev.clone(),
-                display_name: dev.clone(),
-                page,
-                x: 120.0,
-                y: 200.0,
-                color: "#2563eb".to_owned(),
-                updated_ms: now_ms(),
-            };
-            let frame = peer.emit_presence(cursor).map_err(|e| e.to_string())?;
-            let room = peer.room_id.clone();
-            state.with_relay_hub(|h| h.forward_frame(&room, &dev, frame));
-            Ok::<_, String>(())
-        });
-        match res {
-            Ok(()) => state.status.set(t!("eco.relay.sent_presence")),
-            Err(err) => state.status.set(err),
-        }
-        state.relay_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let body = card(
-        view()
-            .w(px(560.0))
-            .p_4()
-            .gap_3()
-            .child(labeled_field(
-                move || state.relay_url.get(),
-                move |v| state.relay_url.set(v),
-                "wss://relay.example.org/ws".to_owned(),
-                t!("eco.relay.url_label"),
-            ))
-            .child(labeled_field(
-                move || state.relay_invite_uri.get(),
-                move |v| state.relay_invite_uri.set(v),
-                "ecclesiapdf://collab/...".to_owned(),
-                t!("eco.relay.invite_label"),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(pill_button(t!("eco.relay.host_btn"), true, host_room))
-                    .child(pill_button(t!("eco.relay.join_btn"), false, join_invite))
-                    .child(pill_button(
-                        t!("eco.relay.presence_btn"),
-                        false,
-                        broadcast_cursor,
-                    )),
-            )
-            .child(status_caption(move || {
-                let _r = state.relay_rev.get();
-                state.relay_peer.with(|opt| match opt {
-                    Some(peer) => format!(
-                        "Room {} | Peer {} | Cursors: {}",
-                        peer.room_id,
-                        peer.device_id,
-                        peer.cursors.len()
-                    ),
-                    None => t!("eco.relay.disconnected"),
-                })
-            }))
-            .child(when(
-                move || !state.status.get().is_empty(),
-                move || status_caption(move || state.status.get()),
-            ))
-            .child(view().flex_row().justify_end().child(pill_button(
-                t!("action.close"),
-                false,
-                close,
-            ))),
-    );
-    list_dialog(t!("eco.relay.title"), close, body)
-}
-
-fn classroom_dialog(state: EcosystemUiState, panes: Panes) -> impl IntoElement {
-    let close = move || state.close();
-    let state = state.ensure_initialized();
-
-    let start_host = move || {
-        let title = state.classroom_title.get_untracked();
-        let code = JoinCode::try_new(&state.classroom_code.get_untracked())
-            .unwrap_or_else(|_| JoinCode::from_seed(now_ms()));
-        state.classroom_code.set(code.to_string());
-        let transport = state.with_classroom_bus(|b| b.host_transport());
-        let host = ClassroomHost::new(&title, code, transport);
-        state.classroom_host.with(|slot| *slot = Some(host));
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-        state.status.set(t!("eco.class.host_started"));
-    };
-
-    let broadcast_page = move || {
-        let page = panes.active().pages.current();
-        let doc_id = panes
-            .active()
-            .tabs
-            .shown_path()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "presentation.pdf".to_owned());
-        let res = state.classroom_host.with(|opt| {
-            let Some(host) = opt else {
-                return Err(t!("eco.class.not_hosting"));
-            };
-            let _ = host.process_incoming();
-            host.broadcast_focus(&doc_id, page, 0.0, 1.0, None)
-                .map_err(|e| e.to_string())
-        });
-        match res {
-            Ok(focus) => state
-                .status
-                .set(t!("eco.class.broadcasted", page = focus.page + 1)),
-            Err(err) => state.status.set(err),
-        }
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let launch_poll = move || {
-        let q = state.classroom_poll_question.get_untracked();
-        let raw_opts = state.classroom_poll_options.get_untracked();
-        let labels: Vec<String> = raw_opts
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let opt_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        if opt_refs.is_empty() {
-            return;
-        }
-        let privacy = if state.classroom_poll_named.get_untracked() {
-            VotePrivacy::Named
-        } else {
-            VotePrivacy::Anonymous
-        };
-        let poll = QuickPoll::with_privacy("poll-live", &q, &opt_refs, privacy);
-        let res = state.classroom_host.with(|opt| {
-            let Some(host) = opt else {
-                return Err(t!("eco.class.not_hosting"));
-            };
-            host.publish_poll(poll).map_err(|e| e.to_string())
-        });
-        match res {
-            Ok(()) => state.status.set(t!("eco.class.poll_published")),
-            Err(err) => state.status.set(err),
-        }
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let close_poll = move || {
-        let res = state.classroom_host.with(|opt| {
-            let Some(host) = opt else {
-                return Err(t!("eco.class.not_hosting"));
-            };
-            let _ = host.process_incoming();
-            host.close_poll("poll-live").map_err(|e| e.to_string())
-        });
-        match res {
-            Ok(hist) => {
-                state
-                    .classroom_last_histogram
-                    .with(|slot| *slot = Some(hist));
-                state.status.set(t!("eco.class.poll_closed"));
-            }
-            Err(err) => state.status.set(err),
-        }
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let join_as_student = move || {
-        let Ok(code) = JoinCode::try_new(&state.classroom_code.get_untracked()) else {
-            state.status.set(t!("eco.class.invalid_code"));
-            return;
-        };
-        let transport = state.with_classroom_bus(|b| b.connect_student());
-        let mut student = ClassroomStudent::new("student-local", Some("Student"), transport);
-        student.set_follow_mode(state.classroom_follow.get_untracked());
-        let res = student.join(&code).map_err(|e| e.to_string());
-        let _ = state
-            .classroom_host
-            .with(|opt| opt.as_mut().map(|h| h.process_incoming()));
-        let _ = student.sync_updates();
-        state.classroom_student.with(|slot| *slot = Some(student));
-        match res {
-            Ok(()) => state.status.set(t!("eco.class.joined")),
-            Err(err) => state.status.set(err),
-        }
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let student_vote_first = move || {
-        let res = state.classroom_student.with(|opt| {
-            let Some(stu) = opt else {
-                return Err(t!("eco.class.not_joined"));
-            };
-            let _ = stu.sync_updates();
-            stu.submit_vote("poll-live", 0).map_err(|e| e.to_string())
-        });
-        let _ = state
-            .classroom_host
-            .with(|opt| opt.as_mut().map(|h| h.process_incoming()));
-        match res {
-            Ok(()) => state.status.set(t!("eco.class.voted")),
-            Err(err) => state.status.set(err),
-        }
-        state.classroom_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let role_view = dynamic(move || {
-        if state.classroom_is_host.get() {
-            view()
-                .gap_3()
-                .child(labeled_field(
-                    move || state.classroom_title.get(),
-                    move |v| state.classroom_title.set(v),
-                    "Lecture".to_owned(),
-                    t!("eco.class.session_title"),
-                ))
-                .child(labeled_field(
-                    move || state.classroom_code.get(),
-                    move |v| state.classroom_code.set(v),
-                    "ABC123".to_owned(),
-                    t!("eco.class.join_code"),
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(pill_button(t!("eco.class.start_host"), true, start_host))
-                        .child(pill_button(
-                            t!("eco.class.broadcast_page"),
-                            false,
-                            broadcast_page,
-                        )),
-                )
-                .child(labeled_field(
-                    move || state.classroom_poll_question.get(),
-                    move |v| state.classroom_poll_question.set(v),
-                    t!("eco.class.poll_q_placeholder"),
-                    t!("eco.class.poll_q"),
-                ))
-                .child(labeled_field(
-                    move || state.classroom_poll_options.get(),
-                    move |v| state.classroom_poll_options.set(v),
-                    "Yes; No".to_owned(),
-                    t!("eco.class.poll_opts"),
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .gap_2()
-                        .child(pill_button(
-                            t!("eco.class.publish_poll"),
-                            false,
-                            launch_poll,
-                        ))
-                        .child(pill_button(t!("eco.class.close_poll"), false, close_poll))
-                        .child(pill_button(
-                            t!("eco.class.toggle_named"),
-                            false,
-                            move || state.classroom_poll_named.update(|v| *v = !*v),
-                        )),
-                )
-                .into_element()
-        } else {
-            view()
-                .gap_3()
-                .child(labeled_field(
-                    move || state.classroom_code.get(),
-                    move |v| state.classroom_code.set(v),
-                    "ABC123".to_owned(),
-                    t!("eco.class.join_code"),
-                ))
-                .child(
-                    segmented()
-                        .child(segment_owned(
-                            t!("eco.class.follow_lock"),
-                            move || state.classroom_follow.get() == FollowMode::LockedToTeacher,
-                            move || state.classroom_follow.set(FollowMode::LockedToTeacher),
-                        ))
-                        .child(segment_owned(
-                            t!("eco.class.follow_free"),
-                            move || state.classroom_follow.get() == FollowMode::FreeBrowse,
-                            move || state.classroom_follow.set(FollowMode::FreeBrowse),
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .gap_2()
-                        .child(pill_button(t!("eco.class.join_btn"), true, join_as_student))
-                        .child(pill_button(
-                            t!("eco.class.vote_btn"),
-                            false,
-                            student_vote_first,
-                        )),
-                )
-                .into_element()
-        }
-    });
-
-    let body = card(
-        view()
-            .w(px(580.0))
-            .p_4()
-            .gap_3()
-            .child(
-                segmented()
-                    .child(segment_owned(
-                        t!("eco.class.tab_host"),
-                        move || state.classroom_is_host.get(),
-                        move || state.classroom_is_host.set(true),
-                    ))
-                    .child(segment_owned(
-                        t!("eco.class.tab_student"),
-                        move || !state.classroom_is_host.get(),
-                        move || state.classroom_is_host.set(false),
-                    )),
-            )
-            .child(role_view)
-            .child(status_caption(move || {
-                let _r = state.classroom_rev.get();
-                let students = state
-                    .classroom_host
-                    .with(|opt| opt.as_ref().map_or(0, ClassroomHost::student_count));
-                let hist = state.classroom_last_histogram.with(|h| {
-                    h.as_ref().map_or_else(String::new, |r| {
-                        let bars: Vec<String> = r
-                            .bars
-                            .iter()
-                            .map(|b| format!("{}: {} ({:.0}%)", b.label, b.votes, b.percentage))
-                            .collect();
-                        format!(" | Poll ({}): {}", r.total_votes, bars.join(", "))
-                    })
-                });
-                format!("Students: {students}{hist}")
-            }))
-            .child(when(
-                move || !state.status.get().is_empty(),
-                move || status_caption(move || state.status.get()),
-            ))
-            .child(view().flex_row().justify_end().child(pill_button(
-                t!("action.close"),
-                false,
-                close,
-            ))),
-    );
-    list_dialog(t!("eco.class.title"), close, body)
-}
-
-fn plugins_dialog(state: EcosystemUiState) -> impl IntoElement {
-    let close = move || state.close();
-    let state = state.ensure_initialized();
-
-    let pick_plugin = move || {
-        let answer = file_dialog()
-            .title(t!("eco.plugins.pick"))
-            .filter(FileFilter::new("EcclesiaPDF Plugin", ["explugin"]))
-            .open_file();
-        let key_hex = state.plugins_key_hex.get_untracked();
-        spawn(async move {
-            let Ok(Some(path)) = answer.await else {
-                return;
-            };
-            let Ok(bytes) = std::fs::read(&path) else {
-                return;
-            };
-            let vk = match parse_verifying_key_hex(&key_hex) {
-                Ok(v) => v,
-                Err(err) => {
-                    state.status.set(err);
-                    return;
-                }
-            };
-            match verify_signed_plugin(&bytes, &vk) {
-                Ok(pkg) => {
-                    let caps = pkg.manifest.requested_capabilities.clone();
-                    state.plugins_pending.with(|slot| {
-                        *slot = Some(PendingPluginReview {
-                            manifest: pkg.manifest.clone(),
-                            archive_bytes: bytes,
-                            verifying_key: vk,
-                            approved_caps: caps,
-                        });
-                    });
-                    state.plugins_rev.update(|r| *r = r.wrapping_add(1));
-                    state.status.set(t!("eco.plugins.verified_pending"));
-                }
-                Err(err) => state.status.set(err.to_string()),
-            }
-        });
-    };
-
-    let create_sample_plugin = move || {
-        let signing = SigningKey::from_bytes(&[0x5Au8; 32]);
-        let payload = br#"{"name":"sample-helper"}"#;
-        let mut requested = BTreeSet::new();
-        requested.insert(PluginCapability::ReadDocs);
-        let mut hooks = BTreeSet::new();
-        hooks.insert(PluginHook::OnDocumentOpen);
-        let manifest = PluginManifest {
-            id: "sample.reader-helper".to_owned(),
-            name: "Reader Helper".to_owned(),
-            version: "1.0.0".to_owned(),
-            entry_command: "reader-helper".to_owned(),
-            requested_capabilities: requested.clone(),
-            hooks,
-            priority: 10,
-            payload_sha256: String::new(),
-        };
-        if let Ok(archive) = pack_signed_plugin(&manifest, payload, &signing) {
-            state.plugins_pending.with(|slot| {
-                *slot = Some(PendingPluginReview {
-                    manifest,
-                    archive_bytes: archive,
-                    verifying_key: signing.verifying_key(),
-                    approved_caps: requested,
-                });
-            });
-            state.plugins_rev.update(|r| *r = r.wrapping_add(1));
-            state.status.set(t!("eco.plugins.verified_pending"));
-        }
-    };
-
-    let approve_and_install = move || {
-        let pending = state.plugins_pending.with(Option::take);
-        let Some(p) = pending else {
-            return;
-        };
-        let res = state.with_plugins_registry(|reg| {
-            reg.install_signed(&p.archive_bytes, &p.verifying_key, p.approved_caps)
-                .map_err(|e| e.to_string())
-        });
-        match res {
-            Ok(m) => {
-                let id = m.id.clone();
-                state.plugins_ids.with(|ids| {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                });
-                state.status.set(t!("eco.plugins.installed", name = m.name));
-            }
-            Err(err) => state.status.set(err),
-        }
-        state.plugins_rev.update(|r| *r = r.wrapping_add(1));
-    };
-
-    let body = card(
-        view()
-            .w(px(600.0))
-            .max_h(px(580.0))
-            .p_4()
-            .gap_3()
-            .child(labeled_field(
-                move || state.plugins_key_hex.get(),
-                move |v| state.plugins_key_hex.set(v),
-                "64 hex Ed25519 verifying key".to_owned(),
-                t!("eco.plugins.key_label"),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2()
-                    .child(pill_button(t!("eco.plugins.pick_btn"), true, pick_plugin))
-                    .child(pill_button(
-                        t!("eco.plugins.stage_demo"),
-                        false,
-                        create_sample_plugin,
-                    )),
-            )
-            .child(dynamic(move || {
-                let _rev = state.plugins_rev.get();
-                let pending = state.plugins_pending.with(|p| {
-                    p.as_ref().map(|x| {
-                        let caps: Vec<String> = x
-                            .manifest
-                            .requested_capabilities
-                            .iter()
-                            .map(|c| c.as_str().to_owned())
-                            .collect();
-                        (
-                            x.manifest.name.clone(),
-                            x.manifest.version.clone(),
-                            caps.join(", "),
-                        )
-                    })
-                });
-                let mut col = view().gap_2();
-                if let Some((name, ver, caps)) = pending {
-                    col = col.child(
-                        view()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(status_caption(move || format!("{name} v{ver} [{caps}]")))
-                            .child(pill_button(
-                                t!("eco.plugins.approve_install"),
-                                true,
-                                approve_and_install,
-                            )),
-                    );
-                }
-                let reg_summary = state.with_plugins_registry(|reg| {
-                    let hook_subs = reg.subscribers_for(PluginHook::OnDocumentOpen);
-                    t!(
-                        "eco.plugins.count",
-                        total = reg.len(),
-                        hooks = hook_subs.len()
-                    )
-                });
-                col = col.child(status_caption(move || reg_summary.clone()));
-                let ids = state.plugins_ids.with(|v| v.clone());
-                for pid in ids {
-                    let info = state.with_plugins_registry(|reg| {
-                        reg.plugin(&pid).map(|pl| {
-                            let enabled = matches!(
-                                pl.lifecycle,
-                                ecclesia_features::plugins::PluginLifecycle::Enabled
-                            );
-                            let caps = reg.sandbox().grants_for(&pid).len();
-                            (
-                                pl.manifest.name.clone(),
-                                pl.manifest.version.clone(),
-                                enabled,
-                                caps,
-                            )
-                        })
-                    });
-                    let Some((pname, pver, enabled, caps)) = info else {
-                        continue;
-                    };
-                    let id_toggle = pid.clone();
-                    let id_uninstall = pid.clone();
-                    let toggle_label = if enabled {
-                        t!("eco.plugins.disable")
-                    } else {
-                        t!("eco.plugins.enable")
-                    };
-                    col = col.child(
-                        view()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(status_caption(move || {
-                                format!("{pname} v{pver} | active={enabled} | grants={caps}")
-                            }))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(pill_button(toggle_label, false, move || {
-                                        state.with_plugins_registry(|reg| {
-                                            if enabled {
-                                                let _ = reg.disable(&id_toggle);
-                                            } else {
-                                                let _ = reg.enable(&id_toggle);
-                                            }
-                                        });
-                                        state.plugins_rev.update(|r| *r = r.wrapping_add(1));
-                                    }))
-                                    .child(pill_button(
-                                        t!("eco.plugins.remove"),
-                                        false,
-                                        move || {
-                                            state.with_plugins_registry(|reg| {
-                                                let _ = reg.uninstall(&id_uninstall);
-                                            });
-                                            state
-                                                .plugins_ids
-                                                .with(|v| v.retain(|x| x != &id_uninstall));
-                                            state.plugins_rev.update(|r| *r = r.wrapping_add(1));
-                                        },
-                                    )),
-                            ),
-                    );
-                }
-                col
-            }))
-            .child(when(
-                move || !state.status.get().is_empty(),
-                move || status_caption(move || state.status.get()),
-            ))
-            .child(view().flex_row().justify_end().child(pill_button(
-                t!("action.close"),
-                false,
-                close,
-            ))),
-    );
-    list_dialog(t!("eco.plugins.title"), close, body)
-}
-
 #[cfg(test)]
 mod tests {
     use ecclesia_core::sandbox::JobAssignment;
 
     use super::*;
+
+    #[test]
+    fn extracted_bundle_pdf_paths_are_unique_and_confined_to_bundles_dir() {
+        let first = next_extracted_bundle_pdf_path();
+        let second = next_extracted_bundle_pdf_path();
+        assert_ne!(
+            first, second,
+            "each extracted bundle must get a unique path"
+        );
+        let expected_parent = std::env::temp_dir().join("ecclesiapdf-bundles");
+        assert_eq!(first.parent(), Some(expected_parent.as_path()));
+        assert_eq!(second.parent(), Some(expected_parent.as_path()));
+        let first_name = first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        assert!(first_name.starts_with("bundle-") && first_name.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn default_sync_folder_uses_workspace_sync_subdir() {
+        let dir = default_sync_folder();
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("workspace-sync")
+        );
+    }
 
     #[test]
     fn sandbox_summary_is_human_readable_and_truthful() {

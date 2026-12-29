@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ecclesia_mupdf::Document;
 use zip::write::SimpleFileOptions;
@@ -23,6 +23,13 @@ pub const ENTRY_DOCUMENT_PDF: &str = "document.pdf";
 pub const ENTRY_NOTEBOOK_JSON: &str = "notebook.json";
 /// ZIP directory prefix for binary assets (audio recordings, images, stickers).
 pub const ASSETS_PREFIX: &str = "assets/";
+
+/// Maximum number of ZIP entries allowed in an `.expdf` notebook archive.
+const MAX_ARCHIVE_ENTRIES: usize = 4_096;
+/// Maximum total uncompressed size across all entries in an `.expdf` archive (128 MiB).
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound on initial `Vec::with_capacity` pre-allocation per archive entry (64 KiB).
+const MAX_ARCHIVE_INITIAL_ALLOC: usize = 64 * 1024;
 
 /// Whether audio assets are embedded into an exported plain PDF (O.25 / N.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -116,18 +123,61 @@ impl Notebook {
     /// Returns an error if `document.pdf` or `notebook.json` is missing/corrupt or MuPDF rejects the PDF.
     pub fn from_zip_bytes(bytes: &[u8]) -> Result<Self> {
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        if archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(NotebookError::InvalidFormat(format!(
+                "archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
+
         let mut pdf_bytes: Option<Vec<u8>> = None;
         let mut json_bytes: Option<Vec<u8>> = None;
         let mut assets = BTreeMap::new();
+        let mut total_uncompressed: u64 = 0;
 
         for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let name = file.name()?.replace('\\', "/");
-            if name.ends_with('/') {
+            let file = archive.by_index(i)?;
+            let raw_name = file.name()?.into_owned();
+            let Some(enclosed) = file.enclosed_name() else {
+                return Err(NotebookError::InvalidFormat(format!(
+                    "unsafe archive entry path '{raw_name}'"
+                )));
+            };
+            if raw_name.starts_with('/')
+                || raw_name.starts_with('\\')
+                || raw_name.contains(':')
+                || !enclosed
+                    .components()
+                    .all(|component| matches!(component, Component::Normal(_)))
+            {
+                return Err(NotebookError::InvalidFormat(format!(
+                    "unsafe archive entry path '{raw_name}'"
+                )));
+            }
+            if file.is_dir() {
                 continue;
             }
-            let mut buf = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-            file.read_to_end(&mut buf)?;
+            let name = raw_name.replace('\\', "/");
+            let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+            let declared_size = file.size();
+            if declared_size > remaining {
+                return Err(NotebookError::InvalidFormat(format!(
+                    "archive entry '{name}' exceeds uncompressed size limit"
+                )));
+            }
+
+            let initial_cap = usize::try_from(declared_size)
+                .unwrap_or(MAX_ARCHIVE_INITIAL_ALLOC)
+                .min(MAX_ARCHIVE_INITIAL_ALLOC);
+            let mut buf = Vec::with_capacity(initial_cap);
+            file.take(remaining.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if (buf.len() as u64) > remaining {
+                return Err(NotebookError::InvalidFormat(format!(
+                    "archive exceeds maximum uncompressed size ({MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes)"
+                )));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+
             if name == ENTRY_DOCUMENT_PDF {
                 pdf_bytes = Some(buf);
             } else if name == ENTRY_NOTEBOOK_JSON {
@@ -539,5 +589,51 @@ mod tests {
         assert_eq!(attachments[0].name, "lecture1.wav");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn from_zip_bytes_rejects_forged_70tb_header_and_zip_bomb() {
+        // 1. Tiny ZIP claiming a forged huge (70 TB via ZIP64 / u32::MAX) uncompressed size must fail
+        // immediately without trying to allocate based on untrusted header size.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file(ENTRY_DOCUMENT_PDF, opts).expect("start");
+            zip.write_all(b"%PDF-1.7\n%%EOF\n").expect("write");
+            zip.finish().expect("finish");
+        }
+        let mut tiny_forged = cursor.into_inner();
+        let huge = 0xFFFF_FFFE_u32.to_le_bytes();
+        tiny_forged[22..26].copy_from_slice(&huge);
+        if let Some(cd_pos) = tiny_forged.windows(4).position(|w| w == b"PK\x01\x02") {
+            tiny_forged[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge);
+        }
+        let err = Notebook::from_zip_bytes(&tiny_forged)
+            .expect_err("forged huge header size must be rejected cleanly");
+        assert!(
+            matches!(err, NotebookError::InvalidFormat(_) | NotebookError::Zip(_)),
+            "unexpected error for forged header: {err:?}"
+        );
+
+        // 2. Highly compressible zip bomb exceeding the 128 MiB uncompressed cap must be rejected.
+        let mut bomb_cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut bomb_cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("assets/bomb.bin", opts).expect("start bomb");
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..130 {
+                zip.write_all(&chunk).expect("write zeros");
+            }
+            zip.finish().expect("finish bomb");
+        }
+        let bomb_bytes = bomb_cursor.into_inner();
+        let err = Notebook::from_zip_bytes(&bomb_bytes)
+            .expect_err("130 MiB zip bomb must fail total archive limit");
+        assert!(
+            matches!(err, NotebookError::InvalidFormat(_)),
+            "expected InvalidFormat for zip bomb, got {err:?}"
+        );
     }
 }

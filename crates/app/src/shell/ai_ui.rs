@@ -24,13 +24,12 @@ use ecclesia_features::ai::{
     rewrite_plain_language, suggest_highlights_from_extractions, summarize_chapter,
     summarize_document, validate_latex_braces,
 };
-use ecclesia_features::handwriting::HandwritingStroke;
 use ecclesia_features::lens::{
     LensConsent, OnlineAccessMode, build_upload_from_png, build_upload_from_region,
 };
 use ecclesia_features::snapshot::Region;
 use ecclesia_features::study::exam::{ExamConfig, VisibilitySnapshot};
-use ecclesia_mupdf::{PagePoint, PageRect};
+use ecclesia_mupdf::PageRect;
 use ecclesia_store::study::{CardRecord, DeckRecord, upsert_card, upsert_deck};
 use nsh_base::{button, input, theme};
 use nsh_core::JsonValue;
@@ -549,6 +548,7 @@ struct AiInner {
     quiz_outcome: Signal<Option<QuizOutcome>>,
     quiz_rev: Signal<u64>,
     math_input_expr: Signal<String>,
+    math_notice: Signal<String>,
     math_result: Stored<Option<MathConversionResult>>,
     math_rev: Signal<u64>,
     lens_consent: Signal<LensConsent>,
@@ -580,7 +580,8 @@ impl AiInner {
             quiz_runner: stored(None),
             quiz_outcome: signal(None),
             quiz_rev: signal(0),
-            math_input_expr: signal(String::from("x^2 + y^2 = r^2")),
+            math_input_expr: signal(String::new()),
+            math_notice: signal(String::new()),
             math_result: stored(None),
             math_rev: signal(0),
             lens_consent: signal(LensConsent::Pending),
@@ -633,7 +634,7 @@ impl AiUiState {
     }
 
     /// Opens the Math-to-LaTeX confirmation modal (`H.25`), extracting actual Ink annotation
-    /// strokes from the active PDF page before falling back to sample strokes.
+    /// strokes from the active PDF page and reporting honestly when no ink exists on the page.
     pub(crate) fn open_math_to_latex(self) {
         let inner = self.ensure_initialized();
         let page_strokes = self
@@ -645,14 +646,24 @@ impl AiUiState {
                 pane.annotate.active_page_ink_strokes(page)
             })
             .unwrap_or_default();
-        let strokes = if page_strokes.is_empty() {
-            sample_equation_strokes()
+        if page_strokes.is_empty() {
+            inner.math_input_expr.set(String::new());
+            inner.math_result.with(|slot| *slot = None);
+            inner.math_notice.set(t!("ai.math.no_ink_notice"));
+            inner.math_rev.update(|r| *r = r.wrapping_add(1));
         } else {
-            page_strokes
-        };
-        if let Ok(conv) = convert_strokes_to_latex(&strokes, MathBackend::BuiltinGeometric) {
-            inner.math_input_expr.set(conv.latex.clone());
-            inner.math_result.with(|slot| *slot = Some(conv));
+            match convert_strokes_to_latex(&page_strokes, MathBackend::BuiltinGeometric) {
+                Ok(conv) => {
+                    inner.math_input_expr.set(conv.latex.clone());
+                    inner.math_result.with(|slot| *slot = Some(conv));
+                    inner.math_notice.set(String::new());
+                }
+                Err(err) => {
+                    inner.math_input_expr.set(String::new());
+                    inner.math_result.with(|slot| *slot = None);
+                    inner.math_notice.set(err.to_string());
+                }
+            }
             inner.math_rev.update(|r| *r = r.wrapping_add(1));
         }
         self.math_open.set(true);
@@ -665,26 +676,6 @@ impl AiUiState {
         inner.lens_status.set(String::new());
         self.lens_open.set(true);
     }
-}
-
-fn sample_equation_strokes() -> Vec<HandwritingStroke> {
-    let s1 = HandwritingStroke {
-        id: "stroke-1".to_owned(),
-        points: vec![
-            PagePoint { x: 110.0, y: 115.0 },
-            PagePoint { x: 140.0, y: 135.0 },
-        ],
-        timestamps_ms: vec![0.0, 25.0],
-    };
-    let s2 = HandwritingStroke {
-        id: "stroke-2".to_owned(),
-        points: vec![
-            PagePoint { x: 140.0, y: 115.0 },
-            PagePoint { x: 110.0, y: 135.0 },
-        ],
-        timestamps_ms: vec![30.0, 55.0],
-    };
-    vec![s1, s2]
 }
 
 fn open_ai_db() -> Result<ecclesia_store::rusqlite::Connection, String> {
@@ -1811,8 +1802,12 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
     let state = state.ensure_initialized();
     let confirm_insert = move || {
         let expr = state.math_input_expr.get_untracked();
+        if expr.trim().is_empty() {
+            state.math_notice.set(t!("ai.math.empty_expr"));
+            return;
+        }
         if !validate_latex_braces(&expr) {
-            state.status_line.set("Unbalanced LaTeX braces".to_owned());
+            state.math_notice.set(t!("ai.math.unbalanced_braces"));
             return;
         }
         let pane = panes.active();
@@ -1846,6 +1841,10 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
 
     let confirm_copy = move || {
         let expr = state.math_input_expr.get_untracked();
+        if expr.trim().is_empty() {
+            state.math_notice.set(t!("ai.math.empty_expr"));
+            return;
+        }
         let formatted = format!("$$\n{}\n$$", expr.trim());
         drop(set_clipboard_text(formatted.clone()));
         state.math_result.with(|opt| {
@@ -1863,23 +1862,30 @@ fn math_latex_dialog(state: AiUiState, panes: Panes) -> impl IntoElement {
             .p_4()
             .gap_3()
             .child(status_caption(move || t!("ai.math.preview_hint")))
+            .child(when(
+                move || !state.math_notice.get().is_empty(),
+                move || status_caption(move || state.math_notice.get()),
+            ))
             .child(labeled_field(
                 move || state.math_input_expr.get(),
                 move |v| state.math_input_expr.set(v),
                 t!("ai.math.placeholder"),
                 t!("ai.math.latex_label"),
             ))
-            .child(
-                text(move || {
-                    let _rev = state.math_rev.get();
-                    format!("$$\n{}\n$$", state.math_input_expr.get())
-                })
-                .p_2()
-                .rounded(px(6.0))
-                .bg(move || theme().muted)
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-            )
+            .child(when(
+                move || !state.math_input_expr.get().trim().is_empty(),
+                move || {
+                    text(move || {
+                        let _rev = state.math_rev.get();
+                        format!("$$\n{}\n$$", state.math_input_expr.get())
+                    })
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(move || theme().muted)
+                    .text_size(px(13.0))
+                    .text_color(move || theme().foreground)
+                },
+            ))
             .child(
                 view()
                     .flex_row()

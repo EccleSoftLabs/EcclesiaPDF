@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ecclesia_mupdf::{decrypt_pdf_bytes, encrypt_pdf_bytes_aes256};
+use ecclesia_mupdf::{
+    RedactionFlags, decrypt_pdf_bytes, encrypt_pdf_bytes_aes256, redact_pdf_bytes,
+};
 
 use crate::page_ops::pdf_doc::{ParsedPdf, PdfDocError, PdfVal, find_last_subslice, rewrite_clean};
 
@@ -502,14 +504,190 @@ impl Default for SanitizeOptions {
     }
 }
 
-/// Sanitizes `pdf_bytes` by stripping metadata, scripts, attachments, comments, thumbnails, and
-/// hidden layers and rewriting cleanly (plan O.19).
+/// Action `/S` subtypes stripped across the entire PDF object graph by [`sanitize_pdf`].
+const DANGEROUS_ACTION_SUBTYPES: &[&str] = &[
+    "JavaScript",
+    "Launch",
+    "SubmitForm",
+    "ImportData",
+    "GoToR",
+    "GoToE",
+    "Movie",
+    "Sound",
+    "Rendition",
+];
+
+/// Dictionary keys stripped recursively across every PDF object when
+/// [`SanitizeOptions::strip_scripts_and_actions`] is [`SanitizeAction::Strip`].
+const DANGEROUS_ACTION_KEYS: &[&str] = &[
+    "JS",
+    "JavaScript",
+    "Launch",
+    "SubmitForm",
+    "ImportData",
+    "GoToR",
+    "AA",
+    "OpenAction",
+];
+
+/// Returns `true` if `dict` represents a scriptable, remote, launch, or media PDF action.
+fn is_dangerous_action_dict(dict: &BTreeMap<String, PdfVal>) -> bool {
+    if dict.contains_key("JS") {
+        return true;
+    }
+    let Some(subtype) = dict.get("S").and_then(PdfVal::as_name) else {
+        return false;
+    };
+    if DANGEROUS_ACTION_SUBTYPES.contains(&subtype) {
+        return true;
+    }
+    if subtype == "URI"
+        && let Some(uri) = dict.get("URI").and_then(PdfVal::as_text_string)
+        && uri
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("javascript:")
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_dangerous_actions_val(
+    val: PdfVal,
+    dangerous_action_ids: &BTreeSet<u32>,
+    changed: &mut bool,
+) -> PdfVal {
+    match val {
+        PdfVal::Dict(map) => PdfVal::Dict(strip_dangerous_actions_dict(
+            map,
+            dangerous_action_ids,
+            changed,
+        )),
+        PdfVal::Stream { dict, data } => PdfVal::Stream {
+            dict: strip_dangerous_actions_dict(dict, dangerous_action_ids, changed),
+            data,
+        },
+        PdfVal::Array(items) => {
+            let mut kept = Vec::with_capacity(items.len());
+            for item in items {
+                let drop_item = match &item {
+                    PdfVal::Ref(rid, _) => dangerous_action_ids.contains(rid),
+                    PdfVal::Dict(sub) => is_dangerous_action_dict(sub),
+                    _ => false,
+                };
+                if drop_item {
+                    *changed = true;
+                } else {
+                    kept.push(strip_dangerous_actions_val(
+                        item,
+                        dangerous_action_ids,
+                        changed,
+                    ));
+                }
+            }
+            PdfVal::Array(kept)
+        }
+        other => other,
+    }
+}
+
+fn strip_dangerous_actions_dict(
+    map: BTreeMap<String, PdfVal>,
+    dangerous_action_ids: &BTreeSet<u32>,
+    changed: &mut bool,
+) -> BTreeMap<String, PdfVal> {
+    let mut out = BTreeMap::new();
+    for (key, val) in map {
+        if DANGEROUS_ACTION_KEYS.contains(&key.as_str()) {
+            *changed = true;
+            continue;
+        }
+        let drop_val = match &val {
+            PdfVal::Ref(rid, _) => dangerous_action_ids.contains(rid),
+            PdfVal::Dict(sub) => is_dangerous_action_dict(sub),
+            _ => false,
+        };
+        if drop_val {
+            *changed = true;
+            continue;
+        }
+        if matches!(key.as_str(), "A" | "Next" | "PA")
+            && let PdfVal::Array(items) = val
+        {
+            let sanitized =
+                strip_dangerous_actions_val(PdfVal::Array(items), dangerous_action_ids, changed);
+            if let PdfVal::Array(ref kept) = sanitized
+                && kept.is_empty()
+            {
+                *changed = true;
+                continue;
+            }
+            out.insert(key, sanitized);
+            continue;
+        }
+        out.insert(
+            key,
+            strip_dangerous_actions_val(val, dangerous_action_ids, changed),
+        );
+    }
+    out
+}
+
+fn collect_val_refs(val: &PdfVal, out: &mut Vec<u32>) {
+    match val {
+        PdfVal::Ref(id, _) => out.push(*id),
+        PdfVal::Array(items) => {
+            for item in items {
+                collect_val_refs(item, out);
+            }
+        }
+        PdfVal::Dict(map) | PdfVal::Stream { dict: map, .. } => {
+            for v in map.values() {
+                collect_val_refs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitizes `pdf_bytes` by stripping metadata, scripts, dangerous actions across every indirect
+/// object (bookmarks, link annotations, pages, form fields, and catalog), attachments, comments,
+/// thumbnails, and hidden layers and rewriting cleanly (plan O.19).
 ///
 /// # Errors
 ///
 /// Returns [`PdfCryptoError::Pdf`] if `pdf_bytes` cannot be parsed.
 pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8>> {
-    let doc = ParsedPdf::parse(pdf_bytes)?;
+    let working_bytes;
+    let effective_bytes: &[u8] = if options.strip_hidden_layers == SanitizeAction::Strip {
+        let pre = ParsedPdf::parse(pdf_bytes)?;
+        let has_ocg = pre
+            .get_dict(pre.root_id)
+            .is_some_and(|cat| cat.contains_key("OCProperties"));
+        if has_ocg {
+            let flags = RedactionFlags {
+                black_boxes: false,
+                redact_text: false,
+                redact_vectors: false,
+                redact_images: false,
+                scrub_metadata: false,
+                scrub_attachments: false,
+                scrub_hidden_layers: true,
+                scrub_overlapping_annots: false,
+                scrub_overlapping_forms: false,
+            };
+            working_bytes = redact_pdf_bytes(pdf_bytes, &[], flags)
+                .map_err(|err| PdfCryptoError::Pdf(PdfDocError::InvalidPdf(err.to_string())))?;
+            &working_bytes
+        } else {
+            pdf_bytes
+        }
+    } else {
+        pdf_bytes
+    };
+
+    let doc = ParsedPdf::parse(effective_bytes)?;
     let mut overrides = BTreeMap::new();
     let mut dropped = BTreeSet::new();
 
@@ -521,6 +699,7 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
         if let Some(meta_id) = catalog.remove("Metadata").and_then(|v| v.as_ref_id()) {
             dropped.insert(meta_id);
         }
+        catalog.remove("PieceInfo");
         if let Some(info_id) = doc.info_id {
             dropped.insert(info_id);
         }
@@ -529,6 +708,10 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
     if options.strip_scripts_and_actions == SanitizeAction::Strip {
         catalog.remove("OpenAction");
         catalog.remove("AA");
+    }
+
+    if options.strip_attachments == SanitizeAction::Strip {
+        catalog.remove("AF");
     }
 
     if (options.strip_attachments == SanitizeAction::Strip
@@ -542,7 +725,11 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
         if options.strip_scripts_and_actions == SanitizeAction::Strip {
             names.remove("JavaScript");
         }
-        catalog.insert("Names".into(), PdfVal::Dict(names));
+        if names.is_empty() {
+            catalog.remove("Names");
+        } else {
+            catalog.insert("Names".into(), PdfVal::Dict(names));
+        }
     }
 
     if options.strip_hidden_layers == SanitizeAction::Strip {
@@ -556,6 +743,13 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
             continue;
         };
         let mut changed = false;
+        if options.strip_metadata == SanitizeAction::Strip {
+            changed |= pdict.remove("Metadata").is_some();
+            changed |= pdict.remove("PieceInfo").is_some();
+        }
+        if options.strip_attachments == SanitizeAction::Strip {
+            changed |= pdict.remove("AF").is_some();
+        }
         if options.strip_thumbnails == SanitizeAction::Strip
             && let Some(tid) = pdict.remove("Thumb").and_then(|v| v.as_ref_id())
         {
@@ -573,10 +767,13 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
         {
             let mut kept = Vec::new();
             for item in annots {
-                let keep = item
-                    .as_ref_id()
-                    .and_then(|aid| doc.get_dict(aid))
-                    .is_some_and(|ad| ad.get("Subtype").and_then(PdfVal::as_name) == Some("Link"));
+                let keep = match &item {
+                    PdfVal::Ref(aid, _) => doc.get_dict(*aid).is_some_and(|ad| {
+                        ad.get("Subtype").and_then(PdfVal::as_name) == Some("Link")
+                    }),
+                    PdfVal::Dict(ad) => ad.get("Subtype").and_then(PdfVal::as_name) == Some("Link"),
+                    _ => false,
+                };
                 if keep {
                     kept.push(item);
                 } else if let Some(aid) = item.as_ref_id() {
@@ -588,6 +785,70 @@ pub fn sanitize_pdf(pdf_bytes: &[u8], options: SanitizeOptions) -> Result<Vec<u8
         }
         if changed {
             overrides.insert(pid, PdfVal::Dict(pdict));
+        }
+    }
+
+    if options.strip_scripts_and_actions == SanitizeAction::Strip {
+        let mut dangerous_action_ids = BTreeSet::new();
+        for id in doc.object_ids() {
+            if dropped.contains(&id) {
+                continue;
+            }
+            let Some(val) = overrides.get(&id).cloned().or_else(|| doc.resolve_obj(id)) else {
+                continue;
+            };
+            if let Some(dict) = val.as_dict()
+                && is_dangerous_action_dict(dict)
+            {
+                dangerous_action_ids.insert(id);
+                dropped.insert(id);
+                if let Some(js_ref) = dict.get("JS").and_then(PdfVal::as_ref_id) {
+                    dropped.insert(js_ref);
+                }
+            }
+        }
+
+        for id in doc.object_ids() {
+            if dropped.contains(&id) {
+                continue;
+            }
+            let had_override = overrides.contains_key(&id);
+            let Some(val) = overrides.remove(&id).or_else(|| doc.resolve_obj(id)) else {
+                continue;
+            };
+            let mut changed = false;
+            let sanitized = strip_dangerous_actions_val(val, &dangerous_action_ids, &mut changed);
+            if changed || had_override {
+                overrides.insert(id, sanitized);
+            }
+        }
+    }
+
+    // Drop indirect objects orphaned by sanitization (such as Launch filespecs, JS streams,
+    // removed JavaScript name trees, thumbnails, or metadata streams).
+    let mut reachable = BTreeSet::new();
+    let mut worklist = vec![doc.root_id];
+    if let Some(info_id) = doc.info_id
+        && !dropped.contains(&info_id)
+    {
+        worklist.push(info_id);
+    }
+    if let Some(enc_id) = doc.encrypt_id
+        && !dropped.contains(&enc_id)
+    {
+        worklist.push(enc_id);
+    }
+    while let Some(id) = worklist.pop() {
+        if dropped.contains(&id) || !reachable.insert(id) {
+            continue;
+        }
+        if let Some(val) = overrides.get(&id).cloned().or_else(|| doc.resolve_obj(id)) {
+            collect_val_refs(&val, &mut worklist);
+        }
+    }
+    for id in doc.object_ids() {
+        if !reachable.contains(&id) {
+            dropped.insert(id);
         }
     }
 
@@ -1575,5 +1836,122 @@ mod tests {
         let cat2 = p2.get_dict(p2.root_id).expect("cat2");
         assert!(!cat2.contains_key("OpenAction"));
         assert!(!cat2.contains_key("OCProperties"));
+    }
+
+    fn assert_no_dangerous_actions_in_val(val: &PdfVal) {
+        match val {
+            PdfVal::Dict(map) | PdfVal::Stream { dict: map, .. } => {
+                assert!(
+                    !is_dangerous_action_dict(map),
+                    "dangerous action dict survived sanitization: {map:?}"
+                );
+                for (k, v) in map {
+                    assert!(
+                        !DANGEROUS_ACTION_KEYS.contains(&k.as_str()),
+                        "dangerous key /{k} survived sanitization"
+                    );
+                    assert_no_dangerous_actions_in_val(v);
+                }
+            }
+            PdfVal::Array(items) => {
+                for item in items {
+                    assert_no_dangerous_actions_in_val(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn sanitize_strips_bookmark_javascript_and_link_launch_actions() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let objects: &[(u32, &str)] = &[
+            (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [7 0 R 9 0 R 10 0 R] >>",
+            ),
+            (
+                4,
+                "<< /Type /Outlines /First 5 0 R /Last 11 0 R /Count 2 >>",
+            ),
+            (
+                5,
+                "<< /Title (JS Bookmark) /Parent 4 0 R /Next 11 0 R /A 6 0 R >>",
+            ),
+            (
+                6,
+                "<< /Type /Action /S /JavaScript /JS (app.alert('BOOKMARK_JS_PAYLOAD');) >>",
+            ),
+            (
+                7,
+                "<< /Type /Annot /Subtype /Link /Rect [50 700 200 720] /A 8 0 R >>",
+            ),
+            (
+                8,
+                "<< /Type /Action /S /Launch /F 12 0 R /Win << /F (MARKLAUNCH.exe) >> >>",
+            ),
+            (
+                9,
+                "<< /Type /Annot /Subtype /Link /Rect [50 660 200 680] /A << /S /Launch /F (MARKLAUNCH.exe) >> >>",
+            ),
+            (
+                10,
+                "<< /Type /Annot /Subtype /Link /Rect [50 620 200 640] /A << /S /URI /URI (https://example.org) >> >>",
+            ),
+            (
+                11,
+                "<< /Title (Safe GoTo Bookmark) /Parent 4 0 R /Prev 5 0 R /A << /S /GoTo /D [3 0 R /Fit] >> >>",
+            ),
+            (12, "<< /Type /Filespec /F (MARKLAUNCH.exe) >>"),
+        ];
+        let mut offsets = vec![0usize; 13];
+        for &(id, body) in objects {
+            offsets[id as usize] = out.len();
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 13\n0000000000 65535 f \n");
+        for &off in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 13 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let clean = sanitize_pdf(&out, SanitizeOptions::default()).expect("sanitize dirty pdf");
+        let raw = String::from_utf8_lossy(&clean);
+        assert!(
+            !raw.contains("BOOKMARK_JS_PAYLOAD"),
+            "bookmark JavaScript payload must be stripped"
+        );
+        assert!(
+            !raw.contains("MARKLAUNCH.exe"),
+            "link Launch target MARKLAUNCH.exe must be stripped"
+        );
+        assert!(!raw.contains("/JavaScript"), "/JavaScript must be stripped");
+        assert!(!raw.contains("/Launch"), "/Launch must be stripped");
+
+        let parsed = ParsedPdf::parse(&clean).expect("parse sanitized");
+        for id in parsed.object_ids() {
+            if let Some(val) = parsed.resolve_obj(id) {
+                assert_no_dangerous_actions_in_val(&val);
+            }
+        }
+
+        // Safe URI link and safe GoTo bookmark survive and MuPDF opens the sanitized file cleanly.
+        assert!(
+            raw.contains("https://example.org"),
+            "safe URI link should remain intact"
+        );
+        assert!(
+            raw.contains("Safe GoTo Bookmark"),
+            "safe GoTo bookmark should remain intact"
+        );
+        let doc = Document::from_bytes(&clean, "application/pdf").expect("mupdf opens sanitized");
+        assert_eq!(doc.page_count().expect("page count"), 1);
     }
 }

@@ -16,12 +16,13 @@ pub(crate) mod dictionary_view;
 pub(crate) mod phase5;
 pub(crate) mod vocabulary_view;
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ecclesia_core::anchor::new_id;
 use ecclesia_core::edit::Operation;
-use ecclesia_features::dictionary::{DictionaryBookmarkStore, DictionaryIndex};
+use ecclesia_features::dictionary::{BookmarkError, DictionaryBookmarkStore, DictionaryIndex};
 use ecclesia_features::read_aloud::{PlaybackState as ReadAloudPlayState, ReadAloudSession};
 use ecclesia_features::study::anki::{export_apkg, import_apkg};
 use ecclesia_features::study::cards::{
@@ -136,6 +137,89 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Load lifecycle of the persisted vocabulary library so a failed load can never overwrite cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VocabLoadState {
+    /// Not yet loaded from SQLite.
+    Pending,
+    /// Loaded cleanly from SQLite.
+    Loaded,
+    /// Loading from SQLite failed; saving is guarded so existing cards are not overwritten.
+    Failed,
+}
+
+/// Outcome of loading the dictionary bookmarks JSON file with corruption-backup protection.
+enum BookmarkLoadOutcome {
+    /// Loaded cleanly (or file did not exist yet).
+    Loaded(DictionaryBookmarkStore),
+    /// Existing file was unreadable/malformed, backed up to `backup_path`, and replaced in memory
+    /// with an empty store.
+    RecoveredCorrupt {
+        store: DictionaryBookmarkStore,
+        backup_path: PathBuf,
+        error: String,
+    },
+    /// File could not be read and could not be backed up; callers must not overwrite it on disk.
+    FailedReadOnly { error: String },
+}
+
+/// Builds a non-colliding sibling `<name>.corrupt-<unix_secs>.bak` backup path beside `path`.
+fn corrupt_backup_path(path: &Path, unix_secs: u64) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "dictionary_bookmarks.json".to_owned());
+    let mut candidate = path.with_file_name(format!("{name}.corrupt-{unix_secs}.bak"));
+    let mut suffix = 2u32;
+    while candidate.exists() {
+        candidate = path.with_file_name(format!("{name}.corrupt-{unix_secs}-{suffix}.bak"));
+        suffix = suffix.saturating_add(1);
+    }
+    candidate
+}
+
+/// Loads dictionary bookmarks from `path`; if malformed/corrupt, backs up the existing file to
+/// `<name>.corrupt-<unix_secs>.bak` (renaming first, falling back to copying) before returning an
+/// empty store. Returns [`BookmarkLoadOutcome::FailedReadOnly`] if the file cannot be safely
+/// preserved so callers never overwrite an unreadable file.
+fn load_dict_bookmarks_safely(path: &Path, unix_secs: u64) -> BookmarkLoadOutcome {
+    match DictionaryBookmarkStore::load_from_file(path) {
+        Ok(store) => BookmarkLoadOutcome::Loaded(store),
+        Err(err) => {
+            let is_corrupt = match &err {
+                BookmarkError::Json(_) | BookmarkError::InvalidFormat(_) => true,
+                BookmarkError::Io(io_err) => io_err.kind() == ErrorKind::InvalidData,
+                _ => false,
+            };
+            if is_corrupt && path.exists() {
+                let backup = corrupt_backup_path(path, unix_secs);
+                let backed_up =
+                    std::fs::rename(path, &backup).is_ok() || std::fs::copy(path, &backup).is_ok();
+                if backed_up {
+                    return BookmarkLoadOutcome::RecoveredCorrupt {
+                        store: DictionaryBookmarkStore::new(),
+                        backup_path: backup,
+                        error: err.to_string(),
+                    };
+                }
+            }
+            BookmarkLoadOutcome::FailedReadOnly {
+                error: err.to_string(),
+            }
+        }
+    }
+}
+
+/// Attempts a non-destructive copy backup of `path` to `<name>.corrupt-<unix_secs>.bak`.
+fn copy_corrupt_backup(path: &Path, unix_secs: u64) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let backup = corrupt_backup_path(path, unix_secs);
+    std::fs::copy(path, &backup).ok().map(|_| backup)
+}
+
 /// Study, Review, Dictionary, Vocabulary, Exam, and Read Aloud controller state.
 #[derive(Clone, Copy)]
 pub(crate) struct StudyState {
@@ -152,6 +236,8 @@ pub(crate) struct StudyState {
     pub(crate) dict_overlay_rev: Signal<u64>,
     pub(crate) vocab_rev: Signal<u64>,
     dict_bookmarks_loaded: Stored<bool>,
+    dict_bookmarks_read_only: Stored<bool>,
+    study_warning: Signal<Option<String>>,
     vocab_open: Signal<bool>,
     vocab_detached: Stored<Option<WindowRef>>,
     export_open: Signal<bool>,
@@ -166,7 +252,7 @@ pub(crate) struct StudyState {
     dictionary: Stored<DictionaryIndex>,
     dict_bookmarks: Stored<DictionaryBookmarkStore>,
     vocabulary: Stored<VocabularyLibrary>,
-    vocab_loaded: Stored<bool>,
+    vocab_load_state: Stored<VocabLoadState>,
     vocab_tts: Stored<Option<Box<dyn SpeechSynth>>>,
     study_decks_dir_cache: Stored<Option<Option<PathBuf>>>,
     study_decks_summaries_cache: Stored<Option<Vec<StudyDeckSummary>>>,
@@ -195,6 +281,8 @@ impl StudyState {
             dict_overlay_rev: signal(0),
             vocab_rev: signal(0),
             dict_bookmarks_loaded: stored(false),
+            dict_bookmarks_read_only: stored(false),
+            study_warning: signal(None),
             vocab_open: signal(false),
             vocab_detached: stored(None),
             export_open: signal(false),
@@ -209,7 +297,7 @@ impl StudyState {
             dictionary: stored(DictionaryIndex::new()),
             dict_bookmarks: stored(DictionaryBookmarkStore::new()),
             vocabulary: stored(VocabularyLibrary::default()),
-            vocab_loaded: stored(false),
+            vocab_load_state: stored(VocabLoadState::Pending),
             vocab_tts: stored(None),
             study_decks_dir_cache: stored(None),
             study_decks_summaries_cache: stored(None),
@@ -223,20 +311,66 @@ impl StudyState {
     }
 
     /// Lazily loads the persisted vocabulary library from SQLite once the store is available.
+    ///
+    /// If loading fails, marks the library load-failed and attempts a non-destructive backup copy
+    /// of the database so subsequent mutations never overwrite or delete existing cards.
     pub(crate) fn ensure_vocabulary_loaded(self) {
-        if self.vocab_loaded.with(|loaded| *loaded) {
+        if self
+            .vocab_load_state
+            .with(|state| matches!(*state, VocabLoadState::Loaded | VocabLoadState::Failed))
+        {
             return;
         }
-        if let Some(loaded) = library::store()
-            .and_then(|s| {
-                s.read(|conn| Ok(VocabularyLibrary::load_from_store(conn)))
-                    .ok()
-            })
-            .and_then(Result::ok)
-        {
-            self.vocabulary.with(|slot| *slot = loaded);
-            self.vocab_loaded.with(|flag| *flag = true);
+        let Some(store) = library::store() else {
+            return;
+        };
+        let loaded = store.read(|conn| Ok(VocabularyLibrary::load_from_store(conn)));
+        match loaded {
+            Ok(Ok(lib)) => {
+                self.vocabulary.with(|slot| *slot = lib);
+                self.vocab_load_state
+                    .with(|state| *state = VocabLoadState::Loaded);
+            }
+            Ok(Err(err)) => {
+                let err_text = err.to_string();
+                self.handle_vocabulary_load_failure(&err_text);
+            }
+            Err(err) => {
+                let err_text = err.to_string();
+                self.handle_vocabulary_load_failure(&err_text);
+            }
         }
+    }
+
+    fn handle_vocabulary_load_failure(self, err_text: &str) {
+        log::error!("vocabulary: failed to load from store: {err_text}");
+        self.vocabulary.with(VocabularyLibrary::mark_load_failed);
+        self.vocab_load_state
+            .with(|state| *state = VocabLoadState::Failed);
+        let unix_secs = u64::try_from(now_secs()).unwrap_or(0);
+        let backup = settings::folder()
+            .map(|dir| dir.join("library.db"))
+            .and_then(|db_path| copy_corrupt_backup(&db_path, unix_secs));
+        let detail = match backup {
+            Some(ref backup_path) => {
+                let backup_name = backup_path.file_name().map_or_else(
+                    || backup_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                log::warn!(
+                    "vocabulary: copied unreadable database to {}",
+                    backup_path.display()
+                );
+                t!(
+                    "study.vocab.load_failed_backed_up",
+                    error = err_text,
+                    backup = backup_name
+                )
+            }
+            None => t!("study.vocab.load_failed_detail", error = err_text),
+        };
+        self.study_warning.set(Some(detail.clone()));
+        show_message(t!("study.vocab.load_failed_title"), detail);
     }
 
     /// Whether any Study modal dialog is open (hides native canvas HWND cleanly).
@@ -301,8 +435,45 @@ impl StudyState {
             return;
         }
         let path = self.live.read(dict_settings::resolved_bookmarks_file);
-        if let Ok(loaded) = DictionaryBookmarkStore::load_from_file(&path) {
-            self.dict_bookmarks.with(|slot| *slot = loaded);
+        let unix_secs = u64::try_from(now_secs()).unwrap_or(0);
+        match load_dict_bookmarks_safely(&path, unix_secs) {
+            BookmarkLoadOutcome::Loaded(loaded) => {
+                self.dict_bookmarks.with(|slot| *slot = loaded);
+                self.dict_bookmarks_read_only.with(|ro| *ro = false);
+            }
+            BookmarkLoadOutcome::RecoveredCorrupt {
+                store,
+                backup_path,
+                error,
+            } => {
+                log::warn!(
+                    "dictionary bookmarks: {} was unreadable ({error}); backed up to {}",
+                    path.display(),
+                    backup_path.display()
+                );
+                self.dict_bookmarks.with(|slot| *slot = store);
+                self.dict_bookmarks_read_only.with(|ro| *ro = false);
+                let backup_name = backup_path.file_name().map_or_else(
+                    || backup_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let detail = t!(
+                    "study.dict.bookmarks_corrupt_backed_up",
+                    backup = backup_name
+                );
+                self.study_warning.set(Some(detail.clone()));
+                show_message(t!("study.dict.bookmarks_corrupt_title"), detail);
+            }
+            BookmarkLoadOutcome::FailedReadOnly { error } => {
+                log::warn!(
+                    "dictionary bookmarks: {} could not be read ({error}); keeping file untouched on disk",
+                    path.display()
+                );
+                self.dict_bookmarks_read_only.with(|ro| *ro = true);
+                let detail = t!("study.dict.bookmarks_read_only", error = error);
+                self.study_warning.set(Some(detail.clone()));
+                show_message(t!("study.dict.bookmarks_corrupt_title"), detail);
+            }
         }
     }
 
@@ -506,12 +677,26 @@ impl StudyState {
 
     /// Saves the current Vocabulary Studio library to SQLite `ecclesia_store` and notifies open views.
     pub(crate) fn persist_vocabulary(self) {
+        if self
+            .vocab_load_state
+            .with(|state| *state == VocabLoadState::Failed)
+            || self.vocabulary.with(VocabularyLibrary::is_load_failed)
+        {
+            log::warn!(
+                "vocabulary: skipping save because loading failed; existing store preserved"
+            );
+            return;
+        }
         if let Some(store) = library::store() {
-            let snapshot = self.vocabulary.with(|v| v.clone());
+            let snapshot = self.vocabulary.with(Clone::clone);
             let _ = store.write(move |tx| {
-                snapshot
-                    .save_to_store(tx)
-                    .map_err(|e| ecclesia_store::Error::Io(std::io::Error::other(e.to_string())))
+                if let Err(err) = snapshot.save_to_store(tx) {
+                    log::warn!("vocabulary: failed to save to store: {err}");
+                    return Err(ecclesia_store::Error::Io(std::io::Error::other(
+                        err.to_string(),
+                    )));
+                }
+                Ok(())
             });
         }
         self.vocab_rev.update(|r| *r = r.wrapping_add(1));
@@ -601,9 +786,20 @@ impl StudyState {
         self.ensure_dict_bookmarks_loaded();
         let now = now_secs();
         let path = self.live.read(dict_settings::resolved_bookmarks_file);
+        let read_only = self.dict_bookmarks_read_only.with(|ro| *ro);
         self.dict_bookmarks.with(|store| {
             store.set_familiarity(word, familiarity, now);
-            let _ = store.save_to_file(&path);
+            if read_only {
+                log::warn!(
+                    "dictionary bookmarks: skipping write to {} while read-only guard is active",
+                    path.display()
+                );
+            } else if let Err(err) = store.save_to_file(&path) {
+                log::warn!(
+                    "dictionary bookmarks: failed to save {}: {err}",
+                    path.display()
+                );
+            }
         });
         self.dict_overlay_rev.update(|r| *r = r.wrapping_add(1));
     }
@@ -670,49 +866,66 @@ impl StudyState {
             let Ok(Some(path)) = answer.await else {
                 return;
             };
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(store) = library::store() else {
+                show_message(
+                    t!("command.import_anki"),
+                    t!("study.anki.store_unavailable"),
+                );
                 return;
             };
-            match import_apkg(&bytes, "anki-import", now_secs()) {
-                Ok(imported) => {
-                    let count = imported.cards.len();
-                    if let Some(store) = library::store() {
-                        let deck_name = imported.deck_name.clone();
-                        let _ = store
-                            .write(move |tx| {
-                                study::ensure_schema(tx)?;
-                                study::upsert_deck(
-                                    tx,
-                                    &DeckRecord {
-                                        id: "anki-import".to_owned(),
-                                        name: deck_name,
-                                        description: String::new(),
-                                        source: String::new(),
-                                        license: String::new(),
-                                        builtin: false,
-                                        installed_total: 0,
-                                        missing_definitions_json: "[]".to_owned(),
-                                        created: now_secs(),
-                                    },
-                                )?;
-                                for c in &imported.cards {
-                                    study::upsert_card(tx, &c.to_record())?;
-                                    study::save_srs(
-                                        tx,
-                                        &c.id,
-                                        &CardState::new_at(now_secs()).to_record(),
-                                    )?;
-                                }
-                                Ok(())
-                            })
-                            .wait();
-                    }
-                    show_message(
-                        t!("command.import_anki"),
-                        t!("study.anki.imported", count = count),
-                    );
+            let outcome = blocking(move || -> Result<usize, String> {
+                let bytes = std::fs::read(&path).map_err(|err| err.to_string())?;
+                let now = now_secs();
+                let imported =
+                    import_apkg(&bytes, "anki-import", now).map_err(|err| err.to_string())?;
+                let count = imported.cards.len();
+                let deck_name = imported.deck_name;
+                let cards = imported.cards;
+                store
+                    .write(move |tx| {
+                        study::ensure_schema(tx)?;
+                        study::upsert_deck(
+                            tx,
+                            &DeckRecord {
+                                id: "anki-import".to_owned(),
+                                name: deck_name,
+                                description: String::new(),
+                                source: String::new(),
+                                license: String::new(),
+                                builtin: false,
+                                installed_total: 0,
+                                missing_definitions_json: "[]".to_owned(),
+                                created: now,
+                            },
+                        )?;
+                        for card_item in &cards {
+                            study::upsert_card(tx, &card_item.to_record())?;
+                            study::save_srs(
+                                tx,
+                                &card_item.id,
+                                &CardState::new_at(now).to_record(),
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .wait()
+                    .map_err(|err| err.to_string())?;
+                Ok(count)
+            })
+            .await;
+            match outcome {
+                Ok(Ok(count)) => show_message(
+                    t!("command.import_anki"),
+                    t!("study.anki.imported", count = count),
+                ),
+                Ok(Err(err)) => {
+                    log::warn!("anki import failed: {err}");
+                    show_message(t!("command.import_anki"), err);
                 }
-                Err(err) => show_message(t!("command.import_anki"), err.to_string()),
+                Err(err) => {
+                    log::error!("anki import worker failed: {err}");
+                    show_message(t!("command.import_anki"), err.to_string());
+                }
             }
         });
     }
@@ -1610,10 +1823,38 @@ pub(crate) fn statistics_dialog(state: StudyState) -> impl IntoElement {
     list_dialog(t!("command.study_statistics"), close, card(body))
 }
 
-/// Floating Read Aloud & Exam Mode bars above the document stage (U.5, S.10).
+/// Floating Study warning, Read Aloud, and Exam Mode bars above the document stage (U.5, S.10).
 pub(crate) fn study_bars(state: StudyState) -> impl IntoElement {
     view()
         .gap_0()
+        .child(dynamic(move || {
+            let Some(message) = state.study_warning.get() else {
+                return view();
+            };
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py(px(6.0))
+                .border_b_1()
+                .border_b_color(move || theme().border)
+                .bg(move || theme().accent)
+                .child(
+                    text(message)
+                        .flex_1()
+                        .number_of_lines(2u32)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().accent_foreground),
+                )
+                .child(action_button(
+                    "save.action.dismiss",
+                    Tone::Plain,
+                    move || {
+                        state.study_warning.set(None);
+                    },
+                ))
+        }))
         .child(dynamic(move || {
             if !state.read_aloud_open.get() {
                 return view();
@@ -1813,5 +2054,62 @@ mod tests {
         assert_eq!(select_accent_voice(&voices, false), Some("sapi-us"));
         assert_eq!(select_accent_voice(&voices, true), Some("sapi-uk"));
         assert_eq!(select_accent_voice(&voices[..1], false), None);
+    }
+
+    #[test]
+    fn corrupt_dict_bookmarks_file_is_backed_up_before_initializing_empty_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesia-app-corrupt-dict-bookmarks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("dictionary_bookmarks.json");
+        let corrupt_payload = "{ truncated json: [1, 2, ";
+        std::fs::write(&path, corrupt_payload).expect("write corrupt bookmarks");
+
+        match load_dict_bookmarks_safely(&path, 1_700_000_123) {
+            BookmarkLoadOutcome::RecoveredCorrupt {
+                store, backup_path, ..
+            } => {
+                assert!(
+                    store.is_empty(),
+                    "recovered corrupt load must initialize an empty store after backup"
+                );
+                assert_eq!(
+                    backup_path.file_name().and_then(|n| n.to_str()),
+                    Some("dictionary_bookmarks.json.corrupt-1700000123.bak")
+                );
+                assert!(backup_path.is_file(), "backup file must exist on disk");
+                assert_eq!(
+                    std::fs::read_to_string(&backup_path).expect("read backup"),
+                    corrupt_payload,
+                    "backup file must preserve the exact unreadable contents"
+                );
+            }
+            BookmarkLoadOutcome::Loaded(_) => panic!("corrupt JSON must not load cleanly"),
+            BookmarkLoadOutcome::FailedReadOnly { error } => {
+                panic!("expected corrupt backup recovery, got read-only failure: {error}");
+            }
+        }
+
+        // Also verify invalid UTF-8 binary corruption is backed up instead of overwritten.
+        let binary_path = dir.join("binary_bookmarks.json");
+        let binary_payload = [0xff_u8, 0xfe, 0x00, 0x80];
+        std::fs::write(&binary_path, binary_payload).expect("write binary garbage");
+        match load_dict_bookmarks_safely(&binary_path, 1_700_000_456) {
+            BookmarkLoadOutcome::RecoveredCorrupt {
+                store, backup_path, ..
+            } => {
+                assert!(store.is_empty());
+                assert_eq!(
+                    std::fs::read(&backup_path).expect("read binary backup"),
+                    binary_payload
+                );
+            }
+            _ => panic!("invalid UTF-8 bookmarks file must back up cleanly"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -279,7 +279,8 @@ pub fn apply_styled_redactions(
         return Err(RedactProError::Redact(msg));
     }
 
-    fs::write(out_path.as_ref(), &redacted_bytes).map_err(|e| RedactProError::Io(e.to_string()))?;
+    crate::cert_sign::write_file_atomically(out_path.as_ref(), &redacted_bytes)
+        .map_err(|e| RedactProError::Io(e.to_string()))?;
 
     let pages_modified: BTreeSet<usize> = selected.iter().map(|c| c.page).collect();
     Ok(StyledRedactionReport {
@@ -601,7 +602,8 @@ pub fn sanitize_selected(
         current = store.save_clean();
     }
 
-    fs::write(out_path.as_ref(), &current).map_err(|e| RedactProError::Io(e.to_string()))?;
+    crate::cert_sign::write_file_atomically(out_path.as_ref(), &current)
+        .map_err(|e| RedactProError::Io(e.to_string()))?;
     Ok(SanitizeReport {
         categories_stripped: stripped,
         output_bytes: current.len(),

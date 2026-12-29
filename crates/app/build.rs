@@ -10,6 +10,9 @@
 //!   - `RT_GROUP_ICON 77..=80`: Optional Main App Icons (`App T1`, `App T1 Inscribed`, `App G1`, `App G1 Inscribed`)
 //!
 //! Windows Explorer displays a distinct icon for every supported format via `ecclesiapdf.exe,-<id>`.
+//! Also embeds a standard Win32 `RT_VERSION` (`VS_VERSION_INFO`) resource populated from
+//! `CARGO_PKG_VERSION` so Explorer Properties and the MSI `File` version table report exact
+//! semantic version and product metadata.
 //!
 //! The resource file is written here rather than by `rc.exe`, which isn't on the path of a plain cargo build: a `.res`
 //! is a short list of headed records, and the MSVC linker takes it as an input like an object file.
@@ -19,8 +22,15 @@ use std::{env, fs};
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_VERSION: u16 = 16;
 /// MOVEABLE | PURE | DISCARDABLE, as `rc.exe` marks icons.
 const ICON_FLAGS: u16 = 0x1030;
+/// MOVEABLE | PURE, as `rc.exe` marks `VERSIONINFO`.
+const VERSION_FLAGS: u16 = 0x0030;
+/// US English (`MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)`), matching `040904B0`.
+const LANG_EN_US: u16 = 0x0409;
+/// Unicode codepage (`1200`), paired with `LANG_EN_US` in `VarFileInfo\Translation`.
+const CODEPAGE_UNICODE: u16 = 0x04B0;
 
 /// Deterministic `(group_id, relative_path)` mapping for embedded per-filetype icons.
 /// Must stay in sync with `crates/platform/src/associations.rs` and `platforms/windows/build-msi.ps1`.
@@ -143,12 +153,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ft_dir.join(file).display());
     }
 
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+
     let windows_msvc = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !windows_msvc {
         return;
     }
 
+    let version = PackageVersion::from_cargo_env();
     let mut groups: Vec<(u16, Vec<u8>)> =
         Vec::with_capacity(1 + FILETYPE_ICONS.len() + APP_ICONS.len());
     groups.push((
@@ -168,16 +181,45 @@ fn main() {
 
     let res =
         PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("ecclesiapdf.res");
-    fs::write(&res, resource_file(&groups)).expect("writing the icon resource");
+    fs::write(&res, resource_file(&groups, &version)).expect("writing the Windows resource file");
     println!("cargo:rustc-link-arg-bins={}", res.display());
 }
 
-/// A `.res` holding each `.ico` image as a unique `RT_ICON` (ids 1..) and each icon group as
-/// `RT_GROUP_ICON` `group_id` (1 = app icon, 2..=16 = T3, 17..=31 = G2, 32..=46 = T1).
-fn resource_file(groups: &[(u16, Vec<u8>)]) -> Vec<u8> {
+/// Semantic version metadata read from Cargo's package environment variables.
+struct PackageVersion {
+    major: u16,
+    minor: u16,
+    patch: u16,
+    full: String,
+}
+
+impl PackageVersion {
+    fn from_cargo_env() -> Self {
+        let parse_part = |name: &str| -> u16 {
+            let raw = env::var(name).unwrap_or_else(|_| panic!("cargo sets {name}"));
+            raw.parse::<u16>()
+                .unwrap_or_else(|e| panic!("parsing {name}={raw:?} as u16: {e}"))
+        };
+        let major = parse_part("CARGO_PKG_VERSION_MAJOR");
+        let minor = parse_part("CARGO_PKG_VERSION_MINOR");
+        let patch = parse_part("CARGO_PKG_VERSION_PATCH");
+        let full = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
+        Self {
+            major,
+            minor,
+            patch,
+            full,
+        }
+    }
+}
+
+/// A `.res` holding each `.ico` image as a unique `RT_ICON` (ids 1..), each icon group as
+/// `RT_GROUP_ICON` `group_id` (1 = app icon, 2..=76 = filetype packs, 77..=87 = optional app
+/// icons), and Win32 `RT_VERSION` (`VS_VERSION_INFO`) metadata for `ecclesiapdf.exe`.
+fn resource_file(groups: &[(u16, Vec<u8>)], version: &PackageVersion) -> Vec<u8> {
     // The empty record every .res starts with.
     let mut out = Vec::new();
-    record(&mut out, 0, 0, 0, &[]);
+    record(&mut out, 0, 0, 0, 0, &[]);
 
     let mut next_icon_id: u16 = 1;
     for (group_id, ico) in groups {
@@ -203,28 +245,140 @@ fn resource_file(groups: &[(u16, Vec<u8>)]) -> Vec<u8> {
                 RT_ICON,
                 id,
                 ICON_FLAGS,
+                0,
                 &ico[offset..offset + size],
             );
             // The directory entry as the file has it, its last field the resource id instead of the file offset.
             group.extend_from_slice(&ico[entry..entry + 12]);
             group.extend_from_slice(&id.to_le_bytes());
         }
-        record(&mut out, RT_GROUP_ICON, *group_id, ICON_FLAGS, &group);
+        record(&mut out, RT_GROUP_ICON, *group_id, ICON_FLAGS, 0, &group);
     }
+
+    let version_bytes = version_info_resource(version);
+    record(
+        &mut out,
+        RT_VERSION,
+        1,
+        VERSION_FLAGS,
+        LANG_EN_US,
+        &version_bytes,
+    );
     out
 }
 
-/// Appends one resource record with numeric type and name, language neutral, its data padded to four bytes.
-fn record(out: &mut Vec<u8>, kind: u16, name: u16, flags: u16, data: &[u8]) {
+/// Builds a Win32 binary `VS_VERSIONINFO` resource payload (`RT_VERSION` ID 1) with
+/// `VS_FIXEDFILEINFO`, `StringFileInfo\040904B0`, and `VarFileInfo\Translation`.
+fn version_info_resource(version: &PackageVersion) -> Vec<u8> {
+    const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+    const VS_FFI_STRUCVERSION: u32 = 0x0001_0000;
+    const VS_FFI_FILEFLAGSMASK: u32 = 0x0000_003F;
+    const VOS_NT_WINDOWS32: u32 = 0x0004_0004;
+    const VFT_APP: u32 = 0x0000_0001;
+    const FIXED_FILE_INFO_LEN: u16 = 52;
+
+    let ver_ms = (u32::from(version.major) << 16) | u32::from(version.minor);
+    let ver_ls = u32::from(version.patch) << 16;
+    let file_version_str = format!("{}.{}.{}.0", version.major, version.minor, version.patch);
+    let strings: [(&str, &str); 8] = [
+        ("CompanyName", "EccleSoft Labs"),
+        ("FileDescription", "Ecclesia PDF"),
+        ("FileVersion", &file_version_str),
+        ("InternalName", "ecclesiapdf"),
+        ("LegalCopyright", "Copyright (C) EccleSoft Labs"),
+        ("OriginalFilename", "ecclesiapdf.exe"),
+        ("ProductName", "Ecclesia PDF"),
+        ("ProductVersion", &version.full),
+    ];
+
+    let mut out = Vec::with_capacity(1024);
+    write_version_block(&mut out, "VS_VERSION_INFO", FIXED_FILE_INFO_LEN, 0, |out| {
+        pad4(out);
+        for field in [
+            VS_FFI_SIGNATURE,
+            VS_FFI_STRUCVERSION,
+            ver_ms,
+            ver_ls,
+            ver_ms,
+            ver_ls,
+            VS_FFI_FILEFLAGSMASK,
+            0, // dwFileFlags
+            VOS_NT_WINDOWS32,
+            VFT_APP,
+            0, // dwFileSubtype
+            0, // dwFileDateMS
+            0, // dwFileDateLS
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+
+        write_version_block(out, "StringFileInfo", 0, 1, |out| {
+            write_version_block(out, "040904B0", 0, 1, |out| {
+                for (key, value) in strings {
+                    let value_words = u16::try_from(value.encode_utf16().count() + 1)
+                        .expect("version string fits in u16 words");
+                    write_version_block(out, key, value_words, 1, |out| {
+                        pad4(out);
+                        push_utf16_nul(out, value);
+                    });
+                }
+            });
+        });
+
+        write_version_block(out, "VarFileInfo", 0, 1, |out| {
+            write_version_block(out, "Translation", 4, 0, |out| {
+                pad4(out);
+                out.extend_from_slice(&LANG_EN_US.to_le_bytes());
+                out.extend_from_slice(&CODEPAGE_UNICODE.to_le_bytes());
+            });
+        });
+    });
+    out
+}
+
+/// Writes one Win32 version-resource block (`wLength`, `wValueLength`, `wType`, UTF-16LE `szKey`,
+/// and body), aligning its start to a 32-bit boundary and patching `wLength` on completion.
+fn write_version_block(
+    out: &mut Vec<u8>,
+    key: &str,
+    value_len: u16,
+    value_type: u16,
+    write_body: impl FnOnce(&mut Vec<u8>),
+) {
+    pad4(out);
+    let start = out.len();
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&value_len.to_le_bytes());
+    out.extend_from_slice(&value_type.to_le_bytes());
+    push_utf16_nul(out, key);
+    write_body(out);
+    let total_len = u16::try_from(out.len() - start).expect("version block length fits in u16");
+    out[start..start + 2].copy_from_slice(&total_len.to_le_bytes());
+}
+
+/// Appends a NUL-terminated UTF-16LE string to `out`.
+fn push_utf16_nul(out: &mut Vec<u8>, text: &str) {
+    for unit in text.encode_utf16().chain(std::iter::once(0u16)) {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+/// Pads `out` with zero bytes to the next 4-byte boundary.
+fn pad4(out: &mut Vec<u8>) {
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+/// Appends one resource record with numeric type, name, and language, its data padded to four bytes.
+fn record(out: &mut Vec<u8>, kind: u16, name: u16, flags: u16, language: u16, data: &[u8]) {
     let ordinal = |v: u16| [0xff, 0xff, v.to_le_bytes()[0], v.to_le_bytes()[1]];
-    let size = u32::try_from(data.len()).expect("icon image under 4 GB");
+    let size = u32::try_from(data.len()).expect("resource data under 4 GB");
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&32u32.to_le_bytes()); // header size
     out.extend_from_slice(&ordinal(kind));
     out.extend_from_slice(&ordinal(name));
     out.extend_from_slice(&0u32.to_le_bytes()); // data version
     out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // language
+    out.extend_from_slice(&language.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // version
     out.extend_from_slice(&0u32.to_le_bytes()); // characteristics
     out.extend_from_slice(data);

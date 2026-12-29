@@ -4529,12 +4529,14 @@ fn truncate_chars(text_in: &str, max_chars: usize) -> String {
     format!("{}...", prefix.trim_end())
 }
 
-/// Extracts the file name from a source PDF path for compact display.
+/// Extracts the file name from a source PDF path for compact display, handling both Windows
+/// (`\`) and POSIX (`/`) separators so imported cross-platform libraries display cleanly.
 fn file_name_label(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty() && !s.ends_with(':'))
         .map_or_else(|| path.to_owned(), str::to_owned)
 }
 
@@ -4665,6 +4667,10 @@ mod tests {
         assert_eq!(truncate_chars("abcdefghijkl", 8), "abcde...");
         assert_eq!(
             file_name_label(r"C:\docs\Linear_Stability.pdf"),
+            "Linear_Stability.pdf"
+        );
+        assert_eq!(
+            file_name_label("/home/reader/Linear_Stability.pdf"),
             "Linear_Stability.pdf"
         );
     }

@@ -406,6 +406,21 @@ struct RemovedEntry {
     index: usize,
 }
 
+/// Whether a [`VocabularyLibrary`] was loaded cleanly from SQLite, constructed unloaded in memory,
+/// or hit a load error and must never overwrite persisted rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StoreSyncState {
+    /// Constructed in memory without loading from SQLite: saving upserts live items and deletes
+    /// only explicitly removed ids so pre-existing SQLite cards are never silently wiped.
+    #[default]
+    Unloaded,
+    /// Loaded cleanly from SQLite: saving may reconcile omitted words and decks authoritatively.
+    Loaded,
+    /// Loading from SQLite failed: saving is refused so corrupt or unreadable stores are never
+    /// overwritten with an empty library.
+    LoadFailed,
+}
+
 /// In-memory vocabulary library backed by FSRS-5 and convertible to/from SQLite and Enhanced JSON (plan S.7).
 #[derive(Debug, Clone)]
 pub struct VocabularyLibrary {
@@ -418,6 +433,9 @@ pub struct VocabularyLibrary {
     daily_day: Option<i64>,
     daily_revision: u64,
     daily_word_id: Option<String>,
+    store_sync: StoreSyncState,
+    deleted_word_ids: HashSet<String>,
+    deleted_deck_ids: HashSet<String>,
 }
 
 impl Default for VocabularyLibrary {
@@ -440,9 +458,24 @@ impl VocabularyLibrary {
             daily_day: None,
             daily_revision: 0,
             daily_word_id: None,
+            store_sync: StoreSyncState::Unloaded,
+            deleted_word_ids: HashSet::new(),
+            deleted_deck_ids: HashSet::new(),
         };
         lib.ensure_builtin_decks();
         lib
+    }
+
+    /// Marks this library as having failed to load from persistent storage so subsequent calls to
+    /// [`Self::save_to_store`] refuse to overwrite or delete existing cards.
+    pub fn mark_load_failed(&mut self) {
+        self.store_sync = StoreSyncState::LoadFailed;
+    }
+
+    /// Whether loading from persistent storage failed and saves are currently guarded.
+    #[must_use]
+    pub fn is_load_failed(&self) -> bool {
+        self.store_sync == StoreSyncState::LoadFailed
     }
 
     /// Sets the deterministic PRNG seed used by choice/scramble activities (handy for reproducible tests).
@@ -532,6 +565,7 @@ impl VocabularyLibrary {
             rich: VocabRichMeta::default(),
         };
         entry.attach_deck(input.deck_id);
+        self.deleted_word_ids.remove(&id);
         self.words.push(entry);
         self.bump_revision();
         Ok(id)
@@ -543,6 +577,7 @@ impl VocabularyLibrary {
             return false;
         };
         let word = self.words.remove(index);
+        self.deleted_word_ids.insert(word.id.clone());
         if self.removed.len() == MAX_REMOVED_UNDO {
             self.removed.remove(0);
         }
@@ -584,6 +619,7 @@ impl VocabularyLibrary {
             return Err(VocabError::Invalid("nothing to undo".to_owned()));
         };
         let id = entry.word.id.clone();
+        self.deleted_word_ids.remove(&id);
         let idx = entry.index.min(self.words.len());
         self.words.insert(idx, entry.word);
         self.bump_revision();
@@ -878,6 +914,7 @@ impl VocabularyLibrary {
             return Err(VocabError::Invalid("deck limit reached".to_owned()));
         }
         let id = anchor::new_id();
+        self.deleted_deck_ids.remove(&id);
         self.decks.push(VocabularyDeck {
             id: id.clone(),
             name: name.to_owned(),
@@ -898,6 +935,7 @@ impl VocabularyLibrary {
             return false;
         };
         self.decks.remove(pos);
+        self.deleted_deck_ids.insert(id.to_owned());
         for word in &mut self.words {
             detach_deck(word, id);
         }
@@ -1447,6 +1485,27 @@ impl VocabularyLibrary {
             }
         }
 
+        if mode == ImportMode::Replace {
+            let next_word_ids: HashSet<&str> = next_words.iter().map(|w| w.id.as_str()).collect();
+            for old in &self.words {
+                if !next_word_ids.contains(old.id.as_str()) {
+                    self.deleted_word_ids.insert(old.id.clone());
+                }
+            }
+            let next_deck_ids: HashSet<&str> = next_decks.iter().map(|d| d.id.as_str()).collect();
+            for old in &self.decks {
+                if !old.builtin && !next_deck_ids.contains(old.id.as_str()) {
+                    self.deleted_deck_ids.insert(old.id.clone());
+                }
+            }
+        }
+        for w in &next_words {
+            self.deleted_word_ids.remove(&w.id);
+        }
+        for d in &next_decks {
+            self.deleted_deck_ids.remove(&d.id);
+        }
+
         self.words = next_words;
         self.decks = next_decks;
         self.ensure_builtin_decks();
@@ -1457,10 +1516,20 @@ impl VocabularyLibrary {
 
     /// Persists all decks and vocabulary words (with FSRS state) into SQLite via `ecclesia_store::study`.
     ///
+    /// Refuses to overwrite the database when [`Self::mark_load_failed`] is active, and when the
+    /// library was never loaded from SQLite, only deletes explicitly removed ids rather than
+    /// wiping pre-existing database rows.
+    ///
     /// # Errors
     ///
-    /// Returns [`VocabError::Store`] if SQLite fails.
+    /// Returns [`VocabError::Invalid`] if saving is blocked by a failed load guard, or
+    /// [`VocabError::Store`] if SQLite fails.
     pub fn save_to_store(&self, tx: &Transaction<'_>) -> Result<(), VocabError> {
+        if self.store_sync == StoreSyncState::LoadFailed {
+            return Err(VocabError::Invalid(
+                "refusing to overwrite vocabulary store after a failed load".to_owned(),
+            ));
+        }
         study::ensure_schema(tx)?;
         for deck in &self.decks {
             let rec = DeckRecord {
@@ -1515,7 +1584,15 @@ impl VocabularyLibrary {
         let live_word_ids: HashSet<&str> = self.words.iter().map(|w| w.id.as_str()).collect();
         let mut referenced_deck_ids: HashSet<String> = HashSet::new();
         for card in study::list_cards(tx, None)? {
-            if card.kind == "vocab" && !live_word_ids.contains(card.id.as_str()) {
+            let should_delete = match self.store_sync {
+                StoreSyncState::Loaded => !live_word_ids.contains(card.id.as_str()),
+                StoreSyncState::Unloaded => {
+                    !live_word_ids.contains(card.id.as_str())
+                        && self.deleted_word_ids.contains(card.id.as_str())
+                }
+                StoreSyncState::LoadFailed => false,
+            };
+            if card.kind == "vocab" && should_delete {
                 study::delete_card(tx, &card.id)?;
             } else if !card.deck_id.is_empty() {
                 referenced_deck_ids.insert(card.deck_id);
@@ -1525,10 +1602,15 @@ impl VocabularyLibrary {
         let live_deck_ids: HashSet<&str> = self.decks.iter().map(|d| d.id.as_str()).collect();
         for deck in study::list_decks(tx)? {
             let is_builtin = deck.builtin || BUILTIN_DECKS.iter().any(|b| b.id == deck.id);
-            if !is_builtin
-                && !live_deck_ids.contains(deck.id.as_str())
-                && !referenced_deck_ids.contains(&deck.id)
-            {
+            let should_delete = match self.store_sync {
+                StoreSyncState::Loaded => !live_deck_ids.contains(deck.id.as_str()),
+                StoreSyncState::Unloaded => {
+                    !live_deck_ids.contains(deck.id.as_str())
+                        && self.deleted_deck_ids.contains(deck.id.as_str())
+                }
+                StoreSyncState::LoadFailed => false,
+            };
+            if !is_builtin && should_delete && !referenced_deck_ids.contains(&deck.id) {
                 study::delete_deck(tx, &deck.id)?;
             }
         }
@@ -1624,6 +1706,7 @@ impl VocabularyLibrary {
                 rich,
             });
         }
+        lib.store_sync = StoreSyncState::Loaded;
         lib.bump_revision();
         Ok(lib)
     }
@@ -2704,5 +2787,92 @@ mod tests {
             .expect("overlapping merge within capacity should succeed");
         assert_eq!(merged, 3);
         assert_eq!(full_lib.words().len(), MAX_VOCAB_WORDS);
+    }
+
+    #[test]
+    fn failed_load_guard_refuses_save_and_preserves_existing_store_cards() {
+        let mut initial = VocabularyLibrary::new();
+        let id1 = initial
+            .add(
+                NewVocabularyWord {
+                    word: "ephemeral",
+                    definition: "Lasting for a very short time.",
+                    dictionary_id: "dict",
+                    ..NewVocabularyWord::default()
+                },
+                1_700_000_000,
+            )
+            .expect("add 1");
+        let id2 = initial
+            .add(
+                NewVocabularyWord {
+                    word: "ubiquitous",
+                    definition: "Present everywhere.",
+                    dictionary_id: "dict",
+                    ..NewVocabularyWord::default()
+                },
+                1_700_000_000,
+            )
+            .expect("add 2");
+
+        let mut conn = Connection::open_in_memory().expect("sqlite");
+        conn.execute_batch(
+            "CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE) STRICT;",
+        )
+        .expect("file table");
+        {
+            let tx = conn.transaction().expect("tx seed");
+            initial.save_to_store(&tx).expect("seed save");
+            tx.commit().expect("commit seed");
+        }
+
+        // Simulate a failed load: an empty library marked load-failed must refuse to overwrite.
+        let mut failed = VocabularyLibrary::new();
+        failed.mark_load_failed();
+        assert!(failed.is_load_failed());
+        {
+            let tx = conn.transaction().expect("tx failed");
+            let err = failed.save_to_store(&tx);
+            assert!(
+                matches!(err, Err(VocabError::Invalid(_))),
+                "load-failed library must refuse to save over existing store"
+            );
+            tx.commit().expect("commit noop");
+        }
+
+        let after_failed = VocabularyLibrary::load_from_store(&conn).expect("reload");
+        assert_eq!(after_failed.words().len(), 2);
+        assert!(after_failed.find(&id1).is_some());
+        assert!(after_failed.find(&id2).is_some());
+
+        // Even an unloaded library that was never loaded from SQLite must not wipe existing rows
+        // when saving a newly added word.
+        let mut unloaded = VocabularyLibrary::new();
+        let id3 = unloaded
+            .add(
+                NewVocabularyWord {
+                    word: "lucid",
+                    definition: "Expressed clearly.",
+                    dictionary_id: "dict",
+                    ..NewVocabularyWord::default()
+                },
+                1_700_000_010,
+            )
+            .expect("add 3");
+        {
+            let tx = conn.transaction().expect("tx unloaded");
+            unloaded.save_to_store(&tx).expect("save unloaded");
+            tx.commit().expect("commit unloaded");
+        }
+
+        let after_unloaded = VocabularyLibrary::load_from_store(&conn).expect("reload 2");
+        assert_eq!(
+            after_unloaded.words().len(),
+            3,
+            "unloaded library save must preserve pre-existing cards in SQLite"
+        );
+        assert!(after_unloaded.find(&id1).is_some());
+        assert!(after_unloaded.find(&id2).is_some());
+        assert!(after_unloaded.find(&id3).is_some());
     }
 }

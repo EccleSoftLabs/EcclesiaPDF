@@ -428,6 +428,9 @@ pub(crate) struct App {
     theme_choice: Signal<themes::ThemeChoice>,
     /// Number of open shell windows (main + workspace windows); quitting runs when the last closes.
     open_windows: Stored<usize>,
+    /// All open shell windows' pane grids `(window_no, panes)` so pre-restart saves check every
+    /// window (main and secondary workspace windows), not only the main window.
+    open_panes: Stored<Vec<(workspaces::WindowNo, Panes)>>,
     /// Standalone Settings window handle owned by `"main"`, closed when `"main"` closes.
     main_settings: Stored<Option<SettingsWindow>>,
     /// Shared offline-by-default OTA updater controller and standalone Update window.
@@ -482,6 +485,7 @@ pub(crate) fn shell() -> impl IntoElement {
         workspace_list: workspaces::shared_list(),
         theme_choice: signal(themes::saved()),
         open_windows: stored(1),
+        open_panes: stored(Vec::new()),
         main_settings: stored(None),
         updater: crate::updater::UpdaterState::new(live),
     };
@@ -513,6 +517,7 @@ pub(crate) fn shell() -> impl IntoElement {
     });
     let (shown, restored) = workspaces::opening();
     let panes = Panes::new(live, app.recent, restored);
+    let _ = app.open_panes.try_with(|list| list.push((MAIN, panes)));
     let workspaces = Workspaces::new(app, panes, shown, MAIN);
     // W.8: the windows open when the app last quit, once the main window is up.
     spawn(async move {
@@ -531,6 +536,9 @@ pub(crate) fn shell() -> impl IntoElement {
         .restore_bounds(true)
         .on_open_change(move |event: &OpenChange| {
             if !event.open && !main_closed.replace(true) {
+                let _ = app
+                    .open_panes
+                    .try_with(|list| list.retain(|(no, _)| *no != MAIN));
                 panes.windows().close_all();
                 if let Some(settings_win) = app.main_settings.try_with(Option::take).flatten() {
                     settings_win.close();
@@ -585,6 +593,9 @@ pub(crate) fn open_workspace_window(app: App, id: WorkspaceId) {
             // However it closes, its tabs are saved and its workspace is free.
             .on_open_change(move |event: &OpenChange| {
                 if !event.open && !closed.replace(true) {
+                    let _ = app
+                        .open_panes
+                        .try_with(|list| list.retain(|(w, _)| *w != no));
                     workspaces.close();
                     let remaining = app
                         .open_windows
@@ -606,6 +617,7 @@ pub(crate) fn open_workspace_window(app: App, id: WorkspaceId) {
     match opened {
         Some(window) => {
             let _ = app.open_windows.try_with(|count| *count += 1);
+            let _ = app.open_panes.try_with(|list| list.push((no, panes)));
             workspaces.set_window(window);
         }
         // No windows of the app's own here.
@@ -651,10 +663,83 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             .main_settings
             .try_with(|slot| *slot = Some(settings_win));
         updater.set_save_before_restart(move || {
+            let mut failures: Vec<String> = Vec::new();
+            let all_panes: Vec<Panes> = app
+                .open_panes
+                .try_with(|list| list.iter().map(|(_, p)| *p).collect())
+                .unwrap_or_else(|| vec![panes]);
+
+            // 1. Flush and check Markdown drafts across every open window's panes and popped-out
+            //    windows before flushing any remaining process-wide drafts.
+            for window_panes in &all_panes {
+                for pane in window_panes.slots() {
+                    crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
+                    for (path, _) in untracked(|| pane.tabs.open_places()) {
+                        if crate::markdown_view::has_unsaved_draft(&path) {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if !failures.iter().any(|f| f.contains(&name)) {
+                                failures.push(format!("{name} (unsaved Markdown changes)"));
+                            }
+                        }
+                    }
+                }
+                for popped_tabs in untracked(|| window_panes.windows().tabs()) {
+                    for tab in popped_tabs.all().iter().filter(|tab| tab.dirty) {
+                        if crate::markdown_view::has_unsaved_draft(&tab.path) {
+                            if !crate::markdown_view::save_draft_sync(&tab.path) {
+                                let title = tab.title();
+                                if !failures.iter().any(|f| f.contains(&title)) {
+                                    failures.push(format!("{title} (unsaved Markdown changes)"));
+                                }
+                            }
+                        } else {
+                            let title = tab.title();
+                            if !failures.iter().any(|f| f.contains(&title)) {
+                                failures.push(format!(
+                                    "{title} (unsaved changes in popped-out window)"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             crate::markdown_view::save_all_drafts_sync();
-            for pane in panes.slots() {
-                crate::markdown_view::flush_pane_markdown_drafts(pane.tabs);
-                pane.editing.save_sync();
+
+            // 2. Flush and check every PDF / .expdf edit across all open windows.
+            for window_panes in &all_panes {
+                for pane in window_panes.slots() {
+                    if let Err(err) = pane.editing.save_sync_checked() {
+                        failures.push(err);
+                    }
+                }
+            }
+
+            // 3. Reject restart if any tab in any window still has unsaved or conflicted edits.
+            for window_panes in &all_panes {
+                for pane in window_panes.slots() {
+                    for tab in untracked(|| pane.tabs.current())
+                        .all()
+                        .iter()
+                        .filter(|tab| tab.dirty)
+                    {
+                        let title = tab.title();
+                        if !failures.iter().any(|f| f.contains(&title)) {
+                            failures.push(format!("{title} (unsaved changes)"));
+                        }
+                    }
+                }
+            }
+
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(t!(
+                    "updater.error.unsaved_changes",
+                    details = failures.join("; ")
+                ))
             }
         });
     }
@@ -684,6 +769,15 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         file_drag,
         ..
     } = shared;
+    if role == Role::Main {
+        updater.set_rail_visible_probe(move || {
+            untracked(|| sidebars.left_rail_visible.get() && !full_screen.is_on())
+        });
+        let auto_check_timer = set_timeout(std::time::Duration::from_secs(4), move || {
+            updater.maybe_auto_check_on_startup();
+        });
+        cleanup(move || auto_check_timer.cancel());
+    }
     // U.9: the guide opens now when this start is its moment; tips come at theirs. A workspace window opens no guide.
     let onboarding = match role {
         Role::Main => Onboarding::new(live),

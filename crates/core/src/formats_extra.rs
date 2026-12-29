@@ -834,6 +834,15 @@ pub struct ComicPageEntry {
     store_range: Option<(usize, usize)>,
 }
 
+/// Maximum number of entries allowed in a comic archive.
+const MAX_COMIC_ENTRIES: usize = 4_096;
+/// Maximum uncompressed size allowed for a single comic archive page (64 MiB).
+const MAX_COMIC_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total uncompressed size allowed across a comic archive (256 MiB).
+const MAX_COMIC_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound on initial `Vec::with_capacity` reservations per archive entry (64 KiB).
+const MAX_COMIC_INITIAL_ALLOC: usize = 64 * 1024;
+
 /// Comic book archive reader supporting CBZ (ZIP) natively and CBR (RAR) via header inspection
 /// plus pluggable [`RarExtractor`] (plan R.29).
 #[derive(Debug, Clone)]
@@ -853,11 +862,17 @@ impl ComicArchive {
     pub fn from_cbz_bytes(bytes: &[u8]) -> Result<Self> {
         let mut archive = ZipArchive::new(Cursor::new(bytes))
             .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
+        if archive.len() > MAX_COMIC_ENTRIES {
+            return Err(ExtraFormatError::InvalidContainer(format!(
+                "CBZ archive exceeds maximum entry count ({MAX_COMIC_ENTRIES})"
+            )));
+        }
         let mut pages = Vec::new();
         let mut sizes_by_name = BTreeMap::new();
+        let mut total_uncompressed: u64 = 0;
 
         for i in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(i)
                 .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
             let name = file
@@ -867,13 +882,32 @@ impl ComicArchive {
             if name.ends_with('/') || !is_image_filename(&name) {
                 continue;
             }
-            let mut buf = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-            file.read_to_end(&mut buf)
+            let remaining = MAX_COMIC_TOTAL_BYTES.saturating_sub(total_uncompressed);
+            let page_limit = MAX_COMIC_PAGE_BYTES.min(remaining);
+            let declared_size = file.size();
+            if declared_size > page_limit {
+                return Err(ExtraFormatError::InvalidContainer(format!(
+                    "CBZ entry {name} exceeds uncompressed size limit"
+                )));
+            }
+            let initial_cap = usize::try_from(declared_size)
+                .unwrap_or(MAX_COMIC_INITIAL_ALLOC)
+                .min(MAX_COMIC_INITIAL_ALLOC);
+            let mut buf = Vec::with_capacity(initial_cap);
+            file.take(page_limit.saturating_add(1))
+                .read_to_end(&mut buf)
                 .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
+            if (buf.len() as u64) > page_limit {
+                return Err(ExtraFormatError::InvalidContainer(format!(
+                    "CBZ entry {name} exceeds uncompressed size limit"
+                )));
+            }
+            let actual_size = buf.len() as u64;
+            total_uncompressed = total_uncompressed.saturating_add(actual_size);
             sizes_by_name.insert(name.clone(), image_dimensions_pt(&buf));
             pages.push(ComicPageEntry {
                 name,
-                uncompressed_size: file.size(),
+                uncompressed_size: actual_size,
                 compression_method: 0,
                 store_range: None,
             });
@@ -930,8 +964,10 @@ impl ComicArchive {
         let page_sizes = sorted
             .iter()
             .map(|entry| {
-                if let Some((start, end)) = entry.store_range {
-                    image_dimensions_pt(&bytes[start..end])
+                if let Some((start, end)) = entry.store_range
+                    && let Some(slice) = bytes.get(start..end)
+                {
+                    image_dimensions_pt(slice)
                 } else {
                     ExtraPageSize {
                         width_pt: 595.0,
@@ -982,7 +1018,7 @@ impl ComicArchive {
                 let mut archive = ZipArchive::new(Cursor::new(&self.raw_bytes))
                     .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
                 for i in 0..archive.len() {
-                    let mut file = archive
+                    let file = archive
                         .by_index(i)
                         .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
                     if file
@@ -991,9 +1027,26 @@ impl ComicArchive {
                         .replace('\\', "/")
                         == entry.name
                     {
-                        let mut buf = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-                        file.read_to_end(&mut buf)
+                        let declared_size = file.size();
+                        if declared_size > MAX_COMIC_PAGE_BYTES {
+                            return Err(ExtraFormatError::InvalidContainer(format!(
+                                "CBZ entry {} exceeds 64 MiB limit",
+                                entry.name
+                            )));
+                        }
+                        let initial_cap = usize::try_from(declared_size)
+                            .unwrap_or(MAX_COMIC_INITIAL_ALLOC)
+                            .min(MAX_COMIC_INITIAL_ALLOC);
+                        let mut buf = Vec::with_capacity(initial_cap);
+                        file.take(MAX_COMIC_PAGE_BYTES.saturating_add(1))
+                            .read_to_end(&mut buf)
                             .map_err(|e| ExtraFormatError::Zip(e.to_string()))?;
+                        if (buf.len() as u64) > MAX_COMIC_PAGE_BYTES {
+                            return Err(ExtraFormatError::InvalidContainer(format!(
+                                "CBZ entry {} exceeds 64 MiB limit",
+                                entry.name
+                            )));
+                        }
                         return Ok(buf);
                     }
                 }
@@ -1004,7 +1057,13 @@ impl ComicArchive {
             }
             ExtraFormat::Cbr => {
                 if let Some((start, end)) = entry.store_range {
-                    return Ok(self.raw_bytes[start..end].to_vec());
+                    let slice = self.raw_bytes.get(start..end).ok_or_else(|| {
+                        ExtraFormatError::InvalidContainer(format!(
+                            "corrupt CBR byte range for {}",
+                            entry.name
+                        ))
+                    })?;
+                    return Ok(slice.to_vec());
                 }
                 let ext = extractor.ok_or_else(|| {
                     ExtraFormatError::UnsupportedCompression(format!(
@@ -1058,50 +1117,93 @@ impl ExtraDocument for ComicArchive {
 fn parse_rar4_entries(bytes: &[u8]) -> Result<Vec<ComicPageEntry>> {
     let mut pos = 7usize;
     let mut pages = Vec::new();
-    while pos + 7 <= bytes.len() {
-        let head_type = bytes[pos + 2];
-        let flags = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]);
-        let head_size = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]) as usize;
-        if head_size < 7 || pos + head_size > bytes.len() {
+    let mut total_uncompressed: u64 = 0;
+
+    while let Some(header_prefix) = bytes.get(pos..).filter(|s| s.len() >= 7) {
+        let head_type = header_prefix[2];
+        let flags = u16::from_le_bytes([header_prefix[3], header_prefix[4]]);
+        let head_size = usize::from(u16::from_le_bytes([header_prefix[5], header_prefix[6]]));
+        let Some(header_end) = pos.checked_add(head_size) else {
+            break;
+        };
+        if head_size < 7 || header_end > bytes.len() {
             break;
         }
+        let header = &bytes[pos..header_end];
+
         let add_size = if head_type == 0x74 || (flags & 0x8000) != 0 {
-            if pos + 11 > bytes.len() {
+            let Some(add_bytes) = header.get(7..11) else {
                 break;
-            }
-            u32::from_le_bytes([
-                bytes[pos + 7],
-                bytes[pos + 8],
-                bytes[pos + 9],
-                bytes[pos + 10],
-            ]) as usize
+            };
+            let raw = u32::from_le_bytes([add_bytes[0], add_bytes[1], add_bytes[2], add_bytes[3]]);
+            let Ok(sz) = usize::try_from(raw) else {
+                break;
+            };
+            sz
         } else {
             0
         };
-        if head_type == 0x74 && pos + 32 <= bytes.len() {
-            let unp_size = u32::from_le_bytes([
-                bytes[pos + 11],
-                bytes[pos + 12],
-                bytes[pos + 13],
-                bytes[pos + 14],
-            ]) as u64;
-            let method = u16::from(bytes[pos + 25]);
-            let name_size = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
-            let name_start = pos + 32;
-            let name_end = name_start.saturating_add(name_size).min(pos + head_size);
-            let name = String::from_utf8_lossy(&bytes[name_start..name_end]).replace('\\', "/");
-            let data_start = pos + head_size;
-            let data_end = data_start.saturating_add(add_size).min(bytes.len());
-            if is_image_filename(&name) {
-                pages.push(ComicPageEntry {
-                    name,
-                    uncompressed_size: unp_size,
-                    compression_method: method,
-                    store_range: (method == 0x30).then_some((data_start, data_end)),
-                });
+
+        let Some(next_pos) = header_end.checked_add(add_size) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > bytes.len() {
+            break;
+        }
+
+        if head_type == 0x74
+            && let Some(unp_bytes) = header.get(11..15)
+            && let Some(&method_byte) = header.get(25)
+            && let Some(name_len_bytes) = header.get(26..28)
+            && header.len() >= 32
+        {
+            let unp_size = u64::from(u32::from_le_bytes([
+                unp_bytes[0],
+                unp_bytes[1],
+                unp_bytes[2],
+                unp_bytes[3],
+            ]));
+            let method = u16::from(method_byte);
+            let name_size = usize::from(u16::from_le_bytes([name_len_bytes[0], name_len_bytes[1]]));
+            let Some(name_end) = 32usize.checked_add(name_size) else {
+                break;
+            };
+            let clamped_name_end = name_end.min(header.len());
+            if let Some(name_slice) = header.get(32..clamped_name_end) {
+                let name = String::from_utf8_lossy(name_slice).replace('\\', "/");
+                if is_image_filename(&name) {
+                    if pages.len() >= MAX_COMIC_ENTRIES {
+                        return Err(ExtraFormatError::InvalidContainer(format!(
+                            "CBR archive exceeds maximum entry count ({MAX_COMIC_ENTRIES})"
+                        )));
+                    }
+                    let effective_size = if method == 0x30 {
+                        (next_pos - header_end) as u64
+                    } else {
+                        unp_size
+                    };
+                    if effective_size > MAX_COMIC_PAGE_BYTES {
+                        return Err(ExtraFormatError::InvalidContainer(format!(
+                            "CBR entry {name} exceeds 64 MiB limit"
+                        )));
+                    }
+                    total_uncompressed = total_uncompressed.saturating_add(effective_size);
+                    if total_uncompressed > MAX_COMIC_TOTAL_BYTES {
+                        return Err(ExtraFormatError::InvalidContainer(
+                            "CBR archive exceeds 256 MiB total size limit".into(),
+                        ));
+                    }
+                    pages.push(ComicPageEntry {
+                        name,
+                        uncompressed_size: unp_size,
+                        compression_method: method,
+                        store_range: (method == 0x30).then_some((header_end, next_pos)),
+                    });
+                }
             }
         }
-        pos = pos.saturating_add(head_size).saturating_add(add_size);
+
+        pos = next_pos;
         if head_type == 0x7b {
             break;
         }
@@ -1109,89 +1211,126 @@ fn parse_rar4_entries(bytes: &[u8]) -> Result<Vec<ComicPageEntry>> {
     Ok(pages)
 }
 
+fn read_vint_bounded(bytes: &[u8], cursor: &mut usize, limit: usize) -> Option<u64> {
+    let slice = bytes.get(*cursor..limit)?;
+    let (val, consumed) = read_vint(slice)?;
+    let next = cursor.checked_add(consumed)?;
+    if next > limit {
+        return None;
+    }
+    *cursor = next;
+    Some(val)
+}
+
 fn parse_rar5_entries(bytes: &[u8]) -> Result<Vec<ComicPageEntry>> {
     let mut pos = 8usize;
     let mut pages = Vec::new();
-    while pos + 5 <= bytes.len() {
-        let mut cursor = pos + 4; // skip 4-byte CRC32
-        let Some((head_size, n1)) = read_vint(&bytes[cursor..]) else {
+    let mut total_uncompressed: u64 = 0;
+
+    while pos.checked_add(5).is_some_and(|e| e <= bytes.len()) {
+        let Some(mut cursor) = pos.checked_add(4) else {
             break;
         };
-        cursor += n1;
-        let header_end = cursor.saturating_add(head_size as usize).min(bytes.len());
-        let Some((head_type, n2)) = read_vint(&bytes[cursor..header_end]) else {
+        let Some(head_size) = read_vint_bounded(bytes, &mut cursor, bytes.len()) else {
             break;
         };
-        cursor += n2;
-        let Some((flags, n3)) = read_vint(&bytes[cursor..header_end]) else {
+        let Ok(head_size_usize) = usize::try_from(head_size) else {
             break;
         };
-        cursor += n3;
-        let _extra_size = if (flags & 0x0001) != 0 {
-            let Some((v, n)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n;
-            v
-        } else {
-            0
+        let Some(header_end) = cursor.checked_add(head_size_usize) else {
+            break;
         };
+        if head_size_usize == 0 || header_end > bytes.len() {
+            break;
+        }
+        let Some(head_type) = read_vint_bounded(bytes, &mut cursor, header_end) else {
+            break;
+        };
+        let Some(flags) = read_vint_bounded(bytes, &mut cursor, header_end) else {
+            break;
+        };
+        if (flags & 0x0001) != 0 && read_vint_bounded(bytes, &mut cursor, header_end).is_none() {
+            break;
+        }
         let data_size = if (flags & 0x0002) != 0 {
-            let Some((v, n)) = read_vint(&bytes[cursor..header_end]) else {
+            let Some(v) = read_vint_bounded(bytes, &mut cursor, header_end) else {
                 break;
             };
-            cursor += n;
-            v as usize
+            let Ok(sz) = usize::try_from(v) else {
+                break;
+            };
+            sz
         } else {
             0
         };
 
+        let Some(next_pos) = header_end.checked_add(data_size) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > bytes.len() {
+            break;
+        }
+
         if head_type == 2 {
-            // File header: file flags, unpacked size, attributes, optional mtime, optional crc32, compression, host os, name len, name.
-            let Some((file_flags, n_ff)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_ff;
-            let Some((unp_size, n_us)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_us;
-            let Some((_, n_attr)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_attr;
-            if (file_flags & 0x0002) != 0 {
-                cursor = cursor.saturating_add(4); // mtime
-            }
-            if (file_flags & 0x0004) != 0 {
-                cursor = cursor.saturating_add(4); // data crc32
-            }
-            let Some((comp_info, n_ci)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_ci;
-            let Some((_, n_os)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_os;
-            let Some((name_len, n_nl)) = read_vint(&bytes[cursor..header_end]) else {
-                break;
-            };
-            cursor += n_nl;
-            let name_end = cursor.saturating_add(name_len as usize).min(header_end);
-            let name = String::from_utf8_lossy(&bytes[cursor..name_end]).replace('\\', "/");
-            let method = ((comp_info >> 7) & 0x07) as u16;
-            let data_end = header_end.saturating_add(data_size).min(bytes.len());
-            if is_image_filename(&name) {
+            // File header: file flags, unpacked size, attributes, optional mtime, optional crc32,
+            // compression info, host OS, name len, name bytes.
+            let parsed_file = (|| -> Option<(String, u64, u16)> {
+                let file_flags = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                let unp_size = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                let _attr = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                if (file_flags & 0x0002) != 0 {
+                    cursor = cursor.checked_add(4).filter(|&c| c <= header_end)?;
+                }
+                if (file_flags & 0x0004) != 0 {
+                    cursor = cursor.checked_add(4).filter(|&c| c <= header_end)?;
+                }
+                let comp_info = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                let _host_os = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                let name_len = read_vint_bounded(bytes, &mut cursor, header_end)?;
+                let name_len_usize = usize::try_from(name_len).ok()?;
+                let name_end = cursor
+                    .checked_add(name_len_usize)
+                    .filter(|&e| e <= header_end)?;
+                let name_slice = bytes.get(cursor..name_end)?;
+                let name = String::from_utf8_lossy(name_slice).replace('\\', "/");
+                let method = ((comp_info >> 7) & 0x07) as u16;
+                Some((name, unp_size, method))
+            })();
+
+            if let Some((name, unp_size, method)) = parsed_file
+                && is_image_filename(&name)
+            {
+                if pages.len() >= MAX_COMIC_ENTRIES {
+                    return Err(ExtraFormatError::InvalidContainer(format!(
+                        "CBR archive exceeds maximum entry count ({MAX_COMIC_ENTRIES})"
+                    )));
+                }
+                let effective_size = if method == 0 {
+                    (next_pos - header_end) as u64
+                } else {
+                    unp_size
+                };
+                if effective_size > MAX_COMIC_PAGE_BYTES {
+                    return Err(ExtraFormatError::InvalidContainer(format!(
+                        "CBR entry {name} exceeds 64 MiB limit"
+                    )));
+                }
+                total_uncompressed = total_uncompressed.saturating_add(effective_size);
+                if total_uncompressed > MAX_COMIC_TOTAL_BYTES {
+                    return Err(ExtraFormatError::InvalidContainer(
+                        "CBR archive exceeds 256 MiB total size limit".into(),
+                    ));
+                }
                 pages.push(ComicPageEntry {
                     name,
                     uncompressed_size: unp_size,
                     compression_method: method,
-                    store_range: (method == 0).then_some((header_end, data_end)),
+                    store_range: (method == 0).then_some((header_end, next_pos)),
                 });
             }
         }
-        pos = header_end.saturating_add(data_size);
+
+        pos = next_pos;
         if head_type == 5 {
             break;
         }
@@ -1203,6 +1342,9 @@ fn read_vint(bytes: &[u8]) -> Option<(u64, usize)> {
     let mut val = 0u64;
     let mut shift = 0u32;
     for (idx, &b) in bytes.iter().enumerate().take(10) {
+        if shift >= 64 {
+            return None;
+        }
         val |= u64::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
             return Some((val, idx + 1));
@@ -1493,5 +1635,56 @@ mod tests {
             cbr.read_page_bytes(1, Some(&FakeUnrar)).expect("extracted"),
             b"decoded:02.png"
         );
+    }
+
+    #[test]
+    fn cbz_rejects_forged_huge_entry_size_without_oom() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("page1.png", opts).expect("start");
+            zip.write_all(b"\x89PNG\r\n\x1a\n").expect("write");
+            zip.finish().expect("finish");
+        }
+        let mut forged = cursor.into_inner();
+        let huge = 0xFFFF_FFFE_u32.to_le_bytes();
+        forged[22..26].copy_from_slice(&huge);
+        if let Some(cd_pos) = forged.windows(4).position(|w| w == b"PK\x01\x02") {
+            forged[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge);
+        }
+        assert!(ComicArchive::from_cbz_bytes(&forged).is_err());
+    }
+
+    #[test]
+    fn cbr_handles_truncated_and_malformed_rar4_and_rar5_blocks_without_panicking() {
+        // 1. RAR4 file header claiming head_size = 12 (< 32) while buffer is > 40 bytes long.
+        // Previously panicked with slice index start (39) > end (19).
+        let mut rar4_short_head = b"Rar!\x1a\x07\x00".to_vec();
+        rar4_short_head.extend_from_slice(&[0x00, 0x00]); // crc
+        rar4_short_head.push(0x74); // file header
+        rar4_short_head.extend_from_slice(&0x8000u16.to_le_bytes()); // flags
+        rar4_short_head.extend_from_slice(&12u16.to_le_bytes()); // head_size = 12 (< 32!)
+        rar4_short_head.extend_from_slice(&0u32.to_le_bytes()); // add_size = 0
+        rar4_short_head.resize(64, 0);
+        assert!(ComicArchive::from_cbr_bytes(&rar4_short_head).is_err());
+
+        // 2. RAR5 file header with mtime + crc32 flags set whose header_end cuts right before them.
+        // Previously advanced cursor past header_end and panicked on `&bytes[cursor..header_end]`.
+        let mut rar5_trunc = b"Rar!\x1a\x07\x01\x00".to_vec();
+        rar5_trunc.extend_from_slice(&[0, 0, 0, 0]); // crc32
+        rar5_trunc.push(5); // head_size = 5
+        rar5_trunc.push(2); // head_type = file header
+        rar5_trunc.push(0); // flags = 0
+        rar5_trunc.push(0x06); // file_flags = mtime (0x2) | crc32 (0x4)
+        rar5_trunc.push(10); // unp_size = 10
+        rar5_trunc.push(0); // attributes = 0 (now cursor == header_end, adding 4+4 would exceed!)
+        rar5_trunc.extend_from_slice(&[0; 16]);
+        assert!(ComicArchive::from_cbr_bytes(&rar5_trunc).is_err());
+
+        // 3. RAR5 zero-length header must not infinite-loop.
+        let mut rar5_zero = b"Rar!\x1a\x07\x01\x00".to_vec();
+        rar5_zero.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(ComicArchive::from_cbr_bytes(&rar5_zero).is_err());
     }
 }

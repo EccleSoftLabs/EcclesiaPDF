@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{Cursor, Read as _};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use ecclesia_core::notebook::PaperTemplateId;
 use ecclesia_mupdf::Document;
@@ -19,6 +19,15 @@ use crate::notebook::paper::PaperSpec;
 
 /// Manifest filename expected inside each installed template pack folder or archive.
 pub const MANIFEST_FILE: &str = "manifest.json";
+
+/// Maximum number of entries allowed in a template pack ZIP archive.
+const MAX_PACK_ENTRIES: usize = 512;
+/// Maximum uncompressed size allowed for a single entry inside a template pack (32 MiB).
+const MAX_PACK_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum total uncompressed size allowed across all entries in a template pack (64 MiB).
+const MAX_PACK_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on initial `Vec::with_capacity` pre-allocation per archive entry (64 KiB).
+const MAX_PACK_INITIAL_ALLOC: usize = 64 * 1024;
 
 /// Errors produced when loading, validating, installing, or removing template packs.
 #[derive(Debug)]
@@ -251,6 +260,8 @@ fn req_str(val: &Value, key: &str) -> Result<String> {
 
 fn validate_pack_id(id: &str) -> Result<()> {
     if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('.')
         || !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -260,6 +271,47 @@ fn validate_pack_id(id: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validates that a relative path inside a template pack stays strictly within the pack folder
+/// across all platforms (rejecting drive prefixes, absolute paths, colons, `..`, and `.` segments).
+fn validate_relative_pack_path(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains(':')
+        || raw.contains('\0')
+    {
+        return Err(TemplatePackError::InvalidPack(format!(
+            "unsafe pack path '{raw}'"
+        )));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(TemplatePackError::InvalidPack(format!(
+                "unsafe pack path '{raw}'"
+            )));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err(TemplatePackError::InvalidPack(format!(
+            "unsafe pack path '{raw}'"
+        )));
+    }
+    let joined = parts.join("/");
+    let path = Path::new(&joined);
+    if !path
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(TemplatePackError::InvalidPack(format!(
+            "unsafe pack path '{raw}'"
+        )));
+    }
+    Ok(joined)
 }
 
 fn parse_template_entry(val: &Value) -> Result<PackTemplateEntry> {
@@ -314,12 +366,8 @@ fn parse_template_entry(val: &Value) -> Result<PackTemplateEntry> {
             }
         }
         "pdf_background" => {
-            let pdf_path = req_str(val, "pdf_path")?;
-            if pdf_path.contains("..") {
-                return Err(TemplatePackError::InvalidPack(format!(
-                    "unsafe pdf_path '{pdf_path}'"
-                )));
-            }
+            let raw_pdf_path = req_str(val, "pdf_path")?;
+            let pdf_path = validate_relative_pack_path(&raw_pdf_path)?;
             PackTemplateKind::PdfBackground { pdf_path }
         }
         other => {
@@ -440,22 +488,74 @@ impl TemplatePackCatalog {
     /// Returns [`TemplatePackError`] on invalid ZIP, missing manifest, or corrupt PDF backgrounds.
     pub fn install_zip_bytes(&mut self, zip_bytes: &[u8]) -> Result<TemplatePackManifest> {
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
+        if archive.len() > MAX_PACK_ENTRIES {
+            return Err(TemplatePackError::InvalidPack(format!(
+                "archive exceeds maximum entry count ({MAX_PACK_ENTRIES})"
+            )));
+        }
+
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut total_uncompressed: u64 = 0;
+
         for i in 0..archive.len() {
-            let mut f = archive.by_index(i)?;
-            let name = f.name()?.replace('\\', "/");
-            if name.ends_with('/') || name.contains("..") {
+            let f = archive.by_index(i)?;
+            let raw_name = f.name()?.into_owned();
+            // Reject absolute paths, drive prefixes, colons, and parent directory traversals.
+            let enclosed = f.enclosed_name().ok_or_else(|| {
+                TemplatePackError::InvalidPack(format!("unsafe archive entry path '{raw_name}'"))
+            })?;
+            if raw_name.starts_with('/')
+                || raw_name.starts_with('\\')
+                || raw_name.contains(':')
+                || raw_name.contains('\0')
+                || raw_name.split(['/', '\\']).any(|segment| segment == "..")
+                || !enclosed
+                    .components()
+                    .all(|component| matches!(component, Component::Normal(_)))
+            {
+                return Err(TemplatePackError::InvalidPack(format!(
+                    "unsafe archive entry path '{raw_name}'"
+                )));
+            }
+            if f.is_dir() {
                 continue;
             }
-            let mut buf = Vec::with_capacity(usize::try_from(f.size()).unwrap_or(0));
-            f.read_to_end(&mut buf)?;
-            files.insert(name, buf);
+            let normalized = enclosed
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let normalized = validate_relative_pack_path(&normalized)?;
+
+            let remaining = MAX_PACK_TOTAL_BYTES.saturating_sub(total_uncompressed);
+            let entry_limit = MAX_PACK_ENTRY_BYTES.min(remaining);
+            let declared_size = f.size();
+            if declared_size > entry_limit {
+                return Err(TemplatePackError::InvalidPack(format!(
+                    "archive entry '{normalized}' exceeds uncompressed size limit"
+                )));
+            }
+
+            let initial_cap = usize::try_from(declared_size)
+                .unwrap_or(MAX_PACK_INITIAL_ALLOC)
+                .min(MAX_PACK_INITIAL_ALLOC);
+            let mut buf = Vec::with_capacity(initial_cap);
+            f.take(entry_limit.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if (buf.len() as u64) > entry_limit {
+                return Err(TemplatePackError::InvalidPack(format!(
+                    "archive entry '{normalized}' exceeds uncompressed size limit"
+                )));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+            files.insert(normalized, buf);
         }
 
         let manifest_bytes = files
             .get(MANIFEST_FILE)
             .ok_or_else(|| TemplatePackError::InvalidPack("zip missing manifest.json".into()))?;
         let manifest = TemplatePackManifest::from_json_bytes(manifest_bytes)?;
+        validate_pack_id(&manifest.id)?;
 
         // Validate all referenced PDF backgrounds exist and open cleanly in MuPDF.
         for tmpl in &manifest.templates {
@@ -479,12 +579,24 @@ impl TemplatePackCatalog {
             fs::remove_dir_all(&stage_dir)?;
         }
         fs::create_dir_all(&stage_dir)?;
-        for (rel_path, data) in &files {
-            let dest = stage_dir.join(rel_path);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
+        let write_result = (|| -> Result<()> {
+            for (rel_path, data) in &files {
+                let dest = stage_dir.join(rel_path);
+                if !dest.starts_with(&stage_dir) {
+                    return Err(TemplatePackError::InvalidPack(format!(
+                        "entry escapes staging dir '{rel_path}'"
+                    )));
+                }
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(dest, data)?;
             }
-            fs::write(dest, data)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
         }
         if pack_dir.exists() {
             fs::remove_dir_all(&pack_dir)?;
@@ -518,15 +630,12 @@ impl TemplatePackCatalog {
     ///
     /// Returns [`TemplatePackError::NotFound`] or [`TemplatePackError::Io`].
     pub fn load_pdf_background(&self, pack_id: &str, pdf_path: &str) -> Result<Vec<u8>> {
+        validate_pack_id(pack_id)?;
         if !self.installed.contains_key(pack_id) {
             return Err(TemplatePackError::NotFound(pack_id.to_owned()));
         }
-        if pdf_path.contains("..") {
-            return Err(TemplatePackError::InvalidPack(format!(
-                "unsafe pdf_path '{pdf_path}'"
-            )));
-        }
-        let full = self.root_dir.join(pack_id).join(pdf_path);
+        let safe_pdf_path = validate_relative_pack_path(pdf_path)?;
+        let full = self.root_dir.join(pack_id).join(safe_pdf_path);
         Ok(fs::read(full)?)
     }
 
@@ -664,6 +773,133 @@ mod tests {
 
         catalog.remove("study-grid-pack").expect("remove pack");
         assert_eq!(catalog.list_templates().len(), base_count);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn minimal_manifest_json(id: &str) -> Vec<u8> {
+        json!({
+            "id": id,
+            "name": "Test Pack",
+            "version": "1.0.0",
+            "templates": []
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn build_raw_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for (name, data) in entries {
+                zip.start_file(*name, opts).expect("start_file");
+                zip.write_all(data).expect("write_all");
+            }
+            zip.finish().expect("finish");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn install_rejects_zip_slip_drive_absolute_and_parent_traversal() {
+        let base = std::env::temp_dir().join(format!("ex-template-slip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root_dir = base.join("packs");
+        let escaped_file = base.join("pwn.txt");
+        let manifest = minimal_manifest_json("evil-pack");
+
+        let mut catalog = TemplatePackCatalog::open(&root_dir).expect("open catalog");
+
+        for malicious_entry in [
+            "C:/Users/Public/pwn.txt",
+            "C:\\Users\\Public\\pwn.txt",
+            "/etc/pwn.txt",
+            "../pwn.txt",
+            "sub/../../pwn.txt",
+        ] {
+            let zip_bytes =
+                build_raw_zip(&[(MANIFEST_FILE, &manifest), (malicious_entry, b"pwned")]);
+            let err = catalog
+                .install_zip_bytes(&zip_bytes)
+                .expect_err("malicious zip entry must be rejected");
+            assert!(
+                matches!(err, TemplatePackError::InvalidPack(_)),
+                "expected InvalidPack for {malicious_entry:?}, got {err:?}"
+            );
+            assert!(
+                !escaped_file.exists(),
+                "must not write outside root_dir for {malicious_entry:?}"
+            );
+        }
+
+        // Unsafe manifest IDs must also be rejected.
+        for bad_id in ["../escape", "a/b", "a\\b", "C:evil", ".hidden", ""] {
+            let bad_manifest = minimal_manifest_json(bad_id);
+            let zip_bytes = build_raw_zip(&[(MANIFEST_FILE, &bad_manifest)]);
+            let err = catalog
+                .install_zip_bytes(&zip_bytes)
+                .expect_err("unsafe manifest id must be rejected");
+            assert!(
+                matches!(err, TemplatePackError::InvalidPack(_)),
+                "expected InvalidPack for id {bad_id:?}, got {err:?}"
+            );
+        }
+
+        assert!(catalog.installed_packs().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_rejects_deceptive_huge_size_entry() {
+        let dir = std::env::temp_dir().join(format!("ex-template-bomb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut catalog = TemplatePackCatalog::open(&dir).expect("open catalog");
+
+        // Build a valid ZIP and inflate a highly compressible payload exceeding the 32 MiB entry cap.
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file(MANIFEST_FILE, opts).expect("manifest");
+            zip.write_all(&minimal_manifest_json("bomb-pack"))
+                .expect("write manifest");
+            zip.start_file("bomb.bin", opts).expect("bomb");
+            let zeros = vec![0u8; 1024 * 1024];
+            for _ in 0..33 {
+                zip.write_all(&zeros).expect("write zeros");
+            }
+            zip.finish().expect("finish");
+        }
+        let zip_bytes = cursor.into_inner();
+        let err = catalog
+            .install_zip_bytes(&zip_bytes)
+            .expect_err("oversized entry must be rejected");
+        assert!(
+            matches!(err, TemplatePackError::InvalidPack(_)),
+            "expected InvalidPack, got {err:?}"
+        );
+
+        // Also test a tiny ZIP whose header claims a forged 4 GiB uncompressed size.
+        let mut forged = build_raw_zip(&[(MANIFEST_FILE, &minimal_manifest_json("forged-pack"))]);
+        // Patch local file header uncompressed size (offset 22..26) and central directory uncompressed size
+        // to ~4 GiB (0xFFFF_FFFE, avoiding the 0xFFFF_FFFF ZIP64 sentinel so zip parses it directly).
+        let huge = 0xFFFF_FFFE_u32.to_le_bytes();
+        forged[22..26].copy_from_slice(&huge);
+        if let Some(cd_pos) = forged.windows(4).position(|w| w == b"PK\x01\x02") {
+            forged[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge);
+        }
+        let err = catalog
+            .install_zip_bytes(&forged)
+            .expect_err("forged huge header size must be rejected without OOM");
+        assert!(
+            matches!(
+                err,
+                TemplatePackError::InvalidPack(_) | TemplatePackError::Zip(_)
+            ),
+            "expected clean rejection for forged size, got {err:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

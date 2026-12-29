@@ -30,7 +30,7 @@ use super::{
     tab_hover_popup_style, tab_outline_color, title_bar_height_px,
 };
 use crate::commands::{self, CommandId};
-use crate::editing::Editing;
+use crate::editing::{Editing, SaveState};
 use crate::panes::{PaneAction, Panes, Side};
 use crate::workspaces::Workspaces;
 
@@ -57,6 +57,11 @@ const MIN_SAFE_TAB_WIDTH_PX: f32 = 72.0;
 const STRIP_FIXED_CHROME_PX: f32 = 46.0;
 /// Extra horizontal width reserved inside `tab_strip` when the `+N` overflow badge is shown.
 const OVERFLOW_PILL_CHROME_PX: f32 = 44.0;
+/// Extra horizontal width reserved inside `tab_strip` when the compact save-state pill is shown.
+const SAVE_STATE_PILL_CHROME_PX: f32 = 86.0;
+/// Minimum measured strip width before showing the quiet `"Saved"` indicator so narrow windows
+/// prioritize tab readability; active states (`Saving`, `Unsaved`, `Error`) always stay visible.
+const MIN_STRIP_WIDTH_FOR_CLEAN_STATUS_PX: f32 = 300.0;
 /// Estimated horizontal chrome outside `tab_strip` in the main window title bar (app menu, Home
 /// button, workspace switcher, and right-hand window controls), used only as a fallback before the
 /// strip's first layout callback reports its exact measured width.
@@ -232,9 +237,16 @@ pub(crate) fn tab_strip(
                 .max(MIN_SAFE_TAB_WIDTH_PX + STRIP_FIXED_CHROME_PX)
         };
         let has_overflow = strip.with(|(_, hidden)| *hidden > 0);
+        let has_save_badge =
+            visible_save_state(editing.active_save_state(), home_open.get(), measured).is_some();
         let reserved = STRIP_FIXED_CHROME_PX
             + if has_overflow {
                 OVERFLOW_PILL_CHROME_PX
+            } else {
+                0.0
+            }
+            + if has_save_badge {
+                SAVE_STATE_PILL_CHROME_PX
             } else {
                 0.0
             };
@@ -395,6 +407,147 @@ pub(crate) fn tab_strip(
             move || overflow_pill(overflow, tab_style, run),
         ))
         .child(view().flex_1().min_w(px(0.0)).h_full())
+        .child(save_state_badge(editing, home_open, tab_style, strip_width))
+}
+
+/// Determines which save-state badge (if any) should appear in the tab strip for the current
+/// active document, hiding only the quiet `"Saved"` label on very narrow strips.
+#[must_use]
+fn visible_save_state(
+    state: Option<SaveState>,
+    home_open: bool,
+    measured_strip_w: f32,
+) -> Option<SaveState> {
+    if home_open {
+        return None;
+    }
+    let state = state?;
+    if state == SaveState::Clean
+        && measured_strip_w > 1.0
+        && measured_strip_w < MIN_STRIP_WIDTH_FOR_CLEAN_STATUS_PX
+    {
+        return None;
+    }
+    Some(state)
+}
+
+/// Subtle, theme-tokenized save-state indicator mounted at the trailing edge of the tab strip
+/// (Section 8 UX #1). Shows `"Saved"`, `"Saving..."`, `"Not saved"`, or `"Save failed"`; pressing
+/// `"Not saved"` or `"Save failed"` triggers an immediate save.
+fn save_state_badge(
+    editing: Editing,
+    home_open: Signal<bool>,
+    tab_style: impl Fn() -> TabStyle + Copy + 'static,
+    strip_width: Signal<f32>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let Some(state) = visible_save_state(
+            editing.active_save_state(),
+            home_open.get(),
+            strip_width.get(),
+        ) else {
+            return view().into_element();
+        };
+        let label = move || match state {
+            SaveState::Clean => t!("save.status.saved"),
+            SaveState::Saving => t!("save.status.saving"),
+            SaveState::Unsaved => t!("save.status.unsaved"),
+            SaveState::Error => t!("save.status.failed"),
+        };
+        let dot_color = move || match state {
+            SaveState::Clean => tab_style()
+                .floating_palette()
+                .map_or_else(|| theme().muted_foreground, |p| p.inactive_fg),
+            SaveState::Saving | SaveState::Unsaved => theme().primary,
+            SaveState::Error => theme().destructive,
+        };
+        let text_color = move || match state {
+            SaveState::Clean => tab_style()
+                .floating_palette()
+                .map_or_else(|| theme().muted_foreground, |p| p.inactive_fg),
+            SaveState::Saving | SaveState::Unsaved => tab_style()
+                .floating_palette()
+                .map_or_else(|| theme().foreground, |p| p.active_fg),
+            SaveState::Error => theme().destructive,
+        };
+        let pill_bg = move || match state {
+            SaveState::Clean => Hsla::transparent_black().into(),
+            SaveState::Saving | SaveState::Unsaved | SaveState::Error => tab_style()
+                .floating_palette()
+                .map_or_else(|| theme().secondary, |p| p.hover_bg),
+        };
+        let pill_border = move || match state {
+            SaveState::Error => theme().destructive,
+            SaveState::Unsaved => tab_style()
+                .floating_palette()
+                .map_or_else(|| theme().border, |p| p.active_border),
+            SaveState::Clean | SaveState::Saving => Hsla::transparent_black().into(),
+        };
+        let dot = view()
+            .w(px(6.0))
+            .h(px(6.0))
+            .rounded_full()
+            .flex_shrink(0.0)
+            .bg(dot_color);
+        let caption = text(label)
+            .number_of_lines(1u32)
+            .text_size(px(11.0))
+            .font_weight(if matches!(state, SaveState::Error | SaveState::Unsaved) {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(text_color);
+
+        match state {
+            SaveState::Unsaved | SaveState::Error => view()
+                .window_drag(false)
+                .flex_shrink(0.0)
+                .pr(px(4.0))
+                .child(
+                    button()
+                        .test_id("save-state-indicator")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(format!(
+                                "{}: {}",
+                                label(),
+                                t!("save.status.retry_label")
+                            )))
+                        })
+                        .on_press(move || editing.save_now())
+                        .h(px(22.0))
+                        .px_2()
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .border_1()
+                        .border_color(pill_border)
+                        .bg(pill_bg)
+                        .hover(|s| s.opacity(0.88))
+                        .active(|s| s.opacity(0.72))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .child(dot)
+                        .child(caption),
+                )
+                .into_element(),
+            SaveState::Clean | SaveState::Saving => view()
+                .test_id("save-state-indicator")
+                .label(move || SharedString::from(label()))
+                .flex_shrink(0.0)
+                .mr(px(4.0))
+                .h(px(22.0))
+                .px_2()
+                .rounded_full()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .bg(pill_bg)
+                .child(dot)
+                .child(caption)
+                .into_element(),
+        }
+    })
 }
 
 /// Compact icon-only Home button mounted on the left side of the title bar (between the app menu
@@ -2426,5 +2579,35 @@ mod tests {
 
         assert_eq!(tab_hover_parent_path(Path::new("standalone.pdf")), None);
         assert_eq!(tab_hover_short_folder(Path::new("standalone.pdf")), None);
+    }
+
+    #[test]
+    fn visible_save_state_respects_home_and_narrow_strips() {
+        assert_eq!(
+            visible_save_state(Some(SaveState::Clean), true, 800.0),
+            None
+        );
+        assert_eq!(visible_save_state(None, false, 800.0), None);
+        assert_eq!(
+            visible_save_state(Some(SaveState::Clean), false, 800.0),
+            Some(SaveState::Clean)
+        );
+        // Narrow strips hide only the quiet Clean state while keeping active save states visible.
+        assert_eq!(
+            visible_save_state(Some(SaveState::Clean), false, 220.0),
+            None
+        );
+        assert_eq!(
+            visible_save_state(Some(SaveState::Saving), false, 220.0),
+            Some(SaveState::Saving)
+        );
+        assert_eq!(
+            visible_save_state(Some(SaveState::Unsaved), false, 220.0),
+            Some(SaveState::Unsaved)
+        );
+        assert_eq!(
+            visible_save_state(Some(SaveState::Error), false, 220.0),
+            Some(SaveState::Error)
+        );
     }
 }

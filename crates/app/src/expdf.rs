@@ -4,7 +4,7 @@
 //! `ecclesia-canvas` open PDF files directly by path, so this module extracts `document.pdf` to an internal working
 //! copy for display and editing, and writes any saved PDF changes back into the `.expdf` archive atomically on save.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,13 +50,15 @@ enum SyncConflictMode {
     ForceOverwrite,
 }
 
-/// Maps canonical/normalized `.expdf` source paths <-> extracted working `.pdf` paths, and tracks
-/// the last observed on-disk [`DiskVersion`] for each `.expdf` archive.
+/// Maps canonical/normalized `.expdf` source paths <-> extracted working `.pdf` paths, tracks
+/// the last observed on-disk [`DiskVersion`] for each `.expdf` archive, and remembers working PDFs
+/// preserved across reopen because an earlier write-back failed.
 #[derive(Default)]
 struct ExpdfRegistry {
     expdf_to_work: HashMap<PathBuf, PathBuf>,
     work_to_expdf: HashMap<PathBuf, PathBuf>,
     expdf_versions: HashMap<PathBuf, DiskVersion>,
+    pending_recovery: HashSet<PathBuf>,
 }
 
 static REGISTRY: OnceLock<Mutex<ExpdfRegistry>> = OnceLock::new();
@@ -111,13 +113,19 @@ pub(crate) fn resolve_open_path(path: &Path) -> PathBuf {
         }
     }
     match extract_working_pdf(path) {
-        Ok((work, version)) => {
+        Ok((work, version, preserved_unsynced)) => {
             if let Ok(mut guard) = registry().lock() {
+                let work_key = normalize_key(&work);
                 guard.expdf_to_work.insert(key.clone(), work.clone());
                 guard
                     .work_to_expdf
-                    .insert(normalize_key(&work), path.to_path_buf());
+                    .insert(work_key.clone(), path.to_path_buf());
                 guard.expdf_versions.insert(key, version);
+                if preserved_unsynced {
+                    guard.pending_recovery.insert(work_key);
+                } else {
+                    guard.pending_recovery.remove(&work_key);
+                }
             }
             work
         }
@@ -126,6 +134,43 @@ pub(crate) fn resolve_open_path(path: &Path) -> PathBuf {
             path.to_path_buf()
         }
     }
+}
+
+/// Persists a sidecar `<work>.unsynced` marker next to `work_path` when `work_path` belongs to an
+/// open `.expdf` notebook, ensuring unsynced working-PDF edits are never overwritten on reopen if
+/// archive write-back fails or the app exits before syncing.
+pub(crate) fn mark_working_pdf_unsynced(work_path: &Path) {
+    let Some(expdf_path) = expdf_for_working_path(work_path) else {
+        return;
+    };
+    write_pending_marker(work_path, &expdf_path);
+}
+
+/// Returns whether `path` (either an `.expdf` archive path or its extracted working `.pdf` path)
+/// has preserved unsynced working-PDF edits from an earlier failed write-back waiting for the
+/// reader to keep or discard.
+#[must_use]
+pub(crate) fn has_pending_expdf_recovery(path: &Path) -> bool {
+    let work = if is_expdf_path(path) {
+        let cached = resolve_open_path_cached(path);
+        if cached == path {
+            working_file_for(path)
+        } else {
+            cached
+        }
+    } else if expdf_for_working_path(path).is_some() {
+        path.to_path_buf()
+    } else {
+        return false;
+    };
+    if pending_marker_for(&work).is_file() {
+        return true;
+    }
+    let work_key = normalize_key(&work);
+    registry()
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.pending_recovery.contains(&work_key))
 }
 
 /// Given a working PDF path that was just saved by [`crate::editing::Editing`], returns its owning `.expdf` path if
@@ -170,6 +215,9 @@ fn sync_working_pdf_to_expdf_with_mode(
             .cloned();
         (expdf_path, recorded)
     };
+    // Persist the unsynced marker before checking external conflicts or writing so any failure
+    // or crash preserves the working PDF on the next open.
+    write_pending_marker(work_path, &expdf_path);
     if mode == SyncConflictMode::CheckExternal
         && let Some(ref version) = recorded_version
     {
@@ -189,18 +237,22 @@ fn sync_working_pdf_to_expdf_with_mode(
     notebook
         .save_atomic(&expdf_path)
         .map_err(|e| ExpdfSyncError::Failed(e.to_string()))?;
-    if let Ok(fresh_version) = DiskVersion::of(&expdf_path)
-        && let Ok(mut guard) = registry().lock()
-    {
-        guard
-            .expdf_versions
-            .insert(normalize_key(&expdf_path), fresh_version);
+    remove_pending_marker(work_path);
+    let fresh_version = DiskVersion::of(&expdf_path).ok();
+    if let Ok(mut guard) = registry().lock() {
+        guard.pending_recovery.remove(&normalize_key(work_path));
+        if let Some(version) = fresh_version {
+            guard
+                .expdf_versions
+                .insert(normalize_key(&expdf_path), version);
+        }
     }
     Ok(())
 }
 
-/// Re-extracts `document.pdf` from the owning `.expdf` archive on disk back into `work_path` and
-/// updates the recorded [`DiskVersion`]. Does nothing for non-`.expdf` paths.
+/// Re-extracts `document.pdf` from the owning `.expdf` archive on disk back into `work_path`,
+/// clears any pending unsynced marker, and updates the recorded [`DiskVersion`]. Does nothing for
+/// non-`.expdf` paths.
 pub(crate) fn reload_working_pdf_from_expdf(work_path: &Path) -> Result<(), String> {
     let _sync = sync_gate()
         .lock()
@@ -215,7 +267,9 @@ pub(crate) fn reload_working_pdf_from_expdf(work_path: &Path) -> Result<(), Stri
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(work_path, notebook.pdf_bytes()).map_err(|e| e.to_string())?;
+    remove_pending_marker(work_path);
     if let Ok(mut guard) = registry().lock() {
+        guard.pending_recovery.remove(&normalize_key(work_path));
         guard
             .expdf_versions
             .insert(normalize_key(&expdf_path), fresh_version);
@@ -241,30 +295,84 @@ pub(crate) fn save_and_refresh_working_pdf(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(&work, notebook.pdf_bytes()).map_err(|e| e.to_string())?;
+    remove_pending_marker(&work);
     let mut guard = registry()
         .lock()
         .map_err(|_| "expdf registry poisoned".to_owned())?;
     let expdf_key = normalize_key(expdf_path);
+    let work_key = normalize_key(&work);
     guard.expdf_to_work.insert(expdf_key.clone(), work.clone());
     guard
         .work_to_expdf
-        .insert(normalize_key(&work), expdf_path.to_path_buf());
+        .insert(work_key.clone(), expdf_path.to_path_buf());
+    guard.pending_recovery.remove(&work_key);
     if let Some(version) = fresh_version {
         guard.expdf_versions.insert(expdf_key, version);
     }
     Ok(work)
 }
 
-fn extract_working_pdf(expdf_path: &Path) -> Result<(PathBuf, DiskVersion), String> {
+fn extract_working_pdf(expdf_path: &Path) -> Result<(PathBuf, DiskVersion, bool), String> {
+    let work = working_file_for(expdf_path);
+    let marker = pending_marker_for(&work);
+    if work.is_file() && marker.is_file() {
+        let version = DiskVersion::of(expdf_path).map_err(|e| e.to_string())?;
+        log::warn!(
+            "expdf: preserving unsynced working PDF {} instead of overwriting from {}",
+            work.display(),
+            expdf_path.display()
+        );
+        return Ok((work, version, true));
+    }
     let archive_bytes = fs::read(expdf_path).map_err(|e| e.to_string())?;
     let version = DiskVersion::from_bytes(expdf_path, &archive_bytes);
     let notebook = Notebook::from_zip_bytes(&archive_bytes).map_err(|e| e.to_string())?;
-    let work = working_file_for(expdf_path);
     if let Some(parent) = work.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(&work, notebook.pdf_bytes()).map_err(|e| e.to_string())?;
-    Ok((work, version))
+    remove_pending_marker(&work);
+    Ok((work, version, false))
+}
+
+/// Sidecar marker path beside an extracted working PDF indicating unsynced edits waiting to be
+/// written back into the owning `.expdf` archive.
+#[must_use]
+fn pending_marker_for(work_path: &Path) -> PathBuf {
+    let mut os = work_path.as_os_str().to_os_string();
+    os.push(".unsynced");
+    PathBuf::from(os)
+}
+
+fn write_pending_marker(work_path: &Path, expdf_path: &Path) {
+    let marker = pending_marker_for(work_path);
+    if let Some(parent) = marker.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        log::warn!(
+            "expdf: cannot create folder for unsynced marker {}: {err}",
+            marker.display()
+        );
+        return;
+    }
+    if let Err(err) = fs::write(&marker, expdf_path.to_string_lossy().as_bytes()) {
+        log::warn!(
+            "expdf: cannot write unsynced marker {}: {err}",
+            marker.display()
+        );
+    }
+}
+
+fn remove_pending_marker(work_path: &Path) {
+    let marker = pending_marker_for(work_path);
+    if let Err(err) = fs::remove_file(&marker)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "expdf: cannot remove unsynced marker {}: {err}",
+            marker.display()
+        );
+    }
 }
 
 fn working_file_for(expdf_path: &Path) -> PathBuf {
@@ -371,6 +479,92 @@ mod tests {
         sync_working_pdf_to_expdf(&work)
             .expect("normal sync after force sync must succeed with refreshed DiskVersion");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expdf_failed_writeback_preserves_working_pdf_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecclesiapdf-expdf-unsynced-reopen-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let expdf = dir.join("study-notes.expdf");
+
+        let original = Notebook::new_blank(
+            "Study Notes",
+            PageSize::Letter,
+            Orientation::Portrait,
+            PaperTemplateId::Cornell,
+        )
+        .expect("original notebook");
+        original.save_atomic(&expdf).expect("save original");
+
+        let work = resolve_open_path(&expdf);
+        assert!(work.is_file());
+        assert!(!has_pending_expdf_recovery(&expdf));
+
+        // Modify the working PDF and mark it unsynced (simulating Document::save() before write-back).
+        let mut edited_pdf = fs::read(&work).expect("read working pdf");
+        edited_pdf.extend_from_slice(b"\n% user notebook edit preserved across failed sync\n");
+        fs::write(&work, &edited_pdf).expect("write modified working pdf");
+        mark_working_pdf_unsynced(&work);
+        assert!(pending_marker_for(&work).is_file());
+
+        // Another program modifies the .expdf archive on disk, causing write-back to fail.
+        let external = Notebook::new_blank(
+            "Externally Edited",
+            PageSize::A4,
+            Orientation::Landscape,
+            PaperTemplateId::Grid,
+        )
+        .expect("external notebook");
+        external.save_atomic(&expdf).expect("save external");
+
+        let conflict = sync_working_pdf_to_expdf(&work);
+        assert_eq!(
+            conflict,
+            Err(ExpdfSyncError::ExternalConflict(expdf.clone())),
+            "sync must report ExternalConflict"
+        );
+        assert!(
+            pending_marker_for(&work).is_file(),
+            "failed write-back must keep the .unsynced marker on disk"
+        );
+
+        // Simulate app restart by evicting the in-memory registry entry for this .expdf.
+        {
+            let mut guard = registry().lock().expect("registry lock");
+            let expdf_key = normalize_key(&expdf);
+            let work_key = normalize_key(&work);
+            guard.expdf_to_work.remove(&expdf_key);
+            guard.work_to_expdf.remove(&work_key);
+            guard.expdf_versions.remove(&expdf_key);
+            guard.pending_recovery.remove(&work_key);
+        }
+
+        // Reopen .expdf: extract_working_pdf must preserve the user's working PDF and flag recovery.
+        let reopened_work = resolve_open_path(&expdf);
+        assert_eq!(reopened_work, work);
+        assert_eq!(
+            fs::read(&reopened_work).expect("read reopened working pdf"),
+            edited_pdf,
+            "reopening .expdf after failed write-back must NOT overwrite unsynced working PDF"
+        );
+        assert!(
+            has_pending_expdf_recovery(&expdf),
+            "reopened .expdf must report pending recovery"
+        );
+        assert!(has_pending_expdf_recovery(&reopened_work));
+
+        // Once synced successfully, both the marker and pending recovery state are cleared.
+        sync_working_pdf_to_expdf(&reopened_work).expect("sync preserved edits back");
+        assert!(!pending_marker_for(&reopened_work).exists());
+        assert!(!has_pending_expdf_recovery(&expdf));
+
+        let _ = fs::remove_file(&reopened_work);
+        let _ = fs::remove_file(pending_marker_for(&reopened_work));
         let _ = fs::remove_dir_all(&dir);
     }
 }

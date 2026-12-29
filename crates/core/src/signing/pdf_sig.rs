@@ -158,8 +158,14 @@ pub struct SignatureVerification {
     pub byte_range: [usize; 4],
     /// Byte offset where the signed revision ends (`offset2 + len2`).
     pub covered_revision_end: usize,
-    /// Whether incremental updates exist after this signature's revision.
+    /// Whether non-signature incremental updates or trailing bytes exist after this signature's
+    /// covered revision (for example, form fills, annotations, content edits, or tampering).
+    /// Remains `false` when trailing bytes consist strictly of valid subsequent incremental
+    /// signature or document-timestamp updates (see [`Self::signed_again_later`]).
     pub modified_after_signing: bool,
+    /// Whether bytes appended after this signature's covered revision consist strictly of valid
+    /// subsequent incremental signature or document-timestamp updates (no content or form edits).
+    pub signed_again_later: bool,
     /// DocMDP permission level if this signature certifies the document.
     pub doc_mdp: Option<DocMdpPermission>,
     /// Whether a verified RFC 3161 timestamp is present.
@@ -172,6 +178,20 @@ pub struct SignatureVerification {
     pub vri_key: String,
     /// Diagnostic failure detail when not [`TrustStatus::Trusted`].
     pub failure_reason: Option<String>,
+}
+
+impl SignatureVerification {
+    /// Returns `true` when this signature is cryptographically intact and bytes appended after
+    /// its covered revision consist solely of valid subsequent incremental signature updates.
+    #[must_use]
+    pub const fn is_valid_with_subsequent_signatures(&self) -> bool {
+        self.signed_again_later
+            && !self.modified_after_signing
+            && matches!(
+                self.trust_status,
+                TrustStatus::Trusted | TrustStatus::UnknownIssuer
+            )
+    }
 }
 
 /// Cryptographically signs `pdf_bytes` using an incremental update, `/ByteRange` digest,
@@ -495,7 +515,377 @@ pub fn verify_pdf_signatures(
     }
 
     results.sort_by_key(|v| v.covered_revision_end);
+    classify_subsequent_signatures(pdf_bytes, &mut results);
     Ok(results)
+}
+
+/// Detects earlier signatures whose trailing bytes consist strictly of valid subsequent
+/// incremental signature or `/DocTimeStamp` updates, marking them `signed_again_later = true`
+/// and `modified_after_signing = false` instead of flagging them as modified.
+fn classify_subsequent_signatures(pdf_bytes: &[u8], results: &mut [SignatureVerification]) {
+    if results.len() < 2 {
+        return;
+    }
+
+    let Some(last) = results.last() else {
+        return;
+    };
+    if !matches!(
+        last.trust_status,
+        TrustStatus::Trusted | TrustStatus::UnknownIssuer
+    ) || last.covered_revision_end > pdf_bytes.len()
+        || !pdf_bytes[last.covered_revision_end..]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+    {
+        return;
+    }
+
+    let mut tail_is_sig_only = true;
+    for i in (0..results.len() - 1).rev() {
+        let cur_end = results[i].covered_revision_end;
+        let next_end = results[i + 1].covered_revision_end;
+        let next_valid = matches!(
+            results[i + 1].trust_status,
+            TrustStatus::Trusted | TrustStatus::UnknownIssuer
+        );
+        let step_clean = tail_is_sig_only
+            && next_valid
+            && cur_end < next_end
+            && is_pure_signature_incremental_update(pdf_bytes, cur_end, next_end);
+
+        if step_clean
+            && matches!(
+                results[i].trust_status,
+                TrustStatus::Trusted | TrustStatus::UnknownIssuer
+            )
+        {
+            results[i].modified_after_signing = false;
+            results[i].signed_again_later = true;
+        }
+        tail_is_sig_only = step_clean;
+    }
+}
+
+fn is_pure_signature_incremental_update(
+    pdf_bytes: &[u8],
+    prev_end: usize,
+    next_end: usize,
+) -> bool {
+    use std::collections::BTreeSet;
+
+    let Ok(prev_index) = PdfIndex::parse(&pdf_bytes[..prev_end]) else {
+        return false;
+    };
+    let Ok(next_index) = PdfIndex::parse(&pdf_bytes[..next_end]) else {
+        return false;
+    };
+    if prev_index.root != next_index.root {
+        return false;
+    }
+
+    let changed_ids: BTreeSet<u32> = next_index
+        .objects
+        .iter()
+        .filter_map(|(&id, &loc)| (prev_index.objects.get(&id) != Some(&loc)).then_some(id))
+        .collect();
+    if changed_ids.is_empty() {
+        return false;
+    }
+
+    let root_id = prev_index.root.map(|(id, _)| id);
+    let prev_catalog = prev_index.catalog().ok().map(|(_, _, cat)| cat);
+    let prev_acro_id = prev_catalog
+        .as_ref()
+        .and_then(|c| c.get("AcroForm"))
+        .and_then(PdfVal::as_ref)
+        .map(|(id, _)| id);
+    let prev_fields_array_id = prev_catalog
+        .as_ref()
+        .and_then(|c| c.get("AcroForm"))
+        .and_then(|v| {
+            let mut owned = None;
+            prev_index
+                .resolve(v, &mut owned)
+                .ok()
+                .and_then(|r| r.as_dict().cloned())
+        })
+        .and_then(|d| d.get("Fields").and_then(PdfVal::as_ref).map(|(id, _)| id));
+
+    let mut prev_annots_array_ids = BTreeSet::new();
+    if let Ok(pages) = prev_index.collect_pages() {
+        for (pid, _) in pages {
+            if let Ok(pval) = prev_index.read_value(pid)
+                && let Some(pdict) = pval.as_dict()
+                && let Some((aid, _)) = pdict.get("Annots").and_then(PdfVal::as_ref)
+            {
+                prev_annots_array_ids.insert(aid);
+            }
+        }
+    }
+
+    // First pass over new/changed objects to collect newly introduced `/Sig` / `/DocTimeStamp`
+    // objects and new signature widgets.
+    let mut new_sig_ids = BTreeSet::new();
+    let mut new_widget_ids = BTreeSet::new();
+    for &id in &changed_ids {
+        if prev_index.objects.contains_key(&id) {
+            continue;
+        }
+        let Ok(val) = next_index.read_value(id) else {
+            continue;
+        };
+        let Some(dict) = val.as_dict() else {
+            continue;
+        };
+        let typ = dict.get("Type").and_then(PdfVal::as_name);
+        if typ == Some("Sig")
+            || typ == Some("DocTimeStamp")
+            || (dict.contains_key("ByteRange") && dict.contains_key("Contents"))
+        {
+            new_sig_ids.insert(id);
+        }
+    }
+    if new_sig_ids.is_empty() {
+        return false;
+    }
+
+    for &id in &changed_ids {
+        if prev_index.objects.contains_key(&id) {
+            continue;
+        }
+        let Ok(val) = next_index.read_value(id) else {
+            continue;
+        };
+        let Some(dict) = val.as_dict() else {
+            continue;
+        };
+        if is_sig_widget_or_field(dict, &new_sig_ids, &next_index) {
+            new_widget_ids.insert(id);
+        }
+    }
+
+    // Second pass: verify every added or modified object in `(prev_end..=next_end]` is strictly
+    // part of a valid incremental signature update.
+    for &id in &changed_ids {
+        let Ok(new_val) = next_index.read_value(id) else {
+            return false;
+        };
+
+        if prev_index.objects.contains_key(&id) {
+            let Ok(old_val) = prev_index.read_value(id) else {
+                return false;
+            };
+            if old_val == new_val {
+                continue;
+            }
+            match (&old_val, &new_val) {
+                (PdfVal::Dict(old_d), PdfVal::Dict(new_d)) => {
+                    let is_catalog = root_id == Some(id)
+                        || old_d.get("Type").and_then(PdfVal::as_name) == Some("Catalog");
+                    if is_catalog {
+                        if !dicts_equal_except(old_d, new_d, &["AcroForm", "Perms", "Extensions"]) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if prev_acro_id == Some(id) {
+                        if !dicts_equal_except(
+                            old_d,
+                            new_d,
+                            &["Fields", "SigFlags", "DR", "NeedAppearances"],
+                        ) {
+                            return false;
+                        }
+                        if !resolved_array_only_appends(
+                            &prev_index,
+                            old_d.get("Fields"),
+                            &next_index,
+                            new_d.get("Fields"),
+                            &new_widget_ids,
+                        ) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if old_d.get("Type").and_then(PdfVal::as_name) == Some("Page") {
+                        if !dicts_equal_except(old_d, new_d, &["Annots"]) {
+                            return false;
+                        }
+                        if !resolved_array_only_appends(
+                            &prev_index,
+                            old_d.get("Annots"),
+                            &next_index,
+                            new_d.get("Annots"),
+                            &new_widget_ids,
+                        ) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    // Filling an existing unsigned `/FT /Sig` field or its child widget in place.
+                    let is_unsigned_sig = !old_d.contains_key("V")
+                        && (old_d.get("FT").and_then(PdfVal::as_name) == Some("Sig")
+                            || (old_d.get("Subtype").and_then(PdfVal::as_name) == Some("Widget")
+                                && has_sig_parent(&prev_index, old_d)));
+                    if is_unsigned_sig
+                        && dicts_equal_except(old_d, new_d, &["V", "AP", "F", "Rect"])
+                    {
+                        if let Some(v_val) = new_d.get("V") {
+                            let Some((vid, _)) = v_val.as_ref() else {
+                                return false;
+                            };
+                            if !new_sig_ids.contains(&vid) {
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                    return false;
+                }
+                (PdfVal::Array(old_arr), PdfVal::Array(new_arr)) => {
+                    let allowed_array =
+                        prev_fields_array_id == Some(id) || prev_annots_array_ids.contains(&id);
+                    if !allowed_array || !array_only_appends_refs(old_arr, new_arr, &new_widget_ids)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if let Some(d) = new_val.as_dict() {
+            let typ = d.get("Type").and_then(PdfVal::as_name);
+            let sub = d.get("Subtype").and_then(PdfVal::as_name);
+            let ft = d.get("FT").and_then(PdfVal::as_name);
+            if matches!(typ, Some("Page" | "Pages")) {
+                return false;
+            }
+            if let Some(ft_name) = ft
+                && ft_name != "Sig"
+            {
+                return false;
+            }
+            if typ == Some("Annot")
+                && (sub != Some("Widget") || !is_sig_widget_or_field(d, &new_sig_ids, &next_index))
+            {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn is_sig_widget_or_field(
+    dict: &BTreeMap<String, PdfVal>,
+    sig_ids: &std::collections::BTreeSet<u32>,
+    index: &PdfIndex<'_>,
+) -> bool {
+    if dict.get("FT").and_then(PdfVal::as_name) == Some("Sig") {
+        return true;
+    }
+    if let Some((vid, _)) = dict.get("V").and_then(PdfVal::as_ref)
+        && sig_ids.contains(&vid)
+    {
+        return true;
+    }
+    has_sig_parent(index, dict)
+}
+
+fn has_sig_parent(index: &PdfIndex<'_>, dict: &BTreeMap<String, PdfVal>) -> bool {
+    let Some((pid, _)) = dict.get("Parent").and_then(PdfVal::as_ref) else {
+        return false;
+    };
+    index
+        .read_value(pid)
+        .ok()
+        .and_then(|v| {
+            v.as_dict()
+                .and_then(|d| d.get("FT").and_then(PdfVal::as_name).map(str::to_owned))
+        })
+        .as_deref()
+        == Some("Sig")
+}
+
+fn dicts_equal_except(
+    a: &BTreeMap<String, PdfVal>,
+    b: &BTreeMap<String, PdfVal>,
+    allowed: &[&str],
+) -> bool {
+    for (k, v) in a {
+        if !allowed.contains(&k.as_str()) && b.get(k) != Some(v) {
+            return false;
+        }
+    }
+    for (k, v) in b {
+        if !allowed.contains(&k.as_str()) && a.get(k) != Some(v) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolved_array_only_appends(
+    prev_index: &PdfIndex<'_>,
+    old_opt: Option<&PdfVal>,
+    next_index: &PdfIndex<'_>,
+    new_opt: Option<&PdfVal>,
+    allowed_new_refs: &std::collections::BTreeSet<u32>,
+) -> bool {
+    let old_arr: Vec<PdfVal> = match old_opt {
+        None => Vec::new(),
+        Some(v) => {
+            let mut owned = None;
+            let Ok(r) = prev_index.resolve(v, &mut owned) else {
+                return false;
+            };
+            let Some(arr) = r.as_array() else {
+                return false;
+            };
+            arr.to_vec()
+        }
+    };
+    let new_arr: Vec<PdfVal> = match new_opt {
+        None => Vec::new(),
+        Some(v) => {
+            let mut owned = None;
+            let Ok(r) = next_index.resolve(v, &mut owned) else {
+                return false;
+            };
+            let Some(arr) = r.as_array() else {
+                return false;
+            };
+            arr.to_vec()
+        }
+    };
+    array_only_appends_refs(&old_arr, &new_arr, allowed_new_refs)
+}
+
+fn array_only_appends_refs(
+    old_arr: &[PdfVal],
+    new_arr: &[PdfVal],
+    allowed_new_refs: &std::collections::BTreeSet<u32>,
+) -> bool {
+    if new_arr.len() < old_arr.len() {
+        return false;
+    }
+    for item in old_arr {
+        if !new_arr.contains(item) {
+            return false;
+        }
+    }
+    for item in new_arr {
+        if old_arr.contains(item) {
+            continue;
+        }
+        let Some((rid, _)) = item.as_ref() else {
+            return false;
+        };
+        if !allowed_new_refs.contains(&rid) {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_sig_field_names(
@@ -600,6 +990,7 @@ fn verify_single_signature_dict(
             byte_range: [0; 4],
             covered_revision_end: 0,
             modified_after_signing: false,
+            signed_again_later: false,
             doc_mdp,
             has_timestamp: false,
             timestamp_gen_time: None,
@@ -625,6 +1016,7 @@ fn verify_single_signature_dict(
             byte_range: br,
             covered_revision_end: covered_end.min(pdf_bytes.len()),
             modified_after_signing: covered_end < pdf_bytes.len(),
+            signed_again_later: false,
             doc_mdp,
             has_timestamp: false,
             timestamp_gen_time: None,
@@ -644,6 +1036,7 @@ fn verify_single_signature_dict(
             byte_range: br,
             covered_revision_end: covered_end,
             modified_after_signing: covered_end < pdf_bytes.len(),
+            signed_again_later: false,
             doc_mdp,
             has_timestamp: false,
             timestamp_gen_time: None,
@@ -666,6 +1059,7 @@ fn verify_single_signature_dict(
                 byte_range: br,
                 covered_revision_end: covered_end,
                 modified_after_signing,
+                signed_again_later: false,
                 doc_mdp,
                 has_timestamp: false,
                 timestamp_gen_time: None,
@@ -698,6 +1092,7 @@ fn verify_single_signature_dict(
                     byte_range: br,
                     covered_revision_end: covered_end,
                     modified_after_signing,
+                    signed_again_later: false,
                     doc_mdp,
                     has_timestamp: true,
                     timestamp_gen_time: Some(ts.gen_time),
@@ -714,6 +1109,7 @@ fn verify_single_signature_dict(
                     byte_range: br,
                     covered_revision_end: covered_end,
                     modified_after_signing,
+                    signed_again_later: false,
                     doc_mdp,
                     has_timestamp: false,
                     timestamp_gen_time: None,
@@ -777,6 +1173,7 @@ fn verify_single_signature_dict(
                 byte_range: br,
                 covered_revision_end: covered_end,
                 modified_after_signing,
+                signed_again_later: false,
                 doc_mdp,
                 has_timestamp,
                 timestamp_gen_time,
@@ -792,6 +1189,7 @@ fn verify_single_signature_dict(
             byte_range: br,
             covered_revision_end: covered_end,
             modified_after_signing,
+            signed_again_later: false,
             doc_mdp,
             has_timestamp: false,
             timestamp_gen_time: None,
@@ -1114,4 +1512,192 @@ pub(crate) fn sha1_upper_hex(data: &[u8]) -> String {
         digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
     hex_upper(&digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::*;
+    use crate::forms::{AcroForm, FieldValue};
+    use crate::signing::der::{CertRole, CertValidity, DistinguishedName};
+
+    fn sample_pdf_with_form_field() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut push_obj = |id: u32, body: &str| {
+            offsets.push((id, out.len()));
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        push_obj(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>");
+        push_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R] >>",
+        );
+        push_obj(4, "<< /Fields [5 0 R] >>");
+        push_obj(
+            5,
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (notes) /Rect [50 700 200 724] /DA (/Helv 12 Tf 0 g) /V (initial) /P 3 0 R >>",
+        );
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for (_, off) in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        out
+    }
+
+    fn issue_test_signer(
+        ca_cert: &X509Certificate,
+        ca_key: &SigningKey,
+        seed: u8,
+        name: &str,
+        serial: u64,
+    ) -> (X509Certificate, SigningKey) {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let cert = X509Certificate::issue_ed25519(
+            &DistinguishedName::with_common_name(name),
+            &key.verifying_key(),
+            Some(ca_cert),
+            ca_key,
+            CertValidity::default(),
+            CertRole::EndEntity,
+            serial,
+        )
+        .expect("signer cert");
+        (cert, key)
+    }
+
+    #[test]
+    fn multi_signature_pdf_reports_signed_again_later_instead_of_modified() {
+        let ca_key = SigningKey::from_bytes(&[0x31; 32]);
+        let ca_cert = X509Certificate::issue_ed25519(
+            &DistinguishedName::with_common_name("Multi-Sig Test CA"),
+            &ca_key.verifying_key(),
+            None,
+            &ca_key,
+            CertValidity::default(),
+            CertRole::CertificateAuthority,
+            1,
+        )
+        .expect("ca cert");
+        let (alice_cert, alice_key) = issue_test_signer(&ca_cert, &ca_key, 0x32, "Alice", 2);
+        let (bob_cert, bob_key) = issue_test_signer(&ca_cert, &ca_key, 0x33, "Bob", 3);
+
+        let pdf = sample_pdf_with_form_field();
+        let after_alice = sign_pdf_bytes(
+            &pdf,
+            &SignDocumentRequest {
+                signer_cert: &alice_cert,
+                chain_certs: std::slice::from_ref(&ca_cert),
+                signing_key: &alice_key,
+                field_name: "SigAlice".to_owned(),
+                reason: Some("Author".to_owned()),
+                location: None,
+                signing_time: 1_760_000_000,
+                appearance: SignatureAppearance::Visible(VisibleAppearance {
+                    page: 0,
+                    rect: PageRect {
+                        x0: 40.0,
+                        y0: 640.0,
+                        x1: 220.0,
+                        y1: 690.0,
+                    },
+                    content: VisibleSignatureContent::Typed {
+                        text: "Alice".to_owned(),
+                        font_name: "Helv".to_owned(),
+                    },
+                    caption: Some("Signed by Alice".to_owned()),
+                }),
+                certification: Some(DocMdpPermission::FormFillAndSign),
+                timestamp_token_der: None,
+            },
+        )
+        .expect("alice signs");
+
+        let after_bob = sign_pdf_bytes(
+            &after_alice,
+            &SignDocumentRequest {
+                signer_cert: &bob_cert,
+                chain_certs: std::slice::from_ref(&ca_cert),
+                signing_key: &bob_key,
+                field_name: "SigBob".to_owned(),
+                reason: Some("Countersigned".to_owned()),
+                location: None,
+                signing_time: 1_760_000_100,
+                appearance: SignatureAppearance::Visible(VisibleAppearance {
+                    page: 0,
+                    rect: PageRect {
+                        x0: 260.0,
+                        y0: 640.0,
+                        x1: 440.0,
+                        y1: 690.0,
+                    },
+                    content: VisibleSignatureContent::Typed {
+                        text: "Bob".to_owned(),
+                        font_name: "Helv".to_owned(),
+                    },
+                    caption: Some("Signed by Bob".to_owned()),
+                }),
+                certification: None,
+                timestamp_token_der: None,
+            },
+        )
+        .expect("bob countersigns");
+
+        let store = TrustStore::with_anchors([ca_cert.clone()]);
+        let sigs = verify_pdf_signatures(&after_bob, &store).expect("verify multi-sig");
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].field_name, "SigAlice");
+        assert_eq!(sigs[0].trust_status, TrustStatus::Trusted);
+        assert!(
+            !sigs[0].modified_after_signing,
+            "clean countersignature must not flag earlier signature as modified"
+        );
+        assert!(sigs[0].signed_again_later);
+        assert!(sigs[0].is_valid_with_subsequent_signatures());
+
+        assert_eq!(sigs[1].field_name, "SigBob");
+        assert_eq!(sigs[1].trust_status, TrustStatus::Trusted);
+        assert!(!sigs[1].modified_after_signing);
+        assert!(!sigs[1].signed_again_later);
+
+        // Adversarial check: modifying a form field between Alice and Bob must still flag Alice as
+        // modified_after_signing (not signed_again_later).
+        let mut form = AcroForm::from_pdf_bytes(&after_alice).expect("parse form");
+        form.set_value("notes", FieldValue::Text("altered".into()))
+            .expect("edit notes");
+        let after_edit = form.to_pdf_bytes(&after_alice).expect("save form edit");
+        let after_edit_and_bob = sign_pdf_bytes(
+            &after_edit,
+            &SignDocumentRequest {
+                signer_cert: &bob_cert,
+                chain_certs: std::slice::from_ref(&ca_cert),
+                signing_key: &bob_key,
+                field_name: "SigBobAfterEdit".to_owned(),
+                reason: None,
+                location: None,
+                signing_time: 1_760_000_200,
+                appearance: SignatureAppearance::Invisible,
+                certification: None,
+                timestamp_token_der: None,
+            },
+        )
+        .expect("bob signs after edit");
+
+        let sigs_after_edit =
+            verify_pdf_signatures(&after_edit_and_bob, &store).expect("verify after edit");
+        assert_eq!(sigs_after_edit.len(), 2);
+        assert!(
+            sigs_after_edit[0].modified_after_signing,
+            "non-signature form edit between signatures must still flag modified_after_signing"
+        );
+        assert!(!sigs_after_edit[0].signed_again_later);
+    }
 }

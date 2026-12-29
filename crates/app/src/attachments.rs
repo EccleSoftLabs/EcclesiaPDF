@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use ecclesia_core::edit::{Change, Operation};
-use ecclesia_features::attachments::{can_open, safe_file_name, target_in};
+use ecclesia_features::attachments::{apply_mark_of_the_web, can_open, safe_file_name, target_in};
 use ecclesia_mupdf::Attachment;
 use nsh_base::{alert_dialog, theme};
 use nsh_core::prelude::*;
@@ -201,10 +201,16 @@ impl AttachmentState {
     }
 }
 
-/// Writes `bytes` to `path` atomically; says so when it can't. Returns whether it did.
+/// Writes `bytes` to `path` atomically and marks it with Mark-of-the-Web on Windows; says so when
+/// it can't. Returns whether it did.
 fn write(path: &Path, bytes: Vec<u8>) -> bool {
     match write_atomically(path, bytes) {
-        Ok(()) => true,
+        Ok(()) => {
+            if let Err(err) = apply_mark_of_the_web(path) {
+                log::warn!("attachments: mark of the web for {}: {err}", path.display());
+            }
+            true
+        }
         Err(err) => {
             log::warn!("attachments: writing {}: {err}", path.display());
             show_message(t!("attachments.failed"), err.to_string());

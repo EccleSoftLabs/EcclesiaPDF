@@ -12,7 +12,8 @@ use ecclesia_core::forms::{
 };
 use ecclesia_core::signing::{
     CertRole, CertValidity, DistinguishedName, DocMdpPermission, DocumentEditKind, PadesLevel,
-    SignatureAppearance, TrustStore, VisibleAppearance, VisibleSignatureContent, X509Certificate,
+    SignatureAppearance, TrustStatus, TrustStore, VisibleAppearance, VisibleSignatureContent,
+    X509Certificate, verify_pdf_signatures,
 };
 use ecclesia_features::forms::{
     ExportScope, FormProfile, FormSession, ProfileMatchMode, ProfileStore, apply_profile,
@@ -216,6 +217,7 @@ struct FormsSignInner {
     saved_profiles: Stored<Vec<FormProfile>>,
     forms_status: Signal<String>,
     sig_panel: Stored<Option<SignaturePanelModel>>,
+    sig_signed_again_later: Stored<Vec<bool>>,
     sig_rev: Signal<u64>,
     sign_target: Signal<Option<SignTarget>>,
     available_sig_fields: Stored<Vec<SignTarget>>,
@@ -227,6 +229,8 @@ struct FormsSignInner {
     drawing_active: Signal<bool>,
     draw_rev: Signal<u64>,
     signer_name: Signal<String>,
+    signer_organization: Signal<String>,
+    signer_country: Signal<String>,
     sign_reason: Signal<String>,
     sign_location: Signal<String>,
     pades_level: Signal<PadesLevel>,
@@ -246,6 +250,7 @@ impl FormsSignInner {
             saved_profiles: stored(Vec::new()),
             forms_status: signal(String::new()),
             sig_panel: stored(None),
+            sig_signed_again_later: stored(Vec::new()),
             sig_rev: signal(0),
             sign_target: signal(None),
             available_sig_fields: stored(Vec::new()),
@@ -257,6 +262,8 @@ impl FormsSignInner {
             drawing_active: signal(false),
             draw_rev: signal(0),
             signer_name: signal(String::new()),
+            signer_organization: signal(String::new()),
+            signer_country: signal(String::new()),
             sign_reason: signal("Approved".to_owned()),
             sign_location: signal(String::new()),
             pades_level: signal(PadesLevel::B),
@@ -509,6 +516,16 @@ fn refresh_signatures_state(inner: FormsSignInner, resolved: &Path) {
             inner.sig_status.set(err.to_string());
         }
     }
+    let signed_again_flags = verify_pdf_signatures(&bytes, &store)
+        .map(|vers| {
+            vers.iter()
+                .map(|v| v.is_valid_with_subsequent_signatures())
+                .collect()
+        })
+        .unwrap_or_default();
+    inner
+        .sig_signed_again_later
+        .with(|slot| *slot = signed_again_flags);
     let badges = verify_signature_badges(&bytes);
     inner.form_sig_badges.with(|slot| *slot = badges);
     let sig_fields = collect_signature_targets(&bytes);
@@ -1440,6 +1457,8 @@ fn forms_exchange_body(state: FormsSignInner) -> impl IntoElement {
 struct SignExecutionParams {
     bytes: Vec<u8>,
     signer: String,
+    organization: String,
+    country: String,
     reason: String,
     location: String,
     visible: bool,
@@ -1451,6 +1470,16 @@ struct SignExecutionParams {
     target: Option<SignTarget>,
     tsa_consent: OnlineTimestampConsent,
     tsa_url: String,
+}
+
+fn build_self_signed_dn(signer_name: &str, organization: &str, country: &str) -> DistinguishedName {
+    let org_trimmed = organization.trim();
+    let country_trimmed = country.trim();
+    DistinguishedName {
+        common_name: signer_name.trim().to_owned(),
+        organization: (!org_trimmed.is_empty()).then(|| org_trimmed.to_owned()),
+        country: (!country_trimmed.is_empty()).then(|| country_trimmed.to_owned()),
+    }
 }
 
 fn generate_random_seed() -> Result<[u8; 32], String> {
@@ -1641,12 +1670,9 @@ fn execute_signing_bytes_in(
     let key = SigningKey::from_bytes(&loaded_key.seed);
     let serial = generate_cert_serial()?;
     let now = now_secs();
+    let subject_dn = build_self_signed_dn(&signer_name, &params.organization, &params.country);
     let cert = X509Certificate::issue_ed25519(
-        &DistinguishedName {
-            common_name: signer_name.clone(),
-            organization: Some("EcclesiaPDF".to_owned()),
-            country: Some("US".to_owned()),
-        },
+        &subject_dn,
         &key.verifying_key(),
         None,
         &key,
@@ -1735,6 +1761,8 @@ fn collect_sign_params(state: FormsSignInner, live: Live, bytes: Vec<u8>) -> Sig
     SignExecutionParams {
         bytes,
         signer: state.signer_name.get_untracked(),
+        organization: state.signer_organization.get_untracked(),
+        country: state.signer_country.get_untracked(),
         reason: state.sign_reason.get_untracked(),
         location: state.sign_location.get_untracked(),
         visible: state.sign_visible.get_untracked(),
@@ -2287,14 +2315,64 @@ fn signatures_dialog(
                     if panel.signatures.is_empty() {
                         return status_caption(move || t!("sign.empty")).into_element();
                     }
+                    let signed_again_flags = state.sig_signed_again_later.with(|v| v.clone());
                     let mut list = view().gap_2();
                     for (idx, sig) in panel.signatures.into_iter().enumerate() {
                         let badge_state = SigBadgeState::from_summary(&sig);
+                        let signed_again_later =
+                            signed_again_flags.get(idx).copied().unwrap_or(false);
                         let signer_and_level = format!(
                             "{}: {} ({:?})",
                             sig.field_name, sig.signer_name, panel.pades.achieved_level
                         );
-                        let issuer = sig.issuer_name;
+                        let issuer_caption = if sig.trust_status == TrustStatus::UnknownIssuer
+                            && sig.issuer_name == sig.signer_name
+                            && !sig.issuer_name.is_empty()
+                        {
+                            t!("sign.issuer_self_signed", issuer = sig.issuer_name)
+                        } else {
+                            sig.issuer_name
+                        };
+                        let mut header_row = view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                text(signer_and_level)
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(Hsla::from(rgb(badge_state.badge_bg_hex())))
+                                    .child(
+                                        text(t!(badge_state.label_key()))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Hsla::from(
+                                                rgb(badge_state.badge_fg_hex()),
+                                            )),
+                                    ),
+                            );
+                        if signed_again_later {
+                            header_row = header_row.child(
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(move || theme().secondary)
+                                    .child(
+                                        text(t!("sign.badge.signed_again_later"))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().secondary_foreground),
+                                    ),
+                            );
+                        }
                         list = list.child(
                             view()
                                 .p_2()
@@ -2309,36 +2387,8 @@ fn signatures_dialog(
                                     view()
                                         .flex_1()
                                         .gap_1()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    text(signer_and_level)
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || theme().foreground),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(3.0))
-                                                        .bg(Hsla::from(rgb(
-                                                            badge_state.badge_bg_hex()
-                                                        )))
-                                                        .child(
-                                                            text(t!(badge_state.label_key()))
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(Hsla::from(rgb(
-                                                                    badge_state.badge_fg_hex(),
-                                                                ))),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(status_caption(move || issuer.clone())),
+                                        .child(header_row)
+                                        .child(status_caption(move || issuer_caption.clone())),
                                 )
                                 .child(pill_button(t!("sign.view_revision"), false, move || {
                                     if let Some(path) = panes.active().tabs.shown_path() {
@@ -2364,6 +2414,19 @@ fn signatures_dialog(
             .child(
                 view()
                     .gap_2()
+                    .child(
+                        view()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().muted)
+                            .child(
+                                text(move || t!("sign.self_signed_notice"))
+                                    .text_size(px(11.5))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
                     .child(labeled_field(
                         move || state.signer_name.get(),
                         move |v| state.signer_name.set(v),
@@ -2373,6 +2436,18 @@ fn signatures_dialog(
                     .child(when(
                         move || state.signer_name.get().trim().is_empty(),
                         move || status_caption(move || t!("sign.signer_required")),
+                    ))
+                    .child(labeled_field(
+                        move || state.signer_organization.get(),
+                        move |v| state.signer_organization.set(v),
+                        t!("sign.organization_placeholder"),
+                        t!("sign.organization_label"),
+                    ))
+                    .child(labeled_field(
+                        move || state.signer_country.get(),
+                        move |v| state.signer_country.set(v),
+                        t!("sign.country_placeholder"),
+                        t!("sign.country_label"),
                     ))
                     .child(labeled_field(
                         move || state.sign_reason.get(),
@@ -2630,6 +2705,8 @@ mod tests {
             |signer: &str, pades_level: PadesLevel, url: &str, consent| SignExecutionParams {
                 bytes: minimal_two_page_pdf(),
                 signer: signer.to_owned(),
+                organization: String::new(),
+                country: String::new(),
                 reason: "Review".to_owned(),
                 location: String::new(),
                 visible: true,
@@ -2766,5 +2843,80 @@ mod tests {
         let after_migrate =
             load_or_create_signing_key_in(&custom_dir).expect("reload migrated key");
         assert_eq!(after_migrate.seed, custom_seed);
+    }
+
+    #[test]
+    fn self_signed_dn_omits_organization_and_country_unless_entered() {
+        let empty = build_self_signed_dn("  Ada Lovelace  ", "   ", "");
+        assert_eq!(empty.common_name, "Ada Lovelace");
+        assert_eq!(empty.organization, None);
+        assert_eq!(empty.country, None);
+
+        let key = SigningKey::from_bytes(&[0x27; 32]);
+        let cert_empty = X509Certificate::issue_ed25519(
+            &empty,
+            &key.verifying_key(),
+            None,
+            &key,
+            CertValidity::default(),
+            CertRole::EndEntity,
+            401,
+        )
+        .expect("issue empty org/country cert");
+        assert_eq!(cert_empty.subject.organization, None);
+        assert_eq!(cert_empty.subject.country, None);
+
+        let populated = build_self_signed_dn("Ada Lovelace", " Analytical Engine ", " GB ");
+        assert_eq!(populated.organization.as_deref(), Some("Analytical Engine"));
+        assert_eq!(populated.country.as_deref(), Some("GB"));
+        let cert_pop = X509Certificate::issue_ed25519(
+            &populated,
+            &key.verifying_key(),
+            None,
+            &key,
+            CertValidity::default(),
+            CertRole::EndEntity,
+            402,
+        )
+        .expect("issue populated cert");
+        assert_eq!(
+            cert_pop.subject.organization.as_deref(),
+            Some("Analytical Engine")
+        );
+        assert_eq!(cert_pop.subject.country.as_deref(), Some("GB"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_signing_does_not_hardcode_organization_or_country() {
+        let (dir, _guard) = temp_signing_dir("self-signed-dn");
+        let signed = execute_signing_bytes_in(
+            SignExecutionParams {
+                bytes: minimal_two_page_pdf(),
+                signer: "Ada Lovelace".to_owned(),
+                organization: String::new(),
+                country: String::new(),
+                reason: "Approved".to_owned(),
+                location: String::new(),
+                visible: false,
+                page: 0,
+                placement: SignPlacementPreset::BottomRight,
+                pades_level: PadesLevel::B,
+                style: SignatureStyle::Typed,
+                strokes: Vec::new(),
+                target: None,
+                tsa_consent: OnlineTimestampConsent::Denied,
+                tsa_url: String::new(),
+            },
+            &dir,
+        )
+        .expect("sign with blank org/country");
+
+        let sigs = verify_pdf_signatures(&signed.bytes, &TrustStore::new()).expect("verify");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].trust_status, TrustStatus::UnknownIssuer);
+        assert_eq!(sigs[0].signer.common_name, "Ada Lovelace");
+        assert_eq!(sigs[0].signer.organization, None);
+        assert_eq!(sigs[0].signer.country, None);
     }
 }
