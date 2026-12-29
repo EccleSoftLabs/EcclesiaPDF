@@ -674,8 +674,7 @@ mod tests {
         assert!(cache.get("overflow", false).is_some());
 
         let huge = "{".repeat(MAX_CACHED_TEX_LEN + 1);
-        let len_before = lock_cache().len();
         assert!(typeset(&huge, false).is_none());
-        assert_eq!(lock_cache().len(), len_before);
+        assert!(lock_cache().get(&huge, false).is_none());
     }
 }
