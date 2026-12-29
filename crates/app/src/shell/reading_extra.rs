@@ -570,9 +570,7 @@ pub(crate) fn open_url_dialog(
             while running_for_poll.load(Ordering::Acquire) {
                 let current = bytes_for_poll.load(Ordering::Relaxed);
                 if current > 0
-                    && progress_text
-                        .try_set(t!("reading.url.progress", bytes = current))
-                        .is_err()
+                    && !progress_text.try_set(t!("reading.url.progress", bytes = current))
                 {
                     break;
                 }

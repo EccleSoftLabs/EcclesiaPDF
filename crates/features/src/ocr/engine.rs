@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -1203,6 +1202,8 @@ fn recognize_with_windows_ocr(
     config: &OcrConfig,
     engine_name: &str,
 ) -> Result<OcrPageResult, OcrError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
     if image.width == 0 || image.height == 0 {

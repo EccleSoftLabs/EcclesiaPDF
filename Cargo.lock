@@ -767,11 +767,17 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-testing",
  "nsh-updater",
+ "ratex-font",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-types",
  "serde_json",
+ "skrifa",
  "syntect",
  "toml 1.2.1+spec-1.1.0",
  "two-face",
  "ureq",
+ "zstd",
 ]
 
 [[package]]

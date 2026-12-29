@@ -108,6 +108,11 @@ impl<H: Host> PageCanvas<H> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
+                    markdown_math_font_size_pt: val
+                        .get("markdownMathFontSizePt")
+                        .and_then(JsonValue::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| (v as f32).clamp(6.0, 36.0)),
                 });
                 self.set_reflow_style(style);
             }

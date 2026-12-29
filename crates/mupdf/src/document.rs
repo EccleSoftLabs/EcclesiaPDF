@@ -31,7 +31,7 @@ pub struct Reflow {
 }
 
 /// Custom styling applied to a reflowable document (EPUB, FB2, MOBI, HTML, Markdown).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct ReflowStyle {
     /// Whether to apply the document's own CSS stylesheets (`true` by default).
     pub use_document_css: bool,
@@ -45,6 +45,44 @@ pub struct ReflowStyle {
     /// Optional installed system font family used for Markdown LaTeX math equations (`None` uses
     /// the default built-in serif math typography).
     pub markdown_math_font_family: Option<String>,
+    /// Optional font size in points used for Markdown LaTeX math equations (`None` matches the
+    /// Markdown body font size at `1.0x`).
+    pub markdown_math_font_size_pt: Option<f32>,
+}
+
+fn opt_f32_bits(value: Option<f32>) -> Option<u32> {
+    value.filter(|v| v.is_finite()).map(|v| {
+        if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    })
+}
+
+impl PartialEq for ReflowStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.use_document_css == other.use_document_css
+            && self.font_family == other.font_family
+            && self.user_css == other.user_css
+            && self.markdown_landscape_wide_tables == other.markdown_landscape_wide_tables
+            && self.markdown_math_font_family == other.markdown_math_font_family
+            && opt_f32_bits(self.markdown_math_font_size_pt)
+                == opt_f32_bits(other.markdown_math_font_size_pt)
+    }
+}
+
+impl Eq for ReflowStyle {}
+
+impl std::hash::Hash for ReflowStyle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.use_document_css.hash(state);
+        self.font_family.hash(state);
+        self.user_css.hash(state);
+        self.markdown_landscape_wide_tables.hash(state);
+        self.markdown_math_font_family.hash(state);
+        opt_f32_bits(self.markdown_math_font_size_pt).hash(state);
+    }
 }
 
 impl Default for ReflowStyle {
@@ -55,6 +93,7 @@ impl Default for ReflowStyle {
             user_css: None,
             markdown_landscape_wide_tables: false,
             markdown_math_font_family: None,
+            markdown_math_font_size_pt: None,
         }
     }
 }
@@ -1002,5 +1041,37 @@ F\tABCDEF+Calibri\tCIDFontType2\tIdentity-H\t1\t1\n";
         );
         assert_eq!(hyph.replace('\u{00AD}', ""), "internationalization");
         assert_eq!(hyphenate_word("text"), "text");
+    }
+
+    #[test]
+    fn reflow_style_eq_and_hash_track_markdown_math_font_size_pt() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash as _, Hasher as _};
+
+        let hash_of = |style: &ReflowStyle| {
+            let mut h = DefaultHasher::new();
+            style.hash(&mut h);
+            h.finish()
+        };
+
+        let default_style = ReflowStyle::default();
+        let nan_style = ReflowStyle {
+            markdown_math_font_size_pt: Some(f32::NAN),
+            ..ReflowStyle::default()
+        };
+        assert_eq!(default_style, nan_style);
+        assert_eq!(hash_of(&default_style), hash_of(&nan_style));
+
+        let math_14 = ReflowStyle {
+            markdown_math_font_size_pt: Some(14.0),
+            ..ReflowStyle::default()
+        };
+        let math_18 = ReflowStyle {
+            markdown_math_font_size_pt: Some(18.0),
+            ..ReflowStyle::default()
+        };
+        assert_ne!(default_style, math_14);
+        assert_ne!(math_14, math_18);
+        assert_ne!(hash_of(&math_14), hash_of(&math_18));
     }
 }

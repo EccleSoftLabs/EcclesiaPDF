@@ -43,8 +43,8 @@ const MAX_MATH_WIDTH_PT: f32 = DEFAULT_DISPLAY_MAX_WIDTH_PT;
 /// Default body font size in points for rendered Markdown PDF documents.
 pub const DEFAULT_MARKDOWN_FONT_SIZE_PT: f32 = 12.0;
 
-/// Default monospace / code font size relative to the main Markdown / e-book body font (`0.93em`, i.e. 93%).
-pub const DEFAULT_MONO_FONT_SCALE: f32 = 0.93;
+/// Default monospace / code font size relative to the main Markdown / e-book body font (`0.95em`, i.e. 95%).
+pub const DEFAULT_MONO_FONT_SCALE: f32 = 0.95;
 
 /// Minimum allowed Markdown body font size in points.
 pub const MIN_MARKDOWN_FONT_SIZE_PT: f32 = 8.0;
@@ -114,7 +114,7 @@ blockquote p {
 }
 code {
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 0.93em;
+    font-size: 0.95em;
     background-color: #f1f3f6;
     color: #1f2328;
     padding: 0 2.5pt;
@@ -124,7 +124,7 @@ code {
 }
 pre {
     font-family: "Consolas", "Courier New", monospace;
-    font-size: 0.93em;
+    font-size: 0.95em;
     line-height: 1.42;
     background-color: #f4f6f8;
     border: 0.6pt solid #dce1e8;
@@ -295,7 +295,7 @@ pub fn render_markdown_to_a4_pdf(markdown: &str) -> Result<Vec<u8>> {
 
 /// Cache format version: bump whenever math/typography/font-dedup rendering changes so stale disk
 /// PDFs invalidate cleanly.
-const MARKDOWN_DISK_CACHE_VERSION: u32 = 6;
+const MARKDOWN_DISK_CACHE_VERSION: u32 = 7;
 
 /// Target byte size for Chunk 0 (instant Stage-1 preview, ~2-4 A4 pages).
 const FIRST_CHUNK_BYTES: usize = 10 * 1024;
@@ -451,6 +451,7 @@ struct MarkdownHtmlCacheKey {
     source_hash: u64,
     source_len: usize,
     size_bits: u32,
+    math_size_bits: u32,
     avail_w_bits: u32,
     math_font: Option<String>,
 }
@@ -458,12 +459,22 @@ struct MarkdownHtmlCacheKey {
 type HtmlCacheEntry = (MarkdownHtmlCacheKey, Arc<String>);
 type PdfCacheEntry = (MarkdownPdfCacheKey, Arc<Vec<u8>>);
 
+/// Resolves the effective Markdown LaTeX math font size in points (`6.0..=36.0`), defaulting to
+/// `1.0x` of `body_size` when `math_font_size_pt` is unset or non-positive/non-finite.
+fn resolve_math_font_size(body_size: f32, math_font_size_pt: Option<f32>) -> f32 {
+    math_font_size_pt
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(6.0, 36.0))
+        .unwrap_or(body_size)
+}
+
 /// Caches the most recent rendered HTML bodies (including vector LaTeX math SVGs) so toggling
 /// CSS-only Markdown settings such as justification or main body font skips Markdown/math
 /// re-parsing and reflects instantaneously.
 fn cached_markdown_html(
     markdown: &str,
     size: f32,
+    math_size: f32,
     avail_w: f32,
     math_font_family: Option<&str>,
 ) -> Arc<String> {
@@ -476,6 +487,7 @@ fn cached_markdown_html(
         source_hash: hasher.finish(),
         source_len: markdown.len(),
         size_bits: size.to_bits(),
+        math_size_bits: math_size.to_bits(),
         avail_w_bits: avail_w.to_bits(),
         math_font: math_font_family
             .map(str::trim)
@@ -493,7 +505,8 @@ fn cached_markdown_html(
         return hit;
     }
 
-    let body = markdown_to_html_with_options(markdown, size, avail_w, math_font_family);
+    let body =
+        markdown_to_html_with_math_size(markdown, size, Some(math_size), avail_w, math_font_family);
     let html = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>{body}</body></html>"
     )
@@ -918,8 +931,14 @@ fn build_markdown_css(size: f32, style: &ReflowStyle) -> String {
     }
 }
 
-fn wrap_html_chunk(chunk_md: &str, size: f32, avail_w: f32, math_font: Option<&str>) -> String {
-    let body = markdown_to_html_with_options(chunk_md, size, avail_w, math_font);
+fn wrap_html_chunk(
+    chunk_md: &str,
+    size: f32,
+    math_size: f32,
+    avail_w: f32,
+    math_font: Option<&str>,
+) -> String {
+    let body = markdown_to_html_with_math_size(chunk_md, size, Some(math_size), avail_w, math_font);
     let html = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>{body}</body></html>"
     );
@@ -1013,6 +1032,7 @@ pub fn render_markdown_preview_with_style(
     style: &ReflowStyle,
 ) -> Result<MarkdownPreview> {
     let size = clamp_markdown_font_size(font_size);
+    let math_size = resolve_math_font_size(size, style.markdown_math_font_size_pt);
     let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
     let avail_w = if landscape {
         LANDSCAPE_CONTENT_WIDTH_PT
@@ -1024,6 +1044,7 @@ pub fn render_markdown_preview_with_style(
     let chunk0_html = wrap_html_chunk(
         chunks[0],
         size,
+        math_size,
         avail_w,
         style.markdown_math_font_family.as_deref(),
     );
@@ -1061,6 +1082,7 @@ fn render_markdown_progressive_inner(
     }
 
     let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
+    let math_size = resolve_math_font_size(size, style.markdown_math_font_size_pt);
     let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
     let avail_w = if landscape {
         LANDSCAPE_CONTENT_WIDTH_PT
@@ -1074,6 +1096,7 @@ fn render_markdown_progressive_inner(
         let clean_html = cached_markdown_html(
             markdown,
             size,
+            math_size,
             avail_w,
             style.markdown_math_font_family.as_deref(),
         );
@@ -1145,7 +1168,8 @@ fn render_markdown_progressive_inner(
                             let Some(permit) = try_acquire_chunk_permit(cancel, failed) else {
                                 break;
                             };
-                            let html = wrap_html_chunk(chunks[idx], size, avail_w, math_font);
+                            let html =
+                                wrap_html_chunk(chunks[idx], size, math_size, avail_w, math_font);
                             if cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
                                 break;
                             }
@@ -1344,6 +1368,7 @@ pub fn render_markdown_source_with_style(
     }
 
     let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
+    let math_size = resolve_math_font_size(size, style.markdown_math_font_size_pt);
     let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
     let avail_w = if landscape {
         LANDSCAPE_CONTENT_WIDTH_PT
@@ -1353,6 +1378,7 @@ pub fn render_markdown_source_with_style(
     let clean_html = cached_markdown_html(
         markdown,
         size,
+        math_size,
         avail_w,
         style.markdown_math_font_family.as_deref(),
     );
@@ -1399,6 +1425,7 @@ pub fn render_markdown_to_a4_pdf_with_style(
     }
 
     let pdf_key = MarkdownPdfCacheKey::for_source(markdown, size, style);
+    let math_size = resolve_math_font_size(size, style.markdown_math_font_size_pt);
     let landscape = style.markdown_landscape_wide_tables && markdown_has_wide_table(markdown);
     let avail_w = if landscape {
         LANDSCAPE_CONTENT_WIDTH_PT
@@ -1408,6 +1435,7 @@ pub fn render_markdown_to_a4_pdf_with_style(
     let clean_html = cached_markdown_html(
         markdown,
         size,
+        math_size,
         avail_w,
         style.markdown_math_font_family.as_deref(),
     );
@@ -1457,7 +1485,21 @@ pub fn markdown_to_html_with_options(
     avail_width_pt: f32,
     math_font_family: Option<&str>,
 ) -> String {
+    markdown_to_html_with_math_size(markdown, font_size, None, avail_width_pt, math_font_family)
+}
+
+/// Converts GFM Markdown source to clean semantic HTML calibrated to `font_size` points for prose,
+/// headings, and tables and `math_font_size` points (`None` = `1.0x` body `font_size`) for inline
+/// and display LaTeX math SVGs.
+fn markdown_to_html_with_math_size(
+    markdown: &str,
+    font_size: f32,
+    math_font_size: Option<f32>,
+    avail_width_pt: f32,
+    math_font_family: Option<&str>,
+) -> String {
     let size = clamp_markdown_font_size(font_size);
+    let math_size = resolve_math_font_size(size, math_font_size);
     let avail_w = if avail_width_pt.is_finite() && avail_width_pt >= 120.0 {
         avail_width_pt
     } else {
@@ -1505,7 +1547,7 @@ pub fn markdown_to_html_with_options(
                     "{}",
                     render_display_math_svg_with_font(
                         &code,
-                        size,
+                        math_size,
                         max_math_width,
                         math_font_family
                     )
@@ -1555,7 +1597,12 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg_with_font(&expr, size, max_math_width, math_font_family)
+                render_display_math_svg_with_font(
+                    &expr,
+                    math_size,
+                    max_math_width,
+                    math_font_family
+                )
             );
             continue;
         }
@@ -1599,7 +1646,12 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg_with_font(&expr, size, max_math_width, math_font_family)
+                render_display_math_svg_with_font(
+                    &expr,
+                    math_size,
+                    max_math_width,
+                    math_font_family
+                )
             );
             continue;
         }
@@ -1622,7 +1674,12 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "{}",
-                render_display_math_svg_with_font(&buf, size, max_math_width, math_font_family)
+                render_display_math_svg_with_font(
+                    &buf,
+                    math_size,
+                    max_math_width,
+                    math_font_family
+                )
             );
             continue;
         }
@@ -1632,7 +1689,7 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "<h{level}>{}</h{level}>",
-                render_inline(title, size, math_font_family)
+                render_inline(title, math_size, math_font_family)
             );
             i += 1;
             continue;
@@ -1657,9 +1714,10 @@ pub fn markdown_to_html_with_options(
                     break;
                 }
             }
-            let inner = markdown_to_html_with_options(
+            let inner = markdown_to_html_with_math_size(
                 &quote_lines.join("\n"),
                 size,
+                Some(math_size),
                 (avail_w - 24.0).max(120.0),
                 math_font_family,
             );
@@ -1676,7 +1734,15 @@ pub fn markdown_to_html_with_options(
                 rows.push(split_table_row(lines[i]));
                 i += 1;
             }
-            emit_table_html(&mut out, &headers, &rows, size, avail_w, math_font_family);
+            emit_table_html(
+                &mut out,
+                &headers,
+                &rows,
+                size,
+                math_size,
+                avail_w,
+                math_font_family,
+            );
             continue;
         }
 
@@ -1685,7 +1751,7 @@ pub fn markdown_to_html_with_options(
             out.push_str("<ul>\n");
             while i < lines.len() {
                 if let Some(item) = parse_ul_item(lines[i]) {
-                    let item_html = render_list_item(item, size, math_font_family);
+                    let item_html = render_list_item(item, math_size, math_font_family);
                     let _ = writeln!(out, "<li>{item_html}</li>");
                     i += 1;
                 } else {
@@ -1701,7 +1767,7 @@ pub fn markdown_to_html_with_options(
             out.push_str("<ol>\n");
             while i < lines.len() {
                 if let Some(item) = parse_ol_item(lines[i]) {
-                    let item_html = render_list_item(item, size, math_font_family);
+                    let item_html = render_list_item(item, math_size, math_font_family);
                     let _ = writeln!(out, "<li>{item_html}</li>");
                     i += 1;
                 } else {
@@ -1719,7 +1785,7 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "<h{level}>{}</h{level}>",
-                render_inline(trimmed, size, math_font_family)
+                render_inline(trimmed, math_size, math_font_family)
             );
             i += 2;
             continue;
@@ -1753,7 +1819,7 @@ pub fn markdown_to_html_with_options(
             let _ = writeln!(
                 out,
                 "<p>{}</p>",
-                render_inline(&joined, size, math_font_family)
+                render_inline(&joined, math_size, math_font_family)
             );
         }
     }
@@ -2221,6 +2287,7 @@ fn emit_table_html(
     headers: &[String],
     rows: &[Vec<String>],
     font_size: f32,
+    math_size: f32,
     avail_w: f32,
     math_font_family: Option<&str>,
 ) {
@@ -2248,7 +2315,7 @@ fn emit_table_html(
             let _ = write!(
                 out,
                 "<th style=\"width:{w:.2}pt\">{}</th>",
-                render_inline(cell, font_size, math_font_family)
+                render_inline(cell, math_size, math_font_family)
             );
         }
         out.push_str("</tr></thead><tbody>\n");
@@ -2259,7 +2326,7 @@ fn emit_table_html(
                 let _ = write!(
                     out,
                     "<td style=\"width:{w:.2}pt\">{}</td>",
-                    render_inline(cell, font_size, math_font_family)
+                    render_inline(cell, math_size, math_font_family)
                 );
             }
             out.push_str("</tr>\n");
@@ -2272,7 +2339,7 @@ fn emit_table_html(
             let _ = write!(
                 out,
                 "<th>{}</th>",
-                render_inline(cell, font_size, math_font_family)
+                render_inline(cell, math_size, math_font_family)
             );
         }
         out.push_str("</tr></thead><tbody>\n");
@@ -2283,7 +2350,7 @@ fn emit_table_html(
                 let _ = write!(
                     out,
                     "<td>{}</td>",
-                    render_inline(cell, font_size, math_font_family)
+                    render_inline(cell, math_size, math_font_family)
                 );
             }
             out.push_str("</tr>\n");
@@ -3473,5 +3540,50 @@ mod tests {
             !extracted.contains('\u{200B}') && !extracted.contains('\u{2060}'),
             "copied PDF text must not contain injected zero-width characters"
         );
+    }
+
+    #[test]
+    fn custom_markdown_math_font_size_scales_svgs_independently_of_body_size() {
+        let md = "Inline $E = mc^2$ prose.\n\n$$\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$\n";
+        let default_html =
+            markdown_to_html_with_math_size(md, 12.0, None, PORTRAIT_CONTENT_WIDTH_PT, None);
+        let explicit_match_html =
+            markdown_to_html_with_math_size(md, 12.0, Some(12.0), PORTRAIT_CONTENT_WIDTH_PT, None);
+        assert_eq!(
+            default_html, explicit_match_html,
+            "None math_font_size must match body font size at 1.0x"
+        );
+
+        let larger_math_html =
+            markdown_to_html_with_math_size(md, 12.0, Some(20.0), PORTRAIT_CONTENT_WIDTH_PT, None);
+        assert_ne!(
+            default_html, larger_math_html,
+            "custom 20pt math_font_size must produce scaled math SVGs distinct from 12pt"
+        );
+
+        let css = build_markdown_css(
+            12.0,
+            &ReflowStyle {
+                markdown_math_font_size_pt: Some(20.0),
+                ..ReflowStyle::default()
+            },
+        );
+        assert!(
+            css.contains("font-size: 12pt;"),
+            "body prose font size must remain 12pt when only math font size changes"
+        );
+        assert!(
+            css.contains("font-size: 0.95em;"),
+            "base Markdown stylesheet must default monospace code to 0.95em"
+        );
+
+        let custom_style = ReflowStyle {
+            markdown_math_font_size_pt: Some(20.0),
+            ..ReflowStyle::default()
+        };
+        let pdf = render_markdown_to_a4_pdf_with_style(md, 12.0, &custom_style)
+            .expect("render markdown with custom math font size to A4 PDF");
+        let doc = Document::from_bytes(&pdf, "application/pdf").expect("open custom math size pdf");
+        assert!(doc.page_count().expect("page count") >= 1);
     }
 }

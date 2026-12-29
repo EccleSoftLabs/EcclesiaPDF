@@ -951,7 +951,7 @@ pub(crate) fn citations_dialog(state: LibraryUiState) -> impl IntoElement {
             match res {
                 Ok(Ok(list)) => {
                     let bib = export_bibtex(&list);
-                    if raw_text.try_set(bib).is_ok() && entries.try_set(list).is_ok() {
+                    if raw_text.try_set(bib) && entries.try_set(list) {
                         parse_input();
                     }
                 }

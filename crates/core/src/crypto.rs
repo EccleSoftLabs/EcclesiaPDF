@@ -1907,7 +1907,7 @@ mod tests {
             ),
             (12, "<< /Type /Filespec /F (MARKLAUNCH.exe) >>"),
         ];
-        let mut offsets = vec![0usize; 13];
+        let mut offsets = [0usize; 13];
         for &(id, body) in objects {
             offsets[id as usize] = out.len();
             out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());

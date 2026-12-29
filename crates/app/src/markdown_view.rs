@@ -25,8 +25,8 @@ use nsh_base::text_view::{
 };
 use nsh_base::{
     CodeHighlighter, Editor, EditorApi, MarkdownPlugin, MarkdownPlugins, PopoverEvent, SliderValue,
-    TextViewLinks, TextViewPart, TextViewParts, TextViewStyles, alert_dialog, button, editor,
-    h_resizable, input, popover, resizable_panel, slider, text_view, theme,
+    TextViewLinks, TextViewMath, TextViewPart, TextViewParts, TextViewStyles, alert_dialog, button,
+    editor, h_resizable, input, popover, resizable_panel, slider, text_view, theme,
 };
 use nsh_core::LineHeight;
 use nsh_core::element::desktop::on_app_quit;
@@ -42,12 +42,14 @@ use crate::markdown_code::{
     format_markdown_table, highlight_pygments_blocking, highlight_sync_fast,
     load_pygments_languages, merge_languages, resolve_display_name,
 };
+use crate::markdown_math_render::{MarkdownMathContext, render_markdown_math};
 use crate::reading::{
     MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT,
     MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES,
-    MARKDOWN_PREVIEW_FONT_FAMILY, MAX_MARKDOWN_WIDTH_PERCENT, MIN_MARKDOWN_WIDTH_PERCENT,
-    REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, Reading,
-    clamp_markdown_font_size, clamp_markdown_width_percent, clamp_mono_font_size, parse_hex,
+    MARKDOWN_MATH_FONT_SIZE, MARKDOWN_PREVIEW_FONT_FAMILY, MAX_MARKDOWN_WIDTH_PERCENT,
+    MIN_MARKDOWN_WIDTH_PERCENT, REFLOW_FONT_FAMILY, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE,
+    Reading, clamp_markdown_width_percent, clamp_math_font_size, clamp_mono_font_size, parse_hex,
+    resolve_editor_font_size_pt, resolve_markdown_font_size_pt,
 };
 use crate::settings_window::{SLIDER_RANGE, SLIDER_THUMB, SLIDER_TRACK};
 use crate::shell::app_menu::{check_mark, dropdown_arrow};
@@ -6535,22 +6537,24 @@ impl MarkdownPlugin for EcclesiaScaledCodePlugin {
 
 /// Shared reactive typography and palette context passed to custom Markdown node renderers.
 #[derive(Clone, Copy)]
-struct CustomNodeContext<FB, FM, FF> {
+struct CustomNodeContext<FB, FM, FMath, FF> {
     surface_palette: Memo<MarkdownSurfacePalette>,
     body_font_px: FB,
     mono_font_px: FM,
+    math_font_px: FMath,
     mono_font_family: FF,
 }
 
 /// Dispatches custom Markdown blocks and inline nodes emitted by [`EcclesiaTablePlugin`] and
 /// [`EcclesiaScaledCodePlugin`].
-fn render_markdown_custom_node<FB, FM, FF>(
+fn render_markdown_custom_node<FB, FM, FMath, FF>(
     node: &CustomNode,
-    ctx: CustomNodeContext<FB, FM, FF>,
+    ctx: CustomNodeContext<FB, FM, FMath, FF>,
 ) -> AnyElement
 where
     FB: Fn() -> f32 + Copy + 'static,
     FM: Fn() -> f32 + Copy + 'static,
+    FMath: Fn() -> f32 + Copy + 'static,
     FF: Fn() -> SharedString + Copy + 'static,
 {
     if node.name == ECCLESIA_TABLE_NODE {
@@ -6567,13 +6571,14 @@ where
 
 /// Renders an inline monospace (`code` / `kbd`) span scaled proportionally to its enclosing
 /// heading or inline wrapper while inheriting weight, italics, and link color naturally.
-fn render_markdown_scaled_code<FB, FM, FF>(
+fn render_markdown_scaled_code<FB, FM, FMath, FF>(
     node: &CustomNode,
-    ctx: CustomNodeContext<FB, FM, FF>,
-) -> impl IntoElement + use<FB, FM, FF>
+    ctx: CustomNodeContext<FB, FM, FMath, FF>,
+) -> impl IntoElement + use<FB, FM, FMath, FF>
 where
     FB: Fn() -> f32 + Copy + 'static,
     FM: Fn() -> f32 + Copy + 'static,
+    FMath: Fn() -> f32 + Copy + 'static,
     FF: Fn() -> SharedString + Copy + 'static,
 {
     let scale_ctx = node
@@ -6597,13 +6602,14 @@ where
 /// Renders an interactive Markdown table card with a header bar matching code block cards
 /// (`Table`, row x col dimension count, searchable `Markdown`/`CSV`/`TSV` copy format dropdown,
 /// `Wrap lines`/`Unwrap lines` toggle, and `Copy`) over a native `TextView` table grid.
-fn render_markdown_table_card<FB, FM, FF>(
+fn render_markdown_table_card<FB, FM, FMath, FF>(
     node: &CustomNode,
-    ctx: CustomNodeContext<FB, FM, FF>,
-) -> impl IntoElement + use<FB, FM, FF>
+    ctx: CustomNodeContext<FB, FM, FMath, FF>,
+) -> impl IntoElement + use<FB, FM, FMath, FF>
 where
     FB: Fn() -> f32 + Copy + 'static,
     FM: Fn() -> f32 + Copy + 'static,
+    FMath: Fn() -> f32 + Copy + 'static,
     FF: Fn() -> SharedString + Copy + 'static,
 {
     let surface_palette = ctx.surface_palette;
@@ -7010,6 +7016,26 @@ where
             styles.keyboard = Some(code_style);
             styles
         };
+        let table_math_ctx = MarkdownMathContext {
+            math_font_px: move || {
+                let body = (ctx.body_font_px)();
+                let math = (ctx.math_font_px)();
+                if body.is_finite() && body > 0.0 && math.is_finite() && math > 0.0 {
+                    (table_body_font_px(body) * (math / body)).max(6.0)
+                } else {
+                    math
+                }
+            },
+            mono_font_size: move || {
+                let body = (ctx.body_font_px)();
+                let mono = (ctx.mono_font_px)();
+                px(scaled_mono_font_px(table_body_font_px(body), body, mono))
+            },
+            mono_font_family: ctx.mono_font_family,
+            ink_fg: move || surface_palette.get().ink_color(),
+            surface_muted_bg: move || surface_palette.get().surface_muted_color(),
+            border_col,
+        };
         if is_wrapped {
             text_view()
                 .markdown(Some(raw_md.clone()))
@@ -7017,6 +7043,7 @@ where
                 .selectable(true)
                 .links(TextViewLinks::Open)
                 .table_scrollbar(true)
+                .render_math(move |m: &TextViewMath| render_markdown_math(m, table_math_ctx))
                 .render_custom(move |node: &CustomNode| render_markdown_custom_node(node, ctx))
                 .into_element()
         } else {
@@ -7031,6 +7058,9 @@ where
                         .selectable(true)
                         .links(TextViewLinks::Open)
                         .table_scrollbar(false)
+                        .render_math(move |m: &TextViewMath| {
+                            render_markdown_math(m, table_math_ctx)
+                        })
                         .render_custom(move |node: &CustomNode| {
                             render_markdown_custom_node(node, ctx)
                         }),
@@ -7112,7 +7142,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
         if let Some(css_px) = user_css.with(|c| c.body_size_px) {
             return css_px / ui_scale;
         }
-        let pt = clamp_markdown_font_size(live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        let pt = live.read(resolve_markdown_font_size_pt);
         // Convert typographic points (72 pt/in) to 96-DPI logical pixels for crisp screen reading.
         (pt * (96.0 / 72.0)) / ui_scale
     };
@@ -7128,6 +7158,16 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
         body_font_px() * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
     };
     let mono_font_size = move || px(mono_font_px());
+    let math_font_px = move || {
+        if let Some(raw) = live
+            .read(|s| s.number(MARKDOWN_MATH_FONT_SIZE))
+            .filter(|v| v.is_finite())
+        {
+            let ui_scale = nsh_core::prelude::font_scale().max(0.25);
+            return (clamp_math_font_size(raw) * (96.0 / 72.0)) / ui_scale;
+        }
+        body_font_px()
+    };
     let table_font_size = move || px(table_body_font_px(body_font_px()));
     let table_header_font_size = move || px(table_header_font_px(body_font_px()));
     let small_font_size = move || px(small_text_font_px(body_font_px()));
@@ -7460,7 +7500,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
     };
 
     let min_content_w = computed(move || {
-        let font_pt = clamp_markdown_font_size(live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        let font_pt = live.read(resolve_markdown_font_size_pt);
         let css_max = user_css.with(|c| c.max_width_px);
         markdown_min_content_width(state.layout.get(), font_pt, css_max)
     });
@@ -7660,6 +7700,19 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                                         },
                                     )
                                 })
+                                .render_math(move |m: &TextViewMath| {
+                                    render_markdown_math(
+                                        m,
+                                        MarkdownMathContext {
+                                            math_font_px,
+                                            mono_font_size,
+                                            mono_font_family: mono_font_for_parts,
+                                            ink_fg,
+                                            surface_muted_bg,
+                                            border_col,
+                                        },
+                                    )
+                                })
                                 .render_custom(move |node: &CustomNode| {
                                     render_markdown_custom_node(
                                         node,
@@ -7667,6 +7720,7 @@ fn markdown_reader(state: MarkdownState, reading: Reading) -> impl IntoElement {
                                             surface_palette,
                                             body_font_px,
                                             mono_font_px,
+                                            math_font_px,
                                             mono_font_family: mono_font_for_parts,
                                         },
                                     )
@@ -7830,14 +7884,7 @@ fn markdown_editor(state: MarkdownState, live: crate::settings::Live) -> impl In
     };
     let editor_font_size = move || {
         let ui_scale = nsh_core::prelude::font_scale().max(0.25);
-        let pt = live.read(|s| {
-            if let Some(raw) = s.number(REFLOW_MONO_FONT_SIZE).filter(|v| v.is_finite()) {
-                clamp_mono_font_size(raw)
-            } else {
-                clamp_markdown_font_size(s.number(REFLOW_FONT_SIZE))
-                    * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE
-            }
-        });
+        let pt = live.read(resolve_editor_font_size_pt);
         px((pt * (96.0 / 72.0)) / ui_scale)
     };
     let editor_line_height = move || {
@@ -9133,9 +9180,9 @@ mod tests {
         assert!((scaled_mono_font_px(h2, body, mono) - (h2 * 0.8)).abs() < 0.01);
         assert!((scaled_mono_font_px(tbl, body, mono) - (tbl * 0.8)).abs() < 0.01);
 
-        // Default ratio (0.93x) scales proportionally inside H1.
+        // Default ratio (0.95x) scales proportionally inside H1.
         let default_mono = body * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE;
-        assert!((scaled_mono_font_px(h1, body, default_mono) - (h1 * 0.93)).abs() < 0.01);
+        assert!((scaled_mono_font_px(h1, body, default_mono) - (h1 * 0.95)).abs() < 0.01);
 
         // Extreme ratios stay clamped cleanly within [0.4, 2.5] and floor at 6 px.
         assert!((scaled_mono_font_px(10.0, 20.0, 2.0) - 6.0).abs() < 0.01);

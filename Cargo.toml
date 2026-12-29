@@ -35,6 +35,12 @@ nsh-testing = { version = "0.11.1", default-features = false }
 # Syntax highlighting: pinned to match `nsh-base`'s `highlight` feature (fancy-regex, zero duplicates).
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }
 two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+# RaTeX + skrifa: pinned to match `nsh-base`'s `math` feature (zero duplicates) for reactive Markdown math sizing.
+ratex-font = "0.1.15"
+ratex-layout = "0.1.15"
+ratex-parser = "0.1.15"
+ratex-types = "0.1.15"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 # The macOS page canvas (K.9): the AppKit, Core Graphics and dispatch crates NSH's macOS backend already uses, at
 # its versions, with the parts the canvas calls.
 objc2 = "0.6.5"

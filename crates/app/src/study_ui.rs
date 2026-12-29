@@ -680,7 +680,7 @@ impl StudyState {
         if self
             .vocab_load_state
             .with(|state| *state == VocabLoadState::Failed)
-            || self.vocabulary.with(VocabularyLibrary::is_load_failed)
+            || self.vocabulary.with(|vocab| vocab.is_load_failed())
         {
             log::warn!(
                 "vocabulary: skipping save because loading failed; existing store preserved"
@@ -688,7 +688,7 @@ impl StudyState {
             return;
         }
         if let Some(store) = library::store() {
-            let snapshot = self.vocabulary.with(Clone::clone);
+            let snapshot = self.vocabulary.with(|vocab| vocab.clone());
             let _ = store.write(move |tx| {
                 if let Err(err) = snapshot.save_to_store(tx) {
                     log::warn!("vocabulary: failed to save to store: {err}");

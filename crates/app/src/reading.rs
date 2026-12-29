@@ -37,8 +37,18 @@ pub(crate) const READING_THEME: &str = "reading_theme";
 pub(crate) const READING_INK: &str = "reading_ink";
 pub(crate) const READING_PAPER: &str = "reading_paper";
 pub(crate) const REFLOW_FONT_SIZE: &str = "reflow_font_size";
-/// Settings key for the monospace / code font size in Markdown and reflowable books (`None` = matches `reflow_font_size`).
+/// Settings key for the Markdown body font size in points (`None` = inherits `reflow_font_size` at `1.0x`).
+pub(crate) const MARKDOWN_FONT_SIZE: &str = "markdown_font_size";
+/// Settings key for the Markdown LaTeX math font size in points (`None` = matches Markdown body font size at `1.0x`).
+pub(crate) const MARKDOWN_MATH_FONT_SIZE: &str = "markdown_math_font_size";
+/// Settings key for the monospace / code font size in Markdown and reflowable books (`None` = `0.95x` body font size).
 pub(crate) const REFLOW_MONO_FONT_SIZE: &str = "reflow_mono_font_size";
+/// Settings key for the Markdown source editor font size in points (`None` = inherits monospace font size).
+pub(crate) const MARKDOWN_EDITOR_FONT_SIZE: &str = "markdown_editor_font_size";
+/// Minimum allowed math font size in points.
+pub(crate) const MIN_MATH_FONT_SIZE_PT: f32 = 6.0;
+/// Maximum allowed math font size in points.
+pub(crate) const MAX_MATH_FONT_SIZE_PT: f32 = 36.0;
 /// Settings key for the system font family name used for reflowable documents (`None` = built-in default).
 pub(crate) const REFLOW_FONT_FAMILY: &str = "reflow_font_family";
 /// Settings key for the system monospace font family used for code in Markdown/reflow documents (`None` = default).
@@ -450,7 +460,11 @@ impl Reading {
             let hyphenate = settings.flag(MARKDOWN_HYPHENATE).unwrap_or(false);
             let justify_css =
                 build_markdown_typography_css(justify_doc, justify_para, justify_tables, hyphenate);
-            let body_pt = clamp_markdown_font_size(settings.number(REFLOW_FONT_SIZE));
+            let body_pt = if for_markdown {
+                resolve_markdown_font_size_pt(settings)
+            } else {
+                resolve_reflow_font_size_pt(settings)
+            };
             let mono_size_opt = settings
                 .number(REFLOW_MONO_FONT_SIZE)
                 .filter(|v| v.is_finite())
@@ -460,6 +474,10 @@ impl Reading {
             } else {
                 None
             };
+            let markdown_math_font_size_pt = settings
+                .number(MARKDOWN_MATH_FONT_SIZE)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(clamp_math_font_size);
             let (m_top, m_right, m_bottom, m_left, m_unit) = if for_markdown {
                 (
                     MARKDOWN_MARGIN_TOP,
@@ -519,6 +537,7 @@ impl Reading {
                 font_family: font_family.map(str::to_owned),
                 markdown_landscape_wide_tables,
                 markdown_math_font_family: math_font_family.map(str::to_owned),
+                markdown_math_font_size_pt,
             }
         })
     }
@@ -528,7 +547,7 @@ impl Reading {
         self.reflow_style_for(false)
     }
 
-    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss, markdownLandscapeWideTables, markdownMathFontFamily}`
+    /// The canvas's `reflowStyle` prop: `{useDocumentCss, userCss, markdownLandscapeWideTables, markdownMathFontFamily, markdownMathFontSizePt}`
     /// synthesized from the chosen system font family, optional custom `.css` file, and Markdown
     /// reading preferences.
     pub(crate) fn reflow_style_prop(self) -> JsonValue {
@@ -551,42 +570,58 @@ impl Reading {
         if let Some(font) = style.markdown_math_font_family {
             obj.insert("markdownMathFontFamily".into(), JsonValue::String(font));
         }
+        if let Some(size_pt) = style.markdown_math_font_size_pt {
+            obj.insert(
+                "markdownMathFontSizePt".into(),
+                JsonValue::from(f64::from(size_pt)),
+            );
+        }
         JsonValue::Object(obj)
     }
 
     /// Returns `(font_size_pt, ReflowStyle)` from live user settings for exporting Markdown to A4 PDF.
     pub(crate) fn markdown_export_config(self) -> (f32, ecclesia_mupdf::ReflowStyle) {
-        let font_size = clamp_markdown_font_size(self.live.read(|s| s.number(REFLOW_FONT_SIZE)));
+        let font_size = self.live.read(resolve_markdown_font_size_pt);
         let style = self.reflow_style_for(true);
         (font_size, style)
     }
 
-    /// Current Markdown/reflow body font size in points (`8.0..=32.0`).
+    /// Current Markdown body font size in points (`8.0..=32.0`), reading `markdown_font_size`
+    /// first and falling back to `reflow_font_size` (`12 pt` default).
     pub(crate) fn markdown_font_size_pt(self) -> f32 {
-        clamp_markdown_font_size(self.live.read(|s| s.number(REFLOW_FONT_SIZE)))
+        self.live.read(resolve_markdown_font_size_pt)
     }
 
-    /// Steps the Markdown/reflow font size by `delta_pt`, clamping to `[8.0, 32.0]`, persists it,
+    /// Steps the Markdown body font size by `delta_pt`, clamping to `[8.0, 32.0]`, persists
+    /// `markdown_font_size` (removing it when equal to the inherited `reflow_font_size` default),
     /// and returns the resulting size in points.
     pub(crate) fn step_markdown_font_size(self, delta_pt: f32) -> f32 {
-        let current = untracked(|| self.markdown_font_size_pt());
+        let (current, fallback_pt) = untracked(|| {
+            self.live.read(|s| {
+                (
+                    resolve_markdown_font_size_pt(s),
+                    resolve_reflow_font_size_pt(s),
+                )
+            })
+        });
         let next =
             ecclesia_core::markdown_pdf::clamp_markdown_font_size((current + delta_pt).round());
-        let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
         self.live.change(|s| {
-            let is_default = (next - default_pt).abs() < 0.01;
-            s.set_number(REFLOW_FONT_SIZE, (!is_default).then_some(f64::from(next)));
+            let is_default = (next - fallback_pt).abs() < 0.01;
+            s.set_number(MARKDOWN_FONT_SIZE, (!is_default).then_some(f64::from(next)));
         });
         next
     }
 
-    /// Resets the Markdown/reflow font size back to the default (`12 pt`) and returns it.
+    /// Resets the Markdown body font size back to the inherited `reflow_font_size` default and
+    /// returns it.
     pub(crate) fn reset_markdown_font_size(self) -> f32 {
-        let default_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
+        let mut reset_pt = ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT;
         self.live.change(|s| {
-            s.set_number(REFLOW_FONT_SIZE, None);
+            s.set_number(MARKDOWN_FONT_SIZE, None);
+            reset_pt = resolve_markdown_font_size_pt(s);
         });
-        default_pt
+        reset_pt
     }
 
     /// Current Markdown display width percentage (`30.0..=100.0`), or `None` for Auto (`860 px`).
@@ -944,8 +979,79 @@ pub(crate) fn clamp_mono_font_size(size: f64) -> f32 {
     }
 }
 
+/// Clamps an explicit Markdown math font size in points to `[6.0, 36.0]`.
+pub(crate) fn clamp_math_font_size(raw: f64) -> f32 {
+    if raw.is_finite() {
+        (raw as f32).clamp(MIN_MATH_FONT_SIZE_PT, MAX_MATH_FONT_SIZE_PT)
+    } else {
+        ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT
+    }
+}
+
+/// Resolves the reflowable book (EPUB, FB2, MOBI, HTML) body font size in points (`8.0..=32.0`,
+/// default `12.0 pt`).
+#[must_use]
+pub(crate) fn resolve_reflow_font_size_pt(settings: &crate::settings::Settings) -> f32 {
+    clamp_markdown_font_size(settings.number(REFLOW_FONT_SIZE))
+}
+
+/// Resolves the Markdown body font size in points (`8.0..=32.0`), falling back to
+/// `reflow_font_size` (`1.0x`, default `12.0 pt`) when `markdown_font_size` is unset.
+#[must_use]
+pub(crate) fn resolve_markdown_font_size_pt(settings: &crate::settings::Settings) -> f32 {
+    let raw = settings
+        .number(MARKDOWN_FONT_SIZE)
+        .filter(|v| v.is_finite())
+        .or_else(|| settings.number(REFLOW_FONT_SIZE));
+    clamp_markdown_font_size(raw)
+}
+
+/// Resolves the monospace / code font size in points (`6.0..=32.0`), defaulting to
+/// `DEFAULT_MONO_FONT_SCALE` (`0.95x`) of `body_pt` when `reflow_mono_font_size` is unset.
+#[must_use]
+pub(crate) fn resolve_mono_font_size_pt(settings: &crate::settings::Settings, body_pt: f32) -> f32 {
+    if let Some(raw) = settings
+        .number(REFLOW_MONO_FONT_SIZE)
+        .filter(|v| v.is_finite())
+    {
+        clamp_mono_font_size(raw)
+    } else {
+        (body_pt * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE).clamp(6.0, 32.0)
+    }
+}
+
+/// Resolves the Markdown LaTeX math font size in points (`6.0..=36.0`), defaulting to `1.0x` of
+/// the resolved Markdown body font size when `markdown_math_font_size` is unset.
+#[must_use]
+pub(crate) fn resolve_math_font_size_pt(settings: &crate::settings::Settings) -> f32 {
+    if let Some(raw) = settings
+        .number(MARKDOWN_MATH_FONT_SIZE)
+        .filter(|v| v.is_finite())
+    {
+        clamp_math_font_size(raw)
+    } else {
+        resolve_markdown_font_size_pt(settings)
+    }
+}
+
+/// Resolves the Markdown source editor font size in points (`6.0..=32.0`), falling back to the
+/// resolved Markdown monospace font size (`0.95x` Markdown body size by default) when
+/// `markdown_editor_font_size` is unset.
+#[must_use]
+pub(crate) fn resolve_editor_font_size_pt(settings: &crate::settings::Settings) -> f32 {
+    if let Some(raw) = settings
+        .number(MARKDOWN_EDITOR_FONT_SIZE)
+        .filter(|v| v.is_finite())
+    {
+        clamp_mono_font_size(raw)
+    } else {
+        let md_body = resolve_markdown_font_size_pt(settings);
+        resolve_mono_font_size_pt(settings, md_body)
+    }
+}
+
 /// Builds the CSS rule governing monospace/code font size as a proportional `em` ratio relative
-/// to the enclosing context (`0.93em` by default, or `mono_pt / body_pt` clamped to `[0.4, 2.5]`
+/// to the enclosing context (`0.95em` by default, or `mono_pt / body_pt` clamped to `[0.4, 2.5]`
 /// when customized) so code inside headings, tables, and footnotes scales harmoniously while
 /// nested `pre code` never double-scales.
 pub(crate) fn build_mono_font_size_css(mono_pt: Option<f32>, body_pt: f32) -> String {
@@ -1019,7 +1125,7 @@ mod tests {
         let hyph = build_markdown_typography_css(false, false, false, true).expect("hyph css");
         assert!(hyph.contains("hyphens: auto !important"));
         let default_mono_css = build_mono_font_size_css(None, 12.0);
-        assert!(default_mono_css.contains("font-size: 0.9300em !important"));
+        assert!(default_mono_css.contains("font-size: 0.9500em !important"));
         assert!(default_mono_css.contains("pre code { font-size: 1em !important; }"));
         let custom_mono_css = build_mono_font_size_css(Some(12.0), 15.0);
         assert!(custom_mono_css.contains("font-size: 0.8000em !important"));
@@ -1112,5 +1218,70 @@ mod tests {
             assert_eq!(EbookPageNumberFormat::parse(fmt.setting_value()), fmt);
             assert_eq!(EbookPageNumberFormat::parse(Some(fmt.prop_value())), fmt);
         }
+    }
+
+    #[test]
+    fn font_size_resolution_matches_default_ratios_and_allows_independent_overrides() {
+        let mut s = crate::settings::Settings::default();
+
+        // 1. Default 12 pt base with no overrides: Reflow = 12, Markdown = 12 (1.0x),
+        //    Math = 12 (1.0x), Monospace = 11.4 (0.95x), Editor = 11.4 (0.95x).
+        let reflow = resolve_reflow_font_size_pt(&s);
+        let md = resolve_markdown_font_size_pt(&s);
+        let math = resolve_math_font_size_pt(&s);
+        let mono = resolve_mono_font_size_pt(&s, md);
+        let editor = resolve_editor_font_size_pt(&s);
+        assert!((reflow - 12.0).abs() < 1e-4);
+        assert!((md - 12.0).abs() < 1e-4);
+        assert!((math - 12.0).abs() < 1e-4);
+        assert!((mono - 11.4).abs() < 1e-4);
+        assert!((editor - 11.4).abs() < 1e-4);
+
+        // 2. Raising base reflow size to 15 pt scales inherited defaults cleanly:
+        //    Reflow = 15, Markdown = 15 (1.0x), Math = 15 (1.0x),
+        //    Monospace = 14.25 (0.95x), Editor = 14.25 (0.95x).
+        s.set_number(REFLOW_FONT_SIZE, Some(15.0));
+        let reflow = resolve_reflow_font_size_pt(&s);
+        let md = resolve_markdown_font_size_pt(&s);
+        let math = resolve_math_font_size_pt(&s);
+        let mono = resolve_mono_font_size_pt(&s, md);
+        let editor = resolve_editor_font_size_pt(&s);
+        assert!((reflow - 15.0).abs() < 1e-4);
+        assert!((md - 15.0).abs() < 1e-4);
+        assert!((math - 15.0).abs() < 1e-4);
+        assert!((mono - 14.25).abs() < 1e-4);
+        assert!((editor - 14.25).abs() < 1e-4);
+
+        // 3. Overriding Markdown body leaves reflowable books untouched while Math, Monospace,
+        //    and Editor inherit from Markdown body.
+        s.set_number(MARKDOWN_FONT_SIZE, Some(16.0));
+        assert!((resolve_reflow_font_size_pt(&s) - 15.0).abs() < 1e-4);
+        assert!((resolve_markdown_font_size_pt(&s) - 16.0).abs() < 1e-4);
+        assert!((resolve_math_font_size_pt(&s) - 16.0).abs() < 1e-4);
+        assert!((resolve_mono_font_size_pt(&s, 16.0) - 15.2).abs() < 1e-4);
+        assert!((resolve_editor_font_size_pt(&s) - 15.2).abs() < 1e-4);
+
+        // 4. Overriding Monospace updates Editor fallback without changing Math or body sizes.
+        s.set_number(REFLOW_MONO_FONT_SIZE, Some(13.5));
+        assert!((resolve_mono_font_size_pt(&s, 16.0) - 13.5).abs() < 1e-4);
+        assert!((resolve_editor_font_size_pt(&s) - 13.5).abs() < 1e-4);
+        assert!((resolve_math_font_size_pt(&s) - 16.0).abs() < 1e-4);
+
+        // 5. Overriding Math and Editor independently leaves all other sizes unaffected.
+        s.set_number(MARKDOWN_MATH_FONT_SIZE, Some(19.5));
+        s.set_number(MARKDOWN_EDITOR_FONT_SIZE, Some(11.0));
+        assert!((resolve_reflow_font_size_pt(&s) - 15.0).abs() < 1e-4);
+        assert!((resolve_markdown_font_size_pt(&s) - 16.0).abs() < 1e-4);
+        assert!((resolve_math_font_size_pt(&s) - 19.5).abs() < 1e-4);
+        assert!((resolve_mono_font_size_pt(&s, 16.0) - 13.5).abs() < 1e-4);
+        assert!((resolve_editor_font_size_pt(&s) - 11.0).abs() < 1e-4);
+
+        // 6. Clamping boundaries and non-finite inputs for math font size.
+        assert_eq!(clamp_math_font_size(2.0), MIN_MATH_FONT_SIZE_PT);
+        assert_eq!(clamp_math_font_size(99.0), MAX_MATH_FONT_SIZE_PT);
+        assert_eq!(
+            clamp_math_font_size(f64::NAN),
+            ecclesia_core::markdown_pdf::DEFAULT_MARKDOWN_FONT_SIZE_PT
+        );
     }
 }

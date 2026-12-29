@@ -56,18 +56,20 @@ use crate::pro_tool_icons::{PRO_TOOLS_ICON_PACK, ProToolIconPack};
 use crate::reading::{
     AUTO_SCROLL_SPEED, DEFAULT_PREVIEW_DELAY, DEFAULT_PREVIEW_MAX_WIDTH, DocumentColors,
     EBOOK_PAGE_NUMBER_FORMAT, EBOOK_PAGE_NUMBER_POSITION, EbookPageNumberFormat,
-    EbookPageNumberPosition, FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_HYPHENATE,
-    MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS, MARKDOWN_JUSTIFY_TABLES,
-    MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MARGIN_BOTTOM, MARKDOWN_MARGIN_LEFT,
-    MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP, MARKDOWN_MARGIN_UNIT, MARKDOWN_MATH_FONT_FAMILY,
-    MARKDOWN_PREVIEW_FONT_FAMILY, MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_PREVIEW_MAX_WIDTH,
-    PAPER_TEXTURE, READING_INK, READING_PAPER, REF_PREVIEW, REF_PREVIEW_DELAY,
-    REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MARGIN_BOTTOM,
-    REFLOW_MARGIN_LEFT, REFLOW_MARGIN_RIGHT, REFLOW_MARGIN_TOP, REFLOW_MARGIN_UNIT,
-    REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, REFLOW_PAGE_HEIGHT, REFLOW_PAGE_LANDSCAPE,
-    REFLOW_PAGE_PRESET, REFLOW_PAGE_UNIT, REFLOW_PAGE_WIDTH, REFLOW_USE_DOCUMENT_CSS,
-    REFLOW_USER_CSS_PATH, REMEMBER_READING_POSITION, RULER_COLOR, RULER_HEIGHT, RULER_INVERT,
-    RULER_OPACITY, Reading, hex, parse_hex, remember_reading_position,
+    EbookPageNumberPosition, FOCUS_SCOPE, MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_EDITOR_FONT_SIZE,
+    MARKDOWN_FONT_SIZE, MARKDOWN_HYPHENATE, MARKDOWN_JUSTIFY_DOCUMENT, MARKDOWN_JUSTIFY_PARAGRAPHS,
+    MARKDOWN_JUSTIFY_TABLES, MARKDOWN_LANDSCAPE_WIDE_TABLES, MARKDOWN_MARGIN_BOTTOM,
+    MARKDOWN_MARGIN_LEFT, MARKDOWN_MARGIN_RIGHT, MARKDOWN_MARGIN_TOP, MARKDOWN_MARGIN_UNIT,
+    MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_MATH_FONT_SIZE, MARKDOWN_PREVIEW_FONT_FAMILY,
+    MAX_MATH_FONT_SIZE_PT, MAX_PREVIEW_DELAY, MAX_PREVIEW_MAX_WIDTH, MIN_MATH_FONT_SIZE_PT,
+    MIN_PREVIEW_MAX_WIDTH, PAPER_TEXTURE, READING_INK, READING_PAPER, REF_PREVIEW,
+    REF_PREVIEW_DELAY, REF_PREVIEW_MAX_WIDTH, REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE,
+    REFLOW_MARGIN_BOTTOM, REFLOW_MARGIN_LEFT, REFLOW_MARGIN_RIGHT, REFLOW_MARGIN_TOP,
+    REFLOW_MARGIN_UNIT, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, REFLOW_PAGE_HEIGHT,
+    REFLOW_PAGE_LANDSCAPE, REFLOW_PAGE_PRESET, REFLOW_PAGE_UNIT, REFLOW_PAGE_WIDTH,
+    REFLOW_USE_DOCUMENT_CSS, REFLOW_USER_CSS_PATH, REMEMBER_READING_POSITION, RULER_COLOR,
+    RULER_HEIGHT, RULER_INVERT, RULER_OPACITY, Reading, hex, parse_hex, remember_reading_position,
+    resolve_markdown_font_size_pt, resolve_mono_font_size_pt, resolve_reflow_font_size_pt,
 };
 use crate::reading_theme_bar;
 use crate::settings::{self, Live};
@@ -472,8 +474,20 @@ impl SettingsSection {
                     "settings.reflow_font_size_hint",
                 ),
                 (
+                    "settings.markdown_font_size",
+                    "settings.markdown_font_size_hint",
+                ),
+                (
+                    "settings.markdown_math_font_size",
+                    "settings.markdown_math_font_size_hint",
+                ),
+                (
                     "settings.reflow_mono_font_size",
                     "settings.reflow_mono_font_size_hint",
+                ),
+                (
+                    "settings.markdown_editor_font_size",
+                    "settings.markdown_editor_font_size_hint",
                 ),
                 (
                     "settings.reflow_font_family",
@@ -2401,6 +2415,35 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                 ),
             ),
             RowItem::new(
+                "settings.markdown_font_size",
+                "settings.markdown_font_size_hint",
+                number_field_with_default(
+                    live,
+                    "settings.markdown_font_size",
+                    MARKDOWN_FONT_SIZE,
+                    move || f64::from(live.read(resolve_reflow_font_size_pt)),
+                    (f64::from(*FONT_SIZES.start()), f64::from(*FONT_SIZES.end())),
+                    1.0,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_math_font_size",
+                "settings.markdown_math_font_size_hint",
+                number_field_with_default(
+                    live,
+                    "settings.markdown_math_font_size",
+                    MARKDOWN_MATH_FONT_SIZE,
+                    move || f64::from(live.read(resolve_markdown_font_size_pt)),
+                    (
+                        f64::from(MIN_MATH_FONT_SIZE_PT),
+                        f64::from(MAX_MATH_FONT_SIZE_PT),
+                    ),
+                    0.5,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
                 "settings.reflow_mono_font_size",
                 "settings.reflow_mono_font_size_hint",
                 number_field_with_default(
@@ -2408,18 +2451,33 @@ fn reading_cards(live: Live, query: Option<&str>) -> Vec<View> {
                     "settings.reflow_mono_font_size",
                     REFLOW_MONO_FONT_SIZE,
                     move || {
-                        let body = live
-                            .read(|s| s.number(REFLOW_FONT_SIZE))
-                            .filter(|v| v.is_finite())
-                            .unwrap_or(f64::from(DEFAULT_FONT_SIZE))
-                            .clamp(f64::from(*FONT_SIZES.start()), f64::from(*FONT_SIZES.end()));
+                        let body = f64::from(live.read(resolve_markdown_font_size_pt));
                         ((body * f64::from(ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE))
                             * 100.0)
                             .round()
                             / 100.0
                     },
                     (6.0, f64::from(*FONT_SIZES.end())),
-                    1.0,
+                    0.5,
+                    "settings.unit.points",
+                ),
+            ),
+            RowItem::new(
+                "settings.markdown_editor_font_size",
+                "settings.markdown_editor_font_size_hint",
+                number_field_with_default(
+                    live,
+                    "settings.markdown_editor_font_size",
+                    MARKDOWN_EDITOR_FONT_SIZE,
+                    move || {
+                        let mono = live.read(|s| {
+                            let body = resolve_markdown_font_size_pt(s);
+                            resolve_mono_font_size_pt(s, body)
+                        });
+                        (f64::from(mono) * 100.0).round() / 100.0
+                    },
+                    (6.0, f64::from(*FONT_SIZES.end())),
+                    0.5,
                     "settings.unit.points",
                 ),
             ),

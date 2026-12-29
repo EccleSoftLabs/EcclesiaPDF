@@ -21,8 +21,9 @@ use crate::list_dialog::{
 };
 use crate::reading::{
     MARKDOWN_EDITOR_FONT_FAMILY, MARKDOWN_MATH_FONT_FAMILY, MARKDOWN_PREVIEW_FONT_FAMILY,
-    REFLOW_FONT_FAMILY, REFLOW_FONT_SIZE, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE,
-    REFLOW_USER_CSS_PATH, clamp_markdown_font_size,
+    REFLOW_FONT_FAMILY, REFLOW_MONO_FONT_FAMILY, REFLOW_MONO_FONT_SIZE, REFLOW_USER_CSS_PATH,
+    clamp_markdown_font_size, resolve_editor_font_size_pt, resolve_markdown_font_size_pt,
+    resolve_math_font_size_pt, resolve_mono_font_size_pt, resolve_reflow_font_size_pt,
 };
 
 /// Settings key storing the user's preferred Document Properties display zoom scale (`0.75..=2.0`).
@@ -377,6 +378,10 @@ struct DisplayFontConfig {
     body_size_pt: f32,
     mono_size_pt: f32,
     mono_size_explicit: bool,
+    md_body_size_pt: Option<f32>,
+    md_mono_size_pt: Option<f32>,
+    md_math_size_pt: Option<f32>,
+    md_editor_size_pt: Option<f32>,
     reflow_body: Option<String>,
     reflow_mono: Option<String>,
     md_preview: Option<String>,
@@ -430,17 +435,22 @@ fn read_display_font_config(
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         };
-        let body_size_pt = clamp_markdown_font_size(s.number(REFLOW_FONT_SIZE));
-        let explicit_mono = s
-            .number(REFLOW_MONO_FONT_SIZE)
-            .filter(|v| v.is_finite())
-            .map(crate::reading::clamp_mono_font_size);
+        let body_size_pt = resolve_reflow_font_size_pt(s);
+        let mono_size_explicit = s.number(REFLOW_MONO_FONT_SIZE).is_some_and(f64::is_finite);
+        let mono_size_pt = resolve_mono_font_size_pt(s, body_size_pt);
+        let md_body_size_pt = resolve_markdown_font_size_pt(s);
+        let md_mono_size_pt = resolve_mono_font_size_pt(s, md_body_size_pt);
+        let md_math_size_pt = resolve_math_font_size_pt(s);
+        let md_editor_size_pt = resolve_editor_font_size_pt(s);
         let (css_body, css_mono, css_body_px) = css_fonts;
         DisplayFontConfig {
             body_size_pt,
-            mono_size_pt: explicit_mono
-                .unwrap_or(body_size_pt * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE),
-            mono_size_explicit: explicit_mono.is_some(),
+            mono_size_pt,
+            mono_size_explicit,
+            md_body_size_pt: Some(md_body_size_pt),
+            md_mono_size_pt: Some(md_mono_size_pt),
+            md_math_size_pt: Some(md_math_size_pt),
+            md_editor_size_pt: Some(md_editor_size_pt),
             reflow_body: clean(REFLOW_FONT_FAMILY),
             reflow_mono: clean(REFLOW_MONO_FONT_FAMILY),
             md_preview: clean(MARKDOWN_PREVIEW_FONT_FAMILY),
@@ -482,8 +492,12 @@ fn build_display_font_rows(
     };
 
     if is_markdown_path(path) {
+        let md_body_pt = cfg.md_body_size_pt.unwrap_or(cfg.body_size_pt);
+        let md_mono_pt = cfg.md_mono_size_pt.unwrap_or(cfg.mono_size_pt);
+        let md_editor_pt = cfg.md_editor_size_pt.unwrap_or(md_mono_pt);
+        let md_math_pt = cfg.md_math_size_pt.unwrap_or(md_body_pt);
         let body_size = cfg.css_body_px.map_or_else(
-            || format_pt(cfg.body_size_pt),
+            || format_pt(md_body_pt),
             |px_val| format!("{:.0} px", px_val.round()),
         );
         let (body_name, body_src) = if let Some(fam) = &cfg.css_body {
@@ -515,7 +529,7 @@ fn build_display_font_rows(
                 (px_val * ecclesia_core::markdown_pdf::DEFAULT_MONO_FONT_SCALE).round()
             )
         } else {
-            format_pt(cfg.mono_size_pt)
+            format_pt(md_mono_pt)
         };
         let (mono_name, mono_src) = if let Some(fam) = &cfg.css_mono {
             (fam.clone(), tr("tabs.properties.font.source_css"))
@@ -538,6 +552,7 @@ fn build_display_font_rows(
             Some(FontCategory::Monospace),
         );
 
+        let editor_size = format_pt(md_editor_pt);
         if let Some(editor_fam) = &cfg.md_editor
             && !editor_fam.eq_ignore_ascii_case(&mono_name)
         {
@@ -545,7 +560,7 @@ fn build_display_font_rows(
                 &mut rows,
                 "display|md-editor",
                 editor_fam.clone(),
-                format!("{} ({mono_size})", tr("tabs.properties.font.role_editor")),
+                format!("{} ({editor_size})", tr("tabs.properties.font.role_editor")),
                 tr("tabs.properties.font.source_settings"),
                 Some(FontCategory::Monospace),
             );
@@ -563,7 +578,11 @@ fn build_display_font_rows(
             &mut rows,
             "display|md-math",
             math_name,
-            tr("tabs.properties.font.role_math"),
+            format!(
+                "{} ({})",
+                tr("tabs.properties.font.role_math"),
+                format_pt(md_math_pt)
+            ),
             math_src,
             Some(FontCategory::Math),
         );

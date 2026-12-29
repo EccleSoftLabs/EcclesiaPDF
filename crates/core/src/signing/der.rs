@@ -953,7 +953,7 @@ mod win_cryptoapi {
     const CERT_ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
     const CERT_STORE_PROV_MEMORY: *const u8 = 2usize as *const u8;
     const CERT_STORE_ADD_USE_EXISTING: u32 = 2;
-    const CERT_CHAIN_POLICY_BASE: *const u8 = 1usize as *const u8;
+    const CERT_CHAIN_POLICY_BASE: *const u8 = ptr::dangling::<u8>();
     const CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_0004;
     const CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE: u32 = 0x0000_0100;
     const USAGE_MATCH_TYPE_AND: u32 = 0;

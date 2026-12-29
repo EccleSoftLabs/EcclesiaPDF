@@ -23,6 +23,7 @@ mod library;
 mod links;
 mod list_dialog;
 mod markdown_code;
+mod markdown_math_render;
 mod markdown_view;
 mod modes;
 mod network_guard;
