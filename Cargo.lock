@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-text",
  "rusqlite",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "ecclesia-ai",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-core",
  "ecclesia-features",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-canvas",
  "ecclesia-core",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas-gtk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-canvas",
  "ecclesia-mupdf",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas-ios"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-canvas",
  "ecclesia-core",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas-mac"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dispatch2",
  "ecclesia-canvas",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-canvas-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-canvas",
  "ecclesia-mupdf",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-ink",
  "ecclesia-mupdf",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-features"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "brotli-decompressor 6.3.1",
@@ -908,11 +908,11 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-ink"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ecclesia-mupdf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-mupdf-sys",
  "jxl-oxide",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-mupdf-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bindgen",
  "cc",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-packs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "log",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dispatch2",
  "flate2",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -965,14 +965,14 @@ dependencies = [
 
 [[package]]
 name = "ecclesia-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ecclesia-mupdf",
 ]
 
 [[package]]
 name = "ecclesiapdf-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "brotli",
  "djvu-rs",
@@ -5245,7 +5245,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "yoke"
