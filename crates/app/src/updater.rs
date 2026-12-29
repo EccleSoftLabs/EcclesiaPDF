@@ -1105,6 +1105,9 @@ impl CheckOrigin {
     }
 }
 
+/// Callback run before restarting into a staged update to save dirty documents across windows.
+type SaveBeforeRestartHook = Rc<dyn Fn() -> Result<(), String>>;
+
 /// Reactive handle to the application's OTA updater state, anchored rail popover, and standalone
 /// resizable Update window.
 #[derive(Clone, Copy)]
@@ -1118,7 +1121,7 @@ pub(crate) struct UpdaterState {
     cancel: Stored<Arc<AtomicBool>>,
     window: Stored<Option<WindowRef>>,
     fallback_open: Signal<bool>,
-    save_before_restart: Stored<Option<Rc<dyn Fn() -> Result<(), String>>>>,
+    save_before_restart: Stored<Option<SaveBeforeRestartHook>>,
     rail_visible: Stored<Option<Rc<dyn Fn() -> bool>>>,
     auto_check_ran: Stored<bool>,
 }

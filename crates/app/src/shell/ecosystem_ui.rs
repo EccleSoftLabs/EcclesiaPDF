@@ -205,12 +205,10 @@ impl EcosystemUiState {
         inner.status.set(String::new());
         match dialog {
             EcoDialog::KnowledgeGraph => rebuild_knowledge_graph(inner, panes),
-            EcoDialog::SyncAndShare => {
-                if inner.sync_folder.get_untracked().is_empty() {
-                    inner
-                        .sync_folder
-                        .set(default_sync_folder().to_string_lossy().into_owned());
-                }
+            EcoDialog::SyncAndShare if inner.sync_folder.get_untracked().is_empty() => {
+                inner
+                    .sync_folder
+                    .set(default_sync_folder().to_string_lossy().into_owned());
             }
             _ => {}
         }

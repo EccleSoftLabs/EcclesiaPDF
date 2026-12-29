@@ -175,11 +175,11 @@ fn the_settings_window_opens_from_its_key_and_hands_over_to_the_theme_picker() {
     app.wait_for("Reading ruler colour")
         .expect("Reading section content shows");
 
-    // Live search filters across regular and advanced sections (e.g. Security & sandbox).
-    app.type_text("role:dialog >> text:Search settings", "sandbox")
+    // Live search filters across regular and advanced sections (e.g. Links & security).
+    app.type_text("role:dialog >> text:Search settings", "protocols")
         .expect("type into settings search");
-    app.wait_for("Active OS containment")
-        .expect("live search finds sandbox setting across sections");
+    app.wait_for("Links that open without asking")
+        .expect("live search finds Advanced Links & security setting across sections");
 
     // Clicking Advanced in the sidebar clears search and opens the Advanced Settings area.
     app.press("role:dialog >> label:Advanced")
@@ -187,8 +187,12 @@ fn the_settings_window_opens_from_its_key_and_hands_over_to_the_theme_picker() {
     app.wait_for("Configuration overrides")
         .expect("Advanced Settings settings.toml inspector shows");
     assert!(
-        app.screen().shows("Active OS containment"),
-        "Security & sandbox card shows inside Advanced Settings"
+        app.screen().shows("Links that open without asking"),
+        "Links & security card shows inside Advanced Settings"
+    );
+    assert!(
+        !app.screen().shows("Active OS containment"),
+        "unbacked sandbox limits card remains hidden from Advanced Settings"
     );
 
     // Clicking Appearance returns to the Appearance section.
