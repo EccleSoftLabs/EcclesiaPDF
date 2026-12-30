@@ -28,11 +28,13 @@ ecclesia-platform.workspace = true
 ecclesia-store.workspace = true
 ecclesia-text.workspace = true
 ed25519-dalek.workspace = true
+kubai-icons-nsh.workspace = true
 log.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
 # Only for the system's data folder, as NSH's own files use it (`nsh_engine::support_dir`); the platforms build it anyway.
 nsh-engine.workspace = true
+nsh-ui.workspace = true
 nsh-updater.workspace = true
 ratex-font.workspace = true
 ratex-layout.workspace = true

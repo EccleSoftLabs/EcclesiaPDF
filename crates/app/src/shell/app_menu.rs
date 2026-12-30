@@ -745,17 +745,22 @@ pub(crate) fn tab_list_chevron_for(
         )
 }
 
-/// Renders a monochrome SVG shell icon tinted with `tint` at `size` points square.
+/// Renders a shell icon tinted with `tint` at `size` points square, using Kubai vector icons
+/// when a Kubai icon pack is active and falling back to the classic monochrome SVG otherwise.
 pub(crate) fn shell_icon(
     icon: ShellIcon,
     size: f32,
     tint: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> impl IntoElement {
+    if let Some(style) = crate::toolbar_icons::active_icon_pack().kubai_style() {
+        return crate::kubai_icons::kubai_shell_icon(style, icon, size, tint);
+    }
     image(icon.uri())
         .w(px(size))
         .h(px(size))
         .object_fit(ResizeMode::Contain)
         .tint_color(tint)
+        .into_element()
 }
 
 /// Windows-style red hover background (`#E81123`) used by every close (`×`) button across

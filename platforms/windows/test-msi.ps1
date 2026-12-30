@@ -83,12 +83,20 @@ try {
             return $rows
         }
 
+        # Database string pool codepage check (_ForceCodepage = 65001 UTF-8)
+        $codepageExport = Join-Path $OutDir '_ForceCodepage.idt'
+        [void] (Invoke-Com $db 'Export' @('_ForceCodepage', $OutDir, '_ForceCodepage.idt'))
+        $codepageText = if (Test-Path $codepageExport) { [IO.File]::ReadAllText($codepageExport) } else { '' }
+        Assert-True ($codepageText -match '(?m)^65001\t_ForceCodepage\b') "MSI database string pool must use UTF-8 codepage 65001 (_ForceCodepage), got '$($codepageText.Trim())'"
+
         # Summary Information checks
         $summary = Get-ComProperty $db 'SummaryInformation' @(0)
+        $author = [string](Get-ComProperty $summary 'Property' @(4))
         $pageCount = [int](Get-ComProperty $summary 'Property' @(14))
         $wordCount = [int](Get-ComProperty $summary 'Property' @(15))
         $template = [string](Get-ComProperty $summary 'Property' @(7))
         [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($summary)
+        Assert-True ($author -eq 'Ecclesia Software Labs') "Expected SummaryInformation Author 'Ecclesia Software Labs', got '$author'"
         Assert-True ($pageCount -eq 500) "Expected MSI 5.0 Page Count 500, got $pageCount"
         Assert-True ($wordCount -eq 2) "Expected Word Count Summary 2 (compressed + UAC elevation enabled for All Users), got $wordCount"
         Assert-True ($template -eq 'x64;1033') "Expected Template 'x64;1033', got '$template'"
@@ -96,13 +104,17 @@ try {
         # Property checks (Single Package Authoring)
         $props = @{}
         foreach ($r in (Read-Table 'Property' @('Property', 'Value'))) { $props[$r.Property] = $r.Value }
+        Assert-True ($props['Manufacturer'] -eq 'Ecclesia Software Labs') "Expected Manufacturer='Ecclesia Software Labs', got '$($props['Manufacturer'])'"
         Assert-True ($props['ALLUSERS'] -eq '2') "Expected ALLUSERS=2, got '$($props['ALLUSERS'])'"
         Assert-True ($props['MSIINSTALLPERUSER'] -eq '1') "Expected MSIINSTALLPERUSER=1, got '$($props['MSIINSTALLPERUSER'])'"
         Assert-True ($props['REGISTERFILETYPES'] -eq '1') "Expected REGISTERFILETYPES=1, got '$($props['REGISTERFILETYPES'])'"
+        Assert-True (-not $props.ContainsKey('AUTOCHECKUPDATES')) "Expected AUTOCHECKUPDATES unset (off by default)"
+        Assert-True ($props['AUTOCHECKUPDATESDWORD'] -eq '0') "Expected AUTOCHECKUPDATESDWORD=0 by default, got '$($props['AUTOCHECKUPDATESDWORD'])'"
+        Assert-True ($props['UPDATESUMMARY'] -eq 'Manual check only in Settings (off by default)') "Unexpected default UPDATESUMMARY '$($props['UPDATESUMMARY'])'"
         Assert-True ($props['ARPPRODUCTICON'] -eq 'AppIcon.ico') "Expected ARPPRODUCTICON=AppIcon.ico"
         Assert-True ($props['ErrorDialog'] -eq 'ErrorDialog') "Expected ErrorDialog='ErrorDialog'"
         Assert-True ($props['DefaultUIFont'] -eq 'DlgFont8') "Expected DefaultUIFont='DlgFont8'"
-        foreach ($sec in @('OLDERFOUND', 'NEWERFOUND', 'INSTALLDIR', 'ALLUSERS', 'MSIINSTALLPERUSER', 'REGISTERFILETYPES', 'OPENDEFAULTAPPS', 'USERCUSTOMDIR')) {
+        foreach ($sec in @('OLDERFOUND', 'NEWERFOUND', 'INSTALLDIR', 'ALLUSERS', 'MSIINSTALLPERUSER', 'REGISTERFILETYPES', 'AUTOCHECKUPDATES', 'AUTOCHECKUPDATESDWORD', 'UPDATESUMMARY', 'OPENDEFAULTAPPS', 'USERCUSTOMDIR', 'EXISTINGUSERDIR', 'EXISTINGMACHINEDIR')) {
             Assert-True (($props['SecureCustomProperties'] -split ';') -contains $sec) "SecureCustomProperties missing $sec"
         }
 
@@ -134,6 +146,8 @@ try {
             $regs[$r.Registry] = $r
             Assert-True ([int]$r.Root -eq -1) "Registry '$($r.Registry)' Root must be -1 for dual-scope, got $($r.Root)"
         }
+        $autoUpdateReg = $regRows | Where-Object { $_.Registry -eq 'AutoCheckUpdatesPref' } | Select-Object -First 1
+        Assert-True ($null -ne $autoUpdateReg -and $autoUpdateReg.Key -eq 'Software\EcclesiaPDF\Installer' -and $autoUpdateReg.Name -eq 'AutoCheckUpdates' -and $autoUpdateReg.Value -eq '#[AUTOCHECKUPDATESDWORD]' -and $autoUpdateReg.Component_ -eq 'App') "Missing or malformed AutoCheckUpdatesPref DWORD registry row"
         # Validate Default Programs / file type associations for all 10 supported extensions
         $regAppRow = $regRows | Where-Object { $_.Key -eq 'Software\RegisteredApplications' -and $_.Name -eq 'Ecclesia PDF' } | Select-Object -First 1
         Assert-True ($null -ne $regAppRow -and $regAppRow.Value -eq 'Software\EcclesiaPDF\Capabilities') "Missing Software\RegisteredApplications entry for Ecclesia PDF"
@@ -223,8 +237,25 @@ try {
 
         # TextStyle, CheckBox, RadioButton, UIText, ActionText, Error
         $styles = @{}
-        foreach ($r in (Read-Table 'TextStyle' @('TextStyle'))) { $styles[$r.TextStyle] = $true }
+        foreach ($r in (Read-Table 'TextStyle' @('TextStyle', 'FaceName', 'Size'))) { $styles[$r.TextStyle] = $r }
         Assert-True ($styles.ContainsKey($props['DefaultUIFont'])) "DefaultUIFont '$($props['DefaultUIFont'])' missing from TextStyle"
+        Assert-True ($styles.ContainsKey('NavBtnFont') -and $styles['NavBtnFont'].FaceName -eq 'Segoe UI' -and [int]$styles['NavBtnFont'].Size -eq 10) "TextStyle NavBtnFont must be Segoe UI 10 pt"
+        foreach ($st in @('DetectInfoFont', 'DetectWarnFont', 'DetectNoneFont')) {
+            Assert-True ($styles.ContainsKey($st)) "TextStyle '$st' missing"
+        }
+
+        # AppSearch + 64-bit RegLocator existing-install detection
+        $appSearches = @{}
+        foreach ($r in (Read-Table 'AppSearch' @('Property', 'Signature_'))) { $appSearches[$r.Property] = $r.Signature_ }
+        Assert-True ($appSearches['EXISTINGUSERDIR'] -eq 'RegUserInstallDir') "AppSearch missing EXISTINGUSERDIR -> RegUserInstallDir"
+        Assert-True ($appSearches['EXISTINGMACHINEDIR'] -eq 'RegMachineInstallDir') "AppSearch missing EXISTINGMACHINEDIR -> RegMachineInstallDir"
+        Assert-True ($appSearches['PDFUSERCHOICE'] -eq 'PdfUserChoiceSig') "AppSearch missing PDFUSERCHOICE -> PdfUserChoiceSig"
+        Assert-True ($appSearches['PDFUSERCHOICELATEST'] -eq 'PdfUserChoiceLatestSig') "AppSearch missing PDFUSERCHOICELATEST -> PdfUserChoiceLatestSig"
+
+        $regLocators = @{}
+        foreach ($r in (Read-Table 'RegLocator' @('Signature_', 'Root', 'Key', 'Name', 'Type'))) { $regLocators[$r.Signature_] = $r }
+        Assert-True ($regLocators.ContainsKey('RegUserInstallDir') -and [int]$regLocators['RegUserInstallDir'].Root -eq 1 -and $regLocators['RegUserInstallDir'].Key -eq 'Software\EcclesiaPDF\Installer' -and $regLocators['RegUserInstallDir'].Name -eq 'InstallDir' -and [int]$regLocators['RegUserInstallDir'].Type -eq 18) "RegUserInstallDir must read 64-bit HKCU raw InstallDir (Type=18)"
+        Assert-True ($regLocators.ContainsKey('RegMachineInstallDir') -and [int]$regLocators['RegMachineInstallDir'].Root -eq 2 -and $regLocators['RegMachineInstallDir'].Key -eq 'Software\EcclesiaPDF\Installer' -and $regLocators['RegMachineInstallDir'].Name -eq 'InstallDir' -and [int]$regLocators['RegMachineInstallDir'].Type -eq 18) "RegMachineInstallDir must read 64-bit HKLM raw InstallDir (Type=18)"
 
         $radios = Read-Table 'RadioButton' @('Property', 'Order', 'Value', 'Text')
         $scopeRadios = @($radios | Where-Object { $_.Property -eq 'INSTALLSCOPE' })
@@ -235,6 +266,7 @@ try {
         foreach ($r in (Read-Table 'CheckBox' @('Property', 'Value'))) { $checkboxes[$r.Property] = $r.Value }
         Assert-True ($checkboxes['LAUNCHAPP'] -eq '1') "CheckBox LAUNCHAPP missing or != 1"
         Assert-True ($checkboxes['REGISTERFILETYPES'] -eq '1') "CheckBox REGISTERFILETYPES missing or != 1"
+        Assert-True ($checkboxes['AUTOCHECKUPDATES'] -eq '1') "CheckBox AUTOCHECKUPDATES missing or != 1"
         Assert-True ($checkboxes['OPENDEFAULTAPPS'] -eq '1') "CheckBox OPENDEFAULTAPPS missing or != 1"
 
         $uiTextMap = @{}
@@ -265,7 +297,7 @@ try {
         $hasDirCombo = $false
         $hasDirList = $false
         $hasProgressBar = $false
-        foreach ($c in (Read-Table 'Control' @('Dialog_', 'Control', 'Type', 'Attributes', 'Property', 'Text', 'Control_Next'))) {
+        foreach ($c in (Read-Table 'Control' @('Dialog_', 'Control', 'Type', 'Width', 'Attributes', 'Property', 'Text', 'Control_Next'))) {
             Assert-True ($dialogs.ContainsKey($c.Dialog_)) "Control '$($c.Dialog_).$($c.Control)' references missing Dialog"
             if ($dialogs.ContainsKey($c.Dialog_)) { $controlsByDialog[$c.Dialog_][$c.Control] = $c }
             $attrs = [int]$c.Attributes
@@ -276,13 +308,26 @@ try {
             if ($c.Dialog_ -eq 'BrowseDialog' -and $c.Type -eq 'DirectoryCombo') { $hasDirCombo = $true }
             if ($c.Dialog_ -eq 'BrowseDialog' -and $c.Type -eq 'DirectoryList') { $hasDirList = $true }
             if ($c.Dialog_ -eq 'ProgressDialog' -and $c.Type -eq 'ProgressBar') { $hasProgressBar = $true }
+            if ($c.Type -eq 'PushButton' -and $c.Control -eq 'Back') {
+                Assert-True ($c.Text -eq ('{\NavBtnFont}' + ([char]0x276E) + '  &Back')) "PushButton '$($c.Dialog_).Back' should use 10pt wide left chevron label, got '$($c.Text)'"
+                Assert-True ([int]$c.Width -eq 46) "PushButton '$($c.Dialog_).Back' should have width 46, got $($c.Width)"
+            } elseif ($c.Type -eq 'PushButton' -and $c.Control -eq 'Next') {
+                Assert-True ($c.Text -eq ('{\NavBtnFont}&Next  ' + ([char]0x276F))) "PushButton '$($c.Dialog_).Next' should use 10pt wide right chevron label, got '$($c.Text)'"
+                Assert-True ([int]$c.Width -eq 46) "PushButton '$($c.Dialog_).Next' should have width 46, got $($c.Width)"
+            }
             if ($c.Type -in @('Bitmap', 'Icon') -or ($c.Type -eq 'PushButton' -and (($attrs -band 524288) -ne 0))) {
                 Assert-True ($binaries.ContainsKey($c.Text)) "Control '$($c.Dialog_).$($c.Control)' references missing Binary '$($c.Text)'"
             }
         }
         Assert-True $hasElevationShield "VerifyReadyDialog missing PushButton with ElevationShield (8388608)"
         Assert-True $hasPathEdit "FolderDialog missing PathEdit bound to INSTALLDIR"
+        Assert-True ($controlsByDialog['ScopeDialog'].ContainsKey('ExistingGroup') -and $controlsByDialog['ScopeDialog']['ExistingGroup'].Type -eq 'GroupBox') "ScopeDialog missing ExistingGroup GroupBox"
+        foreach ($sc in @('ExistingStatusUser', 'ExistingStatusMachine', 'ExistingStatusBoth', 'ExistingStatusNone', 'ExistingPathUserOnly', 'ExistingPathMachineOnly', 'ExistingPathBothUser', 'ExistingPathBothMachine', 'ExistingPathNone')) {
+            Assert-True ($controlsByDialog['ScopeDialog'].ContainsKey($sc)) "ScopeDialog missing detection control '$sc'"
+        }
         Assert-True ($controlsByDialog['FolderDialog'].ContainsKey('FileAssocCheckBox') -and $controlsByDialog['FolderDialog']['FileAssocCheckBox'].Property -eq 'REGISTERFILETYPES') "FolderDialog missing FileAssocCheckBox bound to REGISTERFILETYPES"
+        Assert-True ($controlsByDialog['FolderDialog'].ContainsKey('UpdateNotifyCheckBox') -and $controlsByDialog['FolderDialog']['UpdateNotifyCheckBox'].Type -eq 'CheckBox' -and $controlsByDialog['FolderDialog']['UpdateNotifyCheckBox'].Property -eq 'AUTOCHECKUPDATES') "FolderDialog missing UpdateNotifyCheckBox bound to AUTOCHECKUPDATES"
+        Assert-True ($controlsByDialog['VerifyReadyDialog'].ContainsKey('UpdateValue') -and $controlsByDialog['VerifyReadyDialog']['UpdateValue'].Text -eq '[UPDATESUMMARY]') "VerifyReadyDialog missing UpdateValue bound to [UPDATESUMMARY]"
         Assert-True ($controlsByDialog['ExitDialog'].ContainsKey('DefaultAppsCheckBox') -and $controlsByDialog['ExitDialog']['DefaultAppsCheckBox'].Property -eq 'OPENDEFAULTAPPS') "ExitDialog missing DefaultAppsCheckBox bound to OPENDEFAULTAPPS"
         Assert-True ($hasDirCombo -and $hasDirList) "BrowseDialog missing DirectoryCombo / DirectoryList"
         Assert-True $hasProgressBar "ProgressDialog missing ProgressBar"
@@ -315,8 +360,17 @@ try {
         Assert-True ($customActions.ContainsKey('OpenDefaultApps') -and $customActions['OpenDefaultApps'] -eq 226) "CustomAction OpenDefaultApps missing or not Type 226 (async, ignore exit)"
         Assert-True ($customActions.ContainsKey('UncheckDefaultApps') -and $customActions['UncheckDefaultApps'] -eq 51) "CustomAction UncheckDefaultApps missing or not Type 51"
         Assert-True ($customActions.ContainsKey('StopRunningApp') -and $customActions['StopRunningApp'] -eq 98) "CustomAction StopRunningApp missing or not Type 98 (sync, ignore exit)"
+        foreach ($ca in @('AdoptExistingUserDir', 'AdoptExistingMachineDir', 'DetectScopeMachine', 'AdoptExistingMachineScope', 'SetUpdateSummaryOn', 'SetUpdateSummaryOff', 'SetAutoCheckUpdatesOn', 'SetAutoCheckUpdatesOff')) {
+            Assert-True ($customActions.ContainsKey($ca) -and $customActions[$ca] -eq 51) "CustomAction $ca missing or not Type 51"
+        }
+        Assert-True ($customActions.ContainsKey('SetInstallDirUser') -and $customActions['SetInstallDirUser'] -eq 35) "CustomAction SetInstallDirUser missing or not Type 35"
         $execSeq = @{}
         foreach ($r in (Read-Table 'InstallExecuteSequence' @('Action', 'Sequence'))) { $execSeq[$r.Action] = [int]$r.Sequence }
+        Assert-True ($execSeq.ContainsKey('AppSearch') -and $execSeq['AppSearch'] -eq 40) "InstallExecuteSequence missing AppSearch at sequence 40"
+        Assert-True ($execSeq.ContainsKey('AdoptExistingMachineScope') -and $execSeq['AdoptExistingMachineScope'] -lt $execSeq['CostInitialize']) "AdoptExistingMachineScope must run in InstallExecuteSequence before CostInitialize"
+        foreach ($act in @('AdoptExistingUserDir', 'AdoptExistingMachineDir', 'DetectScopeMachine', 'SetUpdateSummaryOn', 'SetUpdateSummaryOff', 'SetAutoCheckUpdatesOn', 'SetAutoCheckUpdatesOff', 'SetInstallDirUser', 'SetInstallDirMachine')) {
+            Assert-True ($execSeq.ContainsKey($act)) "InstallExecuteSequence missing '$act'"
+        }
         Assert-True ($execSeq.ContainsKey('StopRunningApp') -and $execSeq.ContainsKey('InstallValidate') -and $execSeq['StopRunningApp'] -lt $execSeq['InstallValidate']) "StopRunningApp must run in InstallExecuteSequence before InstallValidate"
         Assert-True ($execSeq.ContainsKey('RefreshShell') -and $execSeq.ContainsKey('InstallFinalize') -and $execSeq['RefreshShell'] -gt $execSeq['InstallFinalize']) "RefreshShell must run in InstallExecuteSequence after InstallFinalize"
         $adminSeq = @{}
@@ -366,6 +420,10 @@ try {
         Assert-True ($uiSeq['ExitDialog'] -eq -1) "InstallUISequence ExitDialog must have Sequence -1"
         Assert-True ($uiSeq['UserExitDialog'] -eq -2) "InstallUISequence UserExitDialog must have Sequence -2"
         Assert-True ($uiSeq['FatalErrorDialog'] -eq -3) "InstallUISequence FatalErrorDialog must have Sequence -3"
+        Assert-True ($uiSeq.ContainsKey('AppSearch') -and $uiSeq['AppSearch'] -eq 40) "InstallUISequence missing AppSearch at sequence 40"
+        foreach ($act in @('AdoptExistingUserDir', 'AdoptExistingMachineDir', 'DetectScopeMachine', 'SetUpdateSummaryOn', 'SetUpdateSummaryOff', 'SetAutoCheckUpdatesOn', 'SetAutoCheckUpdatesOff', 'SetInstallDirUser', 'SetInstallDirMachine')) {
+            Assert-True ($uiSeq.ContainsKey($act)) "InstallUISequence missing '$act'"
+        }
         Assert-True ($uiSeq.ContainsKey('WelcomeDialog') -and $uiSeq.ContainsKey('MaintenanceDialog') -and $uiSeq.ContainsKey('ProgressDialog')) "InstallUISequence missing WelcomeDialog / MaintenanceDialog / ProgressDialog"
 
         Write-Host "MSI table & schema validation complete ($($dialogs.Count) dialogs, $($filesTbl.Count) files, $($binaries.Count) binaries)."
@@ -387,7 +445,9 @@ try {
         }
         $pdfChoice = [string](Get-ComProperty $session 'Property' @('PDFUSERCHOICE'))
         $pdfChoiceLatest = [string](Get-ComProperty $session 'Property' @('PDFUSERCHOICELATEST'))
-        Write-Host "Live AppSearch verified (PDFUSERCHOICE='$pdfChoice', PDFUSERCHOICELATEST='$pdfChoiceLatest')."
+        $existingUserDir = [string](Get-ComProperty $session 'Property' @('EXISTINGUSERDIR'))
+        $existingMachineDir = [string](Get-ComProperty $session 'Property' @('EXISTINGMACHINEDIR'))
+        Write-Host "Live AppSearch verified (PDFUSERCHOICE='$pdfChoice', PDFUSERCHOICELATEST='$pdfChoiceLatest', EXISTINGUSERDIR='$existingUserDir', EXISTINGMACHINEDIR='$existingMachineDir')."
     }
     finally {
         [void] [Runtime.InteropServices.Marshal]::ReleaseComObject($session)

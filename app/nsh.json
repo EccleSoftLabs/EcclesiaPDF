@@ -14,5 +14,9 @@
     "openUrl": true,
     "clipboard": true,
     "windows": { "kinds": ["normal"] }
+  },
+  "dependencies": {
+    "nsh-ui": "^0.2.0",
+    "kubai-icons-nsh": "^0.39.0"
   }
 }

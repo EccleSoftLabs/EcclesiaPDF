@@ -36,7 +36,7 @@ The following upstream libraries are compiled in single-translation-unit amalgam
 
 ## Rust Crate Dependencies
 
-Direct and transitive Rust crates are locked in `Cargo.lock` and audited via `deny.toml` (including `nsh-*`, `jxl-oxide`, `rusqlite` with bundled SQLite, `quick-xml`, `ed25519-dalek`, `sha2`, `ureq`, `zip`, `image`, `png`, `toml`, `serde_json`, `windows`, and `objc2`).
+Direct and transitive Rust crates are locked in `Cargo.lock` and audited via `deny.toml` (including `nsh-*`, `nsh-ui` (Apache-2.0), `kubai-icons` and `kubai-icons-nsh` (MIT, [Kubai Icons](https://icons.kubai.design/)), `jxl-oxide`, `rusqlite` with bundled SQLite, `quick-xml`, `ed25519-dalek`, `sha2`, `ureq`, `zip`, `image`, `png`, `toml`, `serde_json`, `windows`, and `objc2`).
 
 ## Optional User-Installed Offline Packs
 

@@ -32,6 +32,11 @@ use nsh_core::element::AdaptiveColor;
 use nsh_core::element::desktop::{OpenChange, WindowRef, open_window};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
+use nsh_ui::{
+    BadgeVariant, ButtonVariant, IconName, PressEvent as UiPressEvent, Size as UiSize,
+    badge as ui_badge, button as ui_button, icon as ui_icon, progress as ui_progress,
+    separator as ui_separator, spinner as ui_spinner,
+};
 use nsh_updater::install::{Installation, Staged};
 use nsh_updater::{Available, Config, Download};
 
@@ -72,11 +77,27 @@ pub(crate) const REPO_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF"
 /// Canonical GitHub Releases URL.
 pub(crate) const RELEASES_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF/releases";
 
+/// Canonical GitHub Issues URL shown on the About page.
+pub(crate) const ISSUES_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF/issues";
+
+/// Canonical GitHub Discussions URL shown on the About page.
+pub(crate) const DISCUSSIONS_URL: &str = "https://github.com/EccleSoftLabs/EcclesiaPDF/discussions";
+
+/// GitHub Releases API endpoint used as a read-only fallback when `latest.json` is unavailable.
+const GITHUB_LATEST_API_URL: &str =
+    "https://api.github.com/repos/EccleSoftLabs/EcclesiaPDF/releases/latest";
+
 /// Running application semantic version baked from `Cargo.toml`.
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// NSH runtime version string shown in Settings -> About.
 pub(crate) const NSH_VERSION: &str = "0.11.1";
+
+/// `nsh-ui` component library version string shown in Settings -> About.
+pub(crate) const NSH_UI_VERSION: &str = "0.2";
+
+/// MuPDF engine version string shown in Settings -> About.
+pub(crate) const MUPDF_VERSION: &str = "1.28.7";
 
 /// Default Ed25519 public key (base64, from `nsh keygen`'s `.pub`) for verifying signed
 /// `latest.json.sig` release manifests from EccleSoftLabs.
@@ -115,8 +136,8 @@ const SPINNER_TICK: Duration = Duration::from_millis(65);
 const SPINNER_FRAMES: usize = 12;
 
 /// Default standalone Update window dimensions (resizable from all edges).
-const UPDATE_WIN_WIDTH: f32 = 520.0;
-const UPDATE_WIN_HEIGHT: f32 = 340.0;
+const UPDATE_WIN_WIDTH: f32 = 620.0;
+const UPDATE_WIN_HEIGHT: f32 = 640.0;
 
 /// Active count of user-authorized, scoped update network sessions.
 static ONLINE_UPDATE_PERMITS: AtomicUsize = AtomicUsize::new(0);
@@ -150,6 +171,32 @@ pub(crate) fn update_notifications_enabled(settings: &Settings) -> bool {
     settings.flag(UPDATE_NOTIFICATIONS).unwrap_or(false)
 }
 
+/// Seeds `update_notifications = true` once from the Windows installer preference when
+/// `settings.toml` has no explicit `update_notifications` entry yet.
+///
+/// If the user later disables automatic update notifications in Settings (`Some(false)`), this
+/// preference is preserved and never overwritten.
+pub(crate) fn seed_auto_check_from_installer(live: Live) {
+    if untracked(|| live.read(|s| s.flag(UPDATE_NOTIFICATIONS).is_some())) {
+        return;
+    }
+    let installer_pref = ecclesia_platform::installer_auto_check_updates_preference();
+    if installer_pref == Some(true) {
+        live.change(|s| {
+            seed_auto_check_in_settings(s, installer_pref);
+        });
+    }
+}
+
+/// Pure testable helper backing [`seed_auto_check_from_installer`].
+fn seed_auto_check_in_settings(settings: &mut Settings, installer_pref: Option<bool>) -> bool {
+    if settings.flag(UPDATE_NOTIFICATIONS).is_none() && installer_pref == Some(true) {
+        settings.set_flag(UPDATE_NOTIFICATIONS, Some(true));
+        return true;
+    }
+    false
+}
+
 /// Returns the release version string the user asked to skip for automatic notifications, if any.
 #[must_use]
 pub(crate) fn skipped_update_version(settings: &Settings) -> Option<String> {
@@ -162,12 +209,97 @@ pub(crate) fn skipped_update_version(settings: &Settings) -> Option<String> {
 
 /// Normalizes a release version tag by trimming whitespace and a single optional leading `v`/`V`.
 #[must_use]
-fn normalize_version(version: &str) -> &str {
+pub(crate) fn normalize_version(version: &str) -> &str {
     let trimmed = version.trim();
     trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed)
+}
+
+/// Returns `true` when `candidate` is strictly newer than `current` according to SemVer 2.0.0
+/// (`major.minor.patch`, optional leading `v`/`V`, prerelease suffixes, and ignored `+build` data).
+#[must_use]
+pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let parse = |raw: &str| -> Option<((u64, u64, u64), Option<Vec<&str>>)> {
+        let no_v = normalize_version(raw);
+        let without_build = no_v.split('+').next()?;
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.split('.').collect::<Vec<_>>())),
+            Some((c, _)) => (c, None),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(((major, minor, patch), pre))
+    };
+
+    let (Some((cur_core, cur_pre)), Some((cand_core, cand_pre))) =
+        (parse(current), parse(candidate))
+    else {
+        return false;
+    };
+
+    if cand_core != cur_core {
+        return cand_core > cur_core;
+    }
+
+    match (cur_pre, cand_pre) {
+        (None, None) => false,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(cur_ids), Some(cand_ids)) => {
+            for (a, b) in cur_ids.iter().zip(cand_ids.iter()) {
+                if a == b {
+                    continue;
+                }
+                return match (a.parse::<u64>(), b.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => nb > na,
+                    (Ok(_), Err(_)) => true,
+                    (Err(_), Ok(_)) => false,
+                    (Err(_), Err(_)) => b > a,
+                };
+            }
+            cand_ids.len() > cur_ids.len()
+        }
+    }
+}
+
+/// Once-per-version announcement filter for automatic startup update checks.
+///
+/// Returns `Some(version)` when an available or staged update has not yet been announced in this
+/// session and was not skipped by the user.
+#[must_use]
+pub(crate) fn should_announce_update(
+    phase: &UpdatePhase,
+    announced_version: Option<&str>,
+    skipped_version: Option<&str>,
+) -> Option<String> {
+    let version = match phase {
+        UpdatePhase::Available(info) => info.version.as_str(),
+        UpdatePhase::ReadyToRestart { version, .. } => version.as_str(),
+        _ => return None,
+    };
+    let normalized = normalize_version(version);
+    if normalized.is_empty() {
+        return None;
+    }
+    if announced_version
+        .is_some_and(|announced| normalize_version(announced).eq_ignore_ascii_case(normalized))
+    {
+        return None;
+    }
+    if skipped_version
+        .is_some_and(|skipped| normalize_version(skipped).eq_ignore_ascii_case(normalized))
+    {
+        return None;
+    }
+    Some(normalized.to_owned())
 }
 
 /// Returns `true` when `candidate_version` matches the persisted `skipped_update_version` setting.
@@ -208,6 +340,9 @@ pub(crate) fn installer_download_url(update: &AvailableUpdate) -> String {
         || path.ends_with(".appimage")
     {
         return update.url.clone();
+    }
+    if !update.release_page_url.is_empty() {
+        return update.release_page_url.clone();
     }
     let ver = normalize_version(&update.version);
     if ver.is_empty() {
@@ -459,7 +594,31 @@ pub(crate) fn can_self_install() -> bool {
     current_installation().is_some_and(|inst| inst.can_install())
 }
 
-/// Human-readable description of the running installation mode for Settings -> About.
+/// Concise installation scope and self-update capability label for Settings -> About diagnostics.
+#[must_use]
+pub(crate) fn install_scope_summary() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return t!("about.install_unknown");
+    };
+    if is_dev_build_exe(&exe) {
+        return t!("about.install_dev");
+    }
+    let scope = match ecclesia_platform::detected_install_scope(&exe) {
+        Some(ecclesia_platform::InstallScope::CurrentUser) => {
+            t!("about.install_scope.current_user")
+        }
+        Some(ecclesia_platform::InstallScope::AllUsers) => t!("about.install_scope.all_users"),
+        None => t!("about.install_scope.portable"),
+    };
+    let capability = if installation_for_exe(&exe).is_some_and(|inst| inst.can_install()) {
+        t!("about.install_capability.self_update")
+    } else {
+        t!("about.install_capability.manual")
+    };
+    format!("{scope} \u{00B7} {capability}")
+}
+
+/// Human-readable description of the running installation mode and folder for diagnostics.
 #[must_use]
 pub(crate) fn install_location_summary() -> String {
     let Ok(exe) = std::env::current_exe() else {
@@ -472,11 +631,21 @@ pub(crate) fn install_location_summary() -> String {
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| exe.display().to_string());
-    match installation_for_exe(&exe) {
+    let scope_prefix = match ecclesia_platform::detected_install_scope(&exe) {
+        Some(ecclesia_platform::InstallScope::CurrentUser) => {
+            format!("{} \u{00B7} ", t!("about.install_scope.current_user"))
+        }
+        Some(ecclesia_platform::InstallScope::AllUsers) => {
+            format!("{} \u{00B7} ", t!("about.install_scope.all_users"))
+        }
+        None => String::new(),
+    };
+    let detail = match installation_for_exe(&exe) {
         Some(inst) if inst.can_install() => t!("about.install_writable", path = dir),
         Some(_) => t!("about.install_readonly", path = dir),
         None => t!("about.install_shared", path = dir),
-    }
+    };
+    format!("{scope_prefix}{detail}")
 }
 
 /// Cleans up `.nsh-updater-old-*` and orphaned `.nsh-updater-staged-*` directories left after a
@@ -514,11 +683,53 @@ enum CheckError {
     Failed(String),
 }
 
+/// Turns raw HTTP, status, or transport errors into crisp, human-readable messages.
+#[must_use]
+pub(crate) fn friendly_update_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("offline mode") || lower.contains("offline_blocked") {
+        "Network access is disabled while Offline mode is active.".to_owned()
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        "GitHub API rate limit reached. Wait a few minutes or open the Releases page directly."
+            .to_owned()
+    } else if lower.contains("403") || lower.contains("401") {
+        "GitHub denied access to the release feed. Try again shortly or open the Releases page."
+            .to_owned()
+    } else if lower.contains("404") || lower.contains("not found") {
+        "No published update manifest was found on GitHub Releases yet.".to_owned()
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        "The update request timed out. Check your connection and try again.".to_owned()
+    } else if lower.contains("dns")
+        || lower.contains("host not found")
+        || lower.contains("failed to lookup")
+        || lower.contains("no such host")
+        || lower.contains("connect")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+    {
+        "Could not reach GitHub Releases. Check your internet connection and try again.".to_owned()
+    } else if lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+    {
+        "GitHub Releases is temporarily unavailable. Please try again in a moment.".to_owned()
+    } else if trimmed.is_empty() {
+        "Could not complete the update check. Please try again.".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Fetches a small manifest/signature/notes file (bounded by `MAX_MANIFEST_BYTES`) inside an
 /// active [`OnlineUpdateSession`].
 fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8>, CheckError> {
     if !is_online_for_update() {
-        return Err(CheckError::Failed(t!("updater.error.offline_blocked")));
+        return Err(CheckError::Failed(
+            "Network access is disabled while Offline mode is active.".to_owned(),
+        ));
     }
     let agent = build_http_agent(CHECK_TIMEOUT);
     let response = agent
@@ -531,7 +742,9 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
         return Err(CheckError::NoReleasePublished);
     }
     if !(200..300).contains(&status) {
-        return Err(CheckError::Failed(format!("HTTP {status} for {url}")));
+        return Err(CheckError::Failed(friendly_update_error(&format!(
+            "HTTP {status} for {url}"
+        ))));
     }
     let mut reader = response
         .into_body()
@@ -540,7 +753,7 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
-        .map_err(|err| CheckError::Failed(err.to_string()))?;
+        .map_err(|err| CheckError::Failed(friendly_update_error(&err.to_string())))?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(CheckError::Failed(
             "update manifest exceeded maximum allowed size".to_owned(),
@@ -549,13 +762,53 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
     Ok(bytes)
 }
 
-/// Converts a `ureq::Error` into a concise, user-friendly explanation.
+/// Fetches the latest GitHub Release JSON payload as a read-only detection fallback inside an
+/// active [`OnlineUpdateSession`].
+fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>, CheckError> {
+    if !is_online_for_update() {
+        return Err(CheckError::Failed(
+            "Network access is disabled while Offline mode is active.".to_owned(),
+        ));
+    }
+    let agent = build_http_agent(CHECK_TIMEOUT);
+    let response = agent
+        .get(GITHUB_LATEST_API_URL)
+        .header("Accept", "application/vnd.github+json")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|err| CheckError::Failed(format_ureq_error(err)))?;
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Err(CheckError::NoReleasePublished);
+    }
+    if !(200..300).contains(&status) {
+        return Err(CheckError::Failed(friendly_update_error(&format!(
+            "HTTP {status} for {GITHUB_LATEST_API_URL}"
+        ))));
+    }
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(MAX_MANIFEST_BYTES + 1);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| CheckError::Failed(friendly_update_error(&err.to_string())))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(CheckError::Failed(
+            "GitHub release response exceeded maximum allowed size".to_owned(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Converts a `ureq::Error` into a concise, user-friendly explanation (safe off the UI thread).
 fn format_ureq_error(err: ureq::Error) -> String {
     match err {
-        ureq::Error::HostNotFound => t!("updater.error.no_connection"),
-        ureq::Error::Timeout(_) => t!("updater.error.timeout"),
-        ureq::Error::Io(io_err) => io_err.to_string(),
-        other => other.to_string(),
+        ureq::Error::HostNotFound => friendly_update_error("host not found"),
+        ureq::Error::Timeout(_) => friendly_update_error("request timed out"),
+        ureq::Error::Io(io_err) => friendly_update_error(&io_err.to_string()),
+        other => friendly_update_error(&other.to_string()),
     }
 }
 
@@ -567,7 +820,8 @@ enum CheckResult {
     Available(AvailableUpdate),
 }
 
-/// Verified newer release metadata returned by [`nsh_updater::Config::check`].
+/// Release metadata returned either by a signed [`nsh_updater`] manifest or by the read-only
+/// GitHub Releases API fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AvailableUpdate {
     pub(crate) version: String,
@@ -575,45 +829,173 @@ pub(crate) struct AvailableUpdate {
     pub(crate) url: String,
     pub(crate) sha256: Option<String>,
     pub(crate) size: Option<u64>,
+    pub(crate) published_at: Option<String>,
+    pub(crate) release_page_url: String,
     pub(crate) can_self_install: bool,
+    pub(crate) signature_verified: bool,
 }
 
 impl AvailableUpdate {
-    fn from_nsh(available: Available, notes: Option<String>, can_install: bool) -> Self {
+    fn from_nsh(
+        available: Available,
+        notes: Option<String>,
+        published_at: Option<String>,
+        signature_verified: bool,
+        can_install: bool,
+    ) -> Self {
+        let lower = available.url.to_ascii_lowercase();
+        let path = lower.split(['?', '#']).next().unwrap_or(&lower);
         let has_archive = available.sha256.is_some()
-            && (available.url.to_ascii_lowercase().ends_with(".zip")
-                || available.url.to_ascii_lowercase().ends_with(".tar.gz")
-                || available.url.to_ascii_lowercase().ends_with(".tgz"));
+            && (path.ends_with(".zip") || path.ends_with(".tar.gz") || path.ends_with(".tgz"));
+        let ver = normalize_version(&available.version);
+        let release_page_url = if ver.is_empty() {
+            RELEASES_URL.to_owned()
+        } else {
+            format!("{RELEASES_URL}/tag/v{ver}")
+        };
         Self {
             version: available.version,
             notes,
             url: available.url,
             sha256: available.sha256,
             size: available.size,
-            can_self_install: can_install && has_archive,
+            published_at,
+            release_page_url,
+            can_self_install: signature_verified && can_install && has_archive,
+            signature_verified,
         }
     }
 }
 
-/// Checks GitHub Releases using `nsh-updater`'s manifest verification inside `session`.
-fn check_for_update_blocking(
+/// Extracts an optional release publication date string from raw `latest.json` manifest bytes.
+fn parse_manifest_published_at(manifest_bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(manifest_bytes).ok()?;
+    for key in ["pubDate", "pub_date", "publishedAt", "published_at", "date"] {
+        if let Some(raw) = value.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Selects the preferred platform installer download URL and byte size from GitHub Release assets.
+fn select_github_release_asset(
+    release: &serde_json::Value,
+    target_os: &str,
+) -> Option<(String, Option<u64>)> {
+    let assets = release.get("assets")?.as_array()?;
+    let preferred_exts: &[&str] = match target_os {
+        "windows" => &[".msi", ".exe"],
+        "macos" => &[".dmg", ".pkg"],
+        _ => &[".deb", ".appimage", ".tar.gz", ".tgz"],
+    };
+    for ext in preferred_exts {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if name.to_ascii_lowercase().ends_with(ext)
+                && let Some(url) = asset
+                    .get("browser_download_url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+            {
+                let size = asset.get("size").and_then(serde_json::Value::as_u64);
+                return Some((url.to_owned(), size));
+            }
+        }
+    }
+    None
+}
+
+/// Parses a GitHub Releases API JSON response for `target_os`, always disabling unsigned in-place
+/// installation (`can_self_install: false`, `signature_verified: false`).
+fn parse_github_release_response_for_os(
+    bytes: &[u8],
+    current_version: &str,
+    target_os: &str,
+) -> Result<Option<AvailableUpdate>, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("Invalid GitHub release JSON: {err}"))?;
+    if value
+        .get("draft")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let tag = value
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let version = normalize_version(tag);
+    if version.is_empty() || !is_newer_version(current_version, version) {
+        return Ok(None);
+    }
+    let notes = value
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let release_page_url = value
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{RELEASES_URL}/tag/v{version}"));
+    let published_at = value
+        .get("published_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let (asset_url, asset_size) = select_github_release_asset(&value, target_os)
+        .unwrap_or_else(|| (release_page_url.clone(), None));
+    Ok(Some(AvailableUpdate {
+        version: version.to_owned(),
+        notes,
+        url: asset_url,
+        sha256: None,
+        size: asset_size,
+        published_at,
+        release_page_url,
+        can_self_install: false,
+        signature_verified: false,
+    }))
+}
+
+/// Parses a GitHub Releases API JSON response for the running OS.
+fn parse_github_release_response(
+    bytes: &[u8],
+    current_version: &str,
+) -> Result<Option<AvailableUpdate>, String> {
+    parse_github_release_response_for_os(bytes, current_version, std::env::consts::OS)
+}
+
+/// Primary signed manifest check via `nsh-updater` (`latest.json` + `latest.json.sig`).
+fn check_signed_manifest_blocking(
     session: &OnlineUpdateSession,
     config: &Config,
     locale: &str,
-) -> Result<CheckResult, String> {
+) -> Result<CheckResult, CheckError> {
     let manifest_url = config.manifest_url();
-    let manifest_bytes = match fetch_small_bytes(session, &manifest_url) {
-        Ok(bytes) => bytes,
-        Err(CheckError::NoReleasePublished) => return Ok(CheckResult::NoReleaseYet),
-        Err(CheckError::Failed(msg)) => return Err(msg),
-    };
+    let manifest_bytes = fetch_small_bytes(session, &manifest_url)?;
     let sig_bytes = if let Some(sig_url) = config.signature_url() {
         match fetch_small_bytes(session, &sig_url) {
             Ok(bytes) => Some(bytes),
             Err(CheckError::NoReleasePublished) => {
-                return Err("manifest signature (latest.json.sig) is missing".to_owned());
+                return Err(CheckError::Failed(
+                    "manifest signature (latest.json.sig) is missing".to_owned(),
+                ));
             }
-            Err(CheckError::Failed(msg)) => return Err(msg),
+            Err(err) => return Err(err),
         }
     } else {
         None
@@ -622,7 +1004,7 @@ fn check_for_update_blocking(
     let platform = current_platform();
     let available = config
         .check(&manifest_bytes, sig_bytes.as_deref(), &platform)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| CheckError::Failed(err.to_string()))?;
     let Some(available) = available else {
         return Ok(CheckResult::UpToDate);
     };
@@ -635,11 +1017,40 @@ fn check_for_update_blocking(
         resolved_notes = Some(text);
     }
 
+    let published_at = parse_manifest_published_at(&manifest_bytes);
+    let signature_verified = config.public_key.is_some();
+
     Ok(CheckResult::Available(AvailableUpdate::from_nsh(
         available,
         resolved_notes,
+        published_at,
+        signature_verified,
         can_self_install(),
     )))
+}
+
+/// Checks GitHub Releases using `nsh-updater`'s signed manifest verification first, falling back
+/// to the read-only GitHub Releases API if `latest.json` or its signature is missing or unverified.
+fn check_for_update_blocking(
+    session: &OnlineUpdateSession,
+    config: &Config,
+    locale: &str,
+) -> Result<CheckResult, String> {
+    match check_signed_manifest_blocking(session, config, locale) {
+        Ok(res) => Ok(res),
+        Err(primary_err) => match fetch_github_latest_release(session) {
+            Ok(bytes) => match parse_github_release_response(&bytes, &config.version) {
+                Ok(Some(update)) => Ok(CheckResult::Available(update)),
+                Ok(None) => Ok(CheckResult::UpToDate),
+                Err(parse_err) => Err(friendly_update_error(&parse_err)),
+            },
+            Err(CheckError::NoReleasePublished) => Ok(CheckResult::NoReleaseYet),
+            Err(CheckError::Failed(api_err)) => match primary_err {
+                CheckError::NoReleasePublished => Err(friendly_update_error(&api_err)),
+                CheckError::Failed(msg) => Err(friendly_update_error(&msg)),
+            },
+        },
+    }
 }
 
 /// Returns the filename extension preserved for `nsh-updater`'s archive unpacker.
@@ -662,10 +1073,17 @@ fn download_verified_asset(
     update: &AvailableUpdate,
     dir: &Path,
     cancel: &AtomicBool,
+    cancelled_msg: &str,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     if !is_online_for_update() {
-        return Err(t!("updater.error.offline_blocked"));
+        return Err("Network access is disabled while Offline mode is active.".to_owned());
+    }
+    if !update.signature_verified {
+        return Err(
+            "In-place updates require a signed release manifest; download the installer from GitHub Releases instead."
+                .to_owned(),
+        );
     }
     let sha256 = update
         .sha256
@@ -700,7 +1118,7 @@ fn download_verified_asset(
     for attempt in 0..2 {
         if cancel.load(Ordering::Acquire) {
             let _ = fs::remove_file(&part_path);
-            return Err(t!("updater.error.cancelled"));
+            return Err(cancelled_msg.to_owned());
         }
         let existing_len = if attempt == 0 {
             fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
@@ -715,6 +1133,7 @@ fn download_verified_asset(
             update.size,
             existing_len,
             cancel,
+            cancelled_msg,
             &mut on_progress,
         ) {
             Ok(()) => {
@@ -763,6 +1182,7 @@ fn verify_existing_file(path: &Path, expected_sha256: &str, expected_size: Optio
 
 /// Executes a single HTTP download (resuming from `resume_from` when `> 0`) and verifies the full
 /// file through [`nsh_updater::Download`].
+#[allow(clippy::too_many_arguments)]
 fn stream_download_attempt(
     url: &str,
     part_path: &Path,
@@ -770,6 +1190,7 @@ fn stream_download_attempt(
     expected_size: Option<u64>,
     resume_from: u64,
     cancel: &AtomicBool,
+    cancelled_msg: &str,
     on_progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
     let agent = build_http_agent(DOWNLOAD_TIMEOUT);
@@ -781,7 +1202,9 @@ fn stream_download_attempt(
     let status = response.status().as_u16();
     let resumed = status == 206 && resume_from > 0;
     if status != 200 && !resumed {
-        return Err(format!("HTTP {status} downloading update archive"));
+        return Err(friendly_update_error(&format!(
+            "HTTP {status} downloading update archive"
+        )));
     }
     let content_len = response
         .headers()
@@ -825,7 +1248,7 @@ fn stream_download_attempt(
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Err(t!("updater.error.cancelled"));
+            return Err(cancelled_msg.to_owned());
         }
         let n = reader.read(&mut buf).map_err(|err| err.to_string())?;
         if n == 0 {
@@ -952,6 +1375,18 @@ pub(crate) fn open_url_in_browser(url: &str) {
 #[must_use]
 pub(crate) fn format_megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
+/// Formats byte sizes cleanly (`14.2 MB`, `512 KB`, `800 B`).
+#[must_use]
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Formats download progress as `"3.2 MB / 21.4 MB · 15%"` or `"3.2 MB"`.
@@ -1124,6 +1559,7 @@ pub(crate) struct UpdaterState {
     save_before_restart: Stored<Option<SaveBeforeRestartHook>>,
     rail_visible: Stored<Option<Rc<dyn Fn() -> bool>>>,
     auto_check_ran: Stored<bool>,
+    last_announced_version: Stored<Option<String>>,
 }
 
 impl UpdaterState {
@@ -1142,7 +1578,27 @@ impl UpdaterState {
             save_before_restart: stored(None),
             rail_visible: stored(None),
             auto_check_ran: stored(false),
+            last_announced_version: stored(None),
         }
+    }
+
+    /// Returns the normalized version string for the subtle shell `Update vX.Y.Z` badge when an
+    /// update is available or staged and has not been skipped by `skipped_update_version`.
+    #[must_use]
+    pub(crate) fn visible_update_badge_version(self) -> Option<String> {
+        let version = match self.phase.get() {
+            UpdatePhase::Available(info) => info.version,
+            UpdatePhase::ReadyToRestart { version, .. } => version,
+            _ => return None,
+        };
+        let normalized = normalize_version(&version);
+        if normalized.is_empty() {
+            return None;
+        }
+        if self.live.read(|s| is_version_skipped(s, normalized)) {
+            return None;
+        }
+        Some(normalized.to_owned())
     }
 
     /// Whether the anchored popout / inline pill beside the bottom-left Update icon is open.
@@ -1248,6 +1704,7 @@ impl UpdaterState {
                 }
             })
             .content(move || {
+                crate::ui_theme_bridge::provide_ecclesia_nsh_ui_theme();
                 spawn(async move {
                     next_frame().await;
                     crate::app_icon::apply_current_window_icon(live);
@@ -1292,7 +1749,7 @@ impl UpdaterState {
             close,
             card(updater_panel_body(self, Some(close)))
                 .w(px(UPDATE_WIN_WIDTH))
-                .min_h(px(260.0)),
+                .h(px(UPDATE_WIN_HEIGHT)),
         )
     }
 
@@ -1303,20 +1760,49 @@ impl UpdaterState {
         });
     }
 
-    /// Explicit manual check-only flow (used by **Settings -> About -> Check for updates**):
-    /// always checks GitHub Releases regardless of offline mode, update notifications, or skipped
-    /// versions, and immediately returns to offline mode.
+    /// Explicit manual check flow (used by **Settings -> About -> Check for updates**):
+    /// if an update is already available or ready to install, opens the rich Update dialog
+    /// immediately; otherwise checks GitHub Releases regardless of offline mode, update
+    /// notifications, or skipped versions, and immediately returns to offline mode.
     pub(crate) fn check_only(self) {
+        let current = self.phase.get_untracked();
+        if matches!(
+            current,
+            UpdatePhase::Available(_)
+                | UpdatePhase::ReadyToRestart { .. }
+                | UpdatePhase::ScheduledOnQuit { .. }
+        ) {
+            self.open_window();
+            return;
+        }
+        self.start_check(CheckOrigin::ManualWindow);
+    }
+
+    /// Forces a fresh manual check against GitHub Releases even when an update is already loaded.
+    pub(crate) fn force_recheck(self) {
+        if self.phase.get_untracked().is_busy() {
+            return;
+        }
         self.start_check(CheckOrigin::ManualWindow);
     }
 
     /// Flow triggered by clicking the bottom-left Update rail icon (or `CheckForUpdates` while the
-    /// rail is visible): always checks regardless of offline mode, update notifications, or
-    /// skipped versions, displays the inline rotating ring while checking, and shows the clear
-    /// result popup beside the rail icon.
+    /// rail is visible): when an update is already available or ready to restart, opens the rich
+    /// Release-Reader Update dialog immediately; otherwise checks GitHub Releases with the inline
+    /// rotating ring and shows the result popover beside the rail icon.
     pub(crate) fn trigger_from_rail(self) {
         let current = self.phase.get_untracked();
-        if current.is_busy() || current.has_update() {
+        if matches!(
+            current,
+            UpdatePhase::Available(_)
+                | UpdatePhase::ReadyToRestart { .. }
+                | UpdatePhase::ScheduledOnQuit { .. }
+        ) {
+            self.rail_popover_open.set(false);
+            self.open_window();
+            return;
+        }
+        if current.is_busy() {
             let next = !self.rail_popover_open.get_untracked();
             self.rail_popover_open.set(next);
             return;
@@ -1416,13 +1902,30 @@ impl UpdaterState {
 
             if !origin.is_manual() {
                 if let Ok(Ok(CheckResult::Available(update))) = checked {
-                    let should_prompt = untracked(|| {
+                    let candidate_phase = UpdatePhase::Available(update.clone());
+                    let announced = self
+                        .last_announced_version
+                        .try_with(|slot| slot.clone())
+                        .flatten();
+                    let (allowed, skipped) = untracked(|| {
                         self.live.read(|s| {
-                            update_notifications_enabled(s)
-                                && should_notify_update(s, &update.version, origin)
+                            (
+                                update_notifications_enabled(s)
+                                    && should_notify_update(s, &update.version, origin),
+                                skipped_update_version(s),
+                            )
                         })
                     });
-                    if should_prompt {
+                    if allowed
+                        && let Some(announce_ver) = should_announce_update(
+                            &candidate_phase,
+                            announced.as_deref(),
+                            skipped.as_deref(),
+                        )
+                    {
+                        let _ = self
+                            .last_announced_version
+                            .try_with(|slot| *slot = Some(announce_ver));
                         let _ = self.last_checked.try_set(Some(now_timestamp_label()));
                         let _ = self.phase.try_set(UpdatePhase::Available(update));
                         let rail_probe = self.rail_visible.try_with(|slot| slot.clone()).flatten();
@@ -1496,7 +1999,7 @@ impl UpdaterState {
             self.live
                 .change(|s| s.set_text(SKIPPED_UPDATE_VERSION, None));
         }
-        if !update.can_self_install {
+        if !update.can_self_install || !update.signature_verified {
             let installer_url = installer_download_url(&update);
             self.open_release_url(&installer_url);
             return;
@@ -1544,6 +2047,7 @@ impl UpdaterState {
         let rx_worker = Arc::clone(&progress_received);
         let tot_worker = Arc::clone(&progress_total);
         let cancel_worker = Arc::clone(&cancel);
+        let cancelled_msg = t!("updater.error.cancelled");
 
         spawn(async move {
             // Step 1: Scoped online download + SHA-256 verification (immediately returns offline).
@@ -1554,6 +2058,7 @@ impl UpdaterState {
                     &update_for_dl,
                     &dir,
                     &cancel_worker,
+                    &cancelled_msg,
                     |rec, tot| {
                         rx_worker.store(rec, Ordering::Release);
                         if let Some(t) = tot {
@@ -2025,7 +2530,7 @@ fn rail_popover_surface(
             let ver = update.version.clone();
             let skip_ver = update.version.clone();
             let notes = update.notes.clone().filter(|n| !n.trim().is_empty());
-            let can_install = update.can_self_install;
+            let can_install = update.can_self_install && update.signature_verified;
             let dl_update = update.clone();
             let installer_url = installer_download_url(&update);
 
@@ -2435,57 +2940,798 @@ fn rail_popover_surface(
     }
 }
 
-/// Shared body for the standalone resizable Update window and modal fallback.
-fn updater_panel_body<F>(state: UpdaterState, close: Option<F>) -> View
-where
-    F: Fn() + Copy + 'static,
-{
-    let header = view()
+/// Renders the two side-by-side version comparison cards (`Current version` -> `New version`).
+fn version_comparison_row(new_version: &str) -> View {
+    let cur_label = format!("v{CURRENT_VERSION}");
+    let next_label = format!("v{}", normalize_version(new_version));
+
+    view()
+        .w_full()
         .flex_row()
         .items_center()
-        .justify_between()
         .gap(px(12.0))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .p(px(12.0))
                 .gap(px(3.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
                 .child(
-                    text(move || t!("updater.window_title"))
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                    text(move || t!("updater.dialog.current_version"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text(move || {
-                        t!(
-                            "updater.current_version_line",
-                            version = CURRENT_VERSION,
-                            platform = current_platform()
+                    text(cur_label)
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums()
+                        .text_color(move || theme().foreground),
+                ),
+        )
+        .child(
+            ui_icon()
+                .name(IconName::ArrowRight)
+                .size(Some(UiSize::Md))
+                .opacity(0.65),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .p(px(12.0))
+                .gap(px(3.0))
+                .rounded(px(10.0))
+                .border_2()
+                .border_color(move || theme().primary)
+                .bg(move || theme().accent)
+                .child(
+                    text(move || t!("updater.dialog.new_version"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().primary),
+                )
+                .child(
+                    text(next_label)
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD)
+                        .tabular_nums()
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
+/// Renders the scrollable structured release notes box backed by `crate::release_notes`.
+fn release_notes_scroll_card(markdown: &str) -> View {
+    let parsed = crate::release_notes::parse_release_notes(markdown);
+    view()
+        .flex_1()
+        .min_h(px(140.0))
+        .w_full()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .overflow_hidden()
+        .child(
+            crate::scroll_bar::popup_scroll(
+                view()
+                    .w_full()
+                    .p(px(14.0))
+                    .child(crate::release_notes::release_reader_view(parsed)),
+            )
+            .flex_1(),
+        )
+}
+
+/// Shared Release-Reader body for the standalone resizable Update window and modal fallback.
+fn updater_panel_body<F>(state: UpdaterState, close: Option<F>) -> View
+where
+    F: Fn() + Copy + 'static,
+{
+    let live = state.live;
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    image(move || crate::app_icon::current_data_uri(live))
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .flex_shrink(0.0)
+                        .rounded(px(10.0))
+                        .object_fit(ResizeMode::Contain)
+                        .accessibility_elements_hidden(true),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(
+                            text(move || match state.phase() {
+                                UpdatePhase::Available(info) => t!(
+                                    "updater.dialog.ready_title",
+                                    version = normalize_version(&info.version)
+                                ),
+                                UpdatePhase::ReadyToRestart { version, .. } => t!(
+                                    "updater.dialog.install_ready_title",
+                                    version = normalize_version(&version)
+                                ),
+                                UpdatePhase::Downloading { update, .. } => t!(
+                                    "updater.card.downloading_title",
+                                    version = normalize_version(&update.version)
+                                ),
+                                UpdatePhase::Staging { version } => t!(
+                                    "updater.status.staging",
+                                    version = normalize_version(&version)
+                                ),
+                                UpdatePhase::ScheduledOnQuit { version } => t!(
+                                    "updater.status.on_quit",
+                                    version = normalize_version(&version)
+                                ),
+                                UpdatePhase::Checking => t!("updater.status.checking"),
+                                UpdatePhase::UpToDate => t!("updater.dialog.up_to_date_title"),
+                                UpdatePhase::Failed(_) => t!("updater.dialog.failed_title"),
+                                UpdatePhase::Idle | UpdatePhase::NoReleaseYet => {
+                                    t!("updater.window_title")
+                                }
+                            })
+                            .text_size(px(17.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().foreground),
                         )
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
+                        .child(
+                            text(move || match state.phase() {
+                                UpdatePhase::Available(info) => {
+                                    match info.published_at.as_deref() {
+                                        Some(raw) => {
+                                            let formatted =
+                                                crate::release_notes::format_release_date(raw);
+                                            if formatted.is_empty() {
+                                                t!(
+                                                    "updater.current_version_line",
+                                                    version = CURRENT_VERSION,
+                                                    platform = current_platform()
+                                                )
+                                            } else {
+                                                t!("updater.dialog.released_on", date = formatted)
+                                            }
+                                        }
+                                        None => t!(
+                                            "updater.current_version_line",
+                                            version = CURRENT_VERSION,
+                                            platform = current_platform()
+                                        ),
+                                    }
+                                }
+                                _ => t!(
+                                    "updater.current_version_line",
+                                    version = CURRENT_VERSION,
+                                    platform = current_platform()
+                                ),
+                            })
+                            .text_size(px(12.5))
+                            .text_color(move || theme().muted_foreground),
+                        ),
                 ),
         )
         .child(network_status_pill(state));
 
     let body = dynamic(move || {
         let phase = state.phase();
-        untracked(move || updater_status_view(state, phase, close)).into_element()
+        untracked(move || updater_window_content(state, phase, close)).into_element()
     });
 
     view()
         .flex_1()
+        .min_h(px(0.0))
         .p(px(22.0))
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(header)
-        .child(view().h(px(1.0)).w_full().bg(move || theme().border))
+        .child(ui_separator())
         .child(body)
 }
 
-/// Renders live phase-specific update status, optional release notes, download progress bar, and
-/// action buttons (reused by both the Update popup window and **Settings -> About**).
+/// Phase-specific Release-Reader content for the standalone Update window and fallback modal.
+fn updater_window_content<F>(state: UpdaterState, phase: UpdatePhase, close: Option<F>) -> View
+where
+    F: Fn() + Copy + 'static,
+{
+    let mut root = view().flex_1().min_h(px(0.0)).gap(px(14.0));
+
+    match phase {
+        UpdatePhase::Available(update) => {
+            let ver = update.version.clone();
+            let skip_ver = update.version.clone();
+            let can_install = update.can_self_install && update.signature_verified;
+            let dl_update = update.clone();
+            let installer_url = installer_download_url(&update);
+            let release_url_strip = update.release_page_url.clone();
+            let release_url_footer = update.release_page_url.clone();
+            let notes_md = update
+                .notes
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| t!("updater.dialog.default_notes"));
+
+            let mut meta_left = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+
+            if let Some(bytes) = update.size.filter(|&b| b > 0) {
+                meta_left = meta_left.child(
+                    ui_badge()
+                        .variant(BadgeVariant::Secondary)
+                        .child(text(format_bytes(bytes)).tabular_nums()),
+                );
+            }
+
+            if update.signature_verified {
+                meta_left = meta_left.child(
+                    ui_badge()
+                        .variant(BadgeVariant::Success)
+                        .child(text(move || t!("updater.badge.signature_verified"))),
+                );
+            } else {
+                meta_left = meta_left.child(
+                    ui_badge()
+                        .variant(BadgeVariant::Secondary)
+                        .child(text(move || t!("updater.badge.github_release"))),
+                );
+            }
+
+            meta_left = meta_left.child(
+                ui_button()
+                    .variant(ButtonVariant::Link)
+                    .size(UiSize::Xs)
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!("updater.badge.from_github")))
+                    })
+                    .on_press(move |_: &UiPressEvent| state.open_release_url(&release_url_strip))
+                    .child(text(move || t!("updater.badge.from_github"))),
+            );
+
+            let provenance_strip = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(meta_left)
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Ghost)
+                        .size(UiSize::Xs)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.recheck")))
+                        })
+                        .on_press(move |_: &UiPressEvent| state.force_recheck())
+                        .child(text(move || t!("updater.action.recheck"))),
+                );
+
+            root = root
+                .child(version_comparison_row(&ver))
+                .child(provenance_strip);
+
+            if !can_install {
+                root = root.child(
+                    text(move || t!("updater.status.manual_install_hint"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+
+            root = root.child(release_notes_scroll_card(&notes_md));
+
+            let left_footer = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Link)
+                        .size(UiSize::Sm)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.view_on_github")))
+                        })
+                        .on_press(move |_: &UiPressEvent| {
+                            state.open_release_url(&release_url_footer);
+                        })
+                        .child(text(move || t!("updater.action.view_on_github"))),
+                )
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Ghost)
+                        .size(UiSize::Sm)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.skip_this_version")))
+                        })
+                        .on_press(move |_: &UiPressEvent| {
+                            state.skip_version(&skip_ver);
+                            if let Some(close) = close {
+                                close();
+                            }
+                        })
+                        .child(text(move || t!("updater.action.skip_this_version"))),
+                );
+
+            let mut right_footer = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if let Some(close) = close {
+                right_footer = right_footer.child(
+                    ui_button()
+                        .variant(ButtonVariant::Outline)
+                        .size(UiSize::Sm)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.later")))
+                        })
+                        .on_press(move |_: &UiPressEvent| close())
+                        .child(text(move || t!("updater.action.later"))),
+                );
+            }
+            if can_install {
+                right_footer = right_footer.child(
+                    ui_button()
+                        .variant(ButtonVariant::Default)
+                        .size(UiSize::Sm)
+                        .icon(Some(IconName::Download))
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!(
+                                "updater.action.download_and_install"
+                            )))
+                        })
+                        .on_press(move |_: &UiPressEvent| {
+                            state.download_and_stage(dl_update.clone())
+                        })
+                        .child(text(move || t!("updater.action.download_and_install"))),
+                );
+            } else {
+                right_footer = right_footer.child(
+                    ui_button()
+                        .variant(ButtonVariant::Default)
+                        .size(UiSize::Sm)
+                        .icon(Some(IconName::Download))
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.download_installer")))
+                        })
+                        .on_press(move |_: &UiPressEvent| state.open_release_url(&installer_url))
+                        .child(text(move || t!("updater.action.download_installer"))),
+                );
+            }
+
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(left_footer)
+                .child(right_footer);
+
+            root = root.child(ui_separator()).child(footer);
+        }
+        UpdatePhase::Checking => {
+            root = root.child(
+                view()
+                    .flex_1()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(ui_spinner().size(Some(UiSize::Md)).accessibility_label(
+                                move || Some(SharedString::from(t!("updater.status.checking"))),
+                            ))
+                            .child(
+                                text(move || t!("updater.status.checking"))
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(
+                        ui_progress()
+                            .value(0.0)
+                            .indeterminate(true)
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("updater.status.checking")))
+                            }),
+                    )
+                    .child(
+                        text(move || t!("updater.status.checking_offline_note"))
+                            .text_size(px(12.5))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            );
+            if let Some(close) = close {
+                root = root.child(ui_separator()).child(
+                    view().w_full().flex_row().justify_end().child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .on_press(move |_: &UiPressEvent| close())
+                            .child(text(move || t!("updater.action.close"))),
+                    ),
+                );
+            }
+        }
+        UpdatePhase::Downloading {
+            update,
+            received,
+            total,
+        } => {
+            let ver = update.version.clone();
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| (received as f32 / t as f32 * 100.0).clamp(0.0, 100.0));
+            let metrics = format_progress(received, total);
+            root = root
+                .child(version_comparison_row(&ver))
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    text(move || t!("updater.card.release_archive"))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text(metrics)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .tabular_nums()
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            ui_progress()
+                                .value(pct.unwrap_or(0.0))
+                                .indeterminate(pct.is_none())
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!("updater.progress_a11y")))
+                                }),
+                        )
+                        .child(
+                            text(move || t!("updater.card.sha256_note"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(ui_separator())
+                .child(
+                    view().w_full().flex_row().justify_end().child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .on_press(move |_: &UiPressEvent| state.cancel_active())
+                            .child(text(move || t!("updater.action.cancel"))),
+                    ),
+                );
+        }
+        UpdatePhase::Staging { version } => {
+            root = root.child(
+                view()
+                    .flex_1()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(ui_spinner().size(Some(UiSize::Sm)).accessibility_label(
+                                move || Some(SharedString::from(t!("updater.progress_a11y"))),
+                            ))
+                            .child(
+                                text(move || {
+                                    t!("updater.status.staging", version = version.clone())
+                                })
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(
+                        ui_progress()
+                            .value(100.0)
+                            .indeterminate(true)
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("updater.progress_a11y")))
+                            }),
+                    ),
+            );
+        }
+        UpdatePhase::ReadyToRestart { version, notes } => {
+            root = root.child(version_comparison_row(&version)).child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        ui_badge()
+                            .variant(BadgeVariant::Success)
+                            .child(text(move || t!("updater.badge.signature_verified"))),
+                    )
+                    .child(
+                        text(move || t!("updater.status.returned_offline"))
+                            .text_size(px(12.5))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            );
+            let notes_md = notes
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| t!("updater.dialog.default_notes"));
+            root = root.child(release_notes_scroll_card(&notes_md));
+
+            let mut right_btns = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if let Some(close) = close {
+                right_btns = right_btns.child(
+                    ui_button()
+                        .variant(ButtonVariant::Outline)
+                        .size(UiSize::Sm)
+                        .on_press(move |_: &UiPressEvent| close())
+                        .child(text(move || t!("updater.action.later"))),
+                );
+            }
+            right_btns = right_btns.child(
+                ui_button()
+                    .variant(ButtonVariant::Default)
+                    .size(UiSize::Sm)
+                    .icon(Some(IconName::Check))
+                    .on_press(move |_: &UiPressEvent| state.install_and_relaunch())
+                    .child(text(move || t!("updater.action.restart_and_update"))),
+            );
+
+            root = root.child(ui_separator()).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .on_press(move |_: &UiPressEvent| {
+                                state.install_on_quit();
+                                if let Some(close) = close {
+                                    close();
+                                }
+                            })
+                            .child(text(move || t!("updater.action.install_on_quit"))),
+                    )
+                    .child(right_btns),
+            );
+        }
+        UpdatePhase::ScheduledOnQuit { version } => {
+            root = root
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || t!("updater.status.on_quit", version = version.clone()))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(move || t!("updater.status.returned_offline"))
+                                .text_size(px(12.5))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(ui_separator())
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(close.map(|c| {
+                            ui_button()
+                                .variant(ButtonVariant::Outline)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| c())
+                                .child(text(move || t!("updater.action.close")))
+                        }))
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Default)
+                                .size(UiSize::Sm)
+                                .icon(Some(IconName::Check))
+                                .on_press(move |_: &UiPressEvent| state.install_and_relaunch())
+                                .child(text(move || t!("updater.action.restart_and_update"))),
+                        ),
+                );
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::NoReleaseYet => {
+            let headline = match phase {
+                UpdatePhase::UpToDate => t!("updater.status.up_to_date", version = CURRENT_VERSION),
+                UpdatePhase::NoReleaseYet => {
+                    t!("updater.status.no_release_yet", version = CURRENT_VERSION)
+                }
+                _ => t!("updater.status.idle_hint"),
+            };
+            let detail = match phase {
+                UpdatePhase::UpToDate => Some(t!("updater.status.returned_offline")),
+                UpdatePhase::NoReleaseYet => Some(t!("updater.status.no_release_hint")),
+                _ => None,
+            };
+            let primary_label_key = if matches!(phase, UpdatePhase::Idle) {
+                "updater.action.check_now"
+            } else {
+                "updater.action.check_again"
+            };
+            let mut info_col = view().flex_1().gap(px(8.0)).child(
+                text(headline)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+            );
+            if let Some(d) = detail {
+                info_col = info_col.child(
+                    text(d)
+                        .text_size(px(12.5))
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+            if let Some(ts) = state.last_checked() {
+                info_col = info_col.child(
+                    text(move || t!("updater.last_checked", time = ts.clone()))
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground),
+                );
+            }
+            root = root.child(info_col).child(ui_separator()).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Link)
+                            .size(UiSize::Sm)
+                            .on_press(move |_: &UiPressEvent| state.open_release_url(RELEASES_URL))
+                            .child(text(move || t!("updater.action.view_on_github"))),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(close.map(|c| {
+                                ui_button()
+                                    .variant(ButtonVariant::Outline)
+                                    .size(UiSize::Sm)
+                                    .on_press(move |_: &UiPressEvent| c())
+                                    .child(text(move || t!("updater.action.close")))
+                            }))
+                            .child(
+                                ui_button()
+                                    .variant(ButtonVariant::Default)
+                                    .size(UiSize::Sm)
+                                    .on_press(move |_: &UiPressEvent| state.force_recheck())
+                                    .child(text(move || t!(primary_label_key))),
+                            ),
+                    ),
+            );
+        }
+        UpdatePhase::Failed(err) => {
+            let staged_ready = has_staged();
+            root = root
+                .child(
+                    view()
+                        .flex_1()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || t!("updater.status.failed", reason = err.clone()))
+                                .text_size(px(13.5))
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(
+                            text(move || t!("updater.status.returned_offline"))
+                                .text_size(px(12.5))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(ui_separator())
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Link)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| {
+                                    state.open_release_url(RELEASES_URL);
+                                })
+                                .child(text(move || t!("updater.action.view_on_github"))),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(close.map(|c| {
+                                    ui_button()
+                                        .variant(ButtonVariant::Outline)
+                                        .size(UiSize::Sm)
+                                        .on_press(move |_: &UiPressEvent| c())
+                                        .child(text(move || t!("updater.action.close")))
+                                }))
+                                .child(if staged_ready {
+                                    ui_button()
+                                        .variant(ButtonVariant::Default)
+                                        .size(UiSize::Sm)
+                                        .icon(Some(IconName::Check))
+                                        .on_press(move |_: &UiPressEvent| {
+                                            state.install_and_relaunch();
+                                        })
+                                        .child(text(move || {
+                                            t!("updater.action.restart_and_update")
+                                        }))
+                                        .into_element()
+                                } else {
+                                    ui_button()
+                                        .variant(ButtonVariant::Default)
+                                        .size(UiSize::Sm)
+                                        .on_press(move |_: &UiPressEvent| state.force_recheck())
+                                        .child(text(move || t!("updater.action.retry")))
+                                        .into_element()
+                                }),
+                        ),
+                );
+        }
+    }
+
+    root
+}
+
+/// Renders compact inline phase-specific update status for **Settings -> About**.
 pub(crate) fn updater_status_view<F>(
     state: UpdaterState,
     phase: UpdatePhase,
@@ -2494,50 +3740,38 @@ pub(crate) fn updater_status_view<F>(
 where
     F: Fn() + Copy + 'static,
 {
-    let mut col = view().flex_1().min_h(px(0.0)).gap(px(12.0));
+    let emerald_accent = crate::toolbar_icons::IconAccent::Emerald
+        .adaptive(crate::toolbar_icons::IconColorState::Normal);
+    let mut col = view().flex_1().min_h(px(0.0)).gap(px(10.0));
 
     match phase {
         UpdatePhase::Idle => {
-            col = col
-                .child(
-                    text(move || t!("updater.status.idle_hint"))
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(updater_button(
-                            || t!("updater.action.check_now"),
-                            true,
-                            || false,
-                            move || state.check_only(),
-                        ))
-                        .child(updater_button(
-                            || t!("updater.action.view_releases"),
-                            false,
-                            || false,
-                            move || state.open_release_url(RELEASES_URL),
-                        )),
-                );
+            col = col.child(
+                text(move || t!("updater.status.idle_hint"))
+                    .text_size(px(12.5))
+                    .text_color(move || theme().muted_foreground),
+            );
         }
         UpdatePhase::Checking => {
             col = col
                 .child(
-                    text(move || t!("updater.status.checking"))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    progress()
-                        .value(0.0)
-                        .indeterminate(true)
-                        .track_class(PROGRESS_TRACK)
-                        .indicator_class(PROGRESS_INDETERMINATE),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            ui_spinner()
+                                .size(Some(UiSize::Sm))
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!("updater.status.checking")))
+                                }),
+                        )
+                        .child(
+                            text(move || t!("updater.status.checking"))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        ),
                 )
                 .child(
                     text(move || t!("updater.status.checking_offline_note"))
@@ -2548,48 +3782,68 @@ where
         UpdatePhase::UpToDate => {
             col = col
                 .child(
-                    text(move || t!("updater.status.up_to_date", version = CURRENT_VERSION))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(check_mark(13.0, move || emerald_accent))
+                        .child(
+                            text(move || {
+                                t!("updater.status.up_to_date", version = CURRENT_VERSION)
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground),
+                        ),
                 )
                 .child(
                     text(move || t!("updater.status.returned_offline"))
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(updater_button(
-                            || t!("updater.action.check_again"),
-                            false,
-                            || false,
-                            move || state.check_only(),
-                        ))
-                        .child(updater_button(
-                            || t!("updater.action.view_releases"),
-                            false,
-                            || false,
-                            move || state.open_release_url(RELEASES_URL),
-                        )),
                 );
         }
         UpdatePhase::NoReleaseYet => {
             col = col
                 .child(
                     text(move || t!("updater.status.no_release_yet", version = CURRENT_VERSION))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
                 .child(
                     text(move || t!("updater.status.no_release_hint"))
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
+                );
+        }
+        UpdatePhase::Available(update) => {
+            let ver = normalize_version(&update.version).to_owned();
+            let ver_btn = ver.clone();
+            let skip_ver = update.version.clone();
+            col = col
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                t!("updater.status.available_detail", version = ver.clone())
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                        )
+                        .child(if update.signature_verified {
+                            ui_badge()
+                                .variant(BadgeVariant::Success)
+                                .child(text(move || t!("updater.badge.signature_verified")))
+                        } else {
+                            ui_badge()
+                                .variant(BadgeVariant::Secondary)
+                                .child(text(move || t!("updater.badge.github_release")))
+                        }),
                 )
                 .child(
                     view()
@@ -2597,103 +3851,29 @@ where
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(updater_button(
-                            || t!("updater.action.check_again"),
-                            false,
-                            || false,
-                            move || state.check_only(),
-                        ))
-                        .child(updater_button(
-                            || t!("updater.action.view_releases"),
-                            false,
-                            || false,
-                            move || state.open_release_url(RELEASES_URL),
-                        )),
-                );
-        }
-        UpdatePhase::Available(update) => {
-            let ver = update.version.clone();
-            let skip_ver = update.version.clone();
-            let notes = update.notes.clone().filter(|n| !n.trim().is_empty());
-            let can_install = update.can_self_install;
-            let dl_update = update.clone();
-            let installer_url = installer_download_url(&update);
-            col = col.child(
-                text(move || t!("updater.status.available_detail", version = ver.clone()))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
-            );
-            if let Some(notes_text) = notes {
-                col = col.child(
-                    view()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().card)
-                        .overflow_hidden()
                         .child(
-                            crate::scroll_bar::popup_scroll(
-                                view().p(px(10.0)).child(
-                                    text(notes_text)
-                                        .text_size(px(12.5))
-                                        .text_color(move || theme().popover_foreground),
-                                ),
-                            )
-                            .max_h(px(160.0)),
+                            ui_button()
+                                .variant(ButtonVariant::Default)
+                                .size(UiSize::Sm)
+                                .icon(Some(IconName::Download))
+                                .on_press(move |_: &UiPressEvent| state.open_window())
+                                .child(text(move || {
+                                    t!("about.action.view_update", version = ver_btn.clone())
+                                })),
+                        )
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Outline)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| {
+                                    state.skip_version(&skip_ver);
+                                    if let Some(c) = close {
+                                        c();
+                                    }
+                                })
+                                .child(text(move || t!("updater.action.skip_this_version"))),
                         ),
                 );
-            }
-            if !can_install {
-                col = col.child(
-                    text(move || t!("updater.status.manual_install_hint"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            }
-            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
-            if can_install {
-                actions = actions.child(updater_button(
-                    || t!("updater.action.download_install"),
-                    true,
-                    || false,
-                    move || state.download_and_stage(dl_update.clone()),
-                ));
-            } else {
-                actions = actions.child(updater_button(
-                    || t!("updater.action.download_installer"),
-                    true,
-                    || false,
-                    move || state.open_release_url(&installer_url),
-                ));
-            }
-            actions = actions.child(updater_button(
-                || t!("updater.action.skip_update"),
-                false,
-                || false,
-                move || {
-                    state.skip_version(&skip_ver);
-                    if let Some(close) = close {
-                        close();
-                    }
-                },
-            ));
-            if let Some(close) = close {
-                actions = actions.child(updater_button(
-                    || t!("updater.action.later"),
-                    false,
-                    || false,
-                    close,
-                ));
-            } else {
-                actions = actions.child(updater_button(
-                    || t!("updater.action.view_releases"),
-                    false,
-                    || false,
-                    move || state.open_release_url(RELEASES_URL),
-                ));
-            }
-            col = col.child(actions);
         }
         UpdatePhase::Downloading {
             update,
@@ -2720,109 +3900,60 @@ where
                     .text_color(move || theme().foreground),
                 )
                 .child(
-                    progress()
+                    ui_progress()
                         .value(pct.unwrap_or(0.0))
                         .indeterminate(pct.is_none())
-                        .track_class(PROGRESS_TRACK)
-                        .indicator_class(if pct.is_none() {
-                            PROGRESS_INDETERMINATE
-                        } else {
-                            PROGRESS_INDICATOR
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.progress_a11y")))
                         }),
                 )
-                .child(view().flex_row().items_center().child(updater_button(
-                    || t!("updater.action.cancel"),
-                    false,
-                    || false,
-                    move || state.cancel_active(),
-                )));
+                .child(
+                    view().flex_row().items_center().gap(px(8.0)).child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .on_press(move |_: &UiPressEvent| state.cancel_active())
+                            .child(text(move || t!("updater.action.cancel"))),
+                    ),
+                );
         }
         UpdatePhase::Staging { version } => {
             col = col
                 .child(
-                    text(move || t!("updater.status.staging", version = version.clone()))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            ui_spinner()
+                                .size(Some(UiSize::Sm))
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(t!("updater.progress_a11y")))
+                                }),
+                        )
+                        .child(
+                            text(move || t!("updater.status.staging", version = version.clone()))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        ),
                 )
                 .child(
-                    progress()
+                    ui_progress()
                         .value(100.0)
                         .indeterminate(true)
-                        .track_class(PROGRESS_TRACK)
-                        .indicator_class(PROGRESS_INDETERMINATE),
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.progress_a11y")))
+                        }),
                 );
         }
-        UpdatePhase::ReadyToRestart { version, notes } => {
+        UpdatePhase::ReadyToRestart { version, .. } => {
             col = col
                 .child(
                     text(move || t!("updater.status.ready", version = version.clone()))
-                        .text_size(px(13.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || t!("updater.status.returned_offline"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
-            if let Some(notes_text) = notes.filter(|n| !n.trim().is_empty()) {
-                col = col.child(
-                    view()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().card)
-                        .overflow_hidden()
-                        .child(
-                            crate::scroll_bar::popup_scroll(
-                                view().p(px(10.0)).child(
-                                    text(notes_text)
-                                        .text_size(px(12.5))
-                                        .text_color(move || theme().popover_foreground),
-                                ),
-                            )
-                            .max_h(px(130.0)),
-                        ),
-                );
-            }
-            col = col.child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(updater_button(
-                        || t!("updater.action.install_relaunch"),
-                        true,
-                        || false,
-                        move || state.install_and_relaunch(),
-                    ))
-                    .child(updater_button(
-                        || t!("updater.action.install_on_quit"),
-                        false,
-                        || false,
-                        move || {
-                            state.install_on_quit();
-                            if let Some(close) = close {
-                                close();
-                            }
-                        },
-                    )),
-            );
-        }
-        UpdatePhase::ScheduledOnQuit { version } => {
-            col = col
-                .child(
-                    text(move || t!("updater.status.on_quit", version = version.clone()))
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || t!("updater.status.returned_offline"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
                 )
                 .child(
                     view()
@@ -2830,58 +3961,86 @@ where
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(updater_button(
-                            || t!("updater.action.install_relaunch"),
-                            true,
-                            || false,
-                            move || state.install_and_relaunch(),
-                        )),
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Default)
+                                .size(UiSize::Sm)
+                                .icon(Some(IconName::Check))
+                                .on_press(move |_: &UiPressEvent| state.install_and_relaunch())
+                                .child(text(move || t!("updater.action.restart_and_update"))),
+                        )
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Outline)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| {
+                                    state.install_on_quit();
+                                    if let Some(c) = close {
+                                        c();
+                                    }
+                                })
+                                .child(text(move || t!("updater.action.install_on_quit"))),
+                        ),
+                );
+        }
+        UpdatePhase::ScheduledOnQuit { version } => {
+            col = col
+                .child(
+                    text(move || t!("updater.status.on_quit", version = version.clone()))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    view().flex_row().items_center().gap(px(8.0)).child(
+                        ui_button()
+                            .variant(ButtonVariant::Default)
+                            .size(UiSize::Sm)
+                            .icon(Some(IconName::Check))
+                            .on_press(move |_: &UiPressEvent| state.install_and_relaunch())
+                            .child(text(move || t!("updater.action.restart_and_update"))),
+                    ),
                 );
         }
         UpdatePhase::Failed(err) => {
             let staged_ready = has_staged();
-            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
-            if staged_ready {
-                actions = actions
-                    .child(updater_button(
-                        || t!("updater.action.install_relaunch"),
-                        true,
-                        || false,
-                        move || state.install_and_relaunch(),
-                    ))
-                    .child(updater_button(
-                        || t!("updater.action.check_again"),
-                        false,
-                        || false,
-                        move || state.check_only(),
-                    ));
-            } else {
-                actions = actions
-                    .child(updater_button(
-                        || t!("updater.action.retry"),
-                        true,
-                        || false,
-                        move || state.check_only(),
-                    ))
-                    .child(updater_button(
-                        || t!("updater.action.view_releases"),
-                        false,
-                        || false,
-                        move || state.open_release_url(RELEASES_URL),
-                    ));
-            }
             col = col
                 .child(
                     text(move || t!("updater.status.failed", reason = err.clone()))
-                        .text_size(px(13.0))
+                        .text_size(px(12.5))
                         .text_color(move || theme().destructive),
                 )
                 .child(
-                    text(move || t!("updater.status.returned_offline"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(actions);
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(if staged_ready {
+                            ui_button()
+                                .variant(ButtonVariant::Default)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| state.install_and_relaunch())
+                                .child(text(move || t!("updater.action.restart_and_update")))
+                                .into_element()
+                        } else {
+                            ui_button()
+                                .variant(ButtonVariant::Outline)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| state.force_recheck())
+                                .child(text(move || t!("updater.action.retry")))
+                                .into_element()
+                        })
+                        .child(
+                            ui_button()
+                                .variant(ButtonVariant::Ghost)
+                                .size(UiSize::Sm)
+                                .on_press(move |_: &UiPressEvent| {
+                                    state.open_release_url(RELEASES_URL);
+                                })
+                                .child(text(move || t!("updater.action.view_on_github"))),
+                        ),
+                );
         }
     }
 
@@ -3286,7 +4445,11 @@ mod tests {
             url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-windows-x86_64.zip".to_owned(),
             sha256: Some("abc".to_owned()),
             size: Some(1024),
+            published_at: None,
+            release_page_url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.0"
+                .to_owned(),
             can_self_install: false,
+            signature_verified: true,
         };
         assert_eq!(
             installer_download_url(&zip_update),
@@ -3298,5 +4461,221 @@ mod tests {
             ..zip_update
         };
         assert_eq!(installer_download_url(&msi_update), msi_update.url);
+    }
+
+    #[test]
+    fn is_newer_version_handles_v_prefix_and_prereleases() {
+        assert!(is_newer_version("0.1.1", "0.2.0"));
+        assert!(is_newer_version("0.1.1", "v0.1.2"));
+        assert!(is_newer_version("v0.1.1", "V0.1.2"));
+        assert!(!is_newer_version("0.1.1", "0.1.1"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("0.2.0-beta.1", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
+        assert!(is_newer_version("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(is_newer_version("0.2.0-alpha.1", "0.2.0-beta.1"));
+        assert!(!is_newer_version("0.2.0-rc.1", "0.2.0-rc.1+build.42"));
+        assert!(!is_newer_version("0.1.1", "invalid"));
+    }
+
+    #[test]
+    fn parse_github_release_response_detects_newer_selects_assets_and_blocks_self_install() {
+        let payload = br###"{
+            "tag_name": "v0.2.0",
+            "body": "## Highlights\n- Improved release notes reader\n- Kubai icons",
+            "html_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.0",
+            "published_at": "2026-12-30T10:15:00Z",
+            "assets": [
+                {
+                    "name": "EcclesiaPDF-0.2.0-x64.msi",
+                    "browser_download_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-x64.msi",
+                    "size": 19500000
+                },
+                {
+                    "name": "EcclesiaPDF-0.2.0-universal.dmg",
+                    "browser_download_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-universal.dmg",
+                    "size": 21100000
+                },
+                {
+                    "name": "EcclesiaPDF-0.2.0-amd64.deb",
+                    "browser_download_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-amd64.deb",
+                    "size": 18200000
+                }
+            ]
+        }"###;
+
+        let win = parse_github_release_response_for_os(payload, "0.1.1", "windows")
+            .expect("valid JSON")
+            .expect("newer Windows release");
+        assert_eq!(win.version, "0.2.0");
+        assert!(win.url.ends_with(".msi"));
+        assert_eq!(win.size, Some(19_500_000));
+        assert_eq!(win.published_at.as_deref(), Some("2026-12-30T10:15:00Z"));
+        assert_eq!(
+            win.release_page_url,
+            "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.0"
+        );
+        assert!(
+            !win.can_self_install,
+            "API fallback must never self-install"
+        );
+        assert!(
+            !win.signature_verified,
+            "API fallback must mark signature_verified = false"
+        );
+
+        let mac = parse_github_release_response_for_os(payload, "0.1.1", "macos")
+            .expect("valid JSON")
+            .expect("newer macOS release");
+        assert!(mac.url.ends_with(".dmg"));
+        assert_eq!(mac.size, Some(21_100_000));
+        assert!(!mac.can_self_install);
+        assert!(!mac.signature_verified);
+
+        let linux = parse_github_release_response_for_os(payload, "0.1.1", "linux")
+            .expect("valid JSON")
+            .expect("newer Linux release");
+        assert!(linux.url.ends_with(".deb"));
+        assert_eq!(linux.size, Some(18_200_000));
+        assert!(!linux.can_self_install);
+        assert!(!linux.signature_verified);
+
+        // Same or older version must return None (up to date).
+        assert_eq!(
+            parse_github_release_response(payload, "0.2.0").expect("valid JSON"),
+            None
+        );
+        assert_eq!(
+            parse_github_release_response(payload, "0.3.0").expect("valid JSON"),
+            None
+        );
+
+        // Fallback to AppImage or tar.gz on Linux when .deb is absent.
+        let appimage_payload = br#"{
+            "tag_name": "v0.2.1",
+            "html_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.1",
+            "assets": [
+                {
+                    "name": "EcclesiaPDF-0.2.1-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.1/EcclesiaPDF-0.2.1-x86_64.AppImage",
+                    "size": 24000000
+                }
+            ]
+        }"#;
+        let linux_appimage =
+            parse_github_release_response_for_os(appimage_payload, "0.2.0", "linux")
+                .expect("valid JSON")
+                .expect("newer Linux AppImage");
+        assert!(linux_appimage.url.ends_with(".AppImage"));
+        assert_eq!(linux_appimage.size, Some(24_000_000));
+    }
+
+    #[test]
+    fn friendly_update_error_formats_http_and_network_errors() {
+        assert!(
+            friendly_update_error("HTTP 404 for latest.json").contains("No published update"),
+            "404 should explain missing manifest"
+        );
+        assert!(
+            friendly_update_error("HTTP 429 API rate limit exceeded").contains("rate limit"),
+            "429 should explain rate limiting"
+        );
+        assert!(
+            friendly_update_error("HTTP 403 Forbidden").contains("denied access"),
+            "403 should explain denied access"
+        );
+        assert!(
+            friendly_update_error("request timed out after 20s").contains("timed out"),
+            "timeout should explain request timed out"
+        );
+        assert!(
+            friendly_update_error("dns failed to lookup host").contains("internet connection"),
+            "DNS failure should explain connection check"
+        );
+        assert!(
+            friendly_update_error("HTTP 503 Service Unavailable")
+                .contains("temporarily unavailable"),
+            "503 should explain temporary outage"
+        );
+    }
+
+    #[test]
+    fn seed_auto_check_from_installer_sets_once_and_never_overwrites_explicit_false() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.flag(UPDATE_NOTIFICATIONS), None);
+
+        // Installer absent or false leaves settings untouched.
+        assert!(!seed_auto_check_in_settings(&mut settings, None));
+        assert_eq!(settings.flag(UPDATE_NOTIFICATIONS), None);
+        assert!(!seed_auto_check_in_settings(&mut settings, Some(false)));
+        assert_eq!(settings.flag(UPDATE_NOTIFICATIONS), None);
+
+        // Installer opt-in seeds true when unset.
+        assert!(seed_auto_check_in_settings(&mut settings, Some(true)));
+        assert_eq!(settings.flag(UPDATE_NOTIFICATIONS), Some(true));
+
+        // Explicit user opt-out (false) is NEVER overwritten by installer preference.
+        settings.set_flag(UPDATE_NOTIFICATIONS, Some(false));
+        assert!(!seed_auto_check_in_settings(&mut settings, Some(true)));
+        assert_eq!(settings.flag(UPDATE_NOTIFICATIONS), Some(false));
+    }
+
+    #[test]
+    fn should_announce_update_deduplicates_per_version_and_respects_skip() {
+        let info = AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: None,
+            url: RELEASES_URL.to_owned(),
+            sha256: None,
+            size: None,
+            published_at: None,
+            release_page_url: RELEASES_URL.to_owned(),
+            can_self_install: false,
+            signature_verified: false,
+        };
+        let available = UpdatePhase::Available(info);
+        assert_eq!(
+            should_announce_update(&available, None, None),
+            Some("0.2.0".to_owned())
+        );
+        assert_eq!(
+            should_announce_update(&available, Some("0.2.0"), None),
+            None
+        );
+        assert_eq!(
+            should_announce_update(&available, Some("v0.2.0"), None),
+            None
+        );
+        assert_eq!(
+            should_announce_update(&available, None, Some("0.2.0")),
+            None
+        );
+        assert_eq!(
+            should_announce_update(&available, Some("0.1.9"), Some("0.1.9")),
+            Some("0.2.0".to_owned())
+        );
+
+        let ready = UpdatePhase::ReadyToRestart {
+            version: "v0.3.0".to_owned(),
+            notes: None,
+        };
+        assert_eq!(
+            should_announce_update(&ready, Some("0.2.0"), None),
+            Some("0.3.0".to_owned())
+        );
+        assert_eq!(should_announce_update(&ready, Some("0.3.0"), None), None);
+
+        assert_eq!(should_announce_update(&UpdatePhase::Idle, None, None), None);
+        assert_eq!(
+            should_announce_update(&UpdatePhase::UpToDate, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn format_bytes_renders_units_cleanly() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(64_000), "64 KB");
+        assert_eq!(format_bytes(19_250_000), "19.2 MB");
     }
 }

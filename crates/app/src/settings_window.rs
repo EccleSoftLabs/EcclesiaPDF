@@ -23,6 +23,10 @@ use nsh_core::element::desktop::{OpenChange, WindowRef, current_window, open_win
 use nsh_core::keymap::When;
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
+use nsh_ui::{
+    BadgeVariant, ButtonVariant, IconName, PressEvent as UiPressEvent, Size as UiSize,
+    badge as ui_badge, button as ui_button, separator as ui_separator, spinner as ui_spinner,
+};
 
 use crate::annotate::selection_popup::{
     ColorPickerIcon, PopupItem, picker_icon_glyph, selected_picker_icon,
@@ -829,6 +833,8 @@ impl SettingsSection {
                 ),
                 ("about.updates_title", "about.updates_hint"),
                 ("settings.offline_mode", "settings.offline_mode_hint"),
+                ("about.card.diagnostics", "about.diag.subtitle"),
+                ("about.action.whats_new", "about.resource.releases_desc"),
             ],
         }
     }
@@ -872,6 +878,8 @@ impl SettingsSection {
             Self::About => &[
                 "about.card.application",
                 "about.card.updates",
+                "about.card.diagnostics",
+                "about.card.resources",
                 "about.card.privacy",
             ],
         }
@@ -1060,6 +1068,7 @@ impl SettingsWindow {
                 }
             })
             .content(move || {
+                crate::ui_theme_bridge::provide_ecclesia_nsh_ui_theme();
                 spawn(async move {
                     next_frame().await;
                     crate::app_icon::apply_current_window_icon(live);
@@ -7572,31 +7581,126 @@ fn help_cards(
 // Section 11: About & Software Updates
 // ---------------------------------------------------------------------------
 
-fn about_meta_row(divider: RowDivider, label_key: &'static str, value: String) -> View {
-    let base = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .px(px(16.0))
-        .py(px(10.0));
-    let styled = match divider {
-        RowDivider::First => base,
-        RowDivider::Divided => base.border_t_1().border_t_color(move || theme().border),
+/// Builds a sanitized, privacy-safe diagnostics report (no document paths or personal data).
+fn about_diagnostics_summary(live: Live) -> String {
+    let theme_choice = live.read(ThemeChoice::from_settings);
+    let icon_pack = crate::toolbar_icons::active_pack(live).id();
+    let offline = if live.read(crate::updater::is_offline_mode) {
+        "On (default)"
+    } else {
+        "Off"
     };
-    styled
+    let auto_check = if live.read(crate::updater::update_notifications_enabled) {
+        "On"
+    } else {
+        "Off"
+    };
+    let data_dir = settings::folder()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Unknown".to_owned());
+    format!(
+        "Ecclesia PDF v{}\nPlatform: {}\nRuntime: NSH {} | nsh-ui {} | MuPDF {}\nInstall: {}\nData folder: {}\nTheme: {}\nIcon pack: {}\nOffline mode: {}\nAuto-check updates: {}\nRepository: {}",
+        crate::updater::CURRENT_VERSION,
+        crate::updater::current_platform(),
+        crate::updater::NSH_VERSION,
+        crate::updater::NSH_UI_VERSION,
+        crate::updater::MUPDF_VERSION,
+        crate::updater::install_location_summary(),
+        data_dir,
+        theme_choice.family.name(),
+        icon_pack,
+        offline,
+        auto_check,
+        crate::updater::REPO_URL,
+    )
+}
+
+/// Renders one metric cell inside the Build & Diagnostics 4-tile grid.
+fn about_diag_tile(label_key: &'static str, value: impl IntoReactive<SharedString>) -> View {
+    view()
+        .flex_1()
+        .min_w(px(220.0))
+        .p(px(12.0))
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
         .child(
             text(move || t!(label_key))
-                .text_size(px(13.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().muted_foreground),
         )
         .child(
             text(value)
+                .min_w(px(0.0))
+                .truncate()
                 .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
+                .tabular_nums()
                 .text_color(move || theme().foreground),
         )
+}
+
+/// Renders one paired resource card in the Project & Source Repository section.
+fn about_resource_card(
+    title_key: &'static str,
+    desc_key: &'static str,
+    primary_url: &'static str,
+    chips: Vec<(&'static str, std::rc::Rc<dyn Fn()>)>,
+) -> View {
+    let mut chip_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+    for (chip_key, on_click) in chips {
+        chip_row = chip_row.child(
+            ui_button()
+                .variant(ButtonVariant::Outline)
+                .size(UiSize::Xs)
+                .accessibility_label(move || Some(SharedString::from(t!(chip_key))))
+                .on_press(move |_: &UiPressEvent| on_click())
+                .child(text(move || t!(chip_key))),
+        );
+    }
+
+    view()
+        .flex_1()
+        .min_w(px(240.0))
+        .p(px(14.0))
+        .gap(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            view()
+                .w(px(28.0))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(move || theme().primary),
+        )
+        .child(
+            button()
+                .accessibility_label(move || Some(SharedString::from(t!(title_key))))
+                .cursor(Cursor::Pointer)
+                .on_press(move || crate::updater::open_url_in_browser(primary_url))
+                .w_full()
+                .gap(px(3.0))
+                .rounded(px(6.0))
+                .hover(|s| s.opacity(0.82))
+                .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                .child(
+                    text(move || t!(title_key))
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(move || t!(desc_key))
+                        .text_size(px(12.5))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(chip_row)
 }
 
 fn about_cards(
@@ -7604,34 +7708,160 @@ fn about_cards(
     updater: crate::updater::UpdaterState,
     query: Option<&str>,
 ) -> Vec<View> {
+    use crate::updater::UpdatePhase;
+
     let mut cards = Vec::new();
 
+    // 1. Hero card
     let show_app_card = query.is_none_or(|needle| {
         matches_query(&t!("about.card.application"), needle)
             || matches_query(&t!("about.version_label"), needle)
             || matches_query(&t!("about.version_hint"), needle)
+            || matches_query(&t!("about.action.whats_new"), needle)
             || matches_query("ecclesia pdf", needle)
             || matches_query(crate::updater::CURRENT_VERSION, needle)
     });
 
     if show_app_card {
+        let smart_update_btn = dynamic(move || match updater.phase() {
+            UpdatePhase::Checking => ui_button()
+                .variant(ButtonVariant::Default)
+                .size(UiSize::Sm)
+                .disabled(true)
+                .accessibility_label(move || Some(SharedString::from(t!("about.action.checking"))))
+                .child(
+                    ui_spinner()
+                        .size(Some(UiSize::Xs))
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("about.action.checking")))
+                        }),
+                )
+                .child(text(move || t!("about.action.checking")))
+                .into_element(),
+            UpdatePhase::Available(info) => {
+                let ver = crate::updater::normalize_version(&info.version).to_owned();
+                let ver_a11y = ver.clone();
+                ui_button()
+                    .variant(ButtonVariant::Default)
+                    .size(UiSize::Sm)
+                    .icon(Some(IconName::Download))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!(
+                            "about.action.view_update",
+                            version = ver_a11y.clone()
+                        )))
+                    })
+                    .on_press(move |_: &UiPressEvent| updater.open_window())
+                    .child(text(move || {
+                        t!("about.action.view_update", version = ver.clone())
+                    }))
+                    .into_element()
+            }
+            UpdatePhase::Downloading { update, .. } => {
+                let ver = crate::updater::normalize_version(&update.version).to_owned();
+                let ver_a11y = ver.clone();
+                ui_button()
+                    .variant(ButtonVariant::Outline)
+                    .size(UiSize::Sm)
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!(
+                            "about.action.downloading_update",
+                            version = ver_a11y.clone()
+                        )))
+                    })
+                    .on_press(move |_: &UiPressEvent| updater.open_window())
+                    .child(
+                        ui_spinner()
+                            .size(Some(UiSize::Xs))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("updater.progress_a11y")))
+                            }),
+                    )
+                    .child(text(move || {
+                        t!("about.action.downloading_update", version = ver.clone())
+                    }))
+                    .into_element()
+            }
+            UpdatePhase::Staging { version } => {
+                let ver = crate::updater::normalize_version(&version).to_owned();
+                let ver_a11y = ver.clone();
+                ui_button()
+                    .variant(ButtonVariant::Outline)
+                    .size(UiSize::Sm)
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!(
+                            "about.action.staging_update",
+                            version = ver_a11y.clone()
+                        )))
+                    })
+                    .on_press(move |_: &UiPressEvent| updater.open_window())
+                    .child(
+                        ui_spinner()
+                            .size(Some(UiSize::Xs))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("updater.progress_a11y")))
+                            }),
+                    )
+                    .child(text(move || {
+                        t!("about.action.staging_update", version = ver.clone())
+                    }))
+                    .into_element()
+            }
+            UpdatePhase::ReadyToRestart { version, .. }
+            | UpdatePhase::ScheduledOnQuit { version } => {
+                let ver = crate::updater::normalize_version(&version).to_owned();
+                let ver_a11y = ver.clone();
+                ui_button()
+                    .variant(ButtonVariant::Default)
+                    .size(UiSize::Sm)
+                    .icon(Some(IconName::Check))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!(
+                            "about.action.restart_update",
+                            version = ver_a11y.clone()
+                        )))
+                    })
+                    .on_press(move |_: &UiPressEvent| updater.open_window())
+                    .child(text(move || {
+                        t!("about.action.restart_update", version = ver.clone())
+                    }))
+                    .into_element()
+            }
+            UpdatePhase::Idle
+            | UpdatePhase::UpToDate
+            | UpdatePhase::NoReleaseYet
+            | UpdatePhase::Failed(_) => ui_button()
+                .variant(ButtonVariant::Default)
+                .size(UiSize::Sm)
+                .icon(Some(IconName::Download))
+                .accessibility_label(move || {
+                    Some(SharedString::from(t!("updater.action.check_now")))
+                })
+                .on_press(move |_: &UiPressEvent| updater.check_only())
+                .child(text(move || t!("updater.action.check_now")))
+                .into_element(),
+        });
+
         let hero = view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(16.0))
             .px(px(18.0))
-            .py(px(16.0))
+            .py(px(18.0))
             .child(
                 image(move || crate::app_icon::current_data_uri(live))
                     .w(px(52.0))
                     .h(px(52.0))
+                    .flex_shrink(0.0)
                     .rounded(px(12.0))
-                    .object_fit(ResizeMode::Contain),
+                    .object_fit(ResizeMode::Contain)
+                    .accessibility_elements_hidden(true),
             )
             .child(
                 view()
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(px(210.0))
                     .gap(px(4.0))
                     .child(
                         view()
@@ -7640,24 +7870,16 @@ fn about_cards(
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                text("Ecclesia PDF")
-                                    .text_size(px(18.0))
+                                text(move || t!("app.name"))
+                                    .text_size(px(19.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(move || theme().foreground),
                             )
                             .child(
-                                view()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(move || theme().accent)
-                                    .child(
-                                        text(format!("v{}", crate::updater::CURRENT_VERSION))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .tabular_nums()
-                                            .text_color(move || theme().accent_foreground),
-                                    ),
+                                ui_badge().variant(BadgeVariant::Secondary).child(
+                                    text(format!("v{}", crate::updater::CURRENT_VERSION))
+                                        .tabular_nums(),
+                                ),
                             ),
                     )
                     .child(
@@ -7672,51 +7894,32 @@ fn about_cards(
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(picker_button(
-                        move || t!("about.link.github"),
-                        move || crate::updater::open_url_in_browser(crate::updater::REPO_URL),
-                    ))
-                    .child(picker_button(
-                        move || t!("about.link.releases"),
-                        move || crate::updater::open_url_in_browser(crate::updater::RELEASES_URL),
-                    )),
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("about.action.whats_new")))
+                            })
+                            .on_press(move |_: &UiPressEvent| {
+                                crate::release_notes::open_whats_new_window(None);
+                            })
+                            .child(text(move || t!("about.action.whats_new"))),
+                    )
+                    .child(smart_update_btn),
             );
 
-        let app_rows = vec![
-            hero,
-            about_meta_row(
-                RowDivider::Divided,
-                "about.version_label",
-                format!("v{}", crate::updater::CURRENT_VERSION),
-            ),
-            about_meta_row(
-                RowDivider::Divided,
-                "about.platform_label",
-                crate::updater::current_platform(),
-            ),
-            about_meta_row(
-                RowDivider::Divided,
-                "about.runtime_label",
-                format!("NSH v{} / MuPDF", crate::updater::NSH_VERSION),
-            ),
-            about_meta_row(
-                RowDivider::Divided,
-                "about.license_label",
-                "AGPL-3.0-only".to_owned(),
-            ),
-            about_meta_row(
-                RowDivider::Divided,
-                "about.install_label",
-                crate::updater::install_location_summary(),
-            ),
-        ];
-        cards.push(settings_card("about.card.application", app_rows));
+        cards.push(settings_card("about.card.application", vec![hero]));
     }
 
+    // 2. Update Preferences & Status card (preserves auto-check, offline mode, skipped reset, inline status)
     let show_updates_card = query.is_none_or(|needle| {
         matches_query(&t!("about.card.updates"), needle)
+            || matches_query(&t!("about.card.privacy"), needle)
             || matches_query(&t!("settings.update_notifications"), needle)
             || matches_query(&t!("settings.update_notifications_hint"), needle)
+            || matches_query(&t!("settings.offline_mode"), needle)
+            || matches_query(&t!("settings.offline_mode_hint"), needle)
             || matches_query(&t!("about.updates_title"), needle)
             || matches_query(&t!("about.updates_hint"), needle)
     });
@@ -7731,18 +7934,92 @@ fn about_cards(
                 move || live.read(crate::updater::update_notifications_enabled),
                 move |on| {
                     live.change(|s| {
-                        s.set_flag(crate::updater::UPDATE_NOTIFICATIONS, on.then_some(true));
+                        // Persist explicit `Some(false)` so disabling in Settings is never
+                        // overwritten by the installer preference on subsequent launches.
+                        s.set_flag(crate::updater::UPDATE_NOTIFICATIONS, Some(on));
                     });
                 },
             ),
         );
 
-        let updates_row = view()
+        let offline_row = card_row(
+            RowDivider::Divided,
+            "settings.offline_mode",
+            "settings.offline_mode_hint",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(crate::updater::network_status_pill(updater))
+                .child(on_off(
+                    "settings.offline_mode",
+                    move || live.read(crate::updater::is_offline_mode),
+                    move |on| {
+                        live.change(|s| {
+                            s.set_flag(crate::updater::OFFLINE_MODE, (!on).then_some(false));
+                        });
+                    },
+                )),
+        );
+
+        let skipped_row = view().child(when(
+            move || live.read(crate::updater::skipped_update_version).is_some(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_t_color(move || theme().border)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(move || t!("about.skipped_version_label"))
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(move || {
+                                    let skipped = live
+                                        .read(crate::updater::skipped_update_version)
+                                        .unwrap_or_default();
+                                    let ver = crate::updater::normalize_version(&skipped);
+                                    t!("about.skipped_version_hint", version = ver)
+                                })
+                                .text_size(px(13.0))
+                                .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("about.action.reset_skipped")))
+                            })
+                            .on_press(move |_: &UiPressEvent| {
+                                live.change(|s| {
+                                    s.set_text(crate::updater::SKIPPED_UPDATE_VERSION, None);
+                                });
+                            })
+                            .child(text(move || t!("about.action.reset_skipped"))),
+                    )
+            },
+        ));
+
+        let status_row = view()
             .border_t_1()
             .border_t_color(move || theme().border)
             .px(px(16.0))
             .py(px(14.0))
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(
                 view()
                     .gap(px(2.0))
@@ -7766,38 +8043,242 @@ fn about_cards(
 
         cards.push(settings_card(
             "about.card.updates",
-            vec![notifications_row, updates_row],
+            vec![notifications_row, offline_row, skipped_row, status_row],
         ));
     }
 
-    let show_privacy_card = query.is_none_or(|needle| {
-        matches_query(&t!("about.card.privacy"), needle)
-            || matches_query(&t!("settings.offline_mode"), needle)
-            || matches_query(&t!("settings.offline_mode_hint"), needle)
+    // 3. Build & Diagnostics card
+    let show_diagnostics_card = query.is_none_or(|needle| {
+        matches_query(&t!("about.card.diagnostics"), needle)
+            || matches_query(&t!("about.diag.subtitle"), needle)
+            || matches_query(&t!("about.diag.install_scope"), needle)
+            || matches_query(&t!("about.diag.data_folder"), needle)
+            || matches_query(&t!("about.action.copy_diagnostics"), needle)
     });
 
-    if show_privacy_card {
-        let offline_row = card_row(
-            RowDivider::First,
-            "settings.offline_mode",
-            "settings.offline_mode_hint",
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(crate::updater::network_status_pill(updater))
-                .child(on_off(
-                    "settings.offline_mode",
-                    move || live.read(crate::updater::is_offline_mode),
-                    move |on| {
-                        live.change(|s| {
-                            s.set_flag(crate::updater::OFFLINE_MODE, (!on).then_some(false));
-                        });
-                    },
-                )),
-        );
+    if show_diagnostics_card {
+        let copied = signal(false);
+        let copy_gen = signal(0_u64);
+        let data_folder_path = settings::folder();
+        let data_folder_label = data_folder_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| t!("about.install_unknown"));
 
-        cards.push(settings_card("about.card.privacy", vec![offline_row]));
+        let diag_header = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                text(move || t!("about.diag.subtitle"))
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .text_size(px(12.5))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .icon(move || {
+                                Some(if copied.get() {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                            })
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("about.action.copy_diagnostics")))
+                            })
+                            .on_press(move |_: &UiPressEvent| {
+                                let summary = about_diagnostics_summary(live);
+                                let next_gen = copy_gen.get_untracked().wrapping_add(1);
+                                copy_gen.set(next_gen);
+                                copied.set(true);
+                                spawn(async move {
+                                    let _ = set_clipboard_text(summary).await;
+                                });
+                                drop(set_timeout(
+                                    std::time::Duration::from_millis(2400),
+                                    move || {
+                                        if untracked(|| copy_gen.try_get()) == Some(next_gen) {
+                                            let _ = copied.try_set(false);
+                                        }
+                                    },
+                                ));
+                            })
+                            .child(text(move || {
+                                if copied.get() {
+                                    t!("about.action.copied")
+                                } else {
+                                    t!("about.action.copy_diagnostics")
+                                }
+                            })),
+                    )
+                    .child(
+                        ui_button()
+                            .variant(ButtonVariant::Outline)
+                            .size(UiSize::Sm)
+                            .icon(Some(IconName::Folder))
+                            .disabled(data_folder_path.is_none())
+                            .accessibility_label(move || {
+                                Some(SharedString::from(t!("about.action.open_data_folder")))
+                            })
+                            .on_press(move |_: &UiPressEvent| {
+                                if let Some(dir) = data_folder_path.clone() {
+                                    spawn(async move {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        if open_path(dir.clone()).await.is_err() {
+                                            let _ = reveal_path(dir).await;
+                                        }
+                                    });
+                                }
+                            })
+                            .child(text(move || t!("about.action.open_data_folder"))),
+                    ),
+            );
+
+        let tiles_top = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(10.0))
+            .child(about_diag_tile(
+                "about.diag.app_version",
+                format!("v{}", crate::updater::CURRENT_VERSION),
+            ))
+            .child(about_diag_tile(
+                "about.diag.platform_nsh",
+                format!(
+                    "{} \u{00B7} NSH {}",
+                    crate::updater::current_platform(),
+                    crate::updater::NSH_VERSION
+                ),
+            ));
+
+        let tiles_bottom = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(10.0))
+            .child(about_diag_tile(
+                "about.diag.install_scope",
+                crate::updater::install_scope_summary(),
+            ))
+            .child(about_diag_tile("about.diag.data_folder", data_folder_label));
+
+        let diag_body = view()
+            .w_full()
+            .p(px(16.0))
+            .gap(px(12.0))
+            .child(diag_header)
+            .child(tiles_top)
+            .child(tiles_bottom);
+
+        cards.push(settings_card("about.card.diagnostics", vec![diag_body]));
+    }
+
+    // 4. Project & Source Repository paired link cards + Built With badges
+    let show_resources_card = query.is_none_or(|needle| {
+        matches_query(&t!("about.card.resources"), needle)
+            || matches_query(&t!("about.resource.repo_title"), needle)
+            || matches_query(&t!("about.resource.releases_title"), needle)
+            || matches_query(&t!("about.built_with"), needle)
+            || matches_query("github", needle)
+            || matches_query("agpl", needle)
+    });
+
+    if show_resources_card {
+        let paired_links = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.0))
+            .child(about_resource_card(
+                "about.resource.repo_title",
+                "about.resource.repo_desc",
+                crate::updater::REPO_URL,
+                vec![
+                    (
+                        "about.resource.issues",
+                        std::rc::Rc::new(|| {
+                            crate::updater::open_url_in_browser(crate::updater::ISSUES_URL);
+                        }),
+                    ),
+                    (
+                        "about.resource.discussions",
+                        std::rc::Rc::new(|| {
+                            crate::updater::open_url_in_browser(crate::updater::DISCUSSIONS_URL);
+                        }),
+                    ),
+                ],
+            ))
+            .child(about_resource_card(
+                "about.resource.releases_title",
+                "about.resource.releases_desc",
+                crate::updater::RELEASES_URL,
+                vec![
+                    (
+                        "about.link.releases",
+                        std::rc::Rc::new(|| {
+                            crate::updater::open_url_in_browser(crate::updater::RELEASES_URL);
+                        }),
+                    ),
+                    (
+                        "about.action.whats_new",
+                        std::rc::Rc::new(|| {
+                            crate::release_notes::open_whats_new_window(None);
+                        }),
+                    ),
+                ],
+            ));
+
+        let built_with_items = [
+            "Rust".to_owned(),
+            format!("NSH {}", crate::updater::NSH_VERSION),
+            format!("nsh-ui {}", crate::updater::NSH_UI_VERSION),
+            format!("MuPDF {}", crate::updater::MUPDF_VERSION),
+            "Kubai Icons".to_owned(),
+            "AGPL-3.0-only".to_owned(),
+        ];
+        let mut badges_row = view().w_full().flex_row().flex_wrap().gap(px(8.0));
+        for item in built_with_items {
+            badges_row = badges_row.child(
+                ui_badge()
+                    .variant(BadgeVariant::Outline)
+                    .child(text(item).text_size(px(12.0))),
+            );
+        }
+
+        let resources_body = view()
+            .w_full()
+            .p(px(16.0))
+            .gap(px(14.0))
+            .child(paired_links)
+            .child(ui_separator())
+            .child(
+                view()
+                    .w_full()
+                    .gap(px(8.0))
+                    .child(
+                        text(move || t!("about.built_with"))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(badges_row),
+            );
+
+        cards.push(settings_card("about.card.resources", vec![resources_body]));
     }
 
     cards

@@ -1,11 +1,14 @@
-//! Switchable SVG icon packs (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`,
-//! `Minimal Line`, `Minimal Filled`), toolbar display style (`Icons only`, `Icons and text`,
-//! `Text only`), and styled hover tooltips for the mode bar and toolbar customizer.
+//! Switchable icon packs (8 classic SVG packs: `Default`, `DuoTone`, `Crisp`, `Clean`,
+//! `Classic`, `Modern`, `Minimal Line`, `Minimal Filled`, plus 3 Kubai vector packs:
+//! `Kubai Layered`, `Kubai Duotone`, `Kubai Line`), toolbar display style (`Icons only`,
+//! `Icons and text`, `Text only`), and styled hover tooltips for the mode bar and toolbar
+//! customizer.
 
 #[path = "toolbar_icons_data.rs"]
 mod data;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use base64::Engine as _;
 use ecclesia_features::modes::Mode;
@@ -13,9 +16,10 @@ use nsh_base::{TooltipElement, theme, tooltip};
 use nsh_core::element::AdaptiveColor;
 use nsh_core::prelude::*;
 
+use crate::kubai_icons::KubaiStyle;
 use crate::settings::Live;
 
-/// `toolbar_icon_pack` in `settings.toml`: which of the 8 icon packs the toolbar uses (absent: Default).
+/// `toolbar_icon_pack` in `settings.toml`: which of the 11 icon packs the toolbar and shell use (absent: Default).
 pub(crate) const TOOLBAR_ICON_PACK: &str = "toolbar_icon_pack";
 /// `ui_icon_colors` in `settings.toml`: `monochrome` (default) or `luminous` semantic jewel colors.
 pub(crate) const UI_ICON_COLORS: &str = "ui_icon_colors";
@@ -33,7 +37,8 @@ pub(crate) const DEFAULT_SIDEBAR_ICON_SIZE_PX: f64 = 24.0;
 pub(crate) const MIN_SIDEBAR_ICON_SIZE_PX: f64 = 14.0;
 pub(crate) const MAX_SIDEBAR_ICON_SIZE_PX: f64 = 36.0;
 
-/// The 8 user-switchable toolbar icon packs (Packs A-H, including minimal outline & filled).
+/// The 11 user-switchable toolbar and shell icon packs (8 classic SVG packs A-H plus 3 Kubai
+/// vector packs with hover motion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum IconPack {
     #[default]
@@ -45,10 +50,13 @@ pub(crate) enum IconPack {
     Modern,
     MinimalLine,
     MinimalFilled,
+    KubaiLayered,
+    KubaiDuotone,
+    KubaiLine,
 }
 
 impl IconPack {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Default,
         Self::DuoTone,
         Self::Crisp,
@@ -57,6 +65,9 @@ impl IconPack {
         Self::Modern,
         Self::MinimalLine,
         Self::MinimalFilled,
+        Self::KubaiLayered,
+        Self::KubaiDuotone,
+        Self::KubaiLine,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -69,6 +80,25 @@ impl IconPack {
             Self::Modern => 5,
             Self::MinimalLine => 6,
             Self::MinimalFilled => 7,
+            Self::KubaiLayered => 8,
+            Self::KubaiDuotone => 9,
+            Self::KubaiLine => 10,
+        }
+    }
+
+    const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::DuoTone,
+            2 => Self::Crisp,
+            3 => Self::Clean,
+            4 => Self::Classic,
+            5 => Self::Modern,
+            6 => Self::MinimalLine,
+            7 => Self::MinimalFilled,
+            8 => Self::KubaiLayered,
+            9 => Self::KubaiDuotone,
+            10 => Self::KubaiLine,
+            _ => Self::Default,
         }
     }
 
@@ -82,6 +112,9 @@ impl IconPack {
             Self::Modern => "modern",
             Self::MinimalLine => "minimal_line",
             Self::MinimalFilled => "minimal_filled",
+            Self::KubaiLayered => "kubai_layered",
+            Self::KubaiDuotone => "kubai_duotone",
+            Self::KubaiLine => "kubai_line",
         }
     }
 
@@ -95,6 +128,9 @@ impl IconPack {
             "modern" | "f" => Some(Self::Modern),
             "minimal_line" | "minimal-line" | "g" => Some(Self::MinimalLine),
             "minimal_filled" | "minimal-filled" | "h" => Some(Self::MinimalFilled),
+            "kubai_layered" | "kubai-layered" | "kubai" => Some(Self::KubaiLayered),
+            "kubai_duotone" | "kubai-duotone" => Some(Self::KubaiDuotone),
+            "kubai_line" | "kubai-line" => Some(Self::KubaiLine),
             _ => None,
         }
     }
@@ -109,8 +145,52 @@ impl IconPack {
             Self::Modern => "toolbar.pack.modern",
             Self::MinimalLine => "toolbar.pack.minimal_line",
             Self::MinimalFilled => "toolbar.pack.minimal_filled",
+            Self::KubaiLayered => "toolbar.pack.kubai_layered",
+            Self::KubaiDuotone => "toolbar.pack.kubai_duotone",
+            Self::KubaiLine => "toolbar.pack.kubai_line",
         }
     }
+
+    /// Returns the Kubai vector style for Kubai packs, or `None` for classic static SVG packs.
+    #[must_use]
+    pub(crate) const fn kubai_style(self) -> Option<KubaiStyle> {
+        match self {
+            Self::KubaiLayered => Some(KubaiStyle::Layered),
+            Self::KubaiDuotone => Some(KubaiStyle::Duotone),
+            Self::KubaiLine => Some(KubaiStyle::Line),
+            Self::Default
+            | Self::DuoTone
+            | Self::Crisp
+            | Self::Clean
+            | Self::Classic
+            | Self::Modern
+            | Self::MinimalLine
+            | Self::MinimalFilled => None,
+        }
+    }
+}
+
+static ACTIVE_ICON_PACK: AtomicU8 = AtomicU8::new(0);
+
+/// Synchronizes the active [`IconPack`] mirror read by [`crate::shell::app_menu::shell_icon`].
+pub(crate) fn sync_active_icon_pack(pack: IconPack) {
+    ACTIVE_ICON_PACK.store(pack.index() as u8, Ordering::Relaxed);
+}
+
+/// Returns the active [`IconPack`] synchronized from settings (defaults to [`IconPack::Default`]).
+#[must_use]
+pub(crate) fn active_icon_pack() -> IconPack {
+    IconPack::from_index(ACTIVE_ICON_PACK.load(Ordering::Relaxed))
+}
+
+/// Reads the configured [`IconPack`] from `settings` and synchronizes [`active_icon_pack`].
+fn sync_pack_from_settings(settings: &crate::settings::Settings) -> IconPack {
+    let pack = settings
+        .text(TOOLBAR_ICON_PACK)
+        .and_then(IconPack::from_id)
+        .unwrap_or_default();
+    sync_active_icon_pack(pack);
+    pack
 }
 
 /// How buttons on the mode bar present themselves.
@@ -522,14 +602,15 @@ pub(crate) fn semantic_shell_icon_color(
     accent.adaptive(state)
 }
 
-/// Reads the persisted toolbar icon pack (`Default` if unset).
+/// Reads the persisted toolbar icon pack (`Default` if unset) and keeps [`active_icon_pack`] synced.
 pub(crate) fn active_pack(live: Live) -> IconPack {
-    live.read(|s| s.text(TOOLBAR_ICON_PACK).and_then(IconPack::from_id))
-        .unwrap_or_default()
+    live.read(sync_pack_from_settings)
 }
 
-/// Persists `pack` to `settings.toml` (omits the key when set to `Default`).
+/// Persists `pack` to `settings.toml` (omits the key when set to `Default`) and updates
+/// [`active_icon_pack`] immediately so reactive shell rails repaint with the new pack.
 pub(crate) fn set_pack(live: Live, pack: IconPack) {
+    sync_active_icon_pack(pack);
     live.change(|s| {
         s.set_text(
             TOOLBAR_ICON_PACK,
@@ -565,9 +646,12 @@ pub(crate) fn clamp_icon_size(value: Option<f64>, default: f64, min: f64, max: f
         .clamp(min, max) as f32
 }
 
-/// Reads the persisted toolbar icon size in points (`14.0..=32.0`, default `18.0`).
+/// Reads the persisted toolbar icon size in points (`14.0..=36.0`, default `24.0`).
 pub(crate) fn toolbar_icon_size(live: Live) -> f32 {
-    let raw = live.read(|s| s.number(TOOLBAR_ICON_SIZE_PX));
+    let raw = live.read(|s| {
+        let _ = sync_pack_from_settings(s);
+        s.number(TOOLBAR_ICON_SIZE_PX)
+    });
     clamp_icon_size(
         raw,
         DEFAULT_TOOLBAR_ICON_SIZE_PX,
@@ -585,9 +669,12 @@ pub(crate) fn set_toolbar_icon_size(live: Live, px: f64) {
     });
 }
 
-/// Reads the persisted sidebar icon size in points (`14.0..=32.0`, default `18.0`).
+/// Reads the persisted sidebar icon size in points (`14.0..=36.0`, default `24.0`).
 pub(crate) fn sidebar_icon_size(live: Live) -> f32 {
-    let raw = live.read(|s| s.number(SIDEBAR_ICON_SIZE_PX));
+    let raw = live.read(|s| {
+        let _ = sync_pack_from_settings(s);
+        s.number(SIDEBAR_ICON_SIZE_PX)
+    });
     clamp_icon_size(
         raw,
         DEFAULT_SIDEBAR_ICON_SIZE_PX,
@@ -608,8 +695,11 @@ pub(crate) const fn mode_icon_key(mode: Mode) -> &'static str {
     }
 }
 
-/// Returns the lazily cached `data:image/svg+xml;base64,...` URI for `(pack, item_id)`.
+/// Returns the lazily cached `data:image/svg+xml;base64,...` URI for `(pack, item_id)` in classic SVG packs.
 pub(crate) fn svg_data_uri(pack: IconPack, item_id: &str) -> Option<String> {
+    if pack.kubai_style().is_some() {
+        return None;
+    }
     static CACHE: OnceLock<Vec<OnceLock<String>>> = OnceLock::new();
     let idx = data::lookup(pack.index(), item_id)?;
     let slots = CACHE.get_or_init(|| (0..data::SVGS.len()).map(|_| OnceLock::new()).collect());
@@ -622,6 +712,16 @@ pub(crate) fn svg_data_uri(pack: IconPack, item_id: &str) -> Option<String> {
     Some(uri.clone())
 }
 
+/// Returns whether `pack` provides a toolbar icon for `item_id`.
+#[must_use]
+pub(crate) fn has_toolbar_icon(pack: IconPack, item_id: &str) -> bool {
+    if pack.kubai_style().is_some() {
+        crate::kubai_icons::has_toolbar_icon(item_id)
+    } else {
+        data::lookup(pack.index(), item_id).is_some()
+    }
+}
+
 /// Renders a crisp, theme-tinted toolbar icon for `(pack, item_id)` at `size` px.
 pub(crate) fn toolbar_icon(
     pack: IconPack,
@@ -629,6 +729,9 @@ pub(crate) fn toolbar_icon(
     size: f32,
     color: impl Fn() -> AdaptiveColor + Copy + 'static,
 ) -> Option<AnyElement> {
+    if let Some(style) = pack.kubai_style() {
+        return crate::kubai_icons::kubai_toolbar_icon(style, item_id, size, color);
+    }
     let uri = svg_data_uri(pack, item_id)?;
     Some(
         image(uri)
@@ -696,10 +799,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_packs_cover_every_toolbar_item_with_valid_static_svgs() {
+    fn all_packs_cover_every_toolbar_item_with_valid_icons() {
         assert_eq!(data::ALL_IDS.len(), 186);
-        for pack in IconPack::ALL {
+        assert_eq!(IconPack::ALL.len(), 11);
+        let svg_packs: Vec<IconPack> = IconPack::ALL
+            .into_iter()
+            .filter(|pack| pack.kubai_style().is_none())
+            .collect();
+        let kubai_packs: Vec<IconPack> = IconPack::ALL
+            .into_iter()
+            .filter(|pack| pack.kubai_style().is_some())
+            .collect();
+        assert_eq!(svg_packs.len(), 8);
+        assert_eq!(kubai_packs.len(), 3);
+
+        for pack in svg_packs {
             for &id in data::ALL_IDS {
+                assert!(
+                    has_toolbar_icon(pack, id),
+                    "pack {pack:?} missing icon for {id}"
+                );
                 let idx = data::lookup(pack.index(), id)
                     .unwrap_or_else(|| panic!("pack {pack:?} missing icon for {id}"));
                 let svg = data::SVGS[idx];
@@ -717,11 +836,24 @@ mod tests {
                 );
             }
         }
+
+        for &id in data::ALL_IDS {
+            for pack in &kubai_packs {
+                assert!(
+                    has_toolbar_icon(*pack, id),
+                    "Kubai pack {pack:?} missing icon for {id}"
+                );
+            }
+            crate::kubai_icons::assert_toolbar_icon_renders(id);
+        }
     }
 
     #[test]
     fn pack_and_style_ids_round_trip() {
-        for pack in IconPack::ALL {
+        assert_eq!(IconPack::default(), IconPack::Default);
+        for (expected_idx, pack) in IconPack::ALL.into_iter().enumerate() {
+            assert_eq!(pack.index(), expected_idx);
+            assert_eq!(IconPack::from_index(expected_idx as u8), pack);
             assert_eq!(IconPack::from_id(pack.id()), Some(pack));
         }
         assert_eq!(IconPack::from_id("A"), Some(IconPack::Default));
@@ -734,6 +866,27 @@ mod tests {
             IconPack::from_id("minimal_filled"),
             Some(IconPack::MinimalFilled)
         );
+        assert_eq!(IconPack::from_id("kubai"), Some(IconPack::KubaiLayered));
+        assert_eq!(
+            IconPack::from_id("kubai-layered"),
+            Some(IconPack::KubaiLayered)
+        );
+        assert_eq!(
+            IconPack::from_id("kubai-duotone"),
+            Some(IconPack::KubaiDuotone)
+        );
+        assert_eq!(IconPack::from_id("kubai-line"), Some(IconPack::KubaiLine));
+        assert_eq!(
+            IconPack::KubaiLayered.kubai_style(),
+            Some(KubaiStyle::Layered)
+        );
+        assert_eq!(
+            IconPack::KubaiDuotone.kubai_style(),
+            Some(KubaiStyle::Duotone)
+        );
+        assert_eq!(IconPack::KubaiLine.kubai_style(), Some(KubaiStyle::Line));
+        assert_eq!(IconPack::Default.kubai_style(), None);
+        assert_eq!(IconPack::from_index(255), IconPack::Default);
 
         for style in ToolbarDisplayStyle::ALL {
             assert_eq!(ToolbarDisplayStyle::from_id(style.id()), Some(style));

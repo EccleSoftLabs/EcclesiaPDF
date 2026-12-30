@@ -120,10 +120,10 @@ fn md_display_width_icon_src() -> String {
         .clone()
 }
 
-/// Returns whether a toolbar icon exists for `(pack, name)` in the pack atlas or local overrides.
+/// Returns whether a toolbar icon exists for `(pack, name)` in the pack atlas, Kubai packs, or local overrides.
 #[must_use]
 fn has_mode_toolbar_icon(pack: IconPack, name: &str) -> bool {
-    crate::toolbar_icons::svg_data_uri(pack, name).is_some() || name == "markdown.display_width"
+    crate::toolbar_icons::has_toolbar_icon(pack, name) || name == "markdown.display_width"
 }
 
 /// Renders the toolbar icon for `(pack, name)` at `size` px, checking the pack atlas first and
@@ -509,7 +509,7 @@ impl Modes {
         active_display_style(self.live)
     }
 
-    /// Which of the 6 icon packs the toolbar renders.
+    /// Which of the 11 icon packs the toolbar and shell render.
     pub(crate) fn icon_pack(self) -> IconPack {
         active_pack(self.live)
     }
@@ -2483,8 +2483,9 @@ pub(crate) fn toolbar_style_picker(live: Live) -> impl IntoElement {
     )
 }
 
-/// Eight-pack icon style switcher (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`,
-/// `Minimal Line`, `Minimal Filled`), each button showing a live preview icon from that pack.
+/// Eleven-pack icon style switcher (`Default`, `DuoTone`, `Crisp`, `Clean`, `Classic`, `Modern`,
+/// `Minimal Line`, `Minimal Filled`, `Kubai Layered`, `Kubai Duotone`, `Kubai Line`), each button
+/// showing a live preview icon from that pack.
 pub(crate) fn toolbar_pack_picker(live: Live) -> impl IntoElement {
     IconPack::ALL.into_iter().fold(
         toggle_group()

@@ -476,9 +476,17 @@ enum Role {
 /// The main window's shell, and what the app does once: following the theme, the language and the system's
 /// contrast, and opening the workspace windows of the last run (W.8).
 pub(crate) fn shell() -> impl IntoElement {
+    crate::ui_theme_bridge::provide_ecclesia_nsh_ui_theme();
     set_quit_mode(QuitMode::LastWindowClosed);
     on_last_window_closed(quit);
     let live = settings::Live::new();
+    // Keep shell_icon synchronized with the active Kubai/toolbar icon pack on startup and live.
+    crate::toolbar_icons::sync_active_icon_pack(untracked(|| {
+        crate::toolbar_icons::active_pack(live)
+    }));
+    effect(move || {
+        crate::toolbar_icons::sync_active_icon_pack(crate::toolbar_icons::active_pack(live));
+    });
     let app = App {
         live,
         recent: RecentState::new(),
@@ -630,6 +638,7 @@ pub(crate) fn open_workspace_window(app: App, id: WorkspaceId) {
 
 /// A window's shell, showing `workspaces`' shown workspace in `panes`.
 fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> impl IntoElement {
+    crate::ui_theme_bridge::provide_ecclesia_nsh_ui_theme();
     let App {
         live,
         recent,
@@ -656,6 +665,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
     let goto_open = signal(false);
     let custom_zoom_open = signal(false);
     let rename_open = signal(false);
+    let whats_new_fallback = signal(false);
     let toolbar_visible = signal(true);
     let settings_win = SettingsWindow::new();
     if role == Role::Main {
@@ -770,6 +780,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
         ..
     } = shared;
     if role == Role::Main {
+        crate::updater::seed_auto_check_from_installer(live);
         updater.set_rail_visible_probe(move || {
             untracked(|| sidebars.left_rail_visible.get() && !full_screen.is_on())
         });
@@ -844,6 +855,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
                 || rename_open.get()
                 || settings_win.is_modal_open()
                 || updater.is_modal_open()
+                || whats_new_fallback.get()
                 || tab_list_open.get()
                 || app_menu_open.get()
                 || onboarding.is_open()
@@ -1798,6 +1810,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             tab_list_open,
             settings_win,
             updater,
+            whats_new_fallback,
             theme_open,
             appearance_open,
             goto_open,
@@ -1869,6 +1882,7 @@ fn window_shell(app: App, panes: Panes, workspaces: Workspaces, role: Role) -> i
             panes,
             workspaces,
             shared,
+            updater,
             reading_theme_open,
             app_menu_open,
         ))
@@ -2122,6 +2136,7 @@ struct ShellDialogs {
     tab_list_open: Signal<bool>,
     settings_win: SettingsWindow,
     updater: crate::updater::UpdaterState,
+    whats_new_fallback: Signal<bool>,
     theme_open: Signal<bool>,
     appearance_open: Signal<bool>,
     goto_open: Signal<bool>,
@@ -2145,6 +2160,7 @@ fn window_shell_dialogs(args: ShellDialogs, run: impl Fn(CommandId) + Copy + 'st
         tab_list_open,
         settings_win,
         updater,
+        whats_new_fallback,
         theme_open,
         appearance_open,
         goto_open,
@@ -2182,6 +2198,9 @@ fn window_shell_dialogs(args: ShellDialogs, run: impl Fn(CommandId) + Copy + 'st
     dialogs = dialogs.child(when(
         move || updater.is_modal_open(),
         move || updater.fallback_dialog(),
+    ));
+    dialogs = dialogs.child(crate::release_notes::whats_new_modal_overlay(
+        whats_new_fallback,
     ));
     dialogs = dialogs.child(when(theme_open, move || {
         themes::theme_picker(theme_open, theme_choice)
@@ -2747,6 +2766,7 @@ fn window_bar(
     panes: Panes,
     workspaces: Workspaces,
     shared: Shared,
+    updater: crate::updater::UpdaterState,
     reading_theme_open: Signal<bool>,
     app_menu_open: Signal<bool>,
 ) -> impl IntoElement {
@@ -2884,6 +2904,14 @@ fn window_bar(
                 .flex_row()
                 .items_center()
                 .justify_center()
+                .gap(px(6.0))
+                .child(when(
+                    move || {
+                        !reading_theme_open.get()
+                            && updater.visible_update_badge_version().is_some()
+                    },
+                    move || update_available_pill(updater),
+                ))
                 .child(when(
                     move || !reading_theme_open.get(),
                     move || palette_button(run),
@@ -3013,6 +3041,66 @@ fn help_circle_icon_src() -> &'static str {
         )
     })
     .as_str()
+}
+
+/// Subtle clickable `Update vX.Y.Z` pill in the top chrome, visible only when a newer release
+/// is available or staged and not skipped by `skipped_update_version`.
+fn update_available_pill(updater: crate::updater::UpdaterState) -> impl IntoElement {
+    dynamic(move || {
+        let Some(ver) = updater.visible_update_badge_version() else {
+            return view().into_element();
+        };
+        let ver_tip = ver.clone();
+        let ver_label = ver.clone();
+        let ver_text = ver;
+        let teal_dot = crate::toolbar_icons::IconAccent::Teal
+            .adaptive(crate::toolbar_icons::IconColorState::Normal);
+        view()
+            .window_drag(false)
+            .flex_shrink(0.0)
+            .child(crate::toolbar_icons::with_tooltip(
+                t!("updater.shell_pill_tip", version = ver_tip),
+                button()
+                    .accessibility_label(move || {
+                        Some(SharedString::from(t!(
+                            "updater.shell_pill",
+                            version = ver_label.clone()
+                        )))
+                    })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move || updater.open_window())
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(move || theme().primary)
+                    .bg(move || theme().accent)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.75))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink(0.0)
+                            .bg(move || teal_dot)
+                            .accessibility_elements_hidden(true),
+                    )
+                    .child(
+                        text(move || t!("updater.shell_pill", version = ver_text.clone()))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
+                            .whitespace_nowrap()
+                            .text_color(move || theme().foreground),
+                    ),
+            ))
+            .into_element()
+    })
 }
 
 /// Top-right framed circled question-mark help button opening the command palette (`Ctrl+K`).
