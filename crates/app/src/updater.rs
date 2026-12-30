@@ -221,7 +221,12 @@ pub(crate) fn normalize_version(version: &str) -> &str {
 /// (`major.minor.patch`, optional leading `v`/`V`, prerelease suffixes, and ignored `+build` data).
 #[must_use]
 pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
-    let parse = |raw: &str| -> Option<((u64, u64, u64), Option<Vec<&str>>)> {
+    struct ParsedSemVer<'a> {
+        core: (u64, u64, u64),
+        pre: Option<Vec<&'a str>>,
+    }
+
+    fn parse(raw: &str) -> Option<ParsedSemVer<'_>> {
         let no_v = normalize_version(raw);
         let without_build = no_v.split('+').next()?;
         let (core, pre) = match without_build.split_once('-') {
@@ -236,20 +241,21 @@ pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
         if parts.next().is_some() {
             return None;
         }
-        Some(((major, minor, patch), pre))
-    };
+        Some(ParsedSemVer {
+            core: (major, minor, patch),
+            pre,
+        })
+    }
 
-    let (Some((cur_core, cur_pre)), Some((cand_core, cand_pre))) =
-        (parse(current), parse(candidate))
-    else {
+    let (Some(cur), Some(cand)) = (parse(current), parse(candidate)) else {
         return false;
     };
 
-    if cand_core != cur_core {
-        return cand_core > cur_core;
+    if cand.core != cur.core {
+        return cand.core > cur.core;
     }
 
-    match (cur_pre, cand_pre) {
+    match (cur.pre, cand.pre) {
         (None, None) => false,
         (Some(_), None) => true,
         (None, Some(_)) => false,
