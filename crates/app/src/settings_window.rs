@@ -7643,12 +7643,15 @@ fn about_diag_tile(label_key: &'static str, value: impl IntoReactive<SharedStrin
         )
 }
 
+/// An action chip `(label_key, callback)` rendered inside an About resource card.
+type AboutResourceChip = (&'static str, std::rc::Rc<dyn Fn()>);
+
 /// Renders one paired resource card in the Project & Source Repository section.
 fn about_resource_card(
     title_key: &'static str,
     desc_key: &'static str,
     primary_url: &'static str,
-    chips: Vec<(&'static str, std::rc::Rc<dyn Fn()>)>,
+    chips: Vec<AboutResourceChip>,
 ) -> View {
     let mut chip_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
     for (chip_key, on_click) in chips {
