@@ -538,13 +538,20 @@ fn windows_job_object_and_restricted_token_contain_child_process() {
 #[test]
 fn windows_sandboxed_stdio_strips_env_isolates_cwd_and_blocks_grandchild() {
     use std::io::Read as _;
+    use std::path::PathBuf;
 
-    let work_dir = std::env::temp_dir().join(format!(
+    let raw_work_dir = std::env::temp_dir().join(format!(
         "ecclesia-sandbox-stdio-test-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&work_dir);
-    std::fs::create_dir_all(&work_dir).expect("create isolated work dir");
+    let _ = std::fs::remove_dir_all(&raw_work_dir);
+    std::fs::create_dir_all(&raw_work_dir).expect("create isolated work dir");
+    let work_dir = std::fs::canonicalize(&raw_work_dir)
+        .map(|p| {
+            let s = p.to_string_lossy();
+            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        })
+        .unwrap_or(raw_work_dir);
 
     let script = work_dir.join("probe.cmd");
     std::fs::write(
@@ -552,6 +559,13 @@ fn windows_sandboxed_stdio_strips_env_isolates_cwd_and_blocks_grandchild() {
         "@echo off\r\ncd\r\necho CARGO=%CARGO_MANIFEST_DIR%\r\necho USERPROFILE=%USERPROFILE%\r\ncmd.exe /D /C \"echo escaped > escaped.txt\" 2>nul\r\n",
     )
     .expect("write probe script");
+
+    let cmd_exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    let cmd_str = cmd_exe.to_string_lossy().into_owned();
+    let script_str = script.to_string_lossy().into_owned();
 
     let mut cfg = OsSandboxConfig::new();
     cfg.memory_cap_bytes = 64 * 1024 * 1024;
@@ -561,7 +575,7 @@ fn windows_sandboxed_stdio_strips_env_isolates_cwd_and_blocks_grandchild() {
 
     let mut guard = OsSandboxGuard::create(cfg).expect("create OS sandbox");
     let mut proc = guard
-        .spawn_sandboxed_stdio("cmd.exe", &["/D", "/C", "probe.cmd"], &work_dir)
+        .spawn_sandboxed_stdio(&cmd_str, &["/D", "/C", &script_str], &work_dir)
         .expect("spawn sandboxed stdio child");
     assert_eq!(guard.attachment().job_assigned, JobAssignment::Assigned);
     assert_eq!(guard.attachment().token_state, TokenState::Restricted);
@@ -570,14 +584,14 @@ fn windows_sandboxed_stdio_strips_env_isolates_cwd_and_blocks_grandchild() {
     proc.stdout
         .read_to_string(&mut output)
         .expect("read stdout");
-    let _ = proc.wait().expect("wait for probe");
+    let exit_code = proc.wait().expect("wait for probe");
 
     let mut lines = output.lines();
     let reported_cwd = lines.next().unwrap_or_default().trim();
     assert_eq!(
         reported_cwd.to_ascii_lowercase(),
         work_dir.to_string_lossy().to_ascii_lowercase(),
-        "child must run in isolated working directory, output={output:?}"
+        "child must run in isolated working directory (exit_code={exit_code}), output={output:?}"
     );
     let cargo_line = lines.next().unwrap_or_default().trim();
     let profile_line = lines.next().unwrap_or_default().trim();

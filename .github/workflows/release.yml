@@ -34,6 +34,9 @@ jobs:
   verify:
     name: Verify fmt, clippy, and workspace tests
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
     env:
@@ -43,22 +46,24 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install Rust toolchain
-        run: rustup toolchain install
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
 
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: verify
+          key: x86_64-pc-windows-msvc
 
       - name: Check formatting
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast --target x86_64-pc-windows-msvc
 
   windows-release:
     name: Build & publish Windows x64 MSI + signed OTA release

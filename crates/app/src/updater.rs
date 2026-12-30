@@ -112,8 +112,15 @@ const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum streamed chunk buffer size when downloading update archives (64 KiB).
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
-/// HTTP connect/response timeout for update manifest checks.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-request HTTP DNS, connect, and request-send timeout for update checks.
+const CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Per-request HTTP response and total timeout for update manifest checks.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard UI-thread deadline for an entire update check so a stalled OS DNS lookup or proxy can
+/// never leave the updater spinning indefinitely.
+const CHECK_HARD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// HTTP timeout for streaming release archive downloads.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -670,10 +677,18 @@ fn updates_dir() -> PathBuf {
         .join("updates")
 }
 
-/// Builds a `ureq` agent configured for verified HTTPS OTA requests.
+/// Builds a `ureq` agent configured for verified HTTPS OTA requests with explicit per-phase
+/// timeouts so DNS resolution, TCP connect, TLS handshake, and reads never stall indefinitely.
 fn build_http_agent(timeout: Duration) -> ureq::Agent {
+    let connect = timeout.min(CHECK_CONNECT_TIMEOUT);
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .timeout_per_call(Some(timeout))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_send_request(Some(connect))
+        .timeout_recv_response(Some(timeout))
+        .timeout_per_read(Some(timeout))
         .user_agent(format!("EcclesiaPDF/{CURRENT_VERSION}"))
         .http_status_as_error(false)
         .build()
@@ -685,8 +700,22 @@ fn build_http_agent(timeout: Duration) -> ureq::Agent {
 enum CheckError {
     /// No release or `latest.json` manifest has been published yet (HTTP 404).
     NoReleasePublished,
-    /// Network, TLS, signature, or manifest validation error.
-    Failed(String),
+    /// Manifest or signature was missing, malformed, or failed verification; eligible for
+    /// read-only GitHub Releases API fallback (which always disables in-place self-install).
+    ManifestUnavailable(String),
+    /// Network, DNS, timeout, rate-limit, or server error; fail fast without doubling wait time.
+    Transport(String),
+}
+
+impl CheckError {
+    /// Returns `true` when this primary manifest error should fall back to the read-only GitHub
+    /// Releases API rather than failing immediately.
+    const fn should_fallback_to_github_api(&self) -> bool {
+        matches!(
+            self,
+            Self::NoReleasePublished | Self::ManifestUnavailable(_)
+        )
+    }
 }
 
 /// Turns raw HTTP, status, or transport errors into crisp, human-readable messages.
@@ -733,7 +762,7 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
 /// active [`OnlineUpdateSession`].
 fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8>, CheckError> {
     if !is_online_for_update() {
-        return Err(CheckError::Failed(
+        return Err(CheckError::Transport(
             "Network access is disabled while Offline mode is active.".to_owned(),
         ));
     }
@@ -742,13 +771,13 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
         .get(url)
         .header("Accept-Encoding", "identity")
         .call()
-        .map_err(|err| CheckError::Failed(format_ureq_error(err)))?;
+        .map_err(|err| CheckError::Transport(format_ureq_error(err)))?;
     let status = response.status().as_u16();
     if status == 404 {
         return Err(CheckError::NoReleasePublished);
     }
     if !(200..300).contains(&status) {
-        return Err(CheckError::Failed(friendly_update_error(&format!(
+        return Err(CheckError::Transport(friendly_update_error(&format!(
             "HTTP {status} for {url}"
         ))));
     }
@@ -759,9 +788,9 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
-        .map_err(|err| CheckError::Failed(friendly_update_error(&err.to_string())))?;
+        .map_err(|err| CheckError::Transport(friendly_update_error(&err.to_string())))?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(CheckError::Failed(
+        return Err(CheckError::ManifestUnavailable(
             "update manifest exceeded maximum allowed size".to_owned(),
         ));
     }
@@ -772,7 +801,7 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
 /// active [`OnlineUpdateSession`].
 fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>, CheckError> {
     if !is_online_for_update() {
-        return Err(CheckError::Failed(
+        return Err(CheckError::Transport(
             "Network access is disabled while Offline mode is active.".to_owned(),
         ));
     }
@@ -782,13 +811,13 @@ fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>
         .header("Accept", "application/vnd.github+json")
         .header("Accept-Encoding", "identity")
         .call()
-        .map_err(|err| CheckError::Failed(format_ureq_error(err)))?;
+        .map_err(|err| CheckError::Transport(format_ureq_error(err)))?;
     let status = response.status().as_u16();
     if status == 404 {
         return Err(CheckError::NoReleasePublished);
     }
     if !(200..300).contains(&status) {
-        return Err(CheckError::Failed(friendly_update_error(&format!(
+        return Err(CheckError::Transport(friendly_update_error(&format!(
             "HTTP {status} for {GITHUB_LATEST_API_URL}"
         ))));
     }
@@ -799,9 +828,9 @@ fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
-        .map_err(|err| CheckError::Failed(friendly_update_error(&err.to_string())))?;
+        .map_err(|err| CheckError::Transport(friendly_update_error(&err.to_string())))?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(CheckError::Failed(
+        return Err(CheckError::ManifestUnavailable(
             "GitHub release response exceeded maximum allowed size".to_owned(),
         ));
     }
@@ -990,14 +1019,21 @@ fn check_signed_manifest_blocking(
     session: &OnlineUpdateSession,
     config: &Config,
     locale: &str,
+    cancel: &AtomicBool,
 ) -> Result<CheckResult, CheckError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CheckError::Transport("request timed out".to_owned()));
+    }
     let manifest_url = config.manifest_url();
     let manifest_bytes = fetch_small_bytes(session, &manifest_url)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(CheckError::Transport("request timed out".to_owned()));
+    }
     let sig_bytes = if let Some(sig_url) = config.signature_url() {
         match fetch_small_bytes(session, &sig_url) {
             Ok(bytes) => Some(bytes),
             Err(CheckError::NoReleasePublished) => {
-                return Err(CheckError::Failed(
+                return Err(CheckError::ManifestUnavailable(
                     "manifest signature (latest.json.sig) is missing".to_owned(),
                 ));
             }
@@ -1010,13 +1046,14 @@ fn check_signed_manifest_blocking(
     let platform = current_platform();
     let available = config
         .check(&manifest_bytes, sig_bytes.as_deref(), &platform)
-        .map_err(|err| CheckError::Failed(err.to_string()))?;
+        .map_err(|err| CheckError::ManifestUnavailable(err.to_string()))?;
     let Some(available) = available else {
         return Ok(CheckResult::UpToDate);
     };
 
     let mut resolved_notes = available.notes.clone();
-    if let Some(notes_file) = nsh_updater::notes_for(&available.localized_notes, locale)
+    if !cancel.load(Ordering::Acquire)
+        && let Some(notes_file) = nsh_updater::notes_for(&available.localized_notes, locale)
         && let Ok(raw) = fetch_small_bytes(session, &notes_file.url)
         && let Ok(text) = nsh_updater::open_notes(notes_file, raw)
     {
@@ -1036,26 +1073,43 @@ fn check_signed_manifest_blocking(
 }
 
 /// Checks GitHub Releases using `nsh-updater`'s signed manifest verification first, falling back
-/// to the read-only GitHub Releases API if `latest.json` or its signature is missing or unverified.
+/// to the read-only GitHub Releases API only if `latest.json` or its signature is missing or
+/// unverified (network/DNS/timeout errors fail fast instead of waiting through a second timeout).
 fn check_for_update_blocking(
     session: &OnlineUpdateSession,
     config: &Config,
     locale: &str,
+    cancel: &AtomicBool,
 ) -> Result<CheckResult, String> {
-    match check_signed_manifest_blocking(session, config, locale) {
+    match check_signed_manifest_blocking(session, config, locale, cancel) {
         Ok(res) => Ok(res),
-        Err(primary_err) => match fetch_github_latest_release(session) {
-            Ok(bytes) => match parse_github_release_response(&bytes, &config.version) {
-                Ok(Some(update)) => Ok(CheckResult::Available(update)),
-                Ok(None) => Ok(CheckResult::UpToDate),
-                Err(parse_err) => Err(friendly_update_error(&parse_err)),
-            },
-            Err(CheckError::NoReleasePublished) => Ok(CheckResult::NoReleaseYet),
-            Err(CheckError::Failed(api_err)) => match primary_err {
-                CheckError::NoReleasePublished => Err(friendly_update_error(&api_err)),
-                CheckError::Failed(msg) => Err(friendly_update_error(&msg)),
-            },
+        Err(primary_err) if !primary_err.should_fallback_to_github_api() => match primary_err {
+            CheckError::Transport(msg) | CheckError::ManifestUnavailable(msg) => {
+                Err(friendly_update_error(&msg))
+            }
+            CheckError::NoReleasePublished => Ok(CheckResult::NoReleaseYet),
         },
+        Err(primary_err) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err(friendly_update_error("request timed out"));
+            }
+            match fetch_github_latest_release(session) {
+                Ok(bytes) => match parse_github_release_response(&bytes, &config.version) {
+                    Ok(Some(update)) => Ok(CheckResult::Available(update)),
+                    Ok(None) => Ok(CheckResult::UpToDate),
+                    Err(parse_err) => Err(friendly_update_error(&parse_err)),
+                },
+                Err(CheckError::NoReleasePublished) => Ok(CheckResult::NoReleaseYet),
+                Err(CheckError::Transport(api_err) | CheckError::ManifestUnavailable(api_err)) => {
+                    match primary_err {
+                        CheckError::NoReleasePublished => Err(friendly_update_error(&api_err)),
+                        CheckError::ManifestUnavailable(msg) | CheckError::Transport(msg) => {
+                            Err(friendly_update_error(&msg))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1372,8 +1426,10 @@ pub(crate) fn finish_scheduled_on_exit() {
 /// Opens `url` in the system browser (used for GitHub links and manual downloads).
 pub(crate) fn open_url_in_browser(url: &str) {
     let target = url.to_owned();
-    spawn(async move {
-        let _ = open_url(&target).await;
+    Owner::detached().run(move || {
+        spawn(async move {
+            let _ = open_url(&target).await;
+        });
     });
 }
 
@@ -1553,6 +1609,7 @@ type SaveBeforeRestartHook = Rc<dyn Fn() -> Result<(), String>>;
 /// resizable Update window.
 #[derive(Clone, Copy)]
 pub(crate) struct UpdaterState {
+    owner: Owner,
     live: Live,
     phase: Signal<UpdatePhase>,
     online_active: Signal<bool>,
@@ -1569,9 +1626,12 @@ pub(crate) struct UpdaterState {
 }
 
 impl UpdaterState {
-    /// Creates a new offline-by-default [`UpdaterState`].
+    /// Creates a new offline-by-default [`UpdaterState`] bound to the current long-lived root
+    /// [`Owner`] so tasks started from transient `dynamic(...)` buttons or secondary windows
+    /// (such as **Settings -> About**) are never silently cancelled when the UI switches phase.
     pub(crate) fn new(live: Live) -> Self {
         Self {
+            owner: Owner::current(),
             live,
             phase: signal(UpdatePhase::Idle),
             online_active: signal(false),
@@ -1585,6 +1645,17 @@ impl UpdaterState {
             rail_visible: stored(None),
             auto_check_ran: stored(false),
             last_announced_version: stored(None),
+        }
+    }
+
+    /// Runs `f` under this updater's persistent root [`Owner`] (falling back to a detached owner
+    /// if the root was already disposed), preventing ephemeral `dynamic(...)` branch disposal from
+    /// cancelling active update checks, watchdog timers, or downloads.
+    fn run_on_owner<R>(self, f: impl FnOnce() -> R) -> R {
+        if self.owner.is_live() {
+            self.owner.run(f)
+        } else {
+            Owner::detached().run(f)
         }
     }
 
@@ -1759,11 +1830,18 @@ impl UpdaterState {
         )
     }
 
-    /// Cancels an active download (returning to offline mode immediately).
+    /// Cancels an active update check or download and returns immediately to offline mode.
     pub(crate) fn cancel_active(self) {
         let _ = self.cancel.try_with(|flag| {
             flag.store(true, Ordering::Release);
         });
+        if matches!(self.phase.get_untracked(), UpdatePhase::Checking) {
+            let next_gen = self.check_gen.get_untracked().wrapping_add(1);
+            let _ = self.check_gen.try_set(next_gen);
+            let _ = self.online_active.try_set(false);
+            let _ = self.phase.try_set(UpdatePhase::Idle);
+            let _ = self.rail_popover_open.try_set(false);
+        }
     }
 
     /// Explicit manual check flow (used by **Settings -> About -> Check for updates**):
@@ -1885,113 +1963,145 @@ impl UpdaterState {
             .live
             .read(|s| s.text(crate::l10n::LANGUAGE_KEY).unwrap_or("en").to_owned());
         let config = updater_config();
+        let timeout_msg = t!("updater.error.timeout");
 
         if origin.is_manual() {
             self.phase.set(UpdatePhase::Checking);
             self.online_active.set(true);
         }
 
-        spawn(async move {
-            let checked = blocking(move || {
-                let session = OnlineUpdateSession::enter();
-                let res = check_for_update_blocking(&session, &config, &locale);
-                drop(session);
-                res
-            })
-            .await;
+        let cancel_watchdog = Arc::clone(&cancel);
+        let cancel_worker = Arc::clone(&cancel);
 
-            let _ = self.online_active.try_set(is_online_for_update());
-            let still_current = untracked(|| self.check_gen.try_get()) == Some(gen_id);
-            if !still_current {
-                return;
-            }
+        // Schedule both the hard watchdog and the async check task on the updater's persistent
+        // root `Owner`, never on the caller's ephemeral `dynamic(...)` button branch or secondary
+        // window owner (otherwise switching `phase` to `Checking` disposes the caller's owner and
+        // cancels `spawn(...)` immediately, leaving the UI stuck on "Checking..." forever).
+        self.run_on_owner(move || {
+            let watchdog = set_timeout(CHECK_HARD_TIMEOUT, move || {
+                let same_gen = untracked(|| self.check_gen.try_get()) == Some(gen_id);
+                if !same_gen {
+                    return;
+                }
+                let _ = self.check_gen.try_set(gen_id.wrapping_add(1));
+                cancel_watchdog.store(true, Ordering::Release);
+                let _ = self.online_active.try_set(false);
+                if !origin.is_manual() {
+                    return;
+                }
+                let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+                let _ = self.phase.try_set(UpdatePhase::Failed(timeout_msg.clone()));
+                if origin == CheckOrigin::ManualRail {
+                    let _ = self.rail_popover_open.try_set(true);
+                }
+            });
 
-            if !origin.is_manual() {
-                if let Ok(Ok(CheckResult::Available(update))) = checked {
-                    let candidate_phase = UpdatePhase::Available(update.clone());
-                    let announced = self
-                        .last_announced_version
-                        .try_with(|slot| slot.clone())
-                        .flatten();
-                    let (allowed, skipped) = untracked(|| {
-                        self.live.read(|s| {
-                            (
-                                update_notifications_enabled(s)
-                                    && should_notify_update(s, &update.version, origin),
-                                skipped_update_version(s),
-                            )
-                        })
-                    });
-                    if allowed
-                        && let Some(announce_ver) = should_announce_update(
-                            &candidate_phase,
-                            announced.as_deref(),
-                            skipped.as_deref(),
-                        )
-                    {
-                        let _ = self
+            spawn(async move {
+                let checked = blocking(move || {
+                    let session = OnlineUpdateSession::enter();
+                    let res = check_for_update_blocking(&session, &config, &locale, &cancel_worker);
+                    drop(session);
+                    res
+                })
+                .await;
+
+                watchdog.cancel();
+                let _ = self.online_active.try_set(is_online_for_update());
+                let still_current = untracked(|| self.check_gen.try_get()) == Some(gen_id);
+                if !still_current {
+                    return;
+                }
+
+                if !origin.is_manual() {
+                    if let Ok(Ok(CheckResult::Available(update))) = checked {
+                        let candidate_phase = UpdatePhase::Available(update.clone());
+                        let announced = self
                             .last_announced_version
-                            .try_with(|slot| *slot = Some(announce_ver));
-                        let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+                            .try_with(|slot| slot.clone())
+                            .flatten();
+                        let (allowed, skipped) = untracked(|| {
+                            self.live.read(|s| {
+                                (
+                                    update_notifications_enabled(s)
+                                        && should_notify_update(s, &update.version, origin),
+                                    skipped_update_version(s),
+                                )
+                            })
+                        });
+                        if allowed
+                            && let Some(announce_ver) = should_announce_update(
+                                &candidate_phase,
+                                announced.as_deref(),
+                                skipped.as_deref(),
+                            )
+                        {
+                            let _ = self
+                                .last_announced_version
+                                .try_with(|slot| *slot = Some(announce_ver));
+                            let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+                            let _ = self.phase.try_set(UpdatePhase::Available(update));
+                            let rail_probe =
+                                self.rail_visible.try_with(|slot| slot.clone()).flatten();
+                            let show_rail = rail_probe.is_none_or(|f| f());
+                            if show_rail {
+                                let _ = self.rail_popover_open.try_set(true);
+                            } else {
+                                self.open_window();
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let _ = self.last_checked.try_set(Some(now_timestamp_label()));
+                let from_rail = origin == CheckOrigin::ManualRail;
+
+                let schedule_auto_dismiss = move || {
+                    if !from_rail {
+                        return;
+                    }
+                    self.run_on_owner(move || {
+                        drop(set_timeout(UP_TO_DATE_DISMISS, move || {
+                            let same_gen = untracked(|| self.check_gen.try_get()) == Some(gen_id);
+                            let dismissible = untracked(|| self.phase.try_get()).is_some_and(|p| {
+                                matches!(p, UpdatePhase::UpToDate | UpdatePhase::NoReleaseYet)
+                            });
+                            if same_gen && dismissible {
+                                let _ = self.rail_popover_open.try_set(false);
+                            }
+                        }));
+                    });
+                };
+
+                match checked {
+                    Ok(Ok(CheckResult::UpToDate)) => {
+                        let _ = self.phase.try_set(UpdatePhase::UpToDate);
+                        schedule_auto_dismiss();
+                    }
+                    Ok(Ok(CheckResult::NoReleaseYet)) => {
+                        let _ = self.phase.try_set(UpdatePhase::NoReleaseYet);
+                        schedule_auto_dismiss();
+                    }
+                    Ok(Ok(CheckResult::Available(update))) => {
                         let _ = self.phase.try_set(UpdatePhase::Available(update));
-                        let rail_probe = self.rail_visible.try_with(|slot| slot.clone()).flatten();
-                        let show_rail = rail_probe.is_none_or(|f| f());
-                        if show_rail {
+                        if from_rail {
                             let _ = self.rail_popover_open.try_set(true);
-                        } else {
-                            self.open_window();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err));
+                        if from_rail {
+                            let _ = self.rail_popover_open.try_set(true);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
+                        if from_rail {
+                            let _ = self.rail_popover_open.try_set(true);
                         }
                     }
                 }
-                return;
-            }
-
-            let _ = self.last_checked.try_set(Some(now_timestamp_label()));
-            let from_rail = origin == CheckOrigin::ManualRail;
-
-            let schedule_auto_dismiss = move || {
-                if !from_rail {
-                    return;
-                }
-                drop(set_timeout(UP_TO_DATE_DISMISS, move || {
-                    let same_gen = untracked(|| self.check_gen.try_get()) == Some(gen_id);
-                    let dismissible = untracked(|| self.phase.try_get()).is_some_and(|p| {
-                        matches!(p, UpdatePhase::UpToDate | UpdatePhase::NoReleaseYet)
-                    });
-                    if same_gen && dismissible {
-                        let _ = self.rail_popover_open.try_set(false);
-                    }
-                }));
-            };
-
-            match checked {
-                Ok(Ok(CheckResult::UpToDate)) => {
-                    let _ = self.phase.try_set(UpdatePhase::UpToDate);
-                    schedule_auto_dismiss();
-                }
-                Ok(Ok(CheckResult::NoReleaseYet)) => {
-                    let _ = self.phase.try_set(UpdatePhase::NoReleaseYet);
-                    schedule_auto_dismiss();
-                }
-                Ok(Ok(CheckResult::Available(update))) => {
-                    let _ = self.phase.try_set(UpdatePhase::Available(update));
-                    if from_rail {
-                        let _ = self.rail_popover_open.try_set(true);
-                    }
-                }
-                Ok(Err(err)) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err));
-                    if from_rail {
-                        let _ = self.rail_popover_open.try_set(true);
-                    }
-                }
-                Err(err) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
-                    if from_rail {
-                        let _ = self.rail_popover_open.try_set(true);
-                    }
-                }
-            }
+            });
         });
     }
 
@@ -2023,105 +2133,109 @@ impl UpdaterState {
         });
         self.online_active.set(true);
 
-        // Poll atomic download counters smoothly on the UI thread while streaming in background.
-        let poll_task = {
-            let update_ui = update.clone();
-            let rx_ctr = Arc::clone(&progress_received);
-            let tot_ctr = Arc::clone(&progress_total);
-            let finished = Arc::clone(&done_flag);
-            set_interval(Duration::from_millis(90), move || {
-                if finished.load(Ordering::Acquire) {
-                    return;
-                }
-                let received = rx_ctr.load(Ordering::Acquire);
-                let tot = tot_ctr.load(Ordering::Acquire);
-                let total = (tot > 0).then_some(tot);
-                let still_dl = untracked(|| self.phase.try_get())
-                    .is_some_and(|p| matches!(p, UpdatePhase::Downloading { .. }));
-                if still_dl {
-                    let _ = self.phase.try_set(UpdatePhase::Downloading {
-                        update: update_ui.clone(),
-                        received,
-                        total,
-                    });
-                }
-            })
-        };
-
+        // Poll atomic download counters smoothly on the UI thread while streaming in background,
+        // anchored to the persistent root `Owner` so switching `phase` out of `Available` never
+        // cancels the download task or progress timer.
         let dir = updates_dir();
         let update_for_dl = update.clone();
         let rx_worker = Arc::clone(&progress_received);
         let tot_worker = Arc::clone(&progress_total);
         let cancel_worker = Arc::clone(&cancel);
         let cancelled_msg = t!("updater.error.cancelled");
+        let unsafe_msg = t!("updater.error.unsafe_install_dir");
 
-        spawn(async move {
-            // Step 1: Scoped online download + SHA-256 verification (immediately returns offline).
-            let downloaded = blocking(move || {
-                let session = OnlineUpdateSession::enter();
-                let res = download_verified_asset(
-                    &session,
-                    &update_for_dl,
-                    &dir,
-                    &cancel_worker,
-                    &cancelled_msg,
-                    |rec, tot| {
-                        rx_worker.store(rec, Ordering::Release);
-                        if let Some(t) = tot {
-                            tot_worker.store(t, Ordering::Release);
-                        }
-                    },
-                );
-                drop(session);
-                res
-            })
-            .await;
-
-            done_flag.store(true, Ordering::Release);
-            poll_task.cancel();
-            let _ = self.online_active.try_set(is_online_for_update());
-
-            let archive_path = match downloaded {
-                Ok(Ok(path)) => path,
-                Ok(Err(err)) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err));
-                    return;
-                }
-                Err(err) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
-                    return;
-                }
+        self.run_on_owner(move || {
+            let poll_task = {
+                let update_ui = update.clone();
+                let rx_ctr = Arc::clone(&progress_received);
+                let tot_ctr = Arc::clone(&progress_total);
+                let finished = Arc::clone(&done_flag);
+                set_interval(Duration::from_millis(90), move || {
+                    if finished.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let received = rx_ctr.load(Ordering::Acquire);
+                    let tot = tot_ctr.load(Ordering::Acquire);
+                    let total = (tot > 0).then_some(tot);
+                    let still_dl = untracked(|| self.phase.try_get())
+                        .is_some_and(|p| matches!(p, UpdatePhase::Downloading { .. }));
+                    if still_dl {
+                        let _ = self.phase.try_set(UpdatePhase::Downloading {
+                            update: update_ui.clone(),
+                            received,
+                            total,
+                        });
+                    }
+                })
             };
 
-            // Step 2: Re-verify safe dedicated install dir before offline staging with `nsh-updater`.
-            let version = update.version.clone();
-            let notes = update.notes.clone();
-            let _ = self.phase.try_set(UpdatePhase::Staging {
-                version: version.clone(),
-            });
-            let ver_stage = version.clone();
-            let unsafe_msg = t!("updater.error.unsafe_install_dir");
-            let staged = blocking(move || {
-                let inst = current_installation().ok_or(unsafe_msg)?;
-                let staged = inst.stage(&archive_path).map_err(|err| err.to_string())?;
-                store_staged(ver_stage, staged);
-                Ok::<(), String>(())
-            })
-            .await;
+            spawn(async move {
+                // Step 1: Scoped online download + SHA-256 verification (immediately returns offline).
+                let downloaded = blocking(move || {
+                    let session = OnlineUpdateSession::enter();
+                    let res = download_verified_asset(
+                        &session,
+                        &update_for_dl,
+                        &dir,
+                        &cancel_worker,
+                        &cancelled_msg,
+                        |rec, tot| {
+                            rx_worker.store(rec, Ordering::Release);
+                            if let Some(t) = tot {
+                                tot_worker.store(t, Ordering::Release);
+                            }
+                        },
+                    );
+                    drop(session);
+                    res
+                })
+                .await;
 
-            match staged {
-                Ok(Ok(())) => {
-                    let _ = self
-                        .phase
-                        .try_set(UpdatePhase::ReadyToRestart { version, notes });
+                done_flag.store(true, Ordering::Release);
+                poll_task.cancel();
+                let _ = self.online_active.try_set(is_online_for_update());
+
+                let archive_path = match downloaded {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(err)) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err));
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
+                        return;
+                    }
+                };
+
+                // Step 2: Re-verify safe dedicated install dir before offline staging with `nsh-updater`.
+                let version = update.version.clone();
+                let notes = update.notes.clone();
+                let _ = self.phase.try_set(UpdatePhase::Staging {
+                    version: version.clone(),
+                });
+                let ver_stage = version.clone();
+                let staged = blocking(move || {
+                    let inst = current_installation().ok_or(unsafe_msg)?;
+                    let staged = inst.stage(&archive_path).map_err(|err| err.to_string())?;
+                    store_staged(ver_stage, staged);
+                    Ok::<(), String>(())
+                })
+                .await;
+
+                match staged {
+                    Ok(Ok(())) => {
+                        let _ = self
+                            .phase
+                            .try_set(UpdatePhase::ReadyToRestart { version, notes });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err));
+                    }
+                    Err(err) => {
+                        let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
+                    }
                 }
-                Ok(Err(err)) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err));
-                }
-                Err(err) => {
-                    let _ = self.phase.try_set(UpdatePhase::Failed(err.to_string()));
-                }
-            }
+            });
         });
     }
 
@@ -2521,7 +2635,30 @@ fn rail_popover_surface(
                     .whitespace_nowrap()
                     .text_color(move || theme().popover_foreground),
             )
-            .child(network_status_pill(state)),
+            .child(network_status_pill(state))
+            .child(
+                button()
+                    .accessibility_label(t!("updater.action.cancel"))
+                    .on_press(move || state.cancel_active())
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().secondary)
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.opacity(0.9))
+                    .active(|s| s.opacity(0.75))
+                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                    .child(
+                        text(move || t!("updater.action.cancel"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .text_color(move || theme().secondary_foreground),
+                    ),
+            ),
         UpdatePhase::UpToDate | UpdatePhase::NoReleaseYet => pill_shell()
             .child(check_mark(13.0, move || emerald_accent))
             .child(
@@ -3371,17 +3508,29 @@ where
                             .text_color(move || theme().muted_foreground),
                     ),
             );
+            let mut checking_footer = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Outline)
+                        .size(UiSize::Sm)
+                        .on_press(move |_: &UiPressEvent| state.cancel_active())
+                        .child(text(move || t!("updater.action.cancel"))),
+                );
             if let Some(close) = close {
-                root = root.child(ui_separator()).child(
-                    view().w_full().flex_row().justify_end().child(
-                        ui_button()
-                            .variant(ButtonVariant::Outline)
-                            .size(UiSize::Sm)
-                            .on_press(move |_: &UiPressEvent| close())
-                            .child(text(move || t!("updater.action.close"))),
-                    ),
+                checking_footer = checking_footer.child(
+                    ui_button()
+                        .variant(ButtonVariant::Ghost)
+                        .size(UiSize::Sm)
+                        .on_press(move |_: &UiPressEvent| close())
+                        .child(text(move || t!("updater.action.close"))),
                 );
             }
+            root = root.child(ui_separator()).child(checking_footer);
         }
         UpdatePhase::Downloading {
             update,
@@ -3763,20 +3912,31 @@ where
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .justify_between()
+                        .gap(px(10.0))
                         .child(
-                            ui_spinner()
-                                .size(Some(UiSize::Sm))
-                                .accessibility_label(move || {
-                                    Some(SharedString::from(t!("updater.status.checking")))
-                                }),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(ui_spinner().size(Some(UiSize::Sm)).accessibility_label(
+                                    move || Some(SharedString::from(t!("updater.status.checking"))),
+                                ))
+                                .child(
+                                    text(move || t!("updater.status.checking"))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                ),
                         )
                         .child(
-                            text(move || t!("updater.status.checking"))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
+                            ui_button()
+                                .variant(ButtonVariant::Outline)
+                                .size(UiSize::Xs)
+                                .on_press(move |_: &UiPressEvent| state.cancel_active())
+                                .child(text(move || t!("updater.action.cancel"))),
                         ),
                 )
                 .child(
@@ -3826,6 +3986,53 @@ where
             let ver = normalize_version(&update.version).to_owned();
             let ver_btn = ver.clone();
             let skip_ver = update.version.clone();
+            let can_install = update.can_self_install && update.signature_verified;
+            let dl_update = update.clone();
+            let installer_url = installer_download_url(&update);
+            let mut action_row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            if can_install {
+                action_row = action_row.child(
+                    ui_button()
+                        .variant(ButtonVariant::Default)
+                        .size(UiSize::Sm)
+                        .icon(Some(IconName::Download))
+                        .on_press(move |_: &UiPressEvent| {
+                            state.download_and_stage(dl_update.clone())
+                        })
+                        .child(text(move || t!("updater.action.download_and_install"))),
+                );
+            } else {
+                action_row = action_row.child(
+                    ui_button()
+                        .variant(ButtonVariant::Default)
+                        .size(UiSize::Sm)
+                        .icon(Some(IconName::Download))
+                        .on_press(move |_: &UiPressEvent| state.open_release_url(&installer_url))
+                        .child(text(move || t!("updater.action.download_installer"))),
+                );
+            }
+            action_row = action_row
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Outline)
+                        .size(UiSize::Sm)
+                        .on_press(move |_: &UiPressEvent| state.open_window())
+                        .child(text(move || {
+                            t!("about.action.view_update", version = ver_btn.clone())
+                        })),
+                )
+                .child(
+                    ui_button()
+                        .variant(ButtonVariant::Ghost)
+                        .size(UiSize::Sm)
+                        .on_press(move |_: &UiPressEvent| {
+                            state.skip_version(&skip_ver);
+                            if let Some(c) = close {
+                                c();
+                            }
+                        })
+                        .child(text(move || t!("updater.action.skip_this_version"))),
+                );
             col = col
                 .child(
                     view()
@@ -3851,35 +4058,7 @@ where
                                 .child(text(move || t!("updater.badge.github_release")))
                         }),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            ui_button()
-                                .variant(ButtonVariant::Default)
-                                .size(UiSize::Sm)
-                                .icon(Some(IconName::Download))
-                                .on_press(move |_: &UiPressEvent| state.open_window())
-                                .child(text(move || {
-                                    t!("about.action.view_update", version = ver_btn.clone())
-                                })),
-                        )
-                        .child(
-                            ui_button()
-                                .variant(ButtonVariant::Outline)
-                                .size(UiSize::Sm)
-                                .on_press(move |_: &UiPressEvent| {
-                                    state.skip_version(&skip_ver);
-                                    if let Some(c) = close {
-                                        c();
-                                    }
-                                })
-                                .child(text(move || t!("updater.action.skip_this_version"))),
-                        ),
-                );
+                .child(action_row);
         }
         UpdatePhase::Downloading {
             update,
@@ -4683,5 +4862,21 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(64_000), "64 KB");
         assert_eq!(format_bytes(19_250_000), "19.2 MB");
+    }
+
+    #[test]
+    fn check_timeouts_and_fallback_policy_fail_fast_on_transport_errors() {
+        assert!(CHECK_CONNECT_TIMEOUT <= CHECK_TIMEOUT);
+        assert!(CHECK_TIMEOUT < CHECK_HARD_TIMEOUT);
+        assert!(CHECK_HARD_TIMEOUT <= Duration::from_secs(20));
+
+        assert!(CheckError::NoReleasePublished.should_fallback_to_github_api());
+        assert!(
+            CheckError::ManifestUnavailable("missing sig".to_owned())
+                .should_fallback_to_github_api()
+        );
+        assert!(
+            !CheckError::Transport("request timed out".to_owned()).should_fallback_to_github_api()
+        );
     }
 }
