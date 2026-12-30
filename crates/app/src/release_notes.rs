@@ -494,31 +494,53 @@ pub(crate) fn format_release_date(raw: &str) -> String {
 /// Embedded release history for Ecclesia PDF, newest version first.
 #[must_use]
 pub(crate) fn embedded_releases() -> Vec<ReleaseEntry> {
+    let v0_1_2_md = "\
+# Release v0.1.2
+
+v0.1.2 upgrades the Windows MSI installer with zero-UAC existing-install detection, introduces switchable Kubai vector icons and a live nsh-ui theme bridge across all 23 themes, adds a structured What's New release reader, and strengthens in-app update detection, About diagnostics, and Markdown math typography.
+
+## Features
+
+- **Windows MSI install detection and opt-in auto-check**: Detects existing Current User (HKCU) and All Users (HKLM) installations without prompting for UAC, displays current install locations on the scope step, adopts existing scope and folder during interactive and silent upgrades, and adds an opt-in startup update-notification checkbox persisted for first launch.
+- **Switchable Kubai vector icons**: Choose Kubai Layered, Kubai Duotone, or Kubai Line in Settings -> Appearance alongside all 8 existing SVG icon packs across toolbar commands and shell rails, with live monochrome, luminous color, and dark-mode adaptation.
+- **What's New and structured Update reader**: Browse release highlights with colored category badges, a balanced 2-column Features grid, collapsible earlier releases, Current -> New version tiles, and cryptographic signature provenance.
+- **Upgraded About and Diagnostics page**: Inspect App version, Platform & NSH runtime, detected install scope, and data folder in one view, with one-click sanitized diagnostics copy, Open data folder, paired repository cards, and Built With badges.
+- **Separate Markdown, Math, and Monospace font sizing**: Independently adjust Reflow, Markdown body, Math formula, Monospace (0.95x default), and Source Editor font sizes with live vector RaTeX math rendering.
+- **Stronger update detection with GitHub Releases fallback**: Automatically falls back to read-only GitHub Releases detection when a signed manifest is unavailable (routing safely to the official installer while keeping strict Ed25519 verification required for in-place updates), plus a subtle shell update pill and once-per-version auto-check notifications.
+
+## Improvements
+
+- **Live nsh-ui theme bridge**: All 23 built-in theme families, light and dark appearances, and high-contrast palettes cascade live into buttons, badges, spinners, progress bars, and separators without restarting.
+- **UTF-8 MSI wizard polish**: Upgraded installer string pool to UTF-8 (code page 65001) with wide-chevron Back/Next navigation buttons and Ecclesia Software Labs publisher metadata.
+- **Full English and Arabic parity**: Synchronized all new updater, About, What's New, and Kubai icon pack labels across both locales.
+
+## Bug fixes
+
+- **Safe in-place update directory verification**: Refuses shared directories such as Downloads or Desktop before any in-place directory swap, directing you safely to the MSI installer.
+- **First-launch MSI preference respect**: Opting out of automatic update notifications in Settings persists explicitly and is never overwritten by the installer registry preference on subsequent launches.
+- **Markdown math cache race prevention**: Stabilized concurrent math layout caching and test execution across parallel workers.
+";
+
     let v0_1_1_md = "\
 # Release v0.1.1
 
-v0.1.1 introduces signed over-the-air updates with offline-by-default privacy, a dedicated What's New release reader, and a live theme bridge unifying every built-in control across all 23 Ecclesia PDF theme families.
-
-This release also expands visual customization with selectable application icons, live interface zoom and typography controls, and sharper Markdown math and syntax rendering.
+v0.1.1 introduces signed over-the-air updates with offline-by-default privacy, selectable application icons, live interface zoom and typography controls, and upgraded Markdown reading and syntax highlighting.
 
 ## Features
 
 - **Signed over-the-air updates**: Check GitHub Releases on demand from the left sidebar rail or Settings -> About. Ecclesia PDF stays offline by default, opens a brief scoped HTTPS connection only when requested, verifies Ed25519 manifest signatures and SHA-256 digests, and supports both Install & Relaunch and Install on Quit.
-- **What's New release reader**: Inspect structured release notes in a resizable standalone window with categorized highlights, balanced feature cards, and collapsible earlier releases.
-- **Live theme bridge for UI controls**: All 23 built-in theme families, light and dark appearances, and high-contrast palettes now cascade live across dialogs, buttons, badges, progress bars, and dividers without restarting.
 - **Selectable app icon themes**: Switch between 12 built-in application icons in Settings -> Appearance with instant updates to window title bars, taskbar icons, and Windows shortcuts.
 - **Interface zoom and custom typography**: Scale the entire desktop interface from 50% to 300% and choose a custom UI font family and size that take effect immediately across every window.
-- **Markdown math and syntax reading**: Render vector math formulas, syntax-highlighted fenced code blocks, and justified document layouts directly inside Markdown tabs.
+- **Markdown code cards and width control**: Toggle line wrapping, copy snippets, pick highlighters with optional Pygments integration, and adjust Markdown reading width percentage directly from the toolbar.
 
 ## Improvements
 
 - **Offline-by-default privacy controls**: Automatic startup update checks stay opt-in with per-version skip support, while manual update checks always restore offline mode immediately after completion.
-- **Resizable standalone desktop dialogs**: Settings, Updates, and What's New open as movable, resizable OS windows with smooth auto-expanding scrollbars.
-- **Full Arabic RTL layout**: Right-to-left interface mirroring and synchronized translations cover the main shell, settings, updater, and release reader.
+- **Resizable standalone desktop dialogs**: Settings and Updates open as movable, resizable OS windows with smooth auto-expanding scrollbars.
+- **Compact chrome and hover feedback**: Refined tab spacing, toolbar padding, link hover popups, and minimum tab width handling when many documents are open.
 
 ## Bug fixes
 
-- **Safe in-place update directory verification**: In-place directory swaps refuse shared folders such as Downloads or Desktop and direct you safely to the signed installer.
 - **Synchronized Quiet Light and Quiet Dark toggling**: Switching between day and night keeps paired Quiet theme families, swatches, and active labels aligned.
 - **Unsaved edit protection across tabs and restarts**: Pending PDF annotation drafts flush safely before switching tabs or relaunching for an update.
 ";
@@ -543,14 +565,20 @@ Initial desktop release of Ecclesia PDF, a fast, privacy-first PDF and document 
 
     vec![
         ReleaseEntry {
-            version: "0.1.1".to_owned(),
+            version: "0.1.2".to_owned(),
             date: "2026-12-30".to_owned(),
+            url: format!("{}/tag/v0.1.2", crate::updater::RELEASES_URL),
+            notes: parse_release_notes(v0_1_2_md),
+        },
+        ReleaseEntry {
+            version: "0.1.1".to_owned(),
+            date: "2026-12-29".to_owned(),
             url: format!("{}/tag/v0.1.1", crate::updater::RELEASES_URL),
             notes: parse_release_notes(v0_1_1_md),
         },
         ReleaseEntry {
             version: "0.1.0".to_owned(),
-            date: "2026-11-15".to_owned(),
+            date: "2026-12-28".to_owned(),
             url: format!("{}/tag/v0.1.0", crate::updater::RELEASES_URL),
             notes: parse_release_notes(v0_1_0_md),
         },
@@ -1398,8 +1426,10 @@ Second intro paragraph referencing `settings.toml`.
     #[test]
     fn embedded_releases_are_populated_clean_and_well_formed() {
         let releases = embedded_releases();
-        assert!(releases.len() >= 2);
-        assert_eq!(releases[0].version, "0.1.1");
+        assert!(releases.len() >= 3);
+        assert_eq!(releases[0].version, "0.1.2");
+        assert_eq!(releases[1].version, "0.1.1");
+        assert_eq!(releases[2].version, "0.1.0");
 
         for entry in &releases {
             assert!(!entry.version.is_empty());
