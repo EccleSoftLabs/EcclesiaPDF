@@ -2572,6 +2572,7 @@ fn rail_popover_surface(
             .border_1()
             .border_color(move || theme().border)
             .bg(move || theme().popover)
+            .overflow_hidden()
             .shadow_lg()
     };
 
@@ -2677,8 +2678,9 @@ fn rail_popover_surface(
             let dl_update = update.clone();
             let installer_url = installer_download_url(&update);
 
-            let mut card = card_shell(380.0).child(
+            let mut card = card_shell(420.0).child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -2713,8 +2715,10 @@ fn rail_popover_surface(
             );
 
             if let Some(notes_text) = notes {
+                let parsed = crate::release_notes::parse_release_notes(&notes_text);
                 card = card.child(
                     view()
+                        .w_full()
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(move || theme().border)
@@ -2722,13 +2726,17 @@ fn rail_popover_surface(
                         .overflow_hidden()
                         .child(
                             crate::scroll_bar::popup_scroll(
-                                view().p(px(10.0)).child(
-                                    text(notes_text)
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().popover_foreground),
-                                ),
+                                view()
+                                    .w_full()
+                                    .pl(px(12.0))
+                                    .pr(px(18.0))
+                                    .py(px(10.0))
+                                    .child(crate::release_notes::compact_release_preview_view(
+                                        parsed,
+                                    )),
                             )
-                            .max_h(px(116.0)),
+                            .w_full()
+                            .max_h(px(164.0)),
                         ),
                 );
             }
@@ -2736,27 +2744,23 @@ fn rail_popover_surface(
             if !can_install {
                 card = card.child(
                     text(move || t!("updater.status.manual_install_hint"))
+                        .w_full()
                         .text_size(px(11.5))
+                        .line_height(LineHeight::Multiple(1.45))
                         .text_color(move || theme().muted_foreground),
                 );
             }
 
-            let mut actions = view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0));
-            let mut left_btns = view().flex_row().flex_wrap().items_center().gap(px(8.0));
-            if can_install {
-                left_btns = left_btns.child(updater_button(
+            let primary_action = if can_install {
+                updater_button(
                     || t!("updater.action.download_install"),
                     true,
                     || false,
                     move || state.download_and_stage(dl_update.clone()),
-                ));
+                )
+                .into_element()
             } else {
-                left_btns = left_btns.child(updater_button(
+                updater_button(
                     || t!("updater.action.download_installer"),
                     true,
                     || false,
@@ -2764,40 +2768,85 @@ fn rail_popover_surface(
                         dismiss();
                         state.open_release_url(&installer_url);
                     },
-                ));
-            }
-            left_btns = left_btns
+                )
+                .into_element()
+            };
+
+            let primary_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(primary_action)
                 .child(updater_button(
-                    || t!("updater.action.skip_update"),
+                    || t!("updater.action.details"),
                     false,
                     || false,
-                    move || state.skip_version(&skip_ver),
-                ))
-                .child(updater_button(
-                    || t!("updater.action.later"),
-                    false,
-                    || false,
-                    dismiss,
-                ));
-            actions = actions.child(left_btns).child(
-                button()
-                    .accessibility_label(t!("updater.action.open_window"))
-                    .on_press(move || {
+                    move || {
                         dismiss();
                         state.open_window();
-                    })
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .hover(|s| s.bg(move || theme().muted))
-                    .focus_visible(|s| s.border_2().border_color(move || theme().ring))
-                    .child(
-                        text(move || t!("updater.action.details"))
-                            .text_size(px(11.5))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            );
-            card.child(actions)
+                    },
+                ));
+
+            let utility_row = view()
+                .w_full()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_t_color(move || theme().border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    button()
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.skip_update")))
+                        })
+                        .on_press(move || state.skip_version(&skip_ver))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(move || theme().muted))
+                        .active(|s| s.opacity(0.75))
+                        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                        .child(
+                            text(move || t!("updater.action.skip_update"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    button()
+                        .accessibility_label(move || {
+                            Some(SharedString::from(t!("updater.action.later")))
+                        })
+                        .on_press(dismiss)
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().secondary)
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.75))
+                        .focus_visible(|s| s.border_2().border_color(move || theme().ring))
+                        .child(
+                            text(move || t!("updater.action.later"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .whitespace_nowrap()
+                                .text_color(move || theme().secondary_foreground),
+                        ),
+                );
+
+            card.child(primary_row).child(utility_row)
         }
         UpdatePhase::Downloading {
             update,
@@ -2906,7 +2955,7 @@ fn rail_popover_surface(
                     .track_class(PROGRESS_TRACK)
                     .indicator_class(PROGRESS_INDETERMINATE),
             ),
-        UpdatePhase::ReadyToRestart { version, .. } => card_shell(352.0)
+        UpdatePhase::ReadyToRestart { version, .. } => card_shell(376.0)
             .child(
                 view()
                     .flex_row()
@@ -2971,6 +3020,7 @@ fn rail_popover_surface(
             )
             .child(
                 view()
+                    .w_full()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
@@ -2991,7 +3041,7 @@ fn rail_popover_surface(
                         },
                     )),
             ),
-        UpdatePhase::ScheduledOnQuit { version } => card_shell(344.0)
+        UpdatePhase::ScheduledOnQuit { version } => card_shell(372.0)
             .child(
                 view()
                     .flex_row()
@@ -3035,7 +3085,12 @@ fn rail_popover_surface(
             ),
         UpdatePhase::Failed(err) => {
             let staged_ready = has_staged();
-            let mut actions = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+            let mut actions = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
             if staged_ready {
                 actions = actions.child(updater_button(
                     || t!("updater.action.install_relaunch"),
@@ -3057,7 +3112,7 @@ fn rail_popover_surface(
                 || false,
                 dismiss,
             ));
-            card_shell(356.0)
+            card_shell(372.0)
                 .child(
                     view()
                         .flex_row()

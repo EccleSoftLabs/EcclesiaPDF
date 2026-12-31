@@ -820,6 +820,102 @@ pub(crate) fn release_reader_view(parsed: ParsedReleaseNotes) -> View {
     root
 }
 
+/// Renders a compact, single-column formatted release-notes preview for the anchored update
+/// popover (zero raw Markdown syntax, crisp colored category pills, and bold lead-in labels).
+#[must_use]
+pub(crate) fn compact_release_preview_view(parsed: ParsedReleaseNotes) -> View {
+    let mut root = view().w_full().gap(px(8.0));
+
+    if let Some(notice) = parsed.notice {
+        root = root.child(
+            view()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    theme()
+                        .color("warning")
+                        .unwrap_or(theme().primary)
+                        .opacity(0.4)
+                })
+                .bg(move || {
+                    theme()
+                        .color("warning")
+                        .unwrap_or(theme().primary)
+                        .opacity(0.10)
+                })
+                .child(
+                    text(notice)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(LineHeight::Multiple(1.45))
+                        .text_color(move || theme().foreground),
+                ),
+        );
+    }
+
+    for paragraph in parsed.intro {
+        root = root.child(
+            text(paragraph)
+                .w_full()
+                .text_size(px(12.0))
+                .line_height(LineHeight::Multiple(1.5))
+                .text_color(move || theme().popover_foreground),
+        );
+    }
+
+    for category in parsed.categories {
+        let count = category.items.len();
+        let kind = category.kind;
+        let header = category_pill_header(kind, category.title, count);
+        let mut list = view().w_full().gap(px(5.0));
+        for item in category.items {
+            let body = match item.label {
+                Some(label) => text("")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .line_height(LineHeight::Multiple(1.45))
+                    .text_color(move || theme().muted_foreground)
+                    .child(
+                        text(format!("{label}: "))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .child(text(item.body)),
+                None => text(item.body)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .line_height(LineHeight::Multiple(1.45))
+                    .text_color(move || theme().popover_foreground),
+            };
+            list = list.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .mt(px(6.0))
+                            .w(px(4.5))
+                            .h(px(4.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(move || category_accent(kind)),
+                    )
+                    .child(body),
+            );
+        }
+        root = root.child(view().w_full().gap(px(6.0)).child(header).child(list));
+    }
+
+    root
+}
+
 /// Engine-scoped slot tracking the single open standalone What's New window.
 #[derive(Default, Clone)]
 struct WhatsNewWindowSlot {
