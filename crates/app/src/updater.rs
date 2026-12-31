@@ -152,11 +152,26 @@ static ONLINE_UPDATE_PERMITS: AtomicUsize = AtomicUsize::new(0);
 /// Monotonic revision bumped whenever [`ONLINE_UPDATE_PERMITS`] changes, for reactive UI refresh.
 static ONLINE_PERMIT_REV: AtomicU64 = AtomicU64::new(0);
 
-/// Holds an unpacked, verified [`Staged`] update ready to swap in immediately.
-static STAGED_UPDATE: Mutex<Option<(String, Staged)>> = Mutex::new(None);
+/// Verified update payload prepared offline and waiting to be applied either immediately
+/// (**Install & Restart**) or when EcclesiaPDF exits (**Install on Quit**).
+enum PendingInstall {
+    /// Verified archive staged inside the user-writable installation folder via `nsh-updater`.
+    StagedArchive(Staged),
+    /// Verified Windows `.msi` installer downloaded locally for per-machine or non-writable
+    /// Windows installations.
+    WindowsMsi {
+        msi_path: PathBuf,
+        expected_sha256: Option<String>,
+        expected_size: Option<u64>,
+        exe_path: Option<PathBuf>,
+    },
+}
 
-/// Holds a verified [`Staged`] update deferred until the application exits cleanly.
-static SCHEDULED_ON_QUIT: Mutex<Option<(String, Staged)>> = Mutex::new(None);
+/// Holds a verified [`PendingInstall`] ready to apply immediately.
+static STAGED_UPDATE: Mutex<Option<(String, PendingInstall)>> = Mutex::new(None);
+
+/// Holds a verified [`PendingInstall`] deferred until the application exits cleanly.
+static SCHEDULED_ON_QUIT: Mutex<Option<(String, PendingInstall)>> = Mutex::new(None);
 
 /// Returns whether offline-by-default mode is enabled in `settings` (`true` unless explicitly set
 /// to `false` in `settings.toml`).
@@ -338,10 +353,18 @@ fn should_notify_update(settings: &Settings, candidate_version: &str, origin: Ch
 }
 
 /// Resolves the best URL to open when the user chooses **Download Installer** on a build that
-/// cannot self-replace in place: returns `update.url` directly if it already points to a native
-/// installer, otherwise opens the GitHub Release tag page hosting the platform MSI/installer.
+/// cannot update inside the app: prefers a trusted platform installer URL when available,
+/// otherwise opens the GitHub Release tag page hosting the platform installer.
 #[must_use]
 pub(crate) fn installer_download_url(update: &AvailableUpdate) -> String {
+    if cfg!(target_os = "windows")
+        && let Some(msi_url) = update
+            .msi_url
+            .as_deref()
+            .filter(|u| is_trusted_release_download_url(u))
+    {
+        return msi_url.to_owned();
+    }
     let lower = update.url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or(&lower);
     if path.ends_with(".msi")
@@ -607,6 +630,19 @@ pub(crate) fn can_self_install() -> bool {
     current_installation().is_some_and(|inst| inst.can_install())
 }
 
+/// Returns whether this running build is a non-development Windows build eligible to download and
+/// execute a verified Windows `.msi` upgrade inside the app (for example per-machine
+/// `%ProgramFiles%` installs where zero-UAC directory swaps cannot write directly).
+#[must_use]
+pub(crate) fn can_install_windows_msi() -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| !is_dev_build_exe(&exe))
+}
+
 /// Concise installation scope and self-update capability label for Settings -> About diagnostics.
 #[must_use]
 pub(crate) fn install_scope_summary() -> String {
@@ -625,6 +661,8 @@ pub(crate) fn install_scope_summary() -> String {
     };
     let capability = if installation_for_exe(&exe).is_some_and(|inst| inst.can_install()) {
         t!("about.install_capability.self_update")
+    } else if cfg!(target_os = "windows") {
+        t!("about.install_capability.in_app_installer")
     } else {
         t!("about.install_capability.manual")
     };
@@ -655,6 +693,9 @@ pub(crate) fn install_location_summary() -> String {
     };
     let detail = match installation_for_exe(&exe) {
         Some(inst) if inst.can_install() => t!("about.install_writable", path = dir),
+        Some(_) if cfg!(target_os = "windows") => {
+            t!("about.install_readonly_in_app", path = dir)
+        }
         Some(_) => t!("about.install_readonly", path = dir),
         None => t!("about.install_shared", path = dir),
     };
@@ -797,9 +838,8 @@ fn fetch_small_bytes(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8
     Ok(bytes)
 }
 
-/// Fetches the latest GitHub Release JSON payload as a read-only detection fallback inside an
-/// active [`OnlineUpdateSession`].
-fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>, CheckError> {
+/// Fetches a GitHub Releases API JSON endpoint inside an active [`OnlineUpdateSession`].
+fn fetch_github_api_json(_session: &OnlineUpdateSession, url: &str) -> Result<Vec<u8>, CheckError> {
     if !is_online_for_update() {
         return Err(CheckError::Transport(
             "Network access is disabled while Offline mode is active.".to_owned(),
@@ -807,7 +847,7 @@ fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>
     }
     let agent = build_http_agent(CHECK_TIMEOUT);
     let response = agent
-        .get(GITHUB_LATEST_API_URL)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("Accept-Encoding", "identity")
         .call()
@@ -818,7 +858,7 @@ fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>
     }
     if !(200..300).contains(&status) {
         return Err(CheckError::Transport(friendly_update_error(&format!(
-            "HTTP {status} for {GITHUB_LATEST_API_URL}"
+            "HTTP {status} for {url}"
         ))));
     }
     let mut reader = response
@@ -837,6 +877,12 @@ fn fetch_github_latest_release(_session: &OnlineUpdateSession) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Fetches the latest GitHub Release JSON payload as a read-only detection fallback inside an
+/// active [`OnlineUpdateSession`].
+fn fetch_github_latest_release(session: &OnlineUpdateSession) -> Result<Vec<u8>, CheckError> {
+    fetch_github_api_json(session, GITHUB_LATEST_API_URL)
+}
+
 /// Converts a `ureq::Error` into a concise, user-friendly explanation (safe off the UI thread).
 fn format_ureq_error(err: ureq::Error) -> String {
     match err {
@@ -845,6 +891,48 @@ fn format_ureq_error(err: ureq::Error) -> String {
         ureq::Error::Io(io_err) => friendly_update_error(&io_err.to_string()),
         other => friendly_update_error(&other.to_string()),
     }
+}
+
+/// Returns `true` when `url` is a trusted EcclesiaPDF GitHub Releases asset download URL
+/// (strict HTTPS, exact repository prefix, no embedded credentials, no control characters).
+#[must_use]
+fn is_trusted_release_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let prefix = format!("{RELEASES_URL}/download/");
+    trimmed.starts_with(&prefix) && trimmed.len() > prefix.len()
+}
+
+/// Parses a lowercase 64-character hex SHA-256 digest from either raw hex (`"<64 hex>"`) or
+/// GitHub Releases API's `digest` format (`"sha256:<64 hex>"`).
+#[must_use]
+fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Trusted Windows `.msi` installer metadata embedded in a signed `latest.json` manifest or
+/// resolved from the matching GitHub Release tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsMsiAsset {
+    url: String,
+    sha256: Option<String>,
+    size: Option<u64>,
 }
 
 /// Result of checking GitHub Releases against [`updater_config`].
@@ -864,9 +952,13 @@ pub(crate) struct AvailableUpdate {
     pub(crate) url: String,
     pub(crate) sha256: Option<String>,
     pub(crate) size: Option<u64>,
+    pub(crate) msi_url: Option<String>,
+    pub(crate) msi_sha256: Option<String>,
+    pub(crate) msi_size: Option<u64>,
     pub(crate) published_at: Option<String>,
     pub(crate) release_page_url: String,
     pub(crate) can_self_install: bool,
+    pub(crate) can_msi_install: bool,
     pub(crate) signature_verified: bool,
 }
 
@@ -877,6 +969,8 @@ impl AvailableUpdate {
         published_at: Option<String>,
         signature_verified: bool,
         can_install: bool,
+        can_msi_install: bool,
+        windows_msi: Option<WindowsMsiAsset>,
     ) -> Self {
         let lower = available.url.to_ascii_lowercase();
         let path = lower.split(['?', '#']).next().unwrap_or(&lower);
@@ -888,18 +982,88 @@ impl AvailableUpdate {
         } else {
             format!("{RELEASES_URL}/tag/v{ver}")
         };
+        let (msi_url, msi_sha256, msi_size) = match windows_msi {
+            Some(msi) => (Some(msi.url), msi.sha256, msi.size),
+            None => (None, None, None),
+        };
         Self {
             version: available.version,
             notes,
             url: available.url,
             sha256: available.sha256,
             size: available.size,
+            msi_url,
+            msi_sha256,
+            msi_size,
             published_at,
             release_page_url,
             can_self_install: signature_verified && can_install && has_archive,
+            can_msi_install,
             signature_verified,
         }
     }
+
+    /// Returns `true` when this update will apply via `nsh-updater`'s signed zero-UAC in-place
+    /// archive swap.
+    #[must_use]
+    pub(crate) fn uses_in_place_archive(&self) -> bool {
+        self.can_self_install && self.signature_verified
+    }
+
+    /// Returns `true` when this update will download and execute a verified Windows `.msi`
+    /// installer directly inside EcclesiaPDF (for example on `%ProgramFiles%` per-machine
+    /// installs).
+    #[must_use]
+    pub(crate) fn uses_windows_msi(&self) -> bool {
+        !self.uses_in_place_archive()
+            && self.can_msi_install
+            && self
+                .msi_url
+                .as_deref()
+                .is_some_and(is_trusted_release_download_url)
+    }
+
+    /// Returns `true` when this update can be downloaded, verified, and installed directly inside
+    /// EcclesiaPDF without opening a web browser.
+    #[must_use]
+    pub(crate) fn can_update_in_app(&self) -> bool {
+        self.uses_in_place_archive() || self.uses_windows_msi()
+    }
+
+    /// Returns the byte length of the asset that will actually be downloaded for this build.
+    #[must_use]
+    pub(crate) fn effective_download_size(&self) -> Option<u64> {
+        if self.uses_windows_msi() {
+            self.msi_size.or(self.size)
+        } else {
+            self.size.or(self.msi_size)
+        }
+    }
+}
+
+/// Extracts optional signed `windowsMsi: { url, sha256, size }` metadata from raw `latest.json`
+/// manifest bytes.
+fn parse_manifest_windows_msi(manifest_bytes: &[u8]) -> Option<WindowsMsiAsset> {
+    let value: serde_json::Value = serde_json::from_slice(manifest_bytes).ok()?;
+    let obj = value
+        .get("windowsMsi")
+        .or_else(|| value.get("windows_msi"))?
+        .as_object()?;
+    let url = obj
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|u| is_trusted_release_download_url(u))?
+        .to_owned();
+    let sha256 = obj
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_sha256_digest);
+    let size = obj
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0);
+    Some(WindowsMsiAsset { url, sha256, size })
 }
 
 /// Extracts an optional release publication date string from raw `latest.json` manifest bytes.
@@ -914,6 +1078,68 @@ fn parse_manifest_published_at(manifest_bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Extracts a trusted Windows `.msi` installer asset (URL, optional GitHub `digest` SHA-256, and
+/// byte size) from a GitHub Release JSON object.
+fn select_windows_msi_from_release(release: &serde_json::Value) -> Option<WindowsMsiAsset> {
+    let assets = release.get("assets")?.as_array()?;
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !name.to_ascii_lowercase().ends_with(".msi") {
+            continue;
+        }
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|u| is_trusted_release_download_url(u))
+        else {
+            continue;
+        };
+        let sha256 = asset
+            .get("digest")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_sha256_digest);
+        let size = asset
+            .get("size")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0);
+        return Some(WindowsMsiAsset {
+            url: url.to_owned(),
+            sha256,
+            size,
+        });
+    }
+    None
+}
+
+/// Queries the GitHub Releases tag endpoint for `v{version}` inside an active
+/// [`OnlineUpdateSession`] to locate the trusted Windows `.msi` installer, its byte size, and
+/// GitHub's SHA-256 `digest` when a signed `latest.json` predates `windowsMsi`.
+fn lookup_windows_msi_for_tag(
+    session: &OnlineUpdateSession,
+    version: &str,
+    cancel: &AtomicBool,
+) -> Option<WindowsMsiAsset> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let clean = normalize_version(version);
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return None;
+    }
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/v{clean}");
+    let bytes = fetch_github_api_json(session, &url).ok()?;
+    let release: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    select_windows_msi_from_release(&release)
 }
 
 /// Selects the preferred platform installer download URL and byte size from GitHub Release assets.
@@ -948,12 +1174,14 @@ fn select_github_release_asset(
     None
 }
 
-/// Parses a GitHub Releases API JSON response for `target_os`, always disabling unsigned in-place
-/// installation (`can_self_install: false`, `signature_verified: false`).
-fn parse_github_release_response_for_os(
+/// Parses a GitHub Releases API JSON response for `target_os` with explicit in-app MSI capability,
+/// always disabling unsigned `nsh-updater` directory replacement (`can_self_install: false`,
+/// `signature_verified: false`).
+fn parse_github_release_response_with_caps(
     bytes: &[u8],
     current_version: &str,
     target_os: &str,
+    can_msi_install: bool,
 ) -> Result<Option<AvailableUpdate>, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|err| format!("Invalid GitHub release JSON: {err}"))?;
@@ -993,17 +1221,44 @@ fn parse_github_release_response_for_os(
         .map(ToOwned::to_owned);
     let (asset_url, asset_size) = select_github_release_asset(&value, target_os)
         .unwrap_or_else(|| (release_page_url.clone(), None));
+    let windows_msi = (target_os == "windows")
+        .then(|| select_windows_msi_from_release(&value))
+        .flatten();
+    let (msi_url, msi_sha256, msi_size) = match windows_msi {
+        Some(msi) => (Some(msi.url), msi.sha256, msi.size),
+        None => (None, None, None),
+    };
     Ok(Some(AvailableUpdate {
         version: version.to_owned(),
         notes,
         url: asset_url,
         sha256: None,
         size: asset_size,
+        msi_url,
+        msi_sha256,
+        msi_size,
         published_at,
         release_page_url,
         can_self_install: false,
+        can_msi_install: target_os == "windows" && can_msi_install,
         signature_verified: false,
     }))
+}
+
+/// Parses a GitHub Releases API JSON response for `target_os`, always disabling unsigned in-place
+/// directory replacement (`can_self_install: false`, `signature_verified: false`).
+#[cfg(test)]
+fn parse_github_release_response_for_os(
+    bytes: &[u8],
+    current_version: &str,
+    target_os: &str,
+) -> Result<Option<AvailableUpdate>, String> {
+    parse_github_release_response_with_caps(
+        bytes,
+        current_version,
+        target_os,
+        target_os == "windows",
+    )
 }
 
 /// Parses a GitHub Releases API JSON response for the running OS.
@@ -1011,7 +1266,12 @@ fn parse_github_release_response(
     bytes: &[u8],
     current_version: &str,
 ) -> Result<Option<AvailableUpdate>, String> {
-    parse_github_release_response_for_os(bytes, current_version, std::env::consts::OS)
+    parse_github_release_response_with_caps(
+        bytes,
+        current_version,
+        std::env::consts::OS,
+        can_install_windows_msi(),
+    )
 }
 
 /// Primary signed manifest check via `nsh-updater` (`latest.json` + `latest.json.sig`).
@@ -1062,13 +1322,21 @@ fn check_signed_manifest_blocking(
 
     let published_at = parse_manifest_published_at(&manifest_bytes);
     let signature_verified = config.public_key.is_some();
+    let can_install = can_self_install();
+    let can_msi = can_install_windows_msi();
+    let mut windows_msi = parse_manifest_windows_msi(&manifest_bytes);
+    if !can_install && can_msi && windows_msi.is_none() {
+        windows_msi = lookup_windows_msi_for_tag(session, &available.version, cancel);
+    }
 
     Ok(CheckResult::Available(AvailableUpdate::from_nsh(
         available,
         resolved_notes,
         published_at,
         signature_verified,
-        can_self_install(),
+        can_install,
+        can_msi,
+        windows_msi,
     )))
 }
 
@@ -1323,18 +1591,241 @@ fn stream_download_attempt(
     verifier.finish().map_err(|err| err.to_string())
 }
 
+/// OLE2 / Compound File Binary magic header present at offset 0 of every valid Windows `.msi`.
+const MSI_MAGIC_HEADER: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Returns `true` when `path` exists and begins with the Windows Installer OLE2 magic bytes.
+fn has_valid_msi_header(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && header == MSI_MAGIC_HEADER
+}
+
+/// Streams a trusted release asset without a manifest SHA-256 digest while enforcing exact byte
+/// length (when known) and cooperative cancellation.
+fn stream_download_unhashed_attempt(
+    url: &str,
+    part_path: &Path,
+    expected_size: Option<u64>,
+    cancel: &AtomicBool,
+    cancelled_msg: &str,
+    on_progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    let agent = build_http_agent(DOWNLOAD_TIMEOUT);
+    let response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(format_ureq_error)?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(friendly_update_error(&format!(
+            "HTTP {status} downloading Windows installer"
+        )));
+    }
+    let content_len = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let total_expected = expected_size.or(content_len);
+
+    let mut file = File::create(part_path).map_err(|err| err.to_string())?;
+    let mut received: u64 = 0;
+    on_progress(0, total_expected);
+
+    let mut reader = response.into_body().into_reader();
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_msg.to_owned());
+        }
+        let n = reader.read(&mut buf).map_err(|err| err.to_string())?;
+        if n == 0 {
+            break;
+        }
+        received += n as u64;
+        if let Some(limit) = expected_size
+            && received > limit
+        {
+            return Err(format!(
+                "downloaded Windows installer exceeded expected size ({limit} bytes)"
+            ));
+        }
+        file.write_all(&buf[..n]).map_err(|err| err.to_string())?;
+        on_progress(received, total_expected);
+    }
+    file.flush().map_err(|err| err.to_string())?;
+    drop(file);
+
+    if received == 0 {
+        return Err("downloaded Windows installer was empty".to_owned());
+    }
+    if let Some(expected) = expected_size
+        && received != expected
+    {
+        return Err(format!(
+            "downloaded Windows installer size mismatch ({received} bytes, expected {expected})"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads and verifies the Windows `.msi` installer inside an active [`OnlineUpdateSession`],
+/// verifying its SHA-256 checksum (whenever provided by signed `latest.json` or GitHub Releases
+/// `digest`), byte size, and MSI OLE2 file header.
+fn download_windows_msi_asset(
+    _session: &OnlineUpdateSession,
+    update: &AvailableUpdate,
+    dir: &Path,
+    cancel: &AtomicBool,
+    cancelled_msg: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    if !is_online_for_update() {
+        return Err("Network access is disabled while Offline mode is active.".to_owned());
+    }
+    let msi_url = update
+        .msi_url
+        .as_deref()
+        .filter(|u| is_trusted_release_download_url(u))
+        .ok_or_else(|| {
+            "This release does not provide a trusted Windows installer asset.".to_owned()
+        })?;
+    fs::create_dir_all(dir).map_err(|err| format!("cannot create updates folder: {err}"))?;
+
+    if let Some(sha256) = update.msi_sha256.as_deref().filter(|s| !s.is_empty()) {
+        let sha_lower = sha256.to_ascii_lowercase();
+        let final_path = dir.join(format!("installer-{sha_lower}.msi"));
+        if final_path.is_file()
+            && verify_existing_file(&final_path, &sha_lower, update.msi_size)
+            && has_valid_msi_header(&final_path)
+        {
+            let len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            on_progress(len, update.msi_size.or(Some(len)));
+            return Ok(final_path);
+        }
+
+        let part_path = dir.join(format!("installer-{sha_lower}.part"));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("installer-")
+                    && name.ends_with(".part")
+                    && entry.path() != part_path
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        for attempt in 0..2 {
+            if cancel.load(Ordering::Acquire) {
+                let _ = fs::remove_file(&part_path);
+                return Err(cancelled_msg.to_owned());
+            }
+            let existing_len = if attempt == 0 {
+                fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+            } else {
+                let _ = fs::remove_file(&part_path);
+                0
+            };
+            match stream_download_attempt(
+                msi_url,
+                &part_path,
+                &sha_lower,
+                update.msi_size,
+                existing_len,
+                cancel,
+                cancelled_msg,
+                &mut on_progress,
+            ) {
+                Ok(()) => {
+                    if !has_valid_msi_header(&part_path) {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(
+                            "Downloaded file is not a valid Windows Installer package.".to_owned()
+                        );
+                    }
+                    if final_path.exists() {
+                        let _ = fs::remove_file(&final_path);
+                    }
+                    fs::rename(&part_path, &final_path)
+                        .map_err(|err| format!("cannot finalize downloaded installer: {err}"))?;
+                    return Ok(final_path);
+                }
+                Err(err) if attempt == 0 && existing_len > 0 && !cancel.load(Ordering::Acquire) => {
+                    log::warn!(
+                        "updater: resumed MSI download failed ({err}); retrying fresh download"
+                    );
+                    let _ = fs::remove_file(&part_path);
+                }
+                Err(err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        return Err("Windows installer download failed".to_owned());
+    }
+
+    let ver_slug: String = normalize_version(&update.version)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    let slug = if ver_slug.is_empty() {
+        "latest"
+    } else {
+        ver_slug.as_str()
+    };
+    let final_path = dir.join(format!("installer-v{slug}.msi"));
+    let part_path = dir.join(format!("installer-v{slug}.part"));
+    let _ = fs::remove_file(&part_path);
+    match stream_download_unhashed_attempt(
+        msi_url,
+        &part_path,
+        update.msi_size,
+        cancel,
+        cancelled_msg,
+        &mut on_progress,
+    ) {
+        Ok(()) => {
+            if !has_valid_msi_header(&part_path) {
+                let _ = fs::remove_file(&part_path);
+                return Err("Downloaded file is not a valid Windows Installer package.".to_owned());
+            }
+            if final_path.exists() {
+                let _ = fs::remove_file(&final_path);
+            }
+            fs::rename(&part_path, &final_path)
+                .map_err(|err| format!("cannot finalize downloaded installer: {err}"))?;
+            Ok(final_path)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            Err(err)
+        }
+    }
+}
+
 /// Replaces any staged update handle ready for immediate install.
-fn store_staged(version: String, staged: Staged) {
+fn store_staged(version: String, pending: PendingInstall) {
     if let Ok(mut guard) = SCHEDULED_ON_QUIT.lock() {
         *guard = None;
     }
     if let Ok(mut guard) = STAGED_UPDATE.lock() {
-        *guard = Some((version, staged));
+        *guard = Some((version, pending));
     }
 }
 
 /// Takes any staged update handle ready to finish (checking both immediate and install-on-quit slots).
-fn take_staged() -> Option<(String, Staged)> {
+fn take_staged() -> Option<(String, PendingInstall)> {
     let staged = STAGED_UPDATE.lock().ok().and_then(|mut g| g.take());
     if staged.is_some() {
         return staged;
@@ -1346,6 +1837,224 @@ fn take_staged() -> Option<(String, Staged)> {
 fn has_staged() -> bool {
     STAGED_UPDATE.lock().is_ok_and(|g| g.is_some())
         || SCHEDULED_ON_QUIT.lock().is_ok_and(|g| g.is_some())
+}
+
+/// Re-verifies a locally downloaded Windows `.msi` file immediately before invoking Windows
+/// Installer (TOCTOU protection).
+fn verify_pending_windows_msi(
+    msi_path: &Path,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    if !msi_path.is_file() {
+        return Err(
+            "Downloaded installer file is no longer available. Download the update again."
+                .to_owned(),
+        );
+    }
+    if !has_valid_msi_header(msi_path) {
+        return Err("Downloaded file is not a valid Windows Installer package.".to_owned());
+    }
+    if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
+        if !verify_existing_file(msi_path, sha, expected_size) {
+            return Err("Downloaded installer failed SHA-256 verification.".to_owned());
+        }
+    } else if let Some(expected) = expected_size {
+        let actual = fs::metadata(msi_path)
+            .map(|m| m.len())
+            .map_err(|err| format!("Could not inspect downloaded installer: {err}"))?;
+        if actual != expected {
+            return Err(format!(
+                "Downloaded installer size mismatch ({actual} bytes, expected {expected})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strips a Windows verbatim path prefix (`\\?\` or `\\?\UNC\`) so `msiexec.exe` receives a
+/// standard Win32 path.
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Resolves the Windows Installer scope (`"machine"`, `"user"`, or `""`) and optional safe
+/// `INSTALLDIR` so in-app MSI upgrades preserve the exact existing installation scope and folder.
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_msi_scope_and_dir(exe_path: Option<&Path>) -> (&'static str, Option<String>) {
+    let Some(exe) = exe_path else {
+        return ("", None);
+    };
+    let scope = ecclesia_platform::detected_install_scope(exe);
+    let scope_str = match scope {
+        Some(ecclesia_platform::InstallScope::AllUsers) => "machine",
+        Some(ecclesia_platform::InstallScope::CurrentUser) => "user",
+        None => "",
+    };
+    let install_dir = if scope.is_some() {
+        exe.parent()
+            .filter(|dir| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        !FORBIDDEN_INSTALL_DIRS
+                            .iter()
+                            .any(|bad| name.eq_ignore_ascii_case(bad))
+                    })
+            })
+            .map(|dir| strip_windows_verbatim_prefix(&dir.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    (scope_str, install_dir)
+}
+
+/// Detached Windows PowerShell helper executed after EcclesiaPDF exits: waits for the exiting PID
+/// so binary locks clear cleanly, runs `msiexec.exe /i <msi> /passive /norestart` with the exact
+/// detected scope and directory, optionally relaunches the updated app unelevated in the user's
+/// session, and removes the temporary `.msi` file upon success.
+///
+/// All dynamic values arrive strictly through `ECCLESIA_UPD_*` environment variables so no path
+/// characters can inject into PowerShell syntax.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_MSI_HELPER_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$appPid = 0
+if ([int]::TryParse($env:ECCLESIA_UPD_PID, [ref]$appPid) -and $appPid -gt 0) {
+    try {
+        $oldProc = [System.Diagnostics.Process]::GetProcessById($appPid)
+        [void]$oldProc.WaitForExit(20000)
+    } catch {}
+}
+$msi = $env:ECCLESIA_UPD_MSI
+if (-not $msi -or -not (Test-Path -LiteralPath $msi -PathType Leaf)) { exit 1 }
+$msiSafe = $msi -replace '"', ''
+$msiArgs = '/i "' + $msiSafe + '" /passive /norestart'
+if ($env:ECCLESIA_UPD_SCOPE -eq 'machine') {
+    $msiArgs += ' ALLUSERS=1 MSIINSTALLPERUSER=""'
+} elseif ($env:ECCLESIA_UPD_SCOPE -eq 'user') {
+    $msiArgs += ' ALLUSERS=2 MSIINSTALLPERUSER=1'
+}
+if ($env:ECCLESIA_UPD_INSTALL_DIR) {
+    $dirSafe = ($env:ECCLESIA_UPD_INSTALL_DIR -replace '"', '').TrimEnd('\')
+    if ($dirSafe) { $msiArgs += ' INSTALLDIR="' + $dirSafe + '"' }
+}
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+$psi.Arguments = $msiArgs
+$psi.UseShellExecute = $true
+$proc = [System.Diagnostics.Process]::Start($psi)
+if (-not $proc) { exit 2 }
+$proc.WaitForExit()
+$code = $proc.ExitCode
+if ($code -eq 0 -or $code -eq 3010) {
+    if ($env:ECCLESIA_UPD_RELAUNCH -eq '1') {
+        $targetExe = $env:ECCLESIA_UPD_EXE
+        if (-not $targetExe -or -not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+            foreach ($regPath in @('HKLM:\Software\EcclesiaPDF\Installer', 'HKCU:\Software\EcclesiaPDF\Installer')) {
+                try {
+                    $instDir = (Get-ItemProperty -LiteralPath $regPath -Name 'InstallDir' -ErrorAction Stop).InstallDir
+                    if ($instDir) {
+                        $cand = Join-Path $instDir 'ecclesiapdf.exe'
+                        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                            $targetExe = $cand
+                            break
+                        }
+                    }
+                } catch {}
+            }
+        }
+        if ($targetExe -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+            try { Start-Process -FilePath $targetExe } catch {}
+        }
+    }
+    try { Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue } catch {}
+}
+"#;
+
+/// Spawns the hidden detached Windows helper that waits for this process to exit, runs Windows
+/// Installer (`/passive /norestart`), and optionally relaunches EcclesiaPDF unelevated.
+#[cfg(target_os = "windows")]
+fn launch_windows_msi_installer(
+    msi_path: &Path,
+    exe_path: Option<&Path>,
+    relaunch: bool,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    let (scope_str, install_dir) = resolve_windows_msi_scope_and_dir(exe_path);
+    let msi_clean = strip_windows_verbatim_prefix(&msi_path.to_string_lossy());
+    let exe_clean = exe_path
+        .map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy()))
+        .filter(|s| !s.is_empty());
+
+    let mut cmd = Command::new(ps_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            WINDOWS_MSI_HELPER_SCRIPT,
+        ])
+        .env("ECCLESIA_UPD_PID", std::process::id().to_string())
+        .env("ECCLESIA_UPD_MSI", msi_clean)
+        .env("ECCLESIA_UPD_SCOPE", scope_str)
+        .env("ECCLESIA_UPD_RELAUNCH", if relaunch { "1" } else { "0" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(exe) = exe_clean {
+        cmd.env("ECCLESIA_UPD_EXE", exe);
+    } else {
+        cmd.env_remove("ECCLESIA_UPD_EXE");
+    }
+    if let Some(dir) = install_dir {
+        cmd.env("ECCLESIA_UPD_INSTALL_DIR", dir);
+    } else {
+        cmd.env_remove("ECCLESIA_UPD_INSTALL_DIR");
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Could not launch Windows Installer helper: {err}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_windows_msi_installer(
+    _msi_path: &Path,
+    _exe_path: Option<&Path>,
+    _relaunch: bool,
+) -> Result<(), String> {
+    Err("Windows MSI installation is only supported on Windows.".to_owned())
 }
 
 /// Takes a staged entry from `primary` (falling back to `fallback`), executes `before_restart`,
@@ -1373,27 +2082,57 @@ fn take_after_verified_save<T>(
     Ok((version, staged))
 }
 
-/// Completes the staged OTA installation now and asks NSH to restart the application cleanly.
+/// Completes the staged OTA installation now and restarts the application cleanly.
 ///
-/// Refuses to swap or restart if `before_restart()` fails (restoring the staged update for retry)
-/// or if [`current_installation`] reports that the install directory is no longer safe (TOCTOU
-/// defense right before `staged.finish()`).
+/// Refuses to swap or restart if `before_restart()` fails (restoring the staged update for retry),
+/// if [`current_installation`] reports that the install directory is no longer safe (TOCTOU
+/// defense right before `staged.finish()`), or if a downloaded Windows MSI fails final integrity
+/// verification.
 fn finish_and_restart_now(
     before_restart: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let (version, staged) =
+    let (version, pending) =
         take_after_verified_save(&STAGED_UPDATE, &SCHEDULED_ON_QUIT, before_restart)?;
-    if current_installation().is_none() {
-        return Err(t!("updater.error.unsafe_install_dir"));
+    match pending {
+        PendingInstall::StagedArchive(staged) => {
+            if current_installation().is_none() {
+                return Err(t!("updater.error.unsafe_install_dir"));
+            }
+            nsh_core::restart::remember_program();
+            let _new_exe = staged.finish().map_err(|err| err.to_string())?;
+            log::info!("updater: installed v{version}; requesting clean restart");
+            nsh_core::element::desktop::restart();
+            Ok(())
+        }
+        PendingInstall::WindowsMsi {
+            msi_path,
+            expected_sha256,
+            expected_size,
+            exe_path,
+        } => {
+            verify_pending_windows_msi(&msi_path, expected_sha256.as_deref(), expected_size)?;
+            if let Err(err) = launch_windows_msi_installer(&msi_path, exe_path.as_deref(), true) {
+                store_staged(
+                    version,
+                    PendingInstall::WindowsMsi {
+                        msi_path,
+                        expected_sha256,
+                        expected_size,
+                        exe_path,
+                    },
+                );
+                return Err(err);
+            }
+            log::info!(
+                "updater: launched Windows MSI upgrade for v{version}; closing app to install and restart"
+            );
+            nsh_core::element::desktop::quit();
+            Ok(())
+        }
     }
-    nsh_core::restart::remember_program();
-    let _new_exe = staged.finish().map_err(|err| err.to_string())?;
-    log::info!("updater: installed v{version}; requesting clean restart");
-    nsh_core::element::desktop::restart();
-    Ok(())
 }
 
-/// Defers the staged OTA directory swap until the application exits cleanly.
+/// Defers applying the prepared update until the application exits cleanly.
 fn schedule_install_on_quit() -> Result<String, String> {
     let Some((version, staged)) = take_staged() else {
         return Err("no staged update is ready to install".to_owned());
@@ -1405,21 +2144,47 @@ fn schedule_install_on_quit() -> Result<String, String> {
 }
 
 /// Completes any update deferred via **Install on Quit** right before the desktop process exits,
-/// after re-verifying that the install directory is still a safe dedicated folder.
+/// after re-verifying install directory safety (for archives) or file integrity (for Windows MSI).
 pub(crate) fn finish_scheduled_on_exit() {
     let pending = SCHEDULED_ON_QUIT.lock().ok().and_then(|mut g| g.take());
-    if let Some((version, staged)) = pending {
-        if current_installation().is_none() {
-            log::error!(
-                "updater: aborted install-on-quit swap for v{version} because install directory is not a safe dedicated folder"
-            );
-            return;
+    match pending {
+        Some((version, PendingInstall::StagedArchive(staged))) => {
+            if current_installation().is_none() {
+                log::error!(
+                    "updater: aborted install-on-quit swap for v{version} because install directory is not a safe dedicated folder"
+                );
+                return;
+            }
+            if let Err(err) = staged.finish() {
+                log::error!("updater: install-on-quit swap for v{version} failed: {err}");
+            } else {
+                log::info!("updater: applied v{version} cleanly on exit");
+            }
         }
-        if let Err(err) = staged.finish() {
-            log::error!("updater: install-on-quit swap for v{version} failed: {err}");
-        } else {
-            log::info!("updater: applied v{version} cleanly on exit");
+        Some((
+            version,
+            PendingInstall::WindowsMsi {
+                msi_path,
+                expected_sha256,
+                expected_size,
+                exe_path,
+            },
+        )) => {
+            if let Err(err) =
+                verify_pending_windows_msi(&msi_path, expected_sha256.as_deref(), expected_size)
+            {
+                log::error!("updater: aborted install-on-quit Windows MSI for v{version}: {err}");
+                return;
+            }
+            if let Err(err) = launch_windows_msi_installer(&msi_path, exe_path.as_deref(), false) {
+                log::error!(
+                    "updater: failed to launch install-on-quit Windows MSI for v{version}: {err}"
+                );
+            } else {
+                log::info!("updater: launched install-on-quit Windows MSI upgrade for v{version}");
+            }
         }
+        None => {}
     }
 }
 
@@ -1553,10 +2318,11 @@ pub(crate) enum UpdatePhase {
     },
     /// Download finished (already back in offline mode); unpacking and validating archive.
     Staging { version: String },
-    /// Staged and verified offline; ready to swap & relaunch or install on quit.
+    /// Staged and verified offline; ready to install & restart or install on quit.
     ReadyToRestart {
         version: String,
         notes: Option<String>,
+        signature_verified: bool,
     },
     /// Scheduled to finish swapping on normal application exit.
     ScheduledOnQuit { version: String },
@@ -2105,8 +2871,10 @@ impl UpdaterState {
         });
     }
 
-    /// Temporarily goes online to download & SHA-256-verify `update`, drops back to offline mode
-    /// immediately upon transfer completion, and stages the verified archive with `nsh-updater`.
+    /// Temporarily goes online to download & verify `update` (either a signed `nsh-updater`
+    /// archive for user-writable dedicated installs or a verified Windows `.msi` installer for
+    /// per-machine `%ProgramFiles%` installs), drops back to offline mode immediately upon
+    /// transfer completion, and readies **Install & Restart** / **Install on Quit**.
     pub(crate) fn download_and_stage(self, update: AvailableUpdate) {
         if self.phase.get_untracked().is_busy() {
             return;
@@ -2115,21 +2883,23 @@ impl UpdaterState {
             self.live
                 .change(|s| s.set_text(SKIPPED_UPDATE_VERSION, None));
         }
-        if !update.can_self_install || !update.signature_verified {
+        if !update.can_update_in_app() {
             let installer_url = installer_download_url(&update);
             self.open_release_url(&installer_url);
             return;
         }
+        let use_msi = update.uses_windows_msi();
+        let initial_size = update.effective_download_size();
         let cancel = Arc::new(AtomicBool::new(false));
         let _ = self.cancel.try_with(|slot| *slot = Arc::clone(&cancel));
         let progress_received = Arc::new(AtomicU64::new(0));
-        let progress_total = Arc::new(AtomicU64::new(update.size.unwrap_or(0)));
+        let progress_total = Arc::new(AtomicU64::new(initial_size.unwrap_or(0)));
         let done_flag = Arc::new(AtomicBool::new(false));
 
         self.phase.set(UpdatePhase::Downloading {
             update: update.clone(),
             received: 0,
-            total: update.size,
+            total: initial_size,
         });
         self.online_active.set(true);
 
@@ -2170,22 +2940,38 @@ impl UpdaterState {
             };
 
             spawn(async move {
-                // Step 1: Scoped online download + SHA-256 verification (immediately returns offline).
+                // Step 1: Scoped online download + integrity verification (immediately returns offline).
                 let downloaded = blocking(move || {
                     let session = OnlineUpdateSession::enter();
-                    let res = download_verified_asset(
-                        &session,
-                        &update_for_dl,
-                        &dir,
-                        &cancel_worker,
-                        &cancelled_msg,
-                        |rec, tot| {
-                            rx_worker.store(rec, Ordering::Release);
-                            if let Some(t) = tot {
-                                tot_worker.store(t, Ordering::Release);
-                            }
-                        },
-                    );
+                    let res = if use_msi {
+                        download_windows_msi_asset(
+                            &session,
+                            &update_for_dl,
+                            &dir,
+                            &cancel_worker,
+                            &cancelled_msg,
+                            |rec, tot| {
+                                rx_worker.store(rec, Ordering::Release);
+                                if let Some(t) = tot {
+                                    tot_worker.store(t, Ordering::Release);
+                                }
+                            },
+                        )
+                    } else {
+                        download_verified_asset(
+                            &session,
+                            &update_for_dl,
+                            &dir,
+                            &cancel_worker,
+                            &cancelled_msg,
+                            |rec, tot| {
+                                rx_worker.store(rec, Ordering::Release);
+                                if let Some(t) = tot {
+                                    tot_worker.store(t, Ordering::Release);
+                                }
+                            },
+                        )
+                    };
                     drop(session);
                     res
                 })
@@ -2195,7 +2981,7 @@ impl UpdaterState {
                 poll_task.cancel();
                 let _ = self.online_active.try_set(is_online_for_update());
 
-                let archive_path = match downloaded {
+                let asset_path = match downloaded {
                     Ok(Ok(path)) => path,
                     Ok(Err(err)) => {
                         let _ = self.phase.try_set(UpdatePhase::Failed(err));
@@ -2207,26 +2993,49 @@ impl UpdaterState {
                     }
                 };
 
-                // Step 2: Re-verify safe dedicated install dir before offline staging with `nsh-updater`.
                 let version = update.version.clone();
                 let notes = update.notes.clone();
+                let signature_verified = update.signature_verified;
+
+                if use_msi {
+                    // Verified Windows MSI is ready offline for Install & Restart or Install on Quit.
+                    store_staged(
+                        version.clone(),
+                        PendingInstall::WindowsMsi {
+                            msi_path: asset_path,
+                            expected_sha256: update.msi_sha256.clone(),
+                            expected_size: update.msi_size,
+                            exe_path: std::env::current_exe().ok(),
+                        },
+                    );
+                    let _ = self.phase.try_set(UpdatePhase::ReadyToRestart {
+                        version,
+                        notes,
+                        signature_verified,
+                    });
+                    return;
+                }
+
+                // Step 2: Re-verify safe dedicated install dir before offline staging with `nsh-updater`.
                 let _ = self.phase.try_set(UpdatePhase::Staging {
                     version: version.clone(),
                 });
                 let ver_stage = version.clone();
                 let staged = blocking(move || {
                     let inst = current_installation().ok_or(unsafe_msg)?;
-                    let staged = inst.stage(&archive_path).map_err(|err| err.to_string())?;
-                    store_staged(ver_stage, staged);
+                    let staged = inst.stage(&asset_path).map_err(|err| err.to_string())?;
+                    store_staged(ver_stage, PendingInstall::StagedArchive(staged));
                     Ok::<(), String>(())
                 })
                 .await;
 
                 match staged {
                     Ok(Ok(())) => {
-                        let _ = self
-                            .phase
-                            .try_set(UpdatePhase::ReadyToRestart { version, notes });
+                        let _ = self.phase.try_set(UpdatePhase::ReadyToRestart {
+                            version,
+                            notes,
+                            signature_verified,
+                        });
                     }
                     Ok(Err(err)) => {
                         let _ = self.phase.try_set(UpdatePhase::Failed(err));
@@ -2674,7 +3483,7 @@ fn rail_popover_surface(
             let ver = update.version.clone();
             let skip_ver = update.version.clone();
             let notes = update.notes.clone().filter(|n| !n.trim().is_empty());
-            let can_install = update.can_self_install && update.signature_verified;
+            let can_install = update.can_update_in_app();
             let dl_update = update.clone();
             let installer_url = installer_download_url(&update);
 
@@ -2854,6 +3663,7 @@ fn rail_popover_surface(
             total,
         } => {
             let ver = update.version.clone();
+            let is_msi = update.uses_windows_msi();
             let pct = total
                 .filter(|&t| t > 0)
                 .map(|t| (received as f32 / t as f32 * 100.0).clamp(0.0, 100.0));
@@ -2882,9 +3692,15 @@ fn rail_popover_surface(
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            text(move || t!("updater.card.release_archive"))
-                                .text_size(px(11.5))
-                                .text_color(move || theme().muted_foreground),
+                            text(move || {
+                                if is_msi {
+                                    t!("updater.card.release_installer")
+                                } else {
+                                    t!("updater.card.release_archive")
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
                         )
                         .child(
                             text(metrics)
@@ -3356,7 +4172,8 @@ where
         UpdatePhase::Available(update) => {
             let ver = update.version.clone();
             let skip_ver = update.version.clone();
-            let can_install = update.can_self_install && update.signature_verified;
+            let can_install = update.can_update_in_app();
+            let download_size = update.effective_download_size();
             let dl_update = update.clone();
             let installer_url = installer_download_url(&update);
             let release_url_strip = update.release_page_url.clone();
@@ -3375,7 +4192,7 @@ where
                 .items_center()
                 .gap(px(8.0));
 
-            if let Some(bytes) = update.size.filter(|&b| b > 0) {
+            if let Some(bytes) = download_size.filter(|&b| b > 0) {
                 meta_left = meta_left.child(
                     ui_badge()
                         .variant(BadgeVariant::Secondary)
@@ -3593,6 +4410,7 @@ where
             total,
         } => {
             let ver = update.version.clone();
+            let is_msi = update.uses_windows_msi();
             let pct = total
                 .filter(|&t| t > 0)
                 .map(|t| (received as f32 / t as f32 * 100.0).clamp(0.0, 100.0));
@@ -3611,10 +4429,16 @@ where
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    text(move || t!("updater.card.release_archive"))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
+                                    text(move || {
+                                        if is_msi {
+                                            t!("updater.card.release_installer")
+                                        } else {
+                                            t!("updater.card.release_archive")
+                                        }
+                                    })
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
                                 )
                                 .child(
                                     text(metrics)
@@ -3681,18 +4505,26 @@ where
                     ),
             );
         }
-        UpdatePhase::ReadyToRestart { version, notes } => {
+        UpdatePhase::ReadyToRestart {
+            version,
+            notes,
+            signature_verified,
+        } => {
             root = root.child(version_comparison_row(&version)).child(
                 view()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
+                    .child(if signature_verified {
                         ui_badge()
                             .variant(BadgeVariant::Success)
-                            .child(text(move || t!("updater.badge.signature_verified"))),
-                    )
+                            .child(text(move || t!("updater.badge.signature_verified")))
+                    } else {
+                        ui_badge()
+                            .variant(BadgeVariant::Secondary)
+                            .child(text(move || t!("updater.badge.github_release")))
+                    })
                     .child(
                         text(move || t!("updater.status.returned_offline"))
                             .text_size(px(12.5))
@@ -4041,7 +4873,7 @@ where
             let ver = normalize_version(&update.version).to_owned();
             let ver_btn = ver.clone();
             let skip_ver = update.version.clone();
-            let can_install = update.can_self_install && update.signature_verified;
+            let can_install = update.can_update_in_app();
             let dl_update = update.clone();
             let installer_url = installer_download_url(&update);
             let mut action_row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
@@ -4685,10 +5517,14 @@ mod tests {
             url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.2.0/EcclesiaPDF-0.2.0-windows-x86_64.zip".to_owned(),
             sha256: Some("abc".to_owned()),
             size: Some(1024),
+            msi_url: None,
+            msi_sha256: None,
+            msi_size: None,
             published_at: None,
             release_page_url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.2.0"
                 .to_owned(),
             can_self_install: false,
+            can_msi_install: false,
             signature_verified: true,
         };
         assert_eq!(
@@ -4868,9 +5704,13 @@ mod tests {
             url: RELEASES_URL.to_owned(),
             sha256: None,
             size: None,
+            msi_url: None,
+            msi_sha256: None,
+            msi_size: None,
             published_at: None,
             release_page_url: RELEASES_URL.to_owned(),
             can_self_install: false,
+            can_msi_install: false,
             signature_verified: false,
         };
         let available = UpdatePhase::Available(info);
@@ -4898,6 +5738,7 @@ mod tests {
         let ready = UpdatePhase::ReadyToRestart {
             version: "v0.3.0".to_owned(),
             notes: None,
+            signature_verified: true,
         };
         assert_eq!(
             should_announce_update(&ready, Some("0.2.0"), None),
@@ -4932,6 +5773,143 @@ mod tests {
         );
         assert!(
             !CheckError::Transport("request timed out".to_owned()).should_fallback_to_github_api()
+        );
+    }
+
+    #[test]
+    fn trusted_download_url_and_sha256_digest_validation_reject_untrusted_inputs() {
+        let ok_url = "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/EcclesiaPDF-v26-12-31.4-v0.1.3-win-x64.msi";
+        assert!(is_trusted_release_download_url(ok_url));
+        assert!(!is_trusted_release_download_url(
+            "http://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/app.msi"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://evil.example.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/app.msi"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/app.msi@evil"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/"
+        ));
+
+        let digest = "bf1a076ff2ab2c55bc90c182c3bbffd3f4c9a406ace9cdde10e68659af6f7d2c";
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{digest}")).as_deref(),
+            Some(digest)
+        );
+        assert_eq!(
+            parse_sha256_digest(&format!("SHA256:{}", digest.to_ascii_uppercase())).as_deref(),
+            Some(digest)
+        );
+        assert_eq!(parse_sha256_digest(digest).as_deref(), Some(digest));
+        assert_eq!(parse_sha256_digest("sha256:short"), None);
+        assert_eq!(parse_sha256_digest("not-hex"), None);
+    }
+
+    #[test]
+    fn parse_manifest_windows_msi_extracts_signed_msi_metadata_and_enables_in_app_update() {
+        let msi_url = "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/EcclesiaPDF-v26-12-31.4-v0.1.3-win-x64.msi";
+        let msi_sha = "bf1a076ff2ab2c55bc90c182c3bbffd3f4c9a406ace9cdde10e68659af6f7d2c";
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "id": crate::APP_ID,
+            "version": "0.1.3",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/EcclesiaPDF-0.1.3-windows-x86_64.zip",
+                    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "size": 28_000_000
+                }
+            },
+            "windowsMsi": {
+                "url": msi_url,
+                "sha256": msi_sha,
+                "size": 23_444_480
+            }
+        }))
+        .expect("serialize manifest");
+
+        let parsed = parse_manifest_windows_msi(&manifest).expect("must parse windowsMsi");
+        assert_eq!(parsed.url, msi_url);
+        assert_eq!(parsed.sha256.as_deref(), Some(msi_sha));
+        assert_eq!(parsed.size, Some(23_444_480));
+
+        // Per-machine Windows install (`can_self_install = false`, `can_msi_install = true`) must
+        // update in-app via the verified MSI and report the MSI's byte size.
+        let per_machine = AvailableUpdate {
+            version: "0.1.3".to_owned(),
+            notes: None,
+            url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/download/v0.1.3/EcclesiaPDF-0.1.3-windows-x86_64.zip".to_owned(),
+            sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned()),
+            size: Some(28_000_000),
+            msi_url: Some(msi_url.to_owned()),
+            msi_sha256: Some(msi_sha.to_owned()),
+            msi_size: Some(23_444_480),
+            published_at: None,
+            release_page_url: "https://github.com/EccleSoftLabs/EcclesiaPDF/releases/tag/v0.1.3".to_owned(),
+            can_self_install: false,
+            can_msi_install: true,
+            signature_verified: true,
+        };
+        assert!(per_machine.can_update_in_app());
+        assert!(per_machine.uses_windows_msi());
+        assert!(!per_machine.uses_in_place_archive());
+        assert_eq!(per_machine.effective_download_size(), Some(23_444_480));
+
+        // Per-user writable install (`can_self_install = true`) prefers zero-UAC archive swap.
+        let per_user = AvailableUpdate {
+            can_self_install: true,
+            ..per_machine.clone()
+        };
+        assert!(per_user.can_update_in_app());
+        assert!(per_user.uses_in_place_archive());
+        assert!(!per_user.uses_windows_msi());
+        assert_eq!(per_user.effective_download_size(), Some(28_000_000));
+
+        // Dev build (`can_self_install = false`, `can_msi_install = false`) stays manual.
+        let dev_build = AvailableUpdate {
+            can_msi_install: false,
+            ..per_machine
+        };
+        assert!(!dev_build.can_update_in_app());
+        assert!(!dev_build.uses_windows_msi());
+    }
+
+    #[test]
+    fn windows_msi_helper_paths_and_magic_header_verification() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Program Files\EcclesiaPDF"),
+            r"C:\Program Files\EcclesiaPDF"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\EcclesiaPDF"),
+            r"\\server\share\EcclesiaPDF"
+        );
+        assert!(WINDOWS_MSI_HELPER_SCRIPT.contains("ECCLESIA_UPD_MSI"));
+        assert!(WINDOWS_MSI_HELPER_SCRIPT.contains("ECCLESIA_UPD_RELAUNCH"));
+        assert!(WINDOWS_MSI_HELPER_SCRIPT.contains("ALLUSERS=1"));
+
+        let scratch = TempDirGuard::new("msi-magic");
+        let valid_msi = scratch.path.join("valid.msi");
+        let mut bytes = Vec::from(MSI_MAGIC_HEADER);
+        bytes.extend_from_slice(b"test-payload");
+        fs::write(&valid_msi, &bytes).expect("write valid msi header");
+        assert!(has_valid_msi_header(&valid_msi));
+        assert!(verify_pending_windows_msi(&valid_msi, None, Some(bytes.len() as u64)).is_ok());
+        assert!(
+            verify_pending_windows_msi(&valid_msi, None, Some((bytes.len() + 1) as u64)).is_err()
+        );
+
+        let bogus = scratch.path.join("html-error.msi");
+        fs::write(&bogus, b"<html>404 Not Found</html>").expect("write bogus msi");
+        assert!(!has_valid_msi_header(&bogus));
+        assert!(verify_pending_windows_msi(&bogus, None, None).is_err());
+
+        let downloads_exe = scratch.path.join("Downloads").join("ecclesiapdf.exe");
+        let (_, dir) = resolve_windows_msi_scope_and_dir(Some(&downloads_exe));
+        assert!(
+            dir.is_none(),
+            "Downloads must never be forwarded as INSTALLDIR"
         );
     }
 }

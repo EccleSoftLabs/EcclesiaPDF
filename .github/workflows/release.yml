@@ -181,6 +181,12 @@ jobs:
 
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $size = (Get-Item $zipPath).Length
+          $msiFile = Get-ChildItem -Path 'dist' -Filter '*.msi' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $msiFile) {
+            throw 'Windows MSI installer not found in dist/ when generating latest.json.'
+          }
+          $msiHash = (Get-FileHash -Path $msiFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $msiSize = $msiFile.Length
           $notesText = if ($env:RELEASE_NOTES -and $env:RELEASE_NOTES.Trim()) {
             $env:RELEASE_NOTES.Trim()
           } else {
@@ -198,11 +204,16 @@ jobs:
                 size = [int64]$size
               }
             }
+            windowsMsi = [ordered]@{
+              url = "https://github.com/$repo/releases/download/$tag/$($msiFile.Name)"
+              sha256 = $msiHash
+              size = [int64]$msiSize
+            }
           }
           $manifestPath = Join-Path (Resolve-Path 'dist').Path 'latest.json'
           $json = $manifest | ConvertTo-Json -Depth 6
           [IO.File]::WriteAllText($manifestPath, $json + "`n", (New-Object System.Text.UTF8Encoding $false))
-          Write-Host "Generated $manifestPath (SHA-256: $hash, Size: $size bytes)"
+          Write-Host "Generated $manifestPath (ZIP SHA-256: $hash, Size: $size bytes; MSI SHA-256: $msiHash, Size: $msiSize bytes)"
 
       - name: Sign and verify latest.json.sig (Ed25519)
         shell: pwsh
