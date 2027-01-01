@@ -494,6 +494,28 @@ pub(crate) fn format_release_date(raw: &str) -> String {
 /// Embedded release history for Ecclesia PDF, newest version first.
 #[must_use]
 pub(crate) fn embedded_releases() -> Vec<ReleaseEntry> {
+    let v0_1_3_md = "\
+# Release v0.1.3
+
+v0.1.3 completes seamless in-app updates for both All Users (Program Files) and Current User Windows installations with Install & Restart and Install on Quit, embeds Ed25519-signed Windows MSI metadata in latest.json, and polishes the left-rail Update Available popover.
+
+## Features
+
+- **In-app Windows MSI updates for All Users installs**: Per-machine Program Files installations now download, SHA-256 verify, and apply verified Windows MSI upgrades directly inside Ecclesia PDF without opening a web browser.
+- **Install & Restart and Install on Quit everywhere**: Choose Install & Restart (saves open documents, upgrades cleanly while preserving your exact scope and folder, and automatically relaunches unelevated) or Install on Quit across the left sidebar popover, Updates window, and Settings -> About.
+- **Ed25519-signed MSI provenance in latest.json**: Signed release manifests now include verified Windows MSI URL, SHA-256 digest, and byte size alongside the zero-UAC per-user OTA archive.
+
+## Improvements
+
+- **Formatted left-rail Update Available popover**: Widened the update card, replaced raw Markdown with clean bullet formatting and balanced scroll padding, and split actions onto a two-row footer so Later never clips outside the card.
+- **Consistent updater labels and diagnostics**: Standardized Install & Restart and Install on Quit labels across English and Arabic locales and updated Settings -> About diagnostics to report in-app installer support accurately.
+
+## Bug fixes
+
+- **No more browser redirect on Program Files installs**: Clicking Download & Install on system-managed Windows installs now streams and verifies the update inside Ecclesia PDF instead of redirecting to GitHub in a browser.
+- **Zero-hang update checks from Settings -> About**: Anchored update tasks and watchdogs to the root UI owner with explicit HTTP timeouts, a 15-second hard watchdog, and working Cancel controls across all update surfaces.
+";
+
     let v0_1_2_md = "\
 # Release v0.1.2
 
@@ -564,6 +586,12 @@ Initial desktop release of Ecclesia PDF, a fast, privacy-first PDF and document 
 ";
 
     vec![
+        ReleaseEntry {
+            version: "0.1.3".to_owned(),
+            date: "2027-01-01".to_owned(),
+            url: format!("{}/tag/v0.1.3", crate::updater::RELEASES_URL),
+            notes: parse_release_notes(v0_1_3_md),
+        },
         ReleaseEntry {
             version: "0.1.2".to_owned(),
             date: "2026-12-30".to_owned(),
@@ -1522,10 +1550,11 @@ Second intro paragraph referencing `settings.toml`.
     #[test]
     fn embedded_releases_are_populated_clean_and_well_formed() {
         let releases = embedded_releases();
-        assert!(releases.len() >= 3);
-        assert_eq!(releases[0].version, "0.1.2");
-        assert_eq!(releases[1].version, "0.1.1");
-        assert_eq!(releases[2].version, "0.1.0");
+        assert!(releases.len() >= 4);
+        assert_eq!(releases[0].version, "0.1.3");
+        assert_eq!(releases[1].version, "0.1.2");
+        assert_eq!(releases[2].version, "0.1.1");
+        assert_eq!(releases[3].version, "0.1.0");
 
         for entry in &releases {
             assert!(!entry.version.is_empty());

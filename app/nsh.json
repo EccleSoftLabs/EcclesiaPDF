@@ -1,8 +1,8 @@
 {
   "name": "EcclesiaPDF",
   "id": "com.ecclesiapdf.app",
-  "version": "0.1.2",
-  "build": 3,
+  "version": "0.1.3",
+  "build": 4,
   "appearance": "system",
   "rust": "../crates/app",
   "root": "App",
