@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use nsh_base::{OpenChangeReason, PopoverEvent, button, popover, progress, theme, tooltip};
+use nsh_core::LineHeight;
 use nsh_core::desktop::WindowKind;
 use nsh_core::element::AdaptiveColor;
 use nsh_core::element::desktop::{OpenChange, WindowRef, open_window};
