@@ -941,7 +941,7 @@ struct WindowsMsiAsset {
 enum CheckResult {
     UpToDate,
     NoReleaseYet,
-    Available(AvailableUpdate),
+    Available(Box<AvailableUpdate>),
 }
 
 /// Release metadata returned either by a signed [`nsh_updater`] manifest or by the read-only
@@ -1330,7 +1330,7 @@ fn check_signed_manifest_blocking(
         windows_msi = lookup_windows_msi_for_tag(session, &available.version, cancel);
     }
 
-    Ok(CheckResult::Available(AvailableUpdate::from_nsh(
+    Ok(CheckResult::Available(Box::new(AvailableUpdate::from_nsh(
         available,
         resolved_notes,
         published_at,
@@ -1338,7 +1338,7 @@ fn check_signed_manifest_blocking(
         can_install,
         can_msi,
         windows_msi,
-    )))
+    ))))
 }
 
 /// Checks GitHub Releases using `nsh-updater`'s signed manifest verification first, falling back
@@ -1364,7 +1364,7 @@ fn check_for_update_blocking(
             }
             match fetch_github_latest_release(session) {
                 Ok(bytes) => match parse_github_release_response(&bytes, &config.version) {
-                    Ok(Some(update)) => Ok(CheckResult::Available(update)),
+                    Ok(Some(update)) => Ok(CheckResult::Available(Box::new(update))),
                     Ok(None) => Ok(CheckResult::UpToDate),
                     Err(parse_err) => Err(friendly_update_error(&parse_err)),
                 },
@@ -2781,6 +2781,7 @@ impl UpdaterState {
 
                 if !origin.is_manual() {
                     if let Ok(Ok(CheckResult::Available(update))) = checked {
+                        let update = *update;
                         let candidate_phase = UpdatePhase::Available(update.clone());
                         let announced = self
                             .last_announced_version
@@ -2850,7 +2851,7 @@ impl UpdaterState {
                         schedule_auto_dismiss();
                     }
                     Ok(Ok(CheckResult::Available(update))) => {
-                        let _ = self.phase.try_set(UpdatePhase::Available(update));
+                        let _ = self.phase.try_set(UpdatePhase::Available(*update));
                         if from_rail {
                             let _ = self.rail_popover_open.try_set(true);
                         }
